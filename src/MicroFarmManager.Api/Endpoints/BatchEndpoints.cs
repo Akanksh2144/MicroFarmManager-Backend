@@ -1,0 +1,437 @@
+using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// The grow loop. Batches are created by scheduling backwards from the target
+/// harvest date, advanced through the lifecycle, then closed by capturing the
+/// actual yield.
+/// </summary>
+public static class BatchEndpoints
+{
+    public static IEndpointRouteBuilder MapBatchEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/v1/batches").RequireAuthorization();
+
+        group.MapGet("/", async (
+            [FromServices] MicroFarmDbContext db,
+            string? status,
+            Guid? facilityId,
+            CancellationToken cancellationToken) =>
+        {
+            var query = db.Batches.AsNoTracking();
+
+            if (!string.IsNullOrWhiteSpace(status))
+            {
+                if (!PgEnum.TryParse<BatchStatus>(status, out var parsed))
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(status),
+                        $"Unknown status. Expected one of: {string.Join(", ", PgEnum.Labels<BatchStatus>())}.");
+                }
+
+                query = query.Where(batch => batch.Status == parsed);
+            }
+
+            if (facilityId is { } facility)
+            {
+                query = query.Where(batch => batch.FacilityId == facility);
+            }
+
+            var batches = await query
+                .OrderBy(batch => batch.PlannedHarvestAt)
+                .Take(500)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            return Results.Ok(batches.Select(BatchResponse.From).ToList());
+        })
+        .WithName("ListBatches");
+
+        group.MapGet("/{id:guid}", async (
+            Guid id,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var batch = await db.Batches
+                .AsNoTracking()
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            return batch is null
+                ? Results.NotFound()
+                : Results.Ok(BatchResponse.From(batch));
+        })
+        .WithName("GetBatch");
+
+        group.MapPost("/", async (
+            CreateBatchRequest request,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            CancellationToken cancellationToken) =>
+        {
+            if (request.TrayCount <= 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.TrayCount), "Tray count must be greater than zero.");
+            }
+
+            var recipe = await db.GrowingRecipes
+                .AsNoTracking()
+                .FirstOrDefaultAsync(record => record.Id == request.RecipeId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (recipe is null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.RecipeId), "Recipe not found.");
+            }
+
+            var facilityExists = await db.Facilities
+                .AsNoTracking()
+                .AnyAsync(facility => facility.Id == request.FacilityId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!facilityExists)
+            {
+                return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
+            }
+
+            // Backwards scheduling, the same shape the planning engine uses:
+            // harvest is the fixed point, everything else is derived from it.
+            var plannedHarvestAt = request.TargetHarvestAt;
+            var plannedSowAt = plannedHarvestAt - TimeSpan.FromDays((double)(recipe.GerminationDays + recipe.LightDays));
+            var plannedLightAt = plannedSowAt + TimeSpan.FromDays((double)recipe.GerminationDays);
+            DateTimeOffset? plannedSoakAt = recipe.SoakHours > 0
+                ? plannedSowAt - TimeSpan.FromHours((double)recipe.SoakHours)
+                : null;
+
+            var batch = new BatchRecord
+            {
+                Id = Guid.NewGuid(),
+                OrganizationId = tenant.FarmId.Value,
+                FacilityId = request.FacilityId,
+                GrowingRecipeId = recipe.Id,
+
+                // The schema requires a variety for single-variety production and
+                // forbids one for blends, so both come from the recipe itself.
+                ProductionType = recipe.RecipeType == RecipeType.PreHarvestBlend
+                    ? BatchProductionType.PreHarvestBlend
+                    : BatchProductionType.SingleVariety,
+                CropVarietyId = recipe.RecipeType == RecipeType.PreHarvestBlend
+                    ? null
+                    : recipe.CropVarietyId,
+
+                BatchNumber = string.IsNullOrWhiteSpace(request.BatchNumber)
+                    ? GenerateBatchNumber(plannedSowAt)
+                    : request.BatchNumber.Trim(),
+                Status = BatchStatus.Planned,
+                TrayCountPlanned = request.TrayCount,
+
+                // Snapshot the recipe: later edits to the recipe must not rewrite
+                // the history of a batch that already ran.
+                RecipeName = recipe.Name,
+                TraySize = recipe.TraySize,
+                Medium = recipe.Medium,
+                SeedDensityGrams = recipe.SeedDensityGrams,
+                SoakHours = recipe.SoakHours,
+                GerminationDays = recipe.GerminationDays,
+                LightDays = recipe.LightDays,
+                ExpectedYieldPerTrayGrams = recipe.ExpectedYieldGrams,
+                TargetTempCelsius = recipe.TargetTempCelsius,
+                TargetHumidityPercent = recipe.TargetHumidityPercent,
+                TargetCo2Ppm = recipe.TargetCo2Ppm,
+                LightHoursPerDay = recipe.LightHoursPerDay,
+
+                PlannedSoakAt = plannedSoakAt,
+                PlannedSowAt = plannedSowAt,
+                PlannedLightAt = plannedLightAt,
+                PlannedHarvestAt = plannedHarvestAt,
+                ExpectedYieldTotalGrams = Math.Round(recipe.ExpectedYieldGrams * request.TrayCount, 1),
+                Notes = request.Notes,
+            };
+
+            db.Batches.Add(batch);
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Created($"/api/v1/batches/{batch.Id}", BatchResponse.From(batch)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("CreateBatch");
+
+        group.MapPost("/{id:guid}/advance", async (
+            Guid id,
+            AdvanceBatchRequest request,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var batch = await db.Batches
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (batch is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (!PgEnum.TryParse<BatchStatus>(request.Status, out var target))
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.Status),
+                    $"Unknown status. Expected one of: {string.Join(", ", PgEnum.Labels<BatchStatus>())}.");
+            }
+
+            if (!IsAllowedTransition(batch.Status, target))
+            {
+                return Results.Problem(
+                    title: "Invalid stage transition",
+                    detail: $"A batch cannot move from '{PgEnum.Label(batch.Status)}' to '{PgEnum.Label(target)}'.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            var occurredAt = request.OccurredAt ?? DateTimeOffset.UtcNow;
+
+            switch (target)
+            {
+                case BatchStatus.Soaking:
+                    batch.ActualSoakAt = occurredAt;
+                    break;
+                case BatchStatus.Germinating:
+                    batch.ActualSowAt = occurredAt;
+                    batch.TrayCountStarted = request.TrayCountStarted ?? batch.TrayCountStarted ?? batch.TrayCountPlanned;
+                    break;
+                case BatchStatus.Growing:
+                    batch.ActualLightAt = occurredAt;
+                    break;
+            }
+
+            batch.Status = target;
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Ok(BatchResponse.From(batch)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("AdvanceBatch");
+
+        group.MapPost("/{id:guid}/harvest", async (
+            Guid id,
+            HarvestBatchRequest request,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var batch = await db.Batches
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (batch is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (batch.Status is BatchStatus.Completed or BatchStatus.Terminated)
+            {
+                return Results.Problem(
+                    title: "Batch already closed",
+                    detail: $"This batch is '{PgEnum.Label(batch.Status)}' and cannot be harvested again.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (request.ActualYieldGrams < 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.ActualYieldGrams), "Yield cannot be negative.");
+            }
+
+            var harvestedAt = request.HarvestedAt ?? DateTimeOffset.UtcNow;
+
+            batch.ActualHarvestAt = harvestedAt;
+            batch.ActualYieldTotalGrams = Math.Round(request.ActualYieldGrams, 1);
+            batch.WasteGrams = request.WasteGrams is { } waste ? Math.Round(waste, 1) : batch.WasteGrams;
+            batch.Status = BatchStatus.Completed;
+            batch.CompletedAt = harvestedAt;
+
+            if (!string.IsNullOrWhiteSpace(request.Notes))
+            {
+                batch.Notes = string.IsNullOrWhiteSpace(batch.Notes)
+                    ? request.Notes
+                    : $"{batch.Notes}\n{request.Notes}";
+            }
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Ok(BatchResponse.From(batch)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("HarvestBatch");
+
+        group.MapPost("/{id:guid}/terminate", async (
+            Guid id,
+            TerminateBatchRequest request,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var batch = await db.Batches
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (batch is null)
+            {
+                return Results.NotFound();
+            }
+
+            // The schema refuses a terminated batch without a reason, so catch it
+            // here with a clearer message than a constraint violation.
+            if (string.IsNullOrWhiteSpace(request.Reason))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Reason), "A termination reason is required.");
+            }
+
+            batch.Status = BatchStatus.Terminated;
+            batch.TerminationReason = request.Reason.Trim();
+            batch.CompletedAt = DateTimeOffset.UtcNow;
+            batch.WasteGrams = request.WasteGrams is { } waste ? Math.Round(waste, 1) : batch.WasteGrams;
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Ok(BatchResponse.From(batch)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("TerminateBatch");
+
+        return app;
+    }
+
+    private static bool IsAllowedTransition(BatchStatus current, BatchStatus target) => (current, target) switch
+    {
+        (BatchStatus.Planned, BatchStatus.Soaking) => true,
+        (BatchStatus.Planned, BatchStatus.Germinating) => true,
+        (BatchStatus.Soaking, BatchStatus.Germinating) => true,
+        (BatchStatus.Germinating, BatchStatus.Growing) => true,
+        (BatchStatus.Growing, BatchStatus.Harvesting) => true,
+        (BatchStatus.Harvesting, BatchStatus.Completed) => true,
+        _ => false,
+    };
+
+    private static string GenerateBatchNumber(DateTimeOffset sowAt) =>
+        $"B-{sowAt:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..4].ToUpperInvariant()}";
+}
+
+public sealed record CreateBatchRequest
+{
+    public Guid FacilityId { get; init; }
+
+    public Guid RecipeId { get; init; }
+
+    public int TrayCount { get; init; }
+
+    /// <summary>The batch is scheduled backwards from this moment.</summary>
+    public DateTimeOffset TargetHarvestAt { get; init; }
+
+    public string? BatchNumber { get; init; }
+
+    public string? Notes { get; init; }
+}
+
+public sealed record AdvanceBatchRequest
+{
+    public string Status { get; init; } = string.Empty;
+
+    public DateTimeOffset? OccurredAt { get; init; }
+
+    public int? TrayCountStarted { get; init; }
+}
+
+public sealed record HarvestBatchRequest
+{
+    public decimal ActualYieldGrams { get; init; }
+
+    public decimal? WasteGrams { get; init; }
+
+    public DateTimeOffset? HarvestedAt { get; init; }
+
+    public string? Notes { get; init; }
+}
+
+public sealed record TerminateBatchRequest
+{
+    public string Reason { get; init; } = string.Empty;
+
+    public decimal? WasteGrams { get; init; }
+}
+
+public sealed record BatchResponse(
+    Guid Id,
+    string BatchNumber,
+    string Status,
+    string ProductionType,
+    Guid FacilityId,
+    Guid? CropVarietyId,
+    Guid? GrowingRecipeId,
+    string RecipeName,
+    string TraySize,
+    string Medium,
+    int TrayCountPlanned,
+    int? TrayCountStarted,
+    decimal ExpectedYieldPerTrayGrams,
+    decimal ExpectedYieldTotalGrams,
+    decimal? ActualYieldTotalGrams,
+    decimal? WasteGrams,
+    decimal? YieldVariancePercent,
+    DateTimeOffset? PlannedSoakAt,
+    DateTimeOffset PlannedSowAt,
+    DateTimeOffset? PlannedLightAt,
+    DateTimeOffset PlannedHarvestAt,
+    DateTimeOffset? ActualSoakAt,
+    DateTimeOffset? ActualSowAt,
+    DateTimeOffset? ActualLightAt,
+    DateTimeOffset? ActualHarvestAt,
+    DateTimeOffset? CompletedAt,
+    string? TerminationReason,
+    string? Notes)
+{
+    public static BatchResponse From(BatchRecord record) => new(
+        record.Id,
+        record.BatchNumber,
+        PgEnum.Label(record.Status),
+        PgEnum.Label(record.ProductionType),
+        record.FacilityId,
+        record.CropVarietyId,
+        record.GrowingRecipeId,
+        record.RecipeName,
+        PgEnum.Label(record.TraySize),
+        PgEnum.Label(record.Medium),
+        record.TrayCountPlanned,
+        record.TrayCountStarted,
+        record.ExpectedYieldPerTrayGrams,
+        record.ExpectedYieldTotalGrams,
+        record.ActualYieldTotalGrams,
+        record.WasteGrams,
+        CalculateVariance(record),
+        record.PlannedSoakAt,
+        record.PlannedSowAt,
+        record.PlannedLightAt,
+        record.PlannedHarvestAt,
+        record.ActualSoakAt,
+        record.ActualSowAt,
+        record.ActualLightAt,
+        record.ActualHarvestAt,
+        record.CompletedAt,
+        record.TerminationReason,
+        record.Notes);
+
+    /// <summary>
+    /// Yield accuracy is the number growers judge a recipe by, so it travels
+    /// with every batch rather than waiting for a report.
+    /// </summary>
+    private static decimal? CalculateVariance(BatchRecord record)
+    {
+        if (record.ActualYieldTotalGrams is not { } actual || record.ExpectedYieldTotalGrams <= 0)
+        {
+            return null;
+        }
+
+        return Math.Round(((actual - record.ExpectedYieldTotalGrams) / record.ExpectedYieldTotalGrams) * 100m, 1);
+    }
+}

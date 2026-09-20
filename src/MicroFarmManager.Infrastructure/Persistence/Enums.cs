@@ -5,6 +5,16 @@ using NpgsqlTypes;
 
 namespace MicroFarmManager.Infrastructure.Persistence;
 
+public enum CropCategory
+{
+    [PgName("microgreens")] Microgreens,
+    [PgName("edible_flowers")] EdibleFlowers,
+    [PgName("leafy_greens")] LeafyGreens,
+    [PgName("herbs")] Herbs,
+    [PgName("mushrooms")] Mushrooms,
+    [PgName("other")] Other,
+}
+
 public enum BatchStatus
 {
     [PgName("planned")] Planned,

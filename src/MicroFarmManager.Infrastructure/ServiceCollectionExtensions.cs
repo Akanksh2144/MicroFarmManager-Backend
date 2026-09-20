@@ -16,6 +16,7 @@ public static class ServiceCollectionExtensions
         // Enum mappings must live on the data source so EF Core translates the
         // CLR enums to the PostgreSQL enum types owned by the schema repo.
         var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
+        dataSourceBuilder.MapEnum<CropCategory>("crop_category");
         dataSourceBuilder.MapEnum<BatchStatus>("batch_status");
         dataSourceBuilder.MapEnum<BatchProductionType>("batch_production_type");
         dataSourceBuilder.MapEnum<TraySize>("tray_size");

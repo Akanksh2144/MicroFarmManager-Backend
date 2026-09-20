@@ -22,6 +22,10 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<OrganizationRecord> Organizations => Set<OrganizationRecord>();
 
+    public DbSet<FacilityRecord> Facilities => Set<FacilityRecord>();
+
+    public DbSet<CropRecord> Crops => Set<CropRecord>();
+
     public DbSet<CropVarietyRecord> CropVarieties => Set<CropVarietyRecord>();
 
     public DbSet<GrowingRecipeRecord> GrowingRecipes => Set<GrowingRecipeRecord>();
@@ -44,6 +48,21 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.Id == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<FacilityRecord>(entity =>
+        {
+            entity.ToTable("facilities");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.Country).HasColumnType("character(2)");
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<CropRecord>(entity =>
+        {
+            entity.ToTable("crops");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
         modelBuilder.Entity<CropVarietyRecord>(entity =>

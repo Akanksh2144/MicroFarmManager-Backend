@@ -31,6 +31,66 @@ public sealed class OrganizationRecord
     public Guid? UpdatedByUserId { get; set; }
 }
 
+public sealed class FacilityRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public string Code { get; set; } = string.Empty;
+
+    public string? AddressLine1 { get; set; }
+
+    public string? AddressLine2 { get; set; }
+
+    public string? City { get; set; }
+
+    public string? StateProvince { get; set; }
+
+    public string? PostalCode { get; set; }
+
+    public string Country { get; set; } = string.Empty;
+
+    public string Timezone { get; set; } = "UTC";
+
+    public bool IsPrimary { get; set; }
+
+    public bool IsActive { get; set; } = true;
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class CropRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public string? BotanicalName { get; set; }
+
+    public CropCategory CropCategory { get; set; } = CropCategory.Microgreens;
+
+    public string? ColorHex { get; set; }
+
+    public string? Description { get; set; }
+
+    public bool IsActive { get; set; } = true;
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
 public sealed class CropVarietyRecord
 {
     public Guid Id { get; set; }
