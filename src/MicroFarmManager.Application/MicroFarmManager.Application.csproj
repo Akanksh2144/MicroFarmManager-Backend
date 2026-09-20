@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>MicroFarmManager.Application</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\MicroFarmManager.Domain\MicroFarmManager.Domain.csproj" />
+  </ItemGroup>
+
+</Project>
