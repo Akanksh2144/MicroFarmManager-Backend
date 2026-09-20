@@ -1,0 +1,25 @@
+## .NET
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+artifacts/
+TestResults/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+## Rider / VS / VS Code
+.idea/
+.vs/
+.vscode/
+
+## Environment
+.env
+.env.*
+appsettings.Local.json
+
+## OS
+.DS_Store
+Thumbs.db
