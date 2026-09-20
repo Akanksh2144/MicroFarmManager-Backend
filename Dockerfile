@@ -1,0 +1,28 @@
+# syntax=docker/dockerfile:1
+
+# ---------- Build ----------
+FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
+WORKDIR /src
+
+# Central package management + shared build props (required by restore)
+COPY Directory.Build.props Directory.Packages.props ./
+
+# Copy project files first for restore layer caching
+COPY src/MicroFarmManager.Api/MicroFarmManager.Api.csproj src/MicroFarmManager.Api/
+COPY src/MicroFarmManager.Application/MicroFarmManager.Application.csproj src/MicroFarmManager.Application/
+COPY src/MicroFarmManager.Domain/MicroFarmManager.Domain.csproj src/MicroFarmManager.Domain/
+COPY src/MicroFarmManager.Infrastructure/MicroFarmManager.Infrastructure.csproj src/MicroFarmManager.Infrastructure/
+
+RUN dotnet restore src/MicroFarmManager.Api/MicroFarmManager.Api.csproj
+
+# Copy the rest of the source and publish
+COPY src/ ./src/
+RUN dotnet publish src/MicroFarmManager.Api/MicroFarmManager.Api.csproj -c Release -o /app/publish --no-restore
+
+# ---------- Runtime ----------
+FROM mcr.microsoft.com/dotnet/aspnet:9.0 AS runtime
+WORKDIR /app
+COPY --from=build /app/publish .
+
+# Railway injects $PORT at runtime; bind Kestrel to it
+CMD ASPNETCORE_URLS=http://+:$PORT dotnet MicroFarmManager.Api.dll
