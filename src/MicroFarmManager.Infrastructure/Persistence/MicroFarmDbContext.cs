@@ -1,8 +1,15 @@
+using System.Text.RegularExpressions;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.EntityFrameworkCore;
 
 namespace MicroFarmManager.Infrastructure.Persistence;
 
+/// <summary>
+/// Maps the persistence records onto the existing Supabase schema. The schema
+/// is owned by the SQL migration repo, so this context never runs migrations;
+/// it only reads and writes. Tenant isolation is enforced here: every query
+/// filters on the organization id carried by the token's farm_id claim.
+/// </summary>
 public sealed class MicroFarmDbContext : DbContext
 {
     private readonly ITenantContext _tenant;
@@ -13,17 +20,17 @@ public sealed class MicroFarmDbContext : DbContext
         _tenant = tenant;
     }
 
-    public DbSet<FarmRecord> Farms => Set<FarmRecord>();
+    public DbSet<OrganizationRecord> Organizations => Set<OrganizationRecord>();
 
-    public DbSet<VarietyRecord> Varieties => Set<VarietyRecord>();
+    public DbSet<CropVarietyRecord> CropVarieties => Set<CropVarietyRecord>();
 
-    public DbSet<RecipeVersionRecord> RecipeVersions => Set<RecipeVersionRecord>();
+    public DbSet<GrowingRecipeRecord> GrowingRecipes => Set<GrowingRecipeRecord>();
 
     public DbSet<CustomerRecord> Customers => Set<CustomerRecord>();
 
-    public DbSet<OrderRecord> Orders => Set<OrderRecord>();
+    public DbSet<SalesOrderRecord> SalesOrders => Set<SalesOrderRecord>();
 
-    public DbSet<OrderLineRecord> OrderLines => Set<OrderLineRecord>();
+    public DbSet<SalesOrderLineRecord> SalesOrderLines => Set<SalesOrderLineRecord>();
 
     public DbSet<BatchRecord> Batches => Set<BatchRecord>();
 
@@ -31,73 +38,90 @@ public sealed class MicroFarmDbContext : DbContext
     {
         base.OnModelCreating(modelBuilder);
 
-        modelBuilder.Entity<FarmRecord>(entity =>
+        modelBuilder.Entity<OrganizationRecord>(entity =>
         {
-            entity.ToTable("farms");
+            entity.ToTable("organizations");
             entity.HasKey(record => record.Id);
-            entity.Property(record => record.Name).HasMaxLength(200).IsRequired();
-            entity.Property(record => record.TimeZoneId).HasMaxLength(100).IsRequired();
+            entity.Property(record => record.Currency).HasColumnType("character(3)");
+            entity.HasQueryFilter(record => record.Id == _tenant.FarmId.Value);
         });
 
-        modelBuilder.Entity<VarietyRecord>(entity =>
+        modelBuilder.Entity<CropVarietyRecord>(entity =>
         {
-            entity.ToTable("varieties");
+            entity.ToTable("crop_varieties");
             entity.HasKey(record => record.Id);
-            entity.Property(record => record.Name).HasMaxLength(200).IsRequired();
-            entity.HasIndex(record => new { record.FarmId, record.Name }).IsUnique();
-            entity.HasQueryFilter(record => record.FarmId == _tenant.FarmId.Value);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
-        modelBuilder.Entity<RecipeVersionRecord>(entity =>
+        modelBuilder.Entity<GrowingRecipeRecord>(entity =>
         {
-            entity.ToTable("recipe_versions");
+            entity.ToTable("growing_recipes");
             entity.HasKey(record => record.Id);
-            entity.Property(record => record.SoakHours).HasPrecision(6, 2);
-            entity.Property(record => record.ExpectedSaleableYieldGramsPerTray).HasPrecision(12, 3);
-            entity.Property(record => record.SeedGramsPerTray).HasPrecision(12, 3);
-            entity.HasIndex(record => new { record.FarmId, record.VarietyId, record.Version }).IsUnique();
-            entity.HasQueryFilter(record => record.FarmId == _tenant.FarmId.Value);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
         modelBuilder.Entity<CustomerRecord>(entity =>
         {
             entity.ToTable("customers");
             entity.HasKey(record => record.Id);
-            entity.Property(record => record.Name).HasMaxLength(200).IsRequired();
-            entity.Property(record => record.Segment).HasMaxLength(40).IsRequired();
-            entity.Property(record => record.Phone).HasMaxLength(40);
-            entity.HasIndex(record => new { record.FarmId, record.Name });
-            entity.HasQueryFilter(record => record.FarmId == _tenant.FarmId.Value);
+            entity.Property(record => record.Currency).HasColumnType("character(3)");
+            entity.Property(record => record.DeliveryCountry).HasColumnType("character(2)");
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
-        modelBuilder.Entity<OrderRecord>(entity =>
+        modelBuilder.Entity<SalesOrderRecord>(entity =>
         {
-            entity.ToTable("orders");
+            entity.ToTable("sales_orders");
             entity.HasKey(record => record.Id);
-            entity.Property(record => record.Status).HasMaxLength(40).IsRequired();
-            entity.HasIndex(record => new { record.FarmId, record.DeliveryDate });
-            entity.HasQueryFilter(record => record.FarmId == _tenant.FarmId.Value);
+            entity.Property(record => record.Currency).HasColumnType("character(3)");
+            entity.Property(record => record.DeliveryCountry).HasColumnType("character(2)");
+            entity.Property(record => record.OrderDate)
+                .HasDefaultValueSql("CURRENT_DATE")
+                .ValueGeneratedOnAdd();
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
-        modelBuilder.Entity<OrderLineRecord>(entity =>
+        modelBuilder.Entity<SalesOrderLineRecord>(entity =>
         {
-            entity.ToTable("order_lines");
+            entity.ToTable("sales_order_lines");
             entity.HasKey(record => record.Id);
-            entity.Property(record => record.FulfillmentForm).HasMaxLength(40).IsRequired();
-            entity.Property(record => record.QuantityGrams).HasPrecision(12, 3);
-            entity.HasIndex(record => new { record.FarmId, record.OrderId });
-            entity.HasQueryFilter(record => record.FarmId == _tenant.FarmId.Value);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
         modelBuilder.Entity<BatchRecord>(entity =>
         {
             entity.ToTable("batches");
             entity.HasKey(record => record.Id);
-            entity.Property(record => record.Stage).HasMaxLength(40).IsRequired();
-            entity.Property(record => record.HarvestedGrams).HasPrecision(12, 3);
-            entity.Property(record => record.UnallocatedGrams).HasPrecision(12, 3);
-            entity.HasIndex(record => new { record.FarmId, record.ExpectedHarvestDate });
-            entity.HasQueryFilter(record => record.FarmId == _tenant.FarmId.Value);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
+
+        foreach (var entityType in modelBuilder.Model.GetEntityTypes())
+        {
+            // The existing schema is snake_case throughout; translate every
+            // property instead of annotating each column by hand.
+            foreach (var property in entityType.GetProperties())
+            {
+                property.SetColumnName(ToSnakeCase(property.Name));
+            }
+
+            // Server-side timestamp defaults keep inserts clean; the schema's
+            // update trigger maintains updated_at on every write.
+            var createdAt = entityType.FindProperty("CreatedAt");
+            if (createdAt is not null)
+            {
+                createdAt.SetDefaultValueSql("now()");
+                createdAt.ValueGenerated = Microsoft.EntityFrameworkCore.Metadata.ValueGenerated.OnAdd;
+            }
+
+            var updatedAt = entityType.FindProperty("UpdatedAt");
+            if (updatedAt is not null)
+            {
+                updatedAt.SetDefaultValueSql("now()");
+                updatedAt.ValueGenerated = Microsoft.EntityFrameworkCore.Metadata.ValueGenerated.OnAddOrUpdate;
+            }
+        }
     }
+
+    private static string ToSnakeCase(string name) =>
+        Regex.Replace(name, "(?<=[a-z0-9])[A-Z]", match => "_" + match.Value).ToLowerInvariant();
 }

@@ -1,0 +1,99 @@
+using NpgsqlTypes;
+
+// CLR mirrors of the PostgreSQL enum types that live in the Supabase schema.
+// The schema repo owns these types; [PgName] values must match the DB labels.
+
+namespace MicroFarmManager.Infrastructure.Persistence;
+
+public enum BatchStatus
+{
+    [PgName("planned")] Planned,
+    [PgName("soaking")] Soaking,
+    [PgName("germinating")] Germinating,
+    [PgName("growing")] Growing,
+    [PgName("harvesting")] Harvesting,
+    [PgName("completed")] Completed,
+    [PgName("terminated")] Terminated,
+}
+
+public enum BatchProductionType
+{
+    [PgName("single_variety")] SingleVariety,
+    [PgName("pre_harvest_blend")] PreHarvestBlend,
+}
+
+public enum TraySize
+{
+    [PgName("1020_shallow")] Tray1020Shallow,
+    [PgName("1020_deep")] Tray1020Deep,
+    [PgName("1010")] Tray1010,
+    [PgName("mesh_flat")] MeshFlat,
+    [PgName("custom")] Custom,
+}
+
+public enum GrowingMedium
+{
+    [PgName("soil")] Soil,
+    [PgName("coco_coir")] CocoCoir,
+    [PgName("peat_moss")] PeatMoss,
+    [PgName("biostrate_felt")] BiostrateFelt,
+    [PgName("hemp_mat")] HempMat,
+    [PgName("hydroponic_mesh")] HydroponicMesh,
+    [PgName("substrate_block")] SubstrateBlock,
+    [PgName("other")] Other,
+}
+
+public enum CustomerType
+{
+    [PgName("restaurant")] Restaurant,
+    [PgName("grocery_retail")] GroceryRetail,
+    [PgName("distributor_wholesale")] DistributorWholesale,
+    [PgName("caterer_institutional")] CatererInstitutional,
+    [PgName("direct_consumer")] DirectConsumer,
+    [PgName("other")] Other,
+}
+
+public enum PaymentTermsType
+{
+    [PgName("prepaid")] Prepaid,
+    [PgName("cod")] Cod,
+    [PgName("due_on_receipt")] DueOnReceipt,
+    [PgName("net")] Net,
+    [PgName("custom")] Custom,
+}
+
+public enum SalesOrderStatus
+{
+    [PgName("draft")] Draft,
+    [PgName("confirmed")] Confirmed,
+    [PgName("in_preparation")] InPreparation,
+    [PgName("packed")] Packed,
+    [PgName("out_for_delivery")] OutForDelivery,
+    [PgName("delivered")] Delivered,
+    [PgName("cancelled")] Cancelled,
+}
+
+public enum OrderFulfillmentStatus
+{
+    [PgName("unfulfilled")] Unfulfilled,
+    [PgName("partially_allocated")] PartiallyAllocated,
+    [PgName("allocated")] Allocated,
+    [PgName("partially_fulfilled")] PartiallyFulfilled,
+    [PgName("fulfilled")] Fulfilled,
+    [PgName("cancelled")] Cancelled,
+}
+
+public enum OrderPaymentStatus
+{
+    [PgName("pending")] Pending,
+    [PgName("partially_paid")] PartiallyPaid,
+    [PgName("paid")] Paid,
+    [PgName("refunded")] Refunded,
+    [PgName("voided")] Voided,
+}
+
+public enum RecipeType
+{
+    [PgName("single_variety")] SingleVariety,
+    [PgName("pre_harvest_blend")] PreHarvestBlend,
+}

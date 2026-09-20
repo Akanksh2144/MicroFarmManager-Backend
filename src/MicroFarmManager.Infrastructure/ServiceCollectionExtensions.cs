@@ -3,6 +3,7 @@ using MicroFarmManager.Infrastructure.Persistence;
 using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
 
 namespace MicroFarmManager.Infrastructure;
 
@@ -12,7 +13,23 @@ public static class ServiceCollectionExtensions
         this IServiceCollection services,
         string connectionString)
     {
-        services.AddDbContext<MicroFarmDbContext>(options => options.UseNpgsql(connectionString));
+        // Enum mappings must live on the data source so EF Core translates the
+        // CLR enums to the PostgreSQL enum types owned by the schema repo.
+        var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
+        dataSourceBuilder.MapEnum<BatchStatus>("batch_status");
+        dataSourceBuilder.MapEnum<BatchProductionType>("batch_production_type");
+        dataSourceBuilder.MapEnum<TraySize>("tray_size");
+        dataSourceBuilder.MapEnum<GrowingMedium>("growing_medium");
+        dataSourceBuilder.MapEnum<CustomerType>("customer_type");
+        dataSourceBuilder.MapEnum<PaymentTermsType>("payment_terms_type");
+        dataSourceBuilder.MapEnum<SalesOrderStatus>("sales_order_status");
+        dataSourceBuilder.MapEnum<OrderFulfillmentStatus>("order_fulfillment_status");
+        dataSourceBuilder.MapEnum<OrderPaymentStatus>("order_payment_status");
+        dataSourceBuilder.MapEnum<RecipeType>("recipe_type");
+        var dataSource = dataSourceBuilder.Build();
+
+        services.AddSingleton(dataSource);
+        services.AddDbContext<MicroFarmDbContext>(options => options.UseNpgsql(dataSource));
         services.AddScoped<AmbientTenantContext>();
         services.AddScoped<ITenantContext>(provider => provider.GetRequiredService<AmbientTenantContext>());
 
