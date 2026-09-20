@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
@@ -18,10 +22,40 @@ jobs:
           dotnet-version: '9.0.x'
 
       - name: Restore
-        run: dotnet restore MicroFarmManager.sln
+        run: |
+          set -o pipefail
+          dotnet restore MicroFarmManager.sln 2>&1 | tee -a build.log
 
       - name: Build
-        run: dotnet build MicroFarmManager.sln --configuration Release --no-restore
+        run: |
+          set -o pipefail
+          dotnet build MicroFarmManager.sln --configuration Release --no-restore 2>&1 | tee -a build.log
 
       - name: Test
-        run: dotnet test MicroFarmManager.sln --configuration Release --no-build --verbosity normal
+        run: |
+          set -o pipefail
+          dotnet test MicroFarmManager.sln --configuration Release --no-build --verbosity normal 2>&1 | tee -a build.log
+
+      - name: Report failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "## CI failure report"
+            echo
+            echo "Commit \`${GITHUB_SHA}\`"
+            echo
+            echo "### Errors"
+            echo
+            echo '```text'
+            grep -E "error [A-Z]+[0-9]+|: error|Build FAILED|Failed!" build.log | head -n 60 || echo "(no matching error lines)"
+            echo '```'
+            echo
+            echo "### Last 80 lines"
+            echo
+            echo '```text'
+            tail -n 80 build.log || echo "(no log captured)"
+            echo '```'
+          } > ci-failure.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file ci-failure.md
