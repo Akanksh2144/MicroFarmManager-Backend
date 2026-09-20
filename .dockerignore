@@ -1,0 +1,11 @@
+.git
+.github
+.vs
+.vscode
+docs
+tests
+**/bin
+**/obj
+**/*.user
+docker-compose.yml
+README.md
