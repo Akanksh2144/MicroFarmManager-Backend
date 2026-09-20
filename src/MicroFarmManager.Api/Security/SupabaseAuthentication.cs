@@ -1,0 +1,108 @@
+using System.Text;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using Microsoft.IdentityModel.Tokens;
+
+namespace MicroFarmManager.Api.Security;
+
+/// <summary>
+/// Validates Supabase-issued access tokens. The API trusts Supabase Auth as the
+/// identity provider; every business rule still lives here, not in PostgREST/RLS.
+/// </summary>
+public static class SupabaseAuthentication
+{
+    public static IServiceCollection AddSupabaseAuthentication(
+        this IServiceCollection services,
+        IConfiguration configuration)
+    {
+        var supabaseUrl = configuration["Supabase:Url"]
+            ?? throw new InvalidOperationException(
+                "Supabase:Url is not configured. Set the Supabase__Url environment variable.");
+
+        var issuer = $"{supabaseUrl.TrimEnd('/')}/auth/v1";
+        var jwtSecret = configuration["Supabase:JwtSecret"];
+
+        services
+            .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddJwtBearer(options =>
+            {
+                options.RequireHttpsMetadata = true;
+                options.MapInboundClaims = false;
+                options.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidateIssuer = true,
+                    ValidIssuer = issuer,
+                    ValidateAudience = true,
+                    ValidAudience = "authenticated",
+                    ValidateLifetime = true,
+                    ValidateIssuerSigningKey = true,
+                    ClockSkew = TimeSpan.FromMinutes(2),
+                    NameClaimType = "sub",
+                    RoleClaimType = "role",
+                };
+
+                if (!string.IsNullOrWhiteSpace(jwtSecret))
+                {
+                    // Legacy Supabase projects sign access tokens with HS256.
+                    options.TokenValidationParameters.IssuerSigningKey =
+                        new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret));
+                }
+                else
+                {
+                    // Current Supabase projects publish asymmetric signing keys (JWKS).
+                    options.ConfigurationManager = new SupabaseJwksConfigurationManager(
+                        $"{issuer}/.well-known/jwks.json", issuer);
+                }
+            });
+
+        services.AddAuthorization();
+
+        return services;
+    }
+
+    /// <summary>
+    /// Feeds JwtBearer with signing keys from Supabase's JWKS endpoint. Needed
+    /// because Supabase Auth does not publish a full OIDC discovery document.
+    /// </summary>
+    private sealed class SupabaseJwksConfigurationManager : IConfigurationManager<OpenIdConnectConfiguration>
+    {
+        private readonly ConfigurationManager<JsonWebKeySet> _keys;
+        private readonly string _issuer;
+
+        public SupabaseJwksConfigurationManager(string jwksAddress, string issuer)
+        {
+            _issuer = issuer;
+            _keys = new ConfigurationManager<JsonWebKeySet>(
+                jwksAddress,
+                new JsonWebKeySetRetriever(),
+                new HttpDocumentRetriever { RequireHttps = true });
+        }
+
+        public async Task<OpenIdConnectConfiguration> GetConfigurationAsync(CancellationToken cancel)
+        {
+            var keySet = await _keys.GetConfigurationAsync(cancel);
+            var configuration = new OpenIdConnectConfiguration { Issuer = _issuer };
+            foreach (var key in keySet.GetSigningKeys())
+            {
+                configuration.SigningKeys.Add(key);
+            }
+
+            return configuration;
+        }
+
+        public void RequestRefresh() => _keys.RequestRefresh();
+    }
+
+    private sealed class JsonWebKeySetRetriever : IConfigurationRetriever<JsonWebKeySet>
+    {
+        public async Task<JsonWebKeySet> GetConfigurationAsync(
+            string address,
+            IDocumentRetriever retriever,
+            CancellationToken cancel)
+        {
+            var document = await retriever.GetDocumentAsync(address, cancel);
+            return new JsonWebKeySet(document);
+        }
+    }
+}
