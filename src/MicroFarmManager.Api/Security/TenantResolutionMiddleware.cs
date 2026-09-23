@@ -25,12 +25,12 @@ public sealed class TenantResolutionMiddleware
                 tenantContext.SetFarm(FarmId.From(farmId));
             }
             else if (context.Request.Path.StartsWithSegments("/api")
-                && !IsPreTenantEndpoint(context.Request.Path))
+                && !IsOrganizationOnboardingRequest(context.Request))
             {
                 // Fail loudly instead of letting the query filters silently hide
                 // every row, which would surface as confusing "no data" responses.
-                // Organization onboarding is the one authenticated API flow that
-                // must run before the user has a farm_id claim.
+                // The organization-creation POST is the only API operation that
+                // can run before the user has an active farm_id claim.
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await context.Response.WriteAsJsonAsync(new
                 {
@@ -44,8 +44,9 @@ public sealed class TenantResolutionMiddleware
         await _next(context);
     }
 
-    private static bool IsPreTenantEndpoint(PathString path) =>
-        path.StartsWithSegments("/api/v1/onboarding");
+    public static bool IsOrganizationOnboardingRequest(HttpRequest request) =>
+        HttpMethods.IsPost(request.Method)
+        && request.Path.Equals("/api/v1/onboarding/organization", StringComparison.OrdinalIgnoreCase);
 }
 
 public static class TenantResolutionMiddlewareExtensions
