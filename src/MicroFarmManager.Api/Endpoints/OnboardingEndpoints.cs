@@ -9,7 +9,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// Pre-tenant endpoints for turning an authenticated Supabase user into the
 /// owner of a new organization. The database RPC is the atomic source of truth
 /// for organization, roles, membership, facility skeleton, invite consumption,
-/// and trial provisioning.
+/// trial provisioning, active-tenant selection, and retry safety.
 /// </summary>
 public static class OnboardingEndpoints
 {
@@ -20,6 +20,7 @@ public static class OnboardingEndpoints
             .RequireAuthorization()
             .Produces<CreateOrganizationResponse>(StatusCodes.Status201Created)
             .ProducesValidationProblem()
+            .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
@@ -29,13 +30,23 @@ public static class OnboardingEndpoints
     private static async Task<IResult> CreateOrganizationAsync(
         CreateOrganizationRequest request,
         ClaimsPrincipal user,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKeyHeader,
         [FromServices] NpgsqlDataSource dataSource,
         CancellationToken cancellationToken)
     {
-        var validation = Validate(request);
-        if (validation is not null)
+        var validationErrors = OnboardingRequestValidator.Validate(request);
+        if (validationErrors.Count != 0)
         {
-            return validation;
+            return Results.ValidationProblem(validationErrors);
+        }
+
+        if (!Guid.TryParse(idempotencyKeyHeader, out var idempotencyKey)
+            || idempotencyKey == Guid.Empty)
+        {
+            return Results.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["Idempotency-Key"] = ["A non-empty UUID Idempotency-Key header is required."],
+            });
         }
 
         if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
@@ -46,6 +57,15 @@ public static class OnboardingEndpoints
                 statusCode: StatusCodes.Status401Unauthorized);
         }
 
+        var name = request.Name!.Trim();
+        var slug = request.Slug!.Trim().ToLowerInvariant();
+        var timezone = request.Timezone!.Trim();
+        var currency = request.Currency!.Trim().ToUpperInvariant();
+        var measurementSystem = request.MeasurementSystem!.Trim().ToLowerInvariant();
+        var country = string.IsNullOrWhiteSpace(request.Country)
+            ? null
+            : request.Country.Trim().ToUpperInvariant();
+
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken)
             .ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken)
@@ -55,8 +75,8 @@ public static class OnboardingEndpoints
         {
             // Supabase auth.uid() reads the request.jwt.claim.sub setting. The
             // API validates the JWT first, then forwards only its verified sub
-            // into this transaction so the existing security-definer RPC can
-            // derive identity without accepting a user id from the request.
+            // into this transaction so the security-definer RPC derives
+            // identity without accepting a user id from the request.
             await using (var identityCommand = connection.CreateCommand())
             {
                 identityCommand.Transaction = transaction;
@@ -76,6 +96,7 @@ public static class OnboardingEndpoints
                         p_currency => cast(@currency as character(3)),
                         p_measurement_system => @measurement_system,
                         p_country => cast(@country as character(2)),
+                        p_idempotency_key => @idempotency_key,
                         p_invite_token => @invite_token
                     ) as payload
                 )
@@ -88,20 +109,16 @@ public static class OnboardingEndpoints
                 from result;
                 """;
 
-            command.Parameters.AddWithValue("name", NpgsqlDbType.Text, request.Name.Trim());
-            command.Parameters.AddWithValue("slug", NpgsqlDbType.Text, request.Slug.Trim().ToLowerInvariant());
-            command.Parameters.AddWithValue("timezone", NpgsqlDbType.Text, request.Timezone.Trim());
-            command.Parameters.AddWithValue("currency", NpgsqlDbType.Text, request.Currency.Trim().ToUpperInvariant());
-            command.Parameters.AddWithValue(
-                "measurement_system",
-                NpgsqlDbType.Text,
-                request.MeasurementSystem.Trim().ToLowerInvariant());
+            command.Parameters.AddWithValue("name", NpgsqlDbType.Text, name);
+            command.Parameters.AddWithValue("slug", NpgsqlDbType.Text, slug);
+            command.Parameters.AddWithValue("timezone", NpgsqlDbType.Text, timezone);
+            command.Parameters.AddWithValue("currency", NpgsqlDbType.Text, currency);
+            command.Parameters.AddWithValue("measurement_system", NpgsqlDbType.Text, measurementSystem);
+            command.Parameters.AddWithValue("idempotency_key", NpgsqlDbType.Uuid, idempotencyKey);
             command.Parameters.Add(
                 new NpgsqlParameter("country", NpgsqlDbType.Text)
                 {
-                    Value = string.IsNullOrWhiteSpace(request.Country)
-                        ? DBNull.Value
-                        : request.Country.Trim().ToUpperInvariant(),
+                    Value = country is null ? DBNull.Value : country,
                 });
             command.Parameters.Add(
                 new NpgsqlParameter("invite_token", NpgsqlDbType.Uuid)
@@ -120,12 +137,15 @@ public static class OnboardingEndpoints
                 reader.GetGuid(1),
                 reader.GetGuid(2),
                 reader.IsDBNull(3) ? null : reader.GetGuid(3),
-                reader.IsDBNull(4) ? null : reader.GetGuid(4));
+                reader.IsDBNull(4) ? null : reader.GetGuid(4),
+                TokenRefreshRequired: true);
 
             await reader.DisposeAsync().ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-            return Results.Created($"/api/v1/organizations/{response.OrganizationId}", response);
+            // There is not yet a GET organization resource, so do not emit a
+            // Location header that points to a nonexistent endpoint.
+            return Results.Json(response, statusCode: StatusCodes.Status201Created);
         }
         catch (PostgresException exception)
         {
@@ -134,56 +154,16 @@ public static class OnboardingEndpoints
         }
     }
 
-    private static IResult? Validate(CreateOrganizationRequest request)
-    {
-        var errors = new Dictionary<string, string[]>();
-
-        if (string.IsNullOrWhiteSpace(request.Name))
-        {
-            errors[nameof(request.Name)] = ["Organization name is required."];
-        }
-
-        if (string.IsNullOrWhiteSpace(request.Slug)
-            || !System.Text.RegularExpressions.Regex.IsMatch(
-                request.Slug.Trim(),
-                "^[a-z0-9]+(-[a-z0-9]+)*$"))
-        {
-            errors[nameof(request.Slug)] =
-                ["Use lowercase letters, numbers, and single hyphens."];
-        }
-
-        if (string.IsNullOrWhiteSpace(request.Timezone))
-        {
-            errors[nameof(request.Timezone)] = ["An IANA timezone is required."];
-        }
-
-        if (request.Currency.Trim().Length != 3)
-        {
-            errors[nameof(request.Currency)] = ["Currency must be a 3-letter ISO code."];
-        }
-
-        if (request.MeasurementSystem is not ("metric" or "imperial"))
-        {
-            errors[nameof(request.MeasurementSystem)] = ["Measurement system must be metric or imperial."];
-        }
-
-        if (!string.IsNullOrWhiteSpace(request.Country) && request.Country.Trim().Length != 2)
-        {
-            errors[nameof(request.Country)] = ["Country must be a 2-letter ISO code."];
-        }
-
-        return errors.Count == 0 ? null : Results.ValidationProblem(errors);
-    }
-
     private static IResult ToProblem(PostgresException exception)
     {
         var detail = exception.MessageText;
 
         if (exception.SqlState == PostgresErrorCodes.UniqueViolation
-            || detail.Contains("already taken", StringComparison.OrdinalIgnoreCase))
+            || detail.Contains("already taken", StringComparison.OrdinalIgnoreCase)
+            || detail.Contains("Idempotency key", StringComparison.OrdinalIgnoreCase))
         {
             return Results.Problem(
-                title: "Organization already exists",
+                title: "Onboarding conflict",
                 detail: detail,
                 statusCode: StatusCodes.Status409Conflict);
         }
@@ -214,17 +194,63 @@ public static class OnboardingEndpoints
     }
 }
 
+public static class OnboardingRequestValidator
+{
+    public static Dictionary<string, string[]> Validate(CreateOrganizationRequest request)
+    {
+        var errors = new Dictionary<string, string[]>();
+
+        if (string.IsNullOrWhiteSpace(request.Name))
+        {
+            errors[nameof(request.Name)] = ["Organization name is required."];
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Slug)
+            || !System.Text.RegularExpressions.Regex.IsMatch(
+                request.Slug.Trim(),
+                "^[a-z0-9]+(-[a-z0-9]+)*$"))
+        {
+            errors[nameof(request.Slug)] =
+                ["Use lowercase letters, numbers, and single hyphens."];
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Timezone))
+        {
+            errors[nameof(request.Timezone)] = ["An IANA timezone is required."];
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Currency)
+            || request.Currency.Trim().Length != 3)
+        {
+            errors[nameof(request.Currency)] = ["Currency must be a 3-letter ISO code."];
+        }
+
+        var measurementSystem = request.MeasurementSystem?.Trim().ToLowerInvariant();
+        if (measurementSystem is not ("metric" or "imperial"))
+        {
+            errors[nameof(request.MeasurementSystem)] = ["Measurement system must be metric or imperial."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Country) && request.Country.Trim().Length != 2)
+        {
+            errors[nameof(request.Country)] = ["Country must be a 2-letter ISO code."];
+        }
+
+        return errors;
+    }
+}
+
 public sealed record CreateOrganizationRequest
 {
-    public string Name { get; init; } = string.Empty;
+    public string? Name { get; init; }
 
-    public string Slug { get; init; } = string.Empty;
+    public string? Slug { get; init; }
 
-    public string Timezone { get; init; } = "UTC";
+    public string? Timezone { get; init; } = "UTC";
 
-    public string Currency { get; init; } = "USD";
+    public string? Currency { get; init; } = "USD";
 
-    public string MeasurementSystem { get; init; } = "metric";
+    public string? MeasurementSystem { get; init; } = "metric";
 
     public string? Country { get; init; }
 
@@ -236,4 +262,5 @@ public sealed record CreateOrganizationResponse(
     Guid MembershipId,
     Guid OwnerRoleId,
     Guid? FacilityId,
-    Guid? InviteId);
+    Guid? InviteId,
+    bool TokenRefreshRequired);
