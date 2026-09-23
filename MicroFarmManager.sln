@@ -14,6 +14,8 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "MicroFarmManager.Worker", "
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "MicroFarmManager.Domain.Tests", "tests\MicroFarmManager.Domain.Tests\MicroFarmManager.Domain.Tests.csproj", "{1A1B1C1D-0006-4000-8000-000000000006}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "MicroFarmManager.Api.Tests", "tests\MicroFarmManager.Api.Tests\MicroFarmManager.Api.Tests.csproj", "{1A1B1C1D-0007-4000-8000-000000000007}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -44,6 +46,10 @@ Global
 		{1A1B1C1D-0006-4000-8000-000000000006}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{1A1B1C1D-0006-4000-8000-000000000006}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{1A1B1C1D-0006-4000-8000-000000000006}.Release|Any CPU.Build.0 = Release|Any CPU
+		{1A1B1C1D-0007-4000-8000-000000000007}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{1A1B1C1D-0007-4000-8000-000000000007}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{1A1B1C1D-0007-4000-8000-000000000007}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{1A1B1C1D-0007-4000-8000-000000000007}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
