@@ -129,7 +129,7 @@ public static class OrganizationEndpoints
 
     private static IEnumerable<string> ExpandRoles(string claimValue)
     {
-        if (claimValue.StartsWith('[', StringComparison.Ordinal))
+        if (claimValue.StartsWith("[", StringComparison.Ordinal))
         {
             string[]? parsed = null;
             try
