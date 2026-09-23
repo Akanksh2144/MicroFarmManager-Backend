@@ -60,6 +60,7 @@ app.MapPost("/api/v1/planning/preview", (PlanPreviewRequest request) =>
 .WithName("PreviewProductionPlan")
 .RequireAuthorization();
 
+app.MapOnboardingEndpoints();
 app.MapCatalogEndpoints();
 app.MapBatchEndpoints();
 
