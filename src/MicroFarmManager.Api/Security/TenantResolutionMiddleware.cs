@@ -24,15 +24,18 @@ public sealed class TenantResolutionMiddleware
             {
                 tenantContext.SetFarm(FarmId.From(farmId));
             }
-            else if (context.Request.Path.StartsWithSegments("/api"))
+            else if (context.Request.Path.StartsWithSegments("/api")
+                && !IsPreTenantEndpoint(context.Request.Path))
             {
                 // Fail loudly instead of letting the query filters silently hide
                 // every row, which would surface as confusing "no data" responses.
+                // Organization onboarding is the one authenticated API flow that
+                // must run before the user has a farm_id claim.
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await context.Response.WriteAsJsonAsync(new
                 {
                     error = "tenant_missing",
-                    message = "The access token has no farm_id claim. Configure the Supabase custom access token hook.",
+                    message = "The access token has no farm_id claim. Complete organization onboarding or refresh the token after joining a farm.",
                 });
                 return;
             }
@@ -40,6 +43,9 @@ public sealed class TenantResolutionMiddleware
 
         await _next(context);
     }
+
+    private static bool IsPreTenantEndpoint(PathString path) =>
+        path.StartsWithSegments("/api/v1/onboarding");
 }
 
 public static class TenantResolutionMiddlewareExtensions
