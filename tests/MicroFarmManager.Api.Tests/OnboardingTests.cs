@@ -3,6 +3,7 @@ using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Http;
+using Xunit;
 
 namespace MicroFarmManager.Api.Tests;
 
