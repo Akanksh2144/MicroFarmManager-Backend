@@ -25,12 +25,10 @@ public sealed class TenantResolutionMiddleware
                 tenantContext.SetFarm(FarmId.From(farmId));
             }
             else if (context.Request.Path.StartsWithSegments("/api")
-                && !IsOrganizationOnboardingRequest(context.Request))
+                && !IsPreTenantRequest(context.Request))
             {
                 // Fail loudly instead of letting the query filters silently hide
                 // every row, which would surface as confusing "no data" responses.
-                // The organization-creation POST is the only API operation that
-                // can run before the user has an active farm_id claim.
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await context.Response.WriteAsJsonAsync(new
                 {
@@ -44,9 +42,25 @@ public sealed class TenantResolutionMiddleware
         await _next(context);
     }
 
+    /// <summary>
+    /// The small set of API operations that legitimately run before the caller
+    /// has a farm_id claim: creating the first organization, reading the
+    /// session bootstrap, and choosing the active organization. The database
+    /// RPCs and queries behind these routes scope everything to the verified
+    /// sub claim instead of a tenant.
+    /// </summary>
+    public static bool IsPreTenantRequest(HttpRequest request) =>
+        IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request);
+
     public static bool IsOrganizationOnboardingRequest(HttpRequest request) =>
         HttpMethods.IsPost(request.Method)
         && request.Path.Equals("/api/v1/onboarding/organization", StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsSelfContextRequest(HttpRequest request) =>
+        (HttpMethods.IsGet(request.Method)
+            && request.Path.Equals("/api/v1/me", StringComparison.OrdinalIgnoreCase))
+        || (HttpMethods.IsPost(request.Method)
+            && request.Path.Equals("/api/v1/me/active-organization", StringComparison.OrdinalIgnoreCase));
 }
 
 public static class TenantResolutionMiddlewareExtensions

@@ -61,6 +61,8 @@ app.MapPost("/api/v1/planning/preview", (PlanPreviewRequest request) =>
 .RequireAuthorization();
 
 app.MapOnboardingEndpoints();
+app.MapMeEndpoints();
+app.MapOrganizationEndpoints();
 app.MapCatalogEndpoints();
 app.MapBatchEndpoints();
 
