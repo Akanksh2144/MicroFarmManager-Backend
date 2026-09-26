@@ -420,6 +420,7 @@ public static class InventoryEndpoints
                 TransactionType = txType,
                 QuantityDelta = request.QuantityDelta,
                 UnitCost = unitCost,
+                Currency = balance.Currency ?? "USD",
                 ReferenceCode = request.ReferenceCode?.Trim(),
                 Reason = request.Reason?.Trim(),
                 Notes = request.Notes?.Trim(),

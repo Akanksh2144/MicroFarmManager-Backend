@@ -162,6 +162,7 @@ public sealed class MicroFarmDbContext : DbContext
         {
             entity.ToTable("inventory_transactions");
             entity.HasKey(record => record.Id);
+            entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 

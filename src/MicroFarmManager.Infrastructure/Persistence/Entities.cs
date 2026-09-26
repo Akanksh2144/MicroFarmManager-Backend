@@ -565,7 +565,11 @@ public sealed class InventoryTransactionRecord
 
     public Guid OrganizationId { get; set; }
 
+    public Guid BalanceId { get; set; }
+
     public Guid FacilityId { get; set; }
+
+    public Guid LocationId { get; set; }
 
     public Guid? ConsumableItemId { get; set; }
 
@@ -573,11 +577,19 @@ public sealed class InventoryTransactionRecord
 
     public Guid? BatchId { get; set; }
 
+    public Guid? SupplierId { get; set; }
+
+    public Guid? DestinationLocationId { get; set; }
+
+    public Guid? TransferGroupId { get; set; }
+
     public InventoryTransactionType TransactionType { get; set; } = InventoryTransactionType.CycleCountAdjustment;
 
     public decimal QuantityDelta { get; set; }
 
     public decimal UnitCost { get; set; }
+
+    public string Currency { get; set; } = "USD";
 
     public string? ReferenceCode { get; set; }
 
@@ -588,6 +600,16 @@ public sealed class InventoryTransactionRecord
     public DateTimeOffset TransactedAt { get; set; }
 
     public Guid? PerformedByUserId { get; set; }
+
+    public string? IdempotencyKey { get; set; }
+
+    public decimal? PurchaseQuantity { get; set; }
+
+    public string? PurchaseUnit { get; set; }
+
+    public Guid? ReversesTransactionId { get; set; }
+
+    public Guid? ReceiptGroupId { get; set; }
 }
 
 public sealed class ProductRecord
