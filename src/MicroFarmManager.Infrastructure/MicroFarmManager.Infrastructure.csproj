@@ -13,4 +13,8 @@
     <ProjectReference Include="..\MicroFarmManager.Application\MicroFarmManager.Application.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="MicroFarmManager.Api.Tests" />
+  </ItemGroup>
+
 </Project>
