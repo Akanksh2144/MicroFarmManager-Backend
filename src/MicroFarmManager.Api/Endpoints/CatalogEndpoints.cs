@@ -1,7 +1,10 @@
+using System.Security.Claims;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace MicroFarmManager.Api.Endpoints;
 
@@ -103,6 +106,245 @@ public static class CatalogEndpoints
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateFacility");
+
+        group.MapPatch("/{id:guid}", async (
+            Guid id,
+            UpdateFacilityRequest request,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var facility = await db.Facilities
+                .FirstOrDefaultAsync(f => f.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (facility is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (request.Name is not null) facility.Name = request.Name.Trim();
+            if (request.Code is not null) facility.Code = request.Code.Trim();
+            if (request.Country is not null && request.Country.Length == 2) facility.Country = request.Country.ToUpperInvariant();
+            if (request.Timezone is not null) facility.Timezone = request.Timezone.Trim();
+            if (request.AddressLine1 is not null) facility.AddressLine1 = request.AddressLine1.Trim();
+            if (request.AddressLine2 is not null) facility.AddressLine2 = request.AddressLine2.Trim();
+            if (request.City is not null) facility.City = request.City.Trim();
+            if (request.StateProvince is not null) facility.StateProvince = request.StateProvince.Trim();
+            if (request.PostalCode is not null) facility.PostalCode = request.PostalCode.Trim();
+            if (request.IsActive.HasValue) facility.IsActive = request.IsActive.Value;
+            if (request.IsPrimary.HasValue && request.IsPrimary.Value)
+            {
+                var others = await db.Facilities.Where(f => f.Id != id && f.IsPrimary).ToListAsync(cancellationToken);
+                foreach (var other in others)
+                {
+                    other.IsPrimary = false;
+                }
+                facility.IsPrimary = true;
+            }
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Ok(FacilityResponse.From(facility)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("UpdateFacility");
+
+        group.MapDelete("/{id:guid}", async (
+            Guid id,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var facility = await db.Facilities
+                .FirstOrDefaultAsync(f => f.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (facility is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (facility.IsPrimary)
+            {
+                return Results.BadRequest(new { error = "Cannot delete the primary facility." });
+            }
+
+            db.Facilities.Remove(facility);
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.NoContent(),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("DeleteFacility");
+
+        group.MapGet("/zones", async (
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            Guid? facilityId,
+            CancellationToken cancellationToken) =>
+        {
+            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                select
+                    z.id,
+                    z.facility_id,
+                    f.name as facility_name,
+                    z.name,
+                    z.code,
+                    z.zone_type::text,
+                    z.environment_type::text,
+                    z.target_temp_celsius,
+                    z.target_humidity_percent,
+                    z.target_co2_ppm,
+                    z.target_dli,
+                    z.display_order,
+                    z.is_active,
+                    count(distinct r.id) as racks_count,
+                    coalesce(sum(s.tray_capacity), 0) as total_tray_capacity
+                from public.facility_zones z
+                join public.facilities f on f.id = z.facility_id
+                left join public.racks r on r.zone_id = z.id and r.is_active = true
+                left join public.shelves s on s.zone_id = z.id and s.is_active = true
+                where z.organization_id = @org_id
+                  and (@facility_id is null or z.facility_id = @facility_id)
+                group by z.id, f.name
+                order by z.display_order, z.name;
+            """;
+            cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+            cmd.Parameters.AddWithValue("facility_id", NpgsqlDbType.Uuid, (object?)facilityId ?? DBNull.Value);
+
+            var zones = new List<ZoneResponse>();
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                zones.Add(new ZoneResponse(
+                    reader.GetGuid(0),
+                    reader.GetGuid(1),
+                    reader.GetString(2),
+                    reader.GetString(3),
+                    reader.GetString(4),
+                    reader.GetString(5),
+                    reader.GetString(6),
+                    reader.IsDBNull(7) ? null : reader.GetDecimal(7),
+                    reader.IsDBNull(8) ? null : reader.GetDecimal(8),
+                    reader.IsDBNull(9) ? null : reader.GetInt32(9),
+                    reader.IsDBNull(10) ? null : reader.GetDecimal(10),
+                    reader.GetInt32(11),
+                    reader.GetBoolean(12),
+                    reader.GetInt64(13),
+                    reader.GetInt64(14)));
+            }
+            return Results.Ok(zones);
+        })
+        .WithName("ListFacilityZones");
+
+        group.MapPost("/zones", async (
+            CreateZoneRequest request,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            ClaimsPrincipal user,
+            CancellationToken cancellationToken) =>
+        {
+            if (string.IsNullOrWhiteSpace(request.Name))
+                return EndpointHelpers.Invalid(nameof(request.Name), "Zone name is required.");
+            if (request.FacilityId == Guid.Empty)
+                return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
+
+            var zoneId = Guid.NewGuid();
+            var code = string.IsNullOrWhiteSpace(request.Code)
+                ? request.Name.ToLowerInvariant().Replace(" ", "-")
+                : request.Code.Trim();
+
+            var zoneType = string.IsNullOrWhiteSpace(request.ZoneType) ? "grow" : request.ZoneType.ToLowerInvariant();
+            var envType = string.IsNullOrWhiteSpace(request.EnvironmentType) ? "indoor_controlled" : request.EnvironmentType.ToLowerInvariant();
+
+            Guid.TryParse(user.FindFirstValue("sub"), out var userId);
+
+            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                insert into public.facility_zones (
+                    id, organization_id, facility_id, name, code, zone_type, environment_type,
+                    target_temp_celsius, target_humidity_percent, target_co2_ppm, target_dli,
+                    display_order, is_active, created_at, updated_at, updated_by_user_id
+                ) values (
+                    @id, @org_id, @facility_id, @name, @code, @zone_type::zone_type, @env_type::environment_type,
+                    @target_temp, @target_rh, @co2, @dli,
+                    0, true, now(), now(), @user_id
+                );
+            """;
+            cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, zoneId);
+            cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+            cmd.Parameters.AddWithValue("facility_id", NpgsqlDbType.Uuid, request.FacilityId);
+            cmd.Parameters.AddWithValue("name", NpgsqlDbType.Varchar, request.Name.Trim());
+            cmd.Parameters.AddWithValue("code", NpgsqlDbType.Varchar, code);
+            cmd.Parameters.AddWithValue("zone_type", NpgsqlDbType.Text, zoneType);
+            cmd.Parameters.AddWithValue("env_type", NpgsqlDbType.Text, envType);
+            cmd.Parameters.AddWithValue("target_temp", NpgsqlDbType.Numeric, (object?)request.TargetTempCelsius ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("target_rh", NpgsqlDbType.Numeric, (object?)request.TargetHumidityPercent ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("co2", NpgsqlDbType.Integer, (object?)request.TargetCo2Ppm ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("dli", NpgsqlDbType.Numeric, (object?)request.TargetDli ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId == Guid.Empty ? DBNull.Value : (object)userId);
+
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+
+            var rackCount = request.RacksCount ?? 1;
+            var traySlotsPerRack = request.TotalTraySlots.HasValue && rackCount > 0 ? (int)Math.Ceiling((double)request.TotalTraySlots.Value / rackCount) : 16;
+
+            for (int r = 1; r <= rackCount; r++)
+            {
+                var rackId = Guid.NewGuid();
+                var rackCode = $"{code}-r{r}";
+                await using var rackCmd = conn.CreateCommand();
+                rackCmd.CommandText = """
+                    insert into public.racks (id, organization_id, facility_id, zone_id, name, code, rack_type, display_order, is_active, created_at, updated_at)
+                    values (@id, @org_id, @facility_id, @zone_id, @name, @code, 'vertical_rack', @display_order, true, now(), now());
+                """;
+                rackCmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, rackId);
+                rackCmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+                rackCmd.Parameters.AddWithValue("facility_id", NpgsqlDbType.Uuid, request.FacilityId);
+                rackCmd.Parameters.AddWithValue("zone_id", NpgsqlDbType.Uuid, zoneId);
+                rackCmd.Parameters.AddWithValue("name", NpgsqlDbType.Varchar, $"Rack {r}");
+                rackCmd.Parameters.AddWithValue("code", NpgsqlDbType.Varchar, rackCode);
+                rackCmd.Parameters.AddWithValue("display_order", NpgsqlDbType.Integer, r);
+                await rackCmd.ExecuteNonQueryAsync(cancellationToken);
+
+                await using var shelfCmd = conn.CreateCommand();
+                shelfCmd.CommandText = """
+                    insert into public.shelves (id, organization_id, facility_id, zone_id, rack_id, tier_number, name, code, tray_capacity, has_lights, display_order, is_active, created_at, updated_at)
+                    values (@id, @org_id, @facility_id, @zone_id, @rack_id, 1, 'Level 1', @code, @cap, true, 1, true, now(), now());
+                """;
+                shelfCmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, Guid.NewGuid());
+                shelfCmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+                shelfCmd.Parameters.AddWithValue("facility_id", NpgsqlDbType.Uuid, request.FacilityId);
+                shelfCmd.Parameters.AddWithValue("zone_id", NpgsqlDbType.Uuid, zoneId);
+                shelfCmd.Parameters.AddWithValue("rack_id", NpgsqlDbType.Uuid, rackId);
+                shelfCmd.Parameters.AddWithValue("code", NpgsqlDbType.Varchar, $"{rackCode}-s1");
+                shelfCmd.Parameters.AddWithValue("cap", NpgsqlDbType.Integer, traySlotsPerRack);
+                await shelfCmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            return Results.Created($"/api/v1/facilities/zones/{zoneId}", new { id = zoneId, name = request.Name });
+        })
+        .WithName("CreateFacilityZone");
+
+        group.MapDelete("/zones/{id:guid}", async (
+            Guid id,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            CancellationToken cancellationToken) =>
+        {
+            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "delete from public.facility_zones where id = @id and organization_id = @org_id;";
+            cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
+            cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+            var affected = await cmd.ExecuteNonQueryAsync(cancellationToken);
+
+            return affected > 0 ? Results.NoContent() : Results.NotFound();
+        })
+        .WithName("DeleteFacilityZone");
     }
 
     private static void MapCrops(IEndpointRouteBuilder app)
@@ -442,7 +684,12 @@ public sealed record FacilityResponse(
     string Country,
     string Timezone,
     bool IsPrimary,
-    bool IsActive)
+    bool IsActive,
+    string? AddressLine1 = null,
+    string? AddressLine2 = null,
+    string? City = null,
+    string? StateProvince = null,
+    string? PostalCode = null)
 {
     public static FacilityResponse From(FacilityRecord record) => new(
         record.Id,
@@ -451,8 +698,58 @@ public sealed record FacilityResponse(
         record.Country,
         record.Timezone,
         record.IsPrimary,
-        record.IsActive);
+        record.IsActive,
+        record.AddressLine1,
+        record.AddressLine2,
+        record.City,
+        record.StateProvince,
+        record.PostalCode);
 }
+
+public sealed record UpdateFacilityRequest
+{
+    public string? Name { get; init; }
+    public string? Code { get; init; }
+    public string? Country { get; init; }
+    public string? Timezone { get; init; }
+    public string? AddressLine1 { get; init; }
+    public string? AddressLine2 { get; init; }
+    public string? City { get; init; }
+    public string? StateProvince { get; init; }
+    public string? PostalCode { get; init; }
+    public bool? IsPrimary { get; init; }
+    public bool? IsActive { get; init; }
+}
+
+public sealed record ZoneResponse(
+    Guid Id,
+    Guid FacilityId,
+    string FacilityName,
+    string Name,
+    string Code,
+    string ZoneType,
+    string EnvironmentType,
+    decimal? TargetTempCelsius,
+    decimal? TargetHumidityPercent,
+    int? TargetCo2Ppm,
+    decimal? TargetDli,
+    int DisplayOrder,
+    bool IsActive,
+    long RacksCount,
+    long TotalTrayCapacity);
+
+public sealed record CreateZoneRequest(
+    Guid FacilityId,
+    string Name,
+    string? Code,
+    string? ZoneType,
+    string? EnvironmentType,
+    decimal? TargetTempCelsius,
+    decimal? TargetHumidityPercent,
+    int? TargetCo2Ppm,
+    decimal? TargetDli,
+    int? RacksCount,
+    int? TotalTraySlots);
 
 public sealed record CreateCropRequest
 {
