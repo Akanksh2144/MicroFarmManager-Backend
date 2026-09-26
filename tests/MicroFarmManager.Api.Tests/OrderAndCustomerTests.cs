@@ -101,7 +101,7 @@ public sealed class OrderAndCustomerValidationTests
         Assert.Equal("The French Bistro", response.Name);
         Assert.Equal("restaurant", response.CustomerType);
         Assert.Equal("net", response.PaymentTerms);
-        Assert.Equal(30, response.PaymentTermsDays);
+        Assert.Equal((short?)30, response.PaymentTermsDays);
         Assert.Equal(5000m, response.CreditLimit);
         Assert.Equal(10m, response.StandardDiscountPercent);
         Assert.True(response.IsActive);

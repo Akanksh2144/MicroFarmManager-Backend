@@ -8,7 +8,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// "pre_harvest_blend"), so clients never have to learn a second vocabulary.
 /// C# member names are accepted too, for convenience.
 /// </summary>
-internal static class PgEnum
+public static class PgEnum
 {
     public static bool TryParse<TEnum>(string? value, out TEnum result)
         where TEnum : struct, Enum
