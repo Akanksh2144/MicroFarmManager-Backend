@@ -445,7 +445,7 @@ public sealed class TaskRecord
 
     public TaskPriority Priority { get; set; } = TaskPriority.Medium;
 
-    public TaskStatus Status { get; set; } = TaskStatus.Pending;
+    public OperationalTaskStatus Status { get; set; } = OperationalTaskStatus.Pending;
 
     public DateOnly DueDate { get; set; }
 

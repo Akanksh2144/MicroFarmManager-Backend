@@ -37,7 +37,7 @@ public static class TaskEndpoints
 
             if (!string.IsNullOrWhiteSpace(status))
             {
-                if (PgEnum.TryParse<TaskStatus>(status, out var parsedStatus))
+                if (PgEnum.TryParse<OperationalTaskStatus>(status, out var parsedStatus))
                 {
                     query = query.Where(t => t.Status == parsedStatus);
                 }
@@ -52,7 +52,7 @@ public static class TaskEndpoints
             }
 
             var storedTasks = await query
-                .Where(t => t.DueDate <= targetDate || (t.Status == TaskStatus.Pending && t.DueDate < targetDate))
+                .Where(t => t.DueDate <= targetDate || (t.Status == OperationalTaskStatus.Pending && t.DueDate < targetDate))
                 .OrderBy(t => t.DueDate)
                 .ThenBy(t => t.ScheduledStartAt)
                 .Take(200)
@@ -358,7 +358,7 @@ public static class TaskEndpoints
                 TaskNumber = taskNumber,
                 Category = PgEnum.ParseOrDefault(request.Category, TaskCategory.Other),
                 Priority = PgEnum.ParseOrDefault(request.Priority, TaskPriority.Medium),
-                Status = TaskStatus.Pending,
+                Status = OperationalTaskStatus.Pending,
                 Title = request.Title.Trim(),
                 Description = request.Description?.Trim(),
                 DueDate = dueDate,
@@ -394,7 +394,7 @@ public static class TaskEndpoints
 
             if (task is not null)
             {
-                task.Status = TaskStatus.Completed;
+                task.Status = OperationalTaskStatus.Completed;
                 task.CompletedAt = completedAt;
                 task.CompletedByUserId = userId != Guid.Empty ? userId : null;
             }
@@ -571,7 +571,7 @@ public sealed record TaskResponse(
         "-",
         "-",
         null,
-        record.Status == TaskStatus.Completed,
+        record.Status == OperationalTaskStatus.Completed,
         record.Description);
 }
 

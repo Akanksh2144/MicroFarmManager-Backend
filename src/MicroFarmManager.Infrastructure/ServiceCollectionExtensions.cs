@@ -29,7 +29,7 @@ public static class ServiceCollectionExtensions
         dataSourceBuilder.MapEnum<RecipeType>("recipe_type");
         dataSourceBuilder.MapEnum<TaskCategory>("task_category");
         dataSourceBuilder.MapEnum<TaskPriority>("task_priority");
-        dataSourceBuilder.MapEnum<TaskStatus>("task_status");
+        dataSourceBuilder.MapEnum<OperationalTaskStatus>("task_status");
         dataSourceBuilder.MapEnum<ConsumableCategory>("consumable_category");
         dataSourceBuilder.MapEnum<SeedLotStatus>("seed_lot_status");
         dataSourceBuilder.MapEnum<InventoryTransactionType>("inventory_transaction_type");

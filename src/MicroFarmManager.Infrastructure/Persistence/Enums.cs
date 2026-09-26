@@ -132,7 +132,7 @@ public enum TaskPriority
     [PgName("urgent")] Urgent,
 }
 
-public enum TaskStatus
+public enum OperationalTaskStatus
 {
     [PgName("pending")] Pending,
     [PgName("assigned")] Assigned,

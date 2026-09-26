@@ -112,13 +112,13 @@ public static class HarvestAllocationEndpoints
 
             // Complete any open harvest tasks for this batch
             var harvestTasks = await db.Tasks
-                .Where(t => t.BatchId == batch.Id && t.Category == TaskCategory.Harvest && t.Status != TaskStatus.Completed)
+                .Where(t => t.BatchId == batch.Id && t.Category == TaskCategory.Harvest && t.Status != OperationalTaskStatus.Completed)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
             foreach (var task in harvestTasks)
             {
-                task.Status = TaskStatus.Completed;
+                task.Status = OperationalTaskStatus.Completed;
                 task.CompletedAt = now;
                 if (userId != Guid.Empty) task.CompletedByUserId = userId;
             }

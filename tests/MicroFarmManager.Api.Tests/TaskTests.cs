@@ -48,7 +48,7 @@ public sealed class TaskTests
     [InlineData("bad_status", false)]
     public void TaskStatusEnumParsingValidatesValues(string input, bool isValid)
     {
-        var result = PgEnum.TryParse<TaskStatus>(input, out _);
+        var result = PgEnum.TryParse<OperationalTaskStatus>(input, out _);
         Assert.Equal(isValid, result);
     }
 
@@ -64,7 +64,7 @@ public sealed class TaskTests
             TaskNumber = "TSK-2026-001",
             Category = TaskCategory.Seeding,
             Priority = TaskPriority.High,
-            Status = TaskStatus.Completed,
+            Status = OperationalTaskStatus.Completed,
             Title = "Plant and humidity dome",
             Description = "Sow 8 trays of sunflower seed",
             DueDate = new DateOnly(2026, 9, 26),
