@@ -88,14 +88,36 @@ public static class BatchEndpoints
                 return EndpointHelpers.Invalid(nameof(request.RecipeId), "Recipe not found.");
             }
 
-            var facilityExists = await db.Facilities
-                .AsNoTracking()
-                .AnyAsync(facility => facility.Id == request.FacilityId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!facilityExists)
+            var facilityId = request.FacilityId;
+            if (facilityId == Guid.Empty)
             {
-                return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
+                var defaultFacility = await db.Facilities
+                    .AsNoTracking()
+                    .Where(f => f.OrganizationId == tenant.FarmId.Value)
+                    .Select(f => (Guid?)f.Id)
+                    .FirstOrDefaultAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (defaultFacility.HasValue && defaultFacility.Value != Guid.Empty)
+                {
+                    facilityId = defaultFacility.Value;
+                }
+                else
+                {
+                    return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
+                }
+            }
+            else
+            {
+                var facilityExists = await db.Facilities
+                    .AsNoTracking()
+                    .AnyAsync(facility => facility.Id == facilityId, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!facilityExists)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
+                }
             }
 
             // Backwards scheduling, the same shape the planning engine uses:
@@ -111,7 +133,7 @@ public static class BatchEndpoints
             {
                 Id = Guid.NewGuid(),
                 OrganizationId = tenant.FarmId.Value,
-                FacilityId = request.FacilityId,
+                FacilityId = facilityId,
                 GrowingRecipeId = recipe.Id,
 
                 // The schema requires a variety for single-variety production and

@@ -322,9 +322,24 @@ public static class TaskEndpoints
                 return EndpointHelpers.Invalid(nameof(request.Title), "Task title is required.");
             }
 
-            if (request.FacilityId == Guid.Empty)
+            var facilityId = request.FacilityId;
+            if (facilityId == Guid.Empty)
             {
-                return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
+                var defaultFacility = await db.Facilities
+                    .AsNoTracking()
+                    .Where(f => f.OrganizationId == tenant.FarmId.Value)
+                    .Select(f => (Guid?)f.Id)
+                    .FirstOrDefaultAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (defaultFacility.HasValue && defaultFacility.Value != Guid.Empty)
+                {
+                    facilityId = defaultFacility.Value;
+                }
+                else
+                {
+                    return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(request.Category)
@@ -353,7 +368,7 @@ public static class TaskEndpoints
             {
                 Id = Guid.NewGuid(),
                 OrganizationId = tenant.FarmId.Value,
-                FacilityId = request.FacilityId,
+                FacilityId = facilityId,
                 BatchId = request.BatchId,
                 TaskNumber = taskNumber,
                 Category = PgEnum.ParseOrDefault(request.Category, TaskCategory.Other),

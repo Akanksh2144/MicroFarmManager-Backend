@@ -148,34 +148,36 @@ public static class OrderEndpoints
                 return EndpointHelpers.Invalid(nameof(request.CustomerId), "Customer is required.");
             }
 
-            if (request.FacilityId == Guid.Empty)
+            var facilityId = request.FacilityId;
+            if (facilityId == Guid.Empty)
             {
-                return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
+                var defaultFacility = await db.Facilities
+                    .AsNoTracking()
+                    .Where(f => f.OrganizationId == tenant.FarmId.Value)
+                    .Select(f => (Guid?)f.Id)
+                    .FirstOrDefaultAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (defaultFacility.HasValue && defaultFacility.Value != Guid.Empty)
+                {
+                    facilityId = defaultFacility.Value;
+                }
+                else
+                {
+                    return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
+                }
             }
-
-            if (request.Lines is null || request.Lines.Count == 0)
+            else
             {
-                return EndpointHelpers.Invalid(nameof(request.Lines), "At least one line item is required.");
-            }
+                var facilityExists = await db.Facilities
+                    .AsNoTracking()
+                    .AnyAsync(f => f.Id == facilityId, cancellationToken)
+                    .ConfigureAwait(false);
 
-            var customer = await db.Customers
-                .AsNoTracking()
-                .FirstOrDefaultAsync(c => c.Id == request.CustomerId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (customer is null)
-            {
-                return EndpointHelpers.Invalid(nameof(request.CustomerId), "Customer not found.");
-            }
-
-            var facilityExists = await db.Facilities
-                .AsNoTracking()
-                .AnyAsync(f => f.Id == request.FacilityId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!facilityExists)
-            {
-                return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
+                if (!facilityExists)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
+                }
             }
 
             var targetDeliveryDate = request.TargetDeliveryDate == default
@@ -277,7 +279,7 @@ public static class OrderEndpoints
             {
                 Id = orderId,
                 OrganizationId = tenant.FarmId.Value,
-                FacilityId = request.FacilityId,
+                FacilityId = facilityId,
                 CustomerId = request.CustomerId,
                 OrderNumber = orderNumber,
                 Status = initialStatus,

@@ -14,7 +14,10 @@ public sealed class TenantResolutionMiddleware
 
     public TenantResolutionMiddleware(RequestDelegate next) => _next = next;
 
-    public async Task InvokeAsync(HttpContext context, AmbientTenantContext tenantContext)
+    public async Task InvokeAsync(
+        HttpContext context,
+        AmbientTenantContext tenantContext,
+        Npgsql.NpgsqlDataSource dataSource)
     {
         if (context.User.Identity?.IsAuthenticated == true)
         {
@@ -24,11 +27,39 @@ public sealed class TenantResolutionMiddleware
             {
                 tenantContext.SetFarm(FarmId.From(farmId));
             }
-            else if (context.Request.Path.StartsWithSegments("/api")
+            else if (Guid.TryParse(context.User.FindFirst("sub")?.Value, out var userId) && userId != Guid.Empty)
+            {
+                try
+                {
+                    await using var conn = await dataSource.OpenConnectionAsync(context.RequestAborted);
+                    await using var cmd = conn.CreateCommand();
+                    cmd.CommandText = """
+                        select organization_id
+                        from public.user_active_organizations
+                        where user_id = @user_id
+                        union all
+                        select organization_id
+                        from public.organization_memberships
+                        where user_id = @user_id and status = 'active'
+                        limit 1;
+                        """;
+                    cmd.Parameters.AddWithValue("user_id", NpgsqlTypes.NpgsqlDbType.Uuid, userId);
+                    var orgIdObj = await cmd.ExecuteScalarAsync(context.RequestAborted);
+                    if (orgIdObj is Guid activeOrgId && activeOrgId != Guid.Empty)
+                    {
+                        tenantContext.SetFarm(FarmId.From(activeOrgId));
+                    }
+                }
+                catch
+                {
+                    // Fallthrough to pre-tenant check
+                }
+            }
+
+            if (!tenantContext.HasFarm
+                && context.Request.Path.StartsWithSegments("/api")
                 && !IsPreTenantRequest(context.Request))
             {
-                // Fail loudly instead of letting the query filters silently hide
-                // every row, which would surface as confusing "no data" responses.
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 await context.Response.WriteAsJsonAsync(new
                 {
