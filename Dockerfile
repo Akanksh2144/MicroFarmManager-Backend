@@ -24,5 +24,5 @@ FROM mcr.microsoft.com/dotnet/aspnet:9.0 AS runtime
 WORKDIR /app
 COPY --from=build /app/publish .
 
-# Railway injects $PORT at runtime; bind Kestrel to it
-CMD ASPNETCORE_URLS=http://+:$PORT dotnet MicroFarmManager.Api.dll
+# Railway injects $PORT at runtime; bind Kestrel to it with 8080 fallback
+CMD ["sh", "-c", "ASPNETCORE_URLS=http://+:${PORT:-8080} dotnet MicroFarmManager.Api.dll"]
