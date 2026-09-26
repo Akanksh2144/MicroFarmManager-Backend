@@ -1,51 +1,93 @@
 # MicroFarmManager Backend
 
-Backend for **Microgreens OS** — the operating system for microgreens farms.
-Orders drive crop plans, crop plans drive daily tasks, and harvest data drives
-pricing and profitability.
+Production backend for **Microgreens OS** — the operating system for microgreens vertical farms.
+Orders drive crop plans, crop plans drive daily tasks, and harvest data drives pricing, inventory, and traceability.
 
 ## Architecture
 
-A **modular monolith** on ASP.NET Core and PostgreSQL. Modules are code
-boundaries inside one deployable backend; services are extracted only when
-measured scaling or failure isolation justifies it.
+A **modular monolith** on ASP.NET Core 9 and PostgreSQL (aligned directly with the Supabase schema). Modules are clean domain boundaries inside one deployable backend.
 
 ```text
 src/
-  MicroFarmManager.Domain/          Pure domain model + reverse-scheduling engine (no dependencies)
-  MicroFarmManager.Application/     Use cases, abstractions, orchestration
-  MicroFarmManager.Infrastructure/  EF Core, PostgreSQL, tenancy
-  MicroFarmManager.Api/             ASP.NET Core minimal API + OpenAPI
-  MicroFarmManager.Worker/          Background jobs (plans, tasks, cutoffs, messaging)
+  MicroFarmManager.Domain/          Pure domain model + reverse-scheduling engine (zero dependencies)
+  MicroFarmManager.Application/     Use cases, planning orchestration, and data provider interfaces
+  MicroFarmManager.Infrastructure/  EF Core persistence, Supabase PostgreSQL enum mappings, tenant isolation
+  MicroFarmManager.Api/             ASP.NET Core minimal API + OpenAPI + JWT tenant claims authentication
+  MicroFarmManager.Worker/          Background jobs (planning heartbeat, batch overdue & order cutoff alerts)
 tests/
   MicroFarmManager.Domain.Tests/    Scheduling engine unit tests
+  MicroFarmManager.Api.Tests/       API endpoint, validation, integration, and enum parsing tests
 ```
 
-### Planned modules
+---
 
-1. Identity and tenancy
-2. Catalog and recipes
-3. Customers and orders
-4. Planning (reverse scheduling)
-5. Production execution
-6. Harvest and fulfillment
-7. Subscriptions
-8. Inventory and costing
-9. Integrations and messaging
+## Implemented API Surface (`/api/v1`)
 
-## Getting started
+### 1. Catalog & Recipes
+- `GET /api/v1/catalog/enums`: PostgreSQL enum values (tray sizes, mediums, statuses, categories).
+- `GET /api/v1/catalog/crops`: Active crops and botanical names.
+- `GET /api/v1/catalog/crops/{id}/varieties`: Crop cultivars, SKU codes, and seeds per gram.
+- `GET /api/v1/catalog/recipes`: Growing recipes with soak, blackout, light, and yield profiles.
+
+### 2. Customers & Accounts
+- `GET /api/v1/customers`: List customers with type, search, and active filters.
+- `GET /api/v1/customers/{id}`: Detailed customer profile.
+- `POST /api/v1/customers`: Create customer with payment terms and delivery instructions.
+- `PATCH /api/v1/customers/{id}`: Partial update.
+- `DELETE /api/v1/customers/{id}`: Soft delete.
+
+### 3. Sales Orders
+- `GET /api/v1/orders`: Search and filter orders by status, customer, date range.
+- `GET /api/v1/orders/{id}`: Order detail with order lines and fulfillment state.
+- `POST /api/v1/orders`: Atomic sales order creation with validated line items.
+- `PATCH /api/v1/orders/{id}/status`: Lifecycle transitions (`draft` -> `confirmed` -> `in_preparation` -> `packed` -> `out_for_delivery` -> `delivered`).
+- `POST /api/v1/orders/{id}/cancel`: Cancellation guard.
+
+### 4. Production Planning & Batches
+- `GET /api/v1/planning/live-preview`: Reverse-schedules batch proposals from live customer order demand and active recipes.
+- `POST /api/v1/planning/commit`: Commits proposals into database `batches` and maps order line demand.
+- `GET /api/v1/batches`: Filter active batches by status (`planned`, `soaking`, `germinating`, `growing`, `harvesting`, `completed`).
+- `GET /api/v1/batches/{id}`: Batch detail with timeline and yields.
+- `POST /api/v1/batches`: Manual batch scheduling.
+
+### 5. Daily Tasks & Operations
+- `GET /api/v1/tasks/daily-dashboard`: Daily work queue (soak, sow, light, harvest) synthesized from active batches and persistent tasks, with seed preparation requirements.
+- `POST /api/v1/tasks`: Schedule operational floor tasks.
+- `POST /api/v1/tasks/{id}/complete`: Record task completion and actual yields.
+- `POST /api/v1/tasks/{id}/reschedule`: Update task due date and scheduled window.
+
+### 6. Harvest & Allocations
+- `POST /api/v1/harvest/log`: Log batch harvest with gross yield, cull waste, net yield, quality grade, and lot tracking.
+- `GET /api/v1/harvest/logs`: Audit trail of harvests.
+- `POST /api/v1/harvest/allocate`: Allocate packaged stock to customer order lines, auto-advancing order fulfillment status.
+- `GET /api/v1/harvest/allocations`: List line fulfillments.
+
+### 7. Inventory & Seed Lots
+- `GET /api/v1/inventory/items`: Unified inventory response combining consumables and seed lots for frontend shelves.
+- `GET /api/v1/inventory/consumables`: Substrate, packaging, nutrient, sanitation catalog.
+- `GET /api/v1/inventory/seed-lots`: Seed lot tracking with germination and purity metrics.
+- `POST /api/v1/inventory/adjust`: Double-entry stock adjustment against `inventory_balances` and `inventory_transactions`.
+- `GET /api/v1/inventory/transactions`: Immutable audit ledger.
+
+---
+
+## Getting Started
+
+### Local Development via Docker Compose
 
 ```bash
-docker compose up -d postgres
+docker compose up --build
+```
+This starts PostgreSQL, the ASP.NET Core API on port `8080`, and the background worker.
+
+### Running with .NET 9 CLI
+
+```bash
 dotnet restore MicroFarmManager.sln
 dotnet build MicroFarmManager.sln
 dotnet test MicroFarmManager.sln
 dotnet run --project src/MicroFarmManager.Api
 ```
 
-Requires the .NET 9 SDK.
-
-## Status
-
-Initial scaffold. The reverse-scheduling engine is implemented and unit tested;
-persistence, orders, harvest allocation, and subscriptions follow.
+Health check endpoint: `GET /health` (verifies live database connectivity).
+OpenAPI documentation: `GET /openapi/v1.json`.

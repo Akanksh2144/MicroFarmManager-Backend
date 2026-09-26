@@ -16,5 +16,33 @@ services:
       timeout: 5s
       retries: 5
 
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: microfarm-api
+    ports:
+      - "8080:8080"
+    environment:
+      - PORT=8080
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ConnectionStrings__Postgres=Host=postgres;Port=5432;Database=microfarm;Username=microfarm;Password=microfarm
+      - Supabase__Url=https://dsoewwgokqzjlsvfgcei.supabase.co
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: microfarm-worker
+    environment:
+      - DOTNET_ENVIRONMENT=Development
+      - ConnectionStrings__Postgres=Host=postgres;Port=5432;Database=microfarm;Username=microfarm;Password=microfarm
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   microfarm-postgres-data:
