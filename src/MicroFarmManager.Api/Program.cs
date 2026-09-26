@@ -9,9 +9,30 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.AddSupabaseAuthentication(builder.Configuration);
-builder.Services.AddMicroFarmInfrastructure(
-    builder.Configuration.GetConnectionString("Postgres")
-    ?? "Host=localhost;Port=5432;Database=microfarm;Username=microfarm;Password=microfarm");
+var connectionString = builder.Configuration.GetConnectionString("Postgres")
+    ?? Environment.GetEnvironmentVariable("DATABASE_URL")
+    ?? Environment.GetEnvironmentVariable("POSTGRES_URL")
+    ?? "Host=localhost;Port=5432;Database=microfarm;Username=microfarm;Password=microfarm";
+
+if (connectionString.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) ||
+    connectionString.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+{
+    var uri = new Uri(connectionString);
+    var userInfo = uri.UserInfo.Split(':', 2);
+    var csb = new Npgsql.NpgsqlConnectionStringBuilder
+    {
+        Host = uri.Host,
+        Port = uri.Port > 0 ? uri.Port : 5432,
+        Database = uri.AbsolutePath.TrimStart('/'),
+        Username = userInfo.Length > 0 ? Uri.UnescapeDataString(userInfo[0]) : "postgres",
+        Password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "",
+        SslMode = Npgsql.SslMode.Require,
+        TrustServerCertificate = true,
+    };
+    connectionString = csb.ConnectionString;
+}
+
+builder.Services.AddMicroFarmInfrastructure(connectionString);
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Configure Cors:AllowedOrigins in production.
