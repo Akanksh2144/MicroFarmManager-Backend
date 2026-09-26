@@ -27,12 +27,25 @@ public static class ServiceCollectionExtensions
         dataSourceBuilder.MapEnum<OrderFulfillmentStatus>("order_fulfillment_status");
         dataSourceBuilder.MapEnum<OrderPaymentStatus>("order_payment_status");
         dataSourceBuilder.MapEnum<RecipeType>("recipe_type");
+        dataSourceBuilder.MapEnum<TaskCategory>("task_category");
+        dataSourceBuilder.MapEnum<TaskPriority>("task_priority");
+        dataSourceBuilder.MapEnum<TaskStatus>("task_status");
+        dataSourceBuilder.MapEnum<ConsumableCategory>("consumable_category");
+        dataSourceBuilder.MapEnum<SeedLotStatus>("seed_lot_status");
+        dataSourceBuilder.MapEnum<InventoryTransactionType>("inventory_transaction_type");
+        dataSourceBuilder.MapEnum<HarvestQualityGrade>("harvest_quality_grade");
+        dataSourceBuilder.MapEnum<PackagedStockStatus>("packaged_stock_status");
+        dataSourceBuilder.MapEnum<InventoryLocationType>("inventory_location_type");
         var dataSource = dataSourceBuilder.Build();
 
         services.AddSingleton(dataSource);
         services.AddDbContext<MicroFarmDbContext>(options => options.UseNpgsql(dataSource));
         services.AddScoped<AmbientTenantContext>();
         services.AddScoped<ITenantContext>(provider => provider.GetRequiredService<AmbientTenantContext>());
+
+        services.AddScoped<MicroFarmManager.Application.Planning.IPlanningDataProvider, MicroFarmManager.Infrastructure.Planning.EfPlanningDataProvider>();
+        services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanStore, MicroFarmManager.Infrastructure.Planning.EfProductionPlanStore>();
+        services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanningService, MicroFarmManager.Application.Planning.ProductionPlanningService>();
 
         return services;
     }

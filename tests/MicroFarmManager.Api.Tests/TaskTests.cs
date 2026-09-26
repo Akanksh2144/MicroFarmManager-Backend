@@ -1,0 +1,108 @@
+using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Infrastructure.Persistence;
+using Xunit;
+
+namespace MicroFarmManager.Api.Tests;
+
+public sealed class TaskTests
+{
+    [Theory]
+    [InlineData("seeding", true)]
+    [InlineData("germination", true)]
+    [InlineData("light_cycle", true)]
+    [InlineData("watering", true)]
+    [InlineData("harvest", true)]
+    [InlineData("packaging", true)]
+    [InlineData("sanitation", true)]
+    [InlineData("maintenance", true)]
+    [InlineData("ipm", true)]
+    [InlineData("inspection", true)]
+    [InlineData("other", true)]
+    [InlineData("unknown_category", false)]
+    public void TaskCategoryEnumParsingValidatesValues(string input, bool isValid)
+    {
+        var result = PgEnum.TryParse<TaskCategory>(input, out _);
+        Assert.Equal(isValid, result);
+    }
+
+    [Theory]
+    [InlineData("low", true)]
+    [InlineData("medium", true)]
+    [InlineData("high", true)]
+    [InlineData("critical", true)]
+    [InlineData("urgent", true)]
+    [InlineData("extreme", false)]
+    public void TaskPriorityEnumParsingValidatesValues(string input, bool isValid)
+    {
+        var result = PgEnum.TryParse<TaskPriority>(input, out _);
+        Assert.Equal(isValid, result);
+    }
+
+    [Theory]
+    [InlineData("pending", true)]
+    [InlineData("assigned", true)]
+    [InlineData("in_progress", true)]
+    [InlineData("completed", true)]
+    [InlineData("blocked", true)]
+    [InlineData("cancelled", true)]
+    [InlineData("bad_status", false)]
+    public void TaskStatusEnumParsingValidatesValues(string input, bool isValid)
+    {
+        var result = PgEnum.TryParse<TaskStatus>(input, out _);
+        Assert.Equal(isValid, result);
+    }
+
+    [Fact]
+    public void TaskResponseMapsPropertiesCorrectly()
+    {
+        var record = new TaskRecord
+        {
+            Id = Guid.NewGuid(),
+            OrganizationId = Guid.NewGuid(),
+            FacilityId = Guid.NewGuid(),
+            BatchId = Guid.NewGuid(),
+            TaskNumber = "TSK-2026-001",
+            Category = TaskCategory.Seeding,
+            Priority = TaskPriority.High,
+            Status = TaskStatus.Completed,
+            Title = "Plant and humidity dome",
+            Description = "Sow 8 trays of sunflower seed",
+            DueDate = new DateOnly(2026, 9, 26),
+            ScheduledStartAt = DateTimeOffset.UtcNow,
+            CompletedAt = DateTimeOffset.UtcNow,
+        };
+
+        var response = TaskResponse.From(record, "today", "Sunflower, Black Oil");
+
+        Assert.Equal(record.Id, response.Id);
+        Assert.Equal("TSK-2026-001", response.TaskNumber);
+        Assert.Equal("seeding", response.Category);
+        Assert.Equal("high", response.Priority);
+        Assert.Equal("Plant and humidity dome", response.Name);
+        Assert.Equal("today", response.DateType);
+        Assert.Equal("Sunflower, Black Oil", response.Crop);
+        Assert.True(response.Completed);
+    }
+
+    [Fact]
+    public void SeedPrepResponseMapsPropertiesCorrectly()
+    {
+        var prep = new SeedPrepResponse(
+            CropName: "Sunflower",
+            Variety: "Black Oil",
+            IsBlend: false,
+            TraysNeeded: 10,
+            SeedRateGrams: 120m,
+            TotalDrySeedGrams: 1200m,
+            InventoryStatus: "In Stock",
+            StockOnHandKg: 25.5m,
+            Prepped: false);
+
+        Assert.Equal("Sunflower", prep.CropName);
+        Assert.Equal("Black Oil", prep.Variety);
+        Assert.Equal(10, prep.TraysNeeded);
+        Assert.Equal(1200m, prep.TotalDrySeedGrams);
+        Assert.Equal("In Stock", prep.InventoryStatus);
+        Assert.False(prep.Prepped);
+    }
+}

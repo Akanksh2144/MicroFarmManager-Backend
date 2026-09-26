@@ -42,28 +42,48 @@ app.UseAuthorization();
 
 app.MapOpenApi().AllowAnonymous();
 
-app.MapGet("/health", () => Results.Ok(new
+app.MapGet("/health", async (
+    [Microsoft.AspNetCore.Mvc.FromServices] Npgsql.NpgsqlDataSource dataSource,
+    CancellationToken cancellationToken) =>
 {
-    status = "ok",
-    timestampUtc = DateTimeOffset.UtcNow,
-}))
+    try
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT 1";
+        await command.ExecuteScalarAsync(cancellationToken);
+
+        return Results.Ok(new
+        {
+            status = "healthy",
+            database = "connected",
+            timestampUtc = DateTimeOffset.UtcNow,
+        });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new
+        {
+            status = "unhealthy",
+            database = "disconnected",
+            error = ex.Message,
+            timestampUtc = DateTimeOffset.UtcNow,
+        }, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+})
 .WithName("Health")
 .AllowAnonymous();
-
-// Stateless what-if planning. Persistence-backed planning lands with the
-// orders module; the engine itself is already the single source of truth.
-app.MapPost("/api/v1/planning/preview", (PlanPreviewRequest request) =>
-{
-    var proposal = ProductionPlanner.Plan(request.ToDomain());
-    return Results.Ok(PlanPreviewResponse.From(proposal));
-})
-.WithName("PreviewProductionPlan")
-.RequireAuthorization();
 
 app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
 app.MapCatalogEndpoints();
+app.MapCustomerEndpoints();
+app.MapOrderEndpoints();
 app.MapBatchEndpoints();
+app.MapPlanningEndpoints();
+app.MapTaskEndpoints();
+app.MapInventoryEndpoints();
+app.MapHarvestAllocationEndpoints();
 
 app.Run();

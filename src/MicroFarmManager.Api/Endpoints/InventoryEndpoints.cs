@@ -1,0 +1,588 @@
+using System.Security.Claims;
+using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// Inventory and consumables tracking: consumables, seed lots, balances, and ledger adjustments.
+/// Directly maps to Supabase tables: consumable_items, seed_lots, inventory_balances, inventory_transactions, and inventory_locations.
+/// </summary>
+public static class InventoryEndpoints
+{
+    public static IEndpointRouteBuilder MapInventoryEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/v1/inventory").RequireAuthorization();
+
+        // -------------------------------------------------------------
+        // UNIFIED ITEMS (For frontend shelf / master list)
+        // -------------------------------------------------------------
+        group.MapGet("/items", async (
+            [FromServices] MicroFarmDbContext db,
+            string? search,
+            bool? lowStockOnly,
+            CancellationToken cancellationToken) =>
+        {
+            var consumablesQuery = db.ConsumableItems.AsNoTracking().Where(c => c.IsActive);
+            var seedLotsQuery = db.SeedLots.AsNoTracking().Where(s => s.Status == SeedLotStatus.Active);
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var term = search.Trim().ToLower();
+                consumablesQuery = consumablesQuery.Where(c => c.Name.ToLower().Contains(term) || c.Sku.ToLower().Contains(term));
+                seedLotsQuery = seedLotsQuery.Where(s => s.LotNumber.ToLower().Contains(term));
+            }
+
+            var consumables = await consumablesQuery.OrderBy(c => c.Name).Take(200).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var seedLots = await seedLotsQuery.OrderBy(s => s.LotNumber).Take(200).ToListAsync(cancellationToken).ConfigureAwait(false);
+
+            var consumableIds = consumables.Select(c => c.Id).ToList();
+            var seedLotIds = seedLots.Select(s => s.Id).ToList();
+
+            var balances = await db.InventoryBalances
+                .AsNoTracking()
+                .Where(b => (b.ConsumableItemId != null && consumableIds.Contains(b.ConsumableItemId.Value))
+                         || (b.SeedLotId != null && seedLotIds.Contains(b.SeedLotId.Value)))
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            var consumableBalances = balances
+                .Where(b => b.ConsumableItemId.HasValue)
+                .GroupBy(b => b.ConsumableItemId!.Value)
+                .ToDictionary(g => g.Key, g => g.Sum(b => b.QuantityOnHand));
+
+            var seedLotBalances = balances
+                .Where(b => b.SeedLotId.HasValue)
+                .GroupBy(b => b.SeedLotId!.Value)
+                .ToDictionary(g => g.Key, g => g.Sum(b => b.QuantityOnHand));
+
+            var varietyIds = seedLots.Select(s => s.CropVarietyId).Distinct().ToList();
+            var varieties = await db.CropVarieties
+                .AsNoTracking()
+                .Where(v => varietyIds.Contains(v.Id))
+                .ToDictionaryAsync(v => v.Id, v => v.Name, cancellationToken)
+                .ConfigureAwait(false);
+
+            var items = new List<UnifiedInventoryItemResponse>();
+
+            foreach (var c in consumables)
+            {
+                var stock = consumableBalances.GetValueOrDefault(c.Id, 0m);
+                if (lowStockOnly == true && stock > c.ReorderPoint) continue;
+
+                var status = stock <= 0 ? "Out of Stock" : (stock <= c.ReorderPoint ? "Low Stock" : "In Stock");
+                items.Add(new UnifiedInventoryItemResponse(
+                    c.Id,
+                    c.Sku,
+                    c.Name,
+                    PgEnum.Label(c.Category),
+                    "consumable",
+                    c.BaseUnit,
+                    stock,
+                    c.ReorderPoint,
+                    c.DefaultCostPerUnit,
+                    status,
+                    c.IsActive,
+                    null,
+                    null,
+                    null));
+            }
+
+            foreach (var s in seedLots)
+            {
+                var stock = seedLotBalances.GetValueOrDefault(s.Id, s.InitialQuantityGrams);
+                var status = stock <= 0 ? "Out of Stock" : (stock <= 500m ? "Low Stock" : "In Stock");
+                var varietyName = varieties.GetValueOrDefault(s.CropVarietyId, "Unknown Variety");
+
+                items.Add(new UnifiedInventoryItemResponse(
+                    s.Id,
+                    s.LotNumber,
+                    $"{varietyName} (Lot {s.LotNumber})",
+                    "seeds",
+                    "consumable",
+                    "g",
+                    stock,
+                    500m,
+                    s.CostPerGram,
+                    status,
+                    s.Status == SeedLotStatus.Active,
+                    varietyName,
+                    s.LotNumber,
+                    s.GerminationRatePercent));
+            }
+
+            return Results.Ok(items);
+        })
+        .WithName("ListUnifiedInventoryItems");
+
+        // -------------------------------------------------------------
+        // CONSUMABLES
+        // -------------------------------------------------------------
+        group.MapGet("/consumables", async (
+            [FromServices] MicroFarmDbContext db,
+            string? category,
+            string? search,
+            bool? includeInactive,
+            CancellationToken cancellationToken) =>
+        {
+            var query = db.ConsumableItems.AsNoTracking();
+
+            if (includeInactive != true)
+            {
+                query = query.Where(c => c.IsActive);
+            }
+
+            if (!string.IsNullOrWhiteSpace(category) && PgEnum.TryParse<ConsumableCategory>(category, out var cat))
+            {
+                query = query.Where(c => c.Category == cat);
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var term = search.Trim().ToLower();
+                query = query.Where(c => c.Name.ToLower().Contains(term) || c.Sku.ToLower().Contains(term));
+            }
+
+            var items = await query.OrderBy(c => c.Name).Take(200).ToListAsync(cancellationToken).ConfigureAwait(false);
+            return Results.Ok(items.Select(ConsumableItemResponse.From).ToList());
+        })
+        .WithName("ListConsumableItems");
+
+        group.MapGet("/consumables/{id:guid}", async (
+            Guid id,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var item = await db.ConsumableItems
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (item is null)
+            {
+                return Results.NotFound();
+            }
+
+            var transactions = await db.InventoryTransactions
+                .AsNoTracking()
+                .Where(t => t.ConsumableItemId == id)
+                .OrderByDescending(t => t.TransactedAt)
+                .Take(20)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            var totalOnHand = await db.InventoryBalances
+                .AsNoTracking()
+                .Where(b => b.ConsumableItemId == id)
+                .SumAsync(b => (decimal?)b.QuantityOnHand, cancellationToken)
+                .ConfigureAwait(false) ?? 0m;
+
+            return Results.Ok(new ConsumableDetailResponse(
+                ConsumableItemResponse.From(item),
+                totalOnHand,
+                transactions.Select(InventoryTransactionResponse.From).ToList()));
+        })
+        .WithName("GetConsumableItem");
+
+        group.MapPost("/consumables", async (
+            CreateConsumableRequest request,
+            ClaimsPrincipal user,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            CancellationToken cancellationToken) =>
+        {
+            if (string.IsNullOrWhiteSpace(request.Name))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Name), "Name is required.");
+            }
+
+            if (string.IsNullOrWhiteSpace(request.Sku))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Sku), "SKU is required.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Category)
+                && !PgEnum.TryParse<ConsumableCategory>(request.Category, out _))
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.Category),
+                    $"Unknown category. Expected one of: {string.Join(", ", PgEnum.Labels<ConsumableCategory>())}.");
+            }
+
+            Guid.TryParse(user.FindFirstValue("sub"), out var userId);
+            var category = PgEnum.ParseOrDefault(request.Category, ConsumableCategory.General);
+            var now = DateTimeOffset.UtcNow;
+
+            var item = new ConsumableItemRecord
+            {
+                Id = Guid.NewGuid(),
+                OrganizationId = tenant.FarmId.Value,
+                Name = request.Name.Trim(),
+                Sku = request.Sku.Trim().ToUpperInvariant(),
+                Category = category,
+                BaseUnit = string.IsNullOrWhiteSpace(request.BaseUnit) ? "units" : request.BaseUnit.Trim(),
+                DefaultCostPerUnit = request.DefaultCostPerUnit ?? 0m,
+                ReorderPoint = request.ReorderPoint ?? 0m,
+                ReorderQuantity = request.ReorderQuantity ?? 0m,
+                Description = request.Description?.Trim(),
+                IsActive = true,
+                CreatedAt = now,
+                UpdatedAt = now,
+                UpdatedByUserId = userId != Guid.Empty ? userId : null,
+            };
+
+            db.ConsumableItems.Add(item);
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Created($"/api/v1/inventory/consumables/{item.Id}", ConsumableItemResponse.From(item)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("CreateConsumableItem");
+
+        // -------------------------------------------------------------
+        // SEED LOTS
+        // -------------------------------------------------------------
+        group.MapGet("/seed-lots", async (
+            [FromServices] MicroFarmDbContext db,
+            Guid? cropVarietyId,
+            string? status,
+            string? search,
+            CancellationToken cancellationToken) =>
+        {
+            var query = db.SeedLots.AsNoTracking();
+
+            if (cropVarietyId.HasValue)
+            {
+                query = query.Where(s => s.CropVarietyId == cropVarietyId.Value);
+            }
+
+            if (!string.IsNullOrWhiteSpace(status) && PgEnum.TryParse<SeedLotStatus>(status, out var lotStatus))
+            {
+                query = query.Where(s => s.Status == lotStatus);
+            }
+
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var term = search.Trim().ToLower();
+                query = query.Where(s => s.LotNumber.ToLower().Contains(term));
+            }
+
+            var lots = await query.OrderByDescending(s => s.CreatedAt).Take(200).ToListAsync(cancellationToken).ConfigureAwait(false);
+
+            var varietyIds = lots.Select(l => l.CropVarietyId).Distinct().ToList();
+            var varieties = await db.CropVarieties
+                .AsNoTracking()
+                .Where(v => varietyIds.Contains(v.Id))
+                .ToDictionaryAsync(v => v.Id, v => v.Name, cancellationToken)
+                .ConfigureAwait(false);
+
+            var responses = lots.Select(l => new SeedLotResponse(
+                l.Id,
+                l.CropVarietyId,
+                varieties.GetValueOrDefault(l.CropVarietyId, "Unknown Variety"),
+                l.LotNumber,
+                PgEnum.Label(l.Status),
+                l.GerminationRatePercent,
+                l.PurityPercent,
+                l.SeedsPerGram,
+                l.InitialQuantityGrams,
+                l.CostPerGram,
+                l.Notes,
+                l.CreatedAt)).ToList();
+
+            return Results.Ok(responses);
+        })
+        .WithName("ListSeedLots");
+
+        // -------------------------------------------------------------
+        // ADJUSTMENTS & TRANSACTIONS
+        // -------------------------------------------------------------
+        group.MapPost("/adjust", async (
+            AdjustStockRequest request,
+            ClaimsPrincipal user,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            CancellationToken cancellationToken) =>
+        {
+            if (!request.ConsumableItemId.HasValue && !request.SeedLotId.HasValue)
+            {
+                return EndpointHelpers.Invalid("ItemId", "Either ConsumableItemId or SeedLotId must be specified.");
+            }
+
+            if (request.QuantityDelta == 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.QuantityDelta), "Quantity delta cannot be zero.");
+            }
+
+            var facility = await db.Facilities
+                .FirstOrDefaultAsync(f => f.IsActive, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (facility is null)
+            {
+                return Results.Problem(title: "No active facility", detail: "An active facility is required to record inventory.", statusCode: 409);
+            }
+
+            // Find or create default location
+            var location = await db.InventoryLocations
+                .FirstOrDefaultAsync(l => l.FacilityId == facility.Id && l.IsActive, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (location is null)
+            {
+                location = new InventoryLocationRecord
+                {
+                    Id = Guid.NewGuid(),
+                    OrganizationId = tenant.FarmId.Value,
+                    FacilityId = facility.Id,
+                    Name = "Main Storage",
+                    Code = "MAIN-01",
+                    LocationType = InventoryLocationType.Shelf,
+                    IsActive = true,
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    UpdatedAt = DateTimeOffset.UtcNow,
+                };
+                db.InventoryLocations.Add(location);
+            }
+
+            // Find or create inventory balance record
+            var balance = await db.InventoryBalances
+                .FirstOrDefaultAsync(b => b.FacilityId == facility.Id
+                    && b.LocationId == location.Id
+                    && b.ConsumableItemId == request.ConsumableItemId
+                    && b.SeedLotId == request.SeedLotId, cancellationToken)
+                .ConfigureAwait(false);
+
+            var now = DateTimeOffset.UtcNow;
+            decimal unitCost = 0m;
+            string baseUnit = "units";
+
+            if (request.ConsumableItemId.HasValue)
+            {
+                var consumable = await db.ConsumableItems.FirstOrDefaultAsync(c => c.Id == request.ConsumableItemId.Value, cancellationToken).ConfigureAwait(false);
+                if (consumable is not null)
+                {
+                    unitCost = consumable.DefaultCostPerUnit;
+                    baseUnit = consumable.BaseUnit;
+                }
+            }
+            else if (request.SeedLotId.HasValue)
+            {
+                var seed = await db.SeedLots.FirstOrDefaultAsync(s => s.Id == request.SeedLotId.Value, cancellationToken).ConfigureAwait(false);
+                if (seed is not null)
+                {
+                    unitCost = seed.CostPerGram;
+                    baseUnit = "g";
+                }
+            }
+
+            if (balance is null)
+            {
+                balance = new InventoryBalanceRecord
+                {
+                    Id = Guid.NewGuid(),
+                    OrganizationId = tenant.FarmId.Value,
+                    FacilityId = facility.Id,
+                    LocationId = location.Id,
+                    ConsumableItemId = request.ConsumableItemId,
+                    SeedLotId = request.SeedLotId,
+                    BaseUnit = baseUnit,
+                    QuantityOnHand = Math.Max(0, request.QuantityDelta),
+                    QuantityReserved = 0m,
+                    UnitCost = unitCost,
+                    Currency = "USD",
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                };
+                db.InventoryBalances.Add(balance);
+            }
+            else
+            {
+                balance.QuantityOnHand = Math.Max(0, balance.QuantityOnHand + request.QuantityDelta);
+                balance.UpdatedAt = now;
+            }
+
+            Guid.TryParse(user.FindFirstValue("sub"), out var userId);
+            var txType = PgEnum.ParseOrDefault(request.TransactionType, InventoryTransactionType.CycleCountAdjustment);
+
+            var transaction = new InventoryTransactionRecord
+            {
+                Id = Guid.NewGuid(),
+                OrganizationId = tenant.FarmId.Value,
+                FacilityId = facility.Id,
+                LocationId = location.Id,
+                BalanceId = balance.Id,
+                ConsumableItemId = request.ConsumableItemId,
+                SeedLotId = request.SeedLotId,
+                TransactionType = txType,
+                QuantityDelta = request.QuantityDelta,
+                UnitCost = unitCost,
+                ReferenceCode = request.ReferenceCode?.Trim(),
+                Reason = request.Reason?.Trim(),
+                Notes = request.Notes?.Trim(),
+                TransactedAt = now,
+                PerformedByUserId = userId != Guid.Empty ? userId : null,
+            };
+
+            db.InventoryTransactions.Add(transaction);
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Ok(new
+                {
+                    balanceId = balance.Id,
+                    quantityOnHand = balance.QuantityOnHand,
+                    transaction = InventoryTransactionResponse.From(transaction),
+                }),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("AdjustStock");
+
+        group.MapGet("/transactions", async (
+            [FromServices] MicroFarmDbContext db,
+            Guid? consumableItemId,
+            Guid? seedLotId,
+            string? transactionType,
+            CancellationToken cancellationToken) =>
+        {
+            var query = db.InventoryTransactions.AsNoTracking();
+
+            if (consumableItemId.HasValue)
+            {
+                query = query.Where(t => t.ConsumableItemId == consumableItemId.Value);
+            }
+
+            if (seedLotId.HasValue)
+            {
+                query = query.Where(t => t.SeedLotId == seedLotId.Value);
+            }
+
+            if (!string.IsNullOrWhiteSpace(transactionType) && PgEnum.TryParse<InventoryTransactionType>(transactionType, out var txType))
+            {
+                query = query.Where(t => t.TransactionType == txType);
+            }
+
+            var transactions = await query
+                .OrderByDescending(t => t.TransactedAt)
+                .Take(200)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            return Results.Ok(transactions.Select(InventoryTransactionResponse.From).ToList());
+        })
+        .WithName("ListInventoryTransactions");
+
+        return app;
+    }
+}
+
+public sealed record UnifiedInventoryItemResponse(
+    Guid Id,
+    string Sku,
+    string Name,
+    string Category,
+    string Classification,
+    string BaseUom,
+    decimal CurrentStockBase,
+    decimal ReorderPointBase,
+    decimal UnitCostBase,
+    string Status,
+    bool IsActive,
+    string? Cultivar,
+    string? SeedLotNumber,
+    decimal? GerminationRatePct);
+
+public sealed record ConsumableItemResponse(
+    Guid Id,
+    string Sku,
+    string Name,
+    string Category,
+    string BaseUnit,
+    decimal DefaultCostPerUnit,
+    decimal ReorderPoint,
+    decimal ReorderQuantity,
+    string? Description,
+    bool IsActive)
+{
+    public static ConsumableItemResponse From(ConsumableItemRecord c) => new(
+        c.Id,
+        c.Sku,
+        c.Name,
+        PgEnum.Label(c.Category),
+        c.BaseUnit,
+        c.DefaultCostPerUnit,
+        c.ReorderPoint,
+        c.ReorderQuantity,
+        c.Description,
+        c.IsActive);
+}
+
+public sealed record ConsumableDetailResponse(
+    ConsumableItemResponse Item,
+    decimal QuantityOnHand,
+    IReadOnlyList<InventoryTransactionResponse> RecentTransactions);
+
+public sealed record CreateConsumableRequest
+{
+    public string Name { get; init; } = string.Empty;
+    public string Sku { get; init; } = string.Empty;
+    public string? Category { get; init; }
+    public string? BaseUnit { get; init; }
+    public decimal? DefaultCostPerUnit { get; init; }
+    public decimal? ReorderPoint { get; init; }
+    public decimal? ReorderQuantity { get; init; }
+    public string? Description { get; init; }
+}
+
+public sealed record SeedLotResponse(
+    Guid Id,
+    Guid CropVarietyId,
+    string VarietyName,
+    string LotNumber,
+    string Status,
+    decimal? GerminationRatePercent,
+    decimal? PurityPercent,
+    decimal? SeedsPerGram,
+    decimal InitialQuantityGrams,
+    decimal CostPerGram,
+    string? Notes,
+    DateTimeOffset CreatedAt);
+
+public sealed record AdjustStockRequest
+{
+    public Guid? ConsumableItemId { get; init; }
+    public Guid? SeedLotId { get; init; }
+    public decimal QuantityDelta { get; init; }
+    public string? TransactionType { get; init; }
+    public string? ReferenceCode { get; init; }
+    public string? Reason { get; init; }
+    public string? Notes { get; init; }
+}
+
+public sealed record InventoryTransactionResponse(
+    Guid Id,
+    Guid? ConsumableItemId,
+    Guid? SeedLotId,
+    string TransactionType,
+    decimal QuantityDelta,
+    decimal UnitCost,
+    string? ReferenceCode,
+    string? Reason,
+    string? Notes,
+    DateTimeOffset TransactedAt)
+{
+    public static InventoryTransactionResponse From(InventoryTransactionRecord t) => new(
+        t.Id,
+        t.ConsumableItemId,
+        t.SeedLotId,
+        PgEnum.Label(t.TransactionType),
+        t.QuantityDelta,
+        t.UnitCost,
+        t.ReferenceCode,
+        t.Reason,
+        t.Notes,
+        t.TransactedAt);
+}

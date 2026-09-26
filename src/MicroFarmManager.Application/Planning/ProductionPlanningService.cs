@@ -3,9 +3,12 @@ using MicroFarmManager.Domain.Scheduling;
 
 namespace MicroFarmManager.Application.Planning;
 
-public sealed class ProductionPlanningService(IPlanningDataProvider dataProvider) : IProductionPlanningService
+public sealed class ProductionPlanningService(
+    IPlanningDataProvider dataProvider,
+    IProductionPlanStore planStore) : IProductionPlanningService
 {
     private readonly IPlanningDataProvider _dataProvider = dataProvider;
+    private readonly IProductionPlanStore _planStore = planStore;
 
     public ProductionPlanProposal Preview(PlanningRequest request) => ProductionPlanner.Plan(request);
 
@@ -20,5 +23,20 @@ public sealed class ProductionPlanningService(IPlanningDataProvider dataProvider
             .ConfigureAwait(false);
 
         return ProductionPlanner.Plan(request);
+    }
+
+    public async Task<PlanCommitResult> CommitPlanAsync(
+        FarmId farmId,
+        Guid facilityId,
+        DateOnly planningDate,
+        DateOnly horizonEnd,
+        CancellationToken cancellationToken = default)
+    {
+        var proposal = await PreviewAsync(farmId, planningDate, horizonEnd, cancellationToken)
+            .ConfigureAwait(false);
+
+        return await _planStore
+            .SaveBatchesAndAllocateDemandAsync(farmId, facilityId, proposal, cancellationToken)
+            .ConfigureAwait(false);
     }
 }

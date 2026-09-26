@@ -38,6 +38,26 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<BatchRecord> Batches => Set<BatchRecord>();
 
+    public DbSet<TaskRecord> Tasks => Set<TaskRecord>();
+
+    public DbSet<ConsumableItemRecord> ConsumableItems => Set<ConsumableItemRecord>();
+
+    public DbSet<SeedLotRecord> SeedLots => Set<SeedLotRecord>();
+
+    public DbSet<InventoryTransactionRecord> InventoryTransactions => Set<InventoryTransactionRecord>();
+
+    public DbSet<SalesOrderAllocationRecord> SalesOrderAllocations => Set<SalesOrderAllocationRecord>();
+
+    public DbSet<ProductRecord> Products => Set<ProductRecord>();
+
+    public DbSet<HarvestLogRecord> HarvestLogs => Set<HarvestLogRecord>();
+
+    public DbSet<PackagedStockRecord> PackagedStock => Set<PackagedStockRecord>();
+
+    public DbSet<InventoryLocationRecord> InventoryLocations => Set<InventoryLocationRecord>();
+
+    public DbSet<InventoryBalanceRecord> InventoryBalances => Set<InventoryBalanceRecord>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -104,6 +124,9 @@ public sealed class MicroFarmDbContext : DbContext
         {
             entity.ToTable("sales_order_lines");
             entity.HasKey(record => record.Id);
+            entity.Property(record => record.LineSubtotal).ValueGeneratedOnAddOrUpdate();
+            entity.Property(record => record.LineTax).ValueGeneratedOnAddOrUpdate();
+            entity.Property(record => record.LineTotal).ValueGeneratedOnAddOrUpdate();
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
@@ -111,6 +134,81 @@ public sealed class MicroFarmDbContext : DbContext
         {
             entity.ToTable("batches");
             entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<TaskRecord>(entity =>
+        {
+            entity.ToTable("tasks");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<ConsumableItemRecord>(entity =>
+        {
+            entity.ToTable("consumable_items");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<SeedLotRecord>(entity =>
+        {
+            entity.ToTable("seed_lots");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<InventoryTransactionRecord>(entity =>
+        {
+            entity.ToTable("inventory_transactions");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<SalesOrderAllocationRecord>(entity =>
+        {
+            entity.ToTable("sales_order_allocations");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<ProductRecord>(entity =>
+        {
+            entity.ToTable("products");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.Currency).HasColumnType("character(3)");
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<HarvestLogRecord>(entity =>
+        {
+            entity.ToTable("harvest_logs");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.NetYieldGrams).ValueGeneratedOnAddOrUpdate();
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<PackagedStockRecord>(entity =>
+        {
+            entity.ToTable("packaged_stock");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.UnitsAvailable).ValueGeneratedOnAddOrUpdate();
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<InventoryLocationRecord>(entity =>
+        {
+            entity.ToTable("inventory_locations");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<InventoryBalanceRecord>(entity =>
+        {
+            entity.ToTable("inventory_balances");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.QuantityAvailable).ValueGeneratedOnAddOrUpdate();
+            entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 

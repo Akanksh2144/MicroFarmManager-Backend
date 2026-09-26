@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\MicroFarmManager.Application\MicroFarmManager.Application.csproj" />
+    <ProjectReference Include="..\MicroFarmManager.Infrastructure\MicroFarmManager.Infrastructure.csproj" />
   </ItemGroup>
 
 </Project>

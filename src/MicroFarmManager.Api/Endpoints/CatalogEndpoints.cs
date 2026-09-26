@@ -26,6 +26,11 @@ public static class CatalogEndpoints
             cropCategories = PgEnum.Labels<CropCategory>(),
             batchStatuses = PgEnum.Labels<BatchStatus>(),
             recipeTypes = PgEnum.Labels<RecipeType>(),
+            customerTypes = PgEnum.Labels<CustomerType>(),
+            paymentTerms = PgEnum.Labels<PaymentTermsType>(),
+            orderStatuses = PgEnum.Labels<SalesOrderStatus>(),
+            fulfillmentStatuses = PgEnum.Labels<OrderFulfillmentStatus>(),
+            paymentStatuses = PgEnum.Labels<OrderPaymentStatus>(),
         }))
         .WithName("ListReferenceEnums")
         .RequireAuthorization();

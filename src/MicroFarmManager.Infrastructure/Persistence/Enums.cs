@@ -107,3 +107,100 @@ public enum RecipeType
     [PgName("single_variety")] SingleVariety,
     [PgName("pre_harvest_blend")] PreHarvestBlend,
 }
+
+public enum TaskCategory
+{
+    [PgName("seeding")] Seeding,
+    [PgName("germination")] Germination,
+    [PgName("light_cycle")] LightCycle,
+    [PgName("watering")] Watering,
+    [PgName("harvest")] Harvest,
+    [PgName("packaging")] Packaging,
+    [PgName("sanitation")] Sanitation,
+    [PgName("maintenance")] Maintenance,
+    [PgName("ipm")] Ipm,
+    [PgName("inspection")] Inspection,
+    [PgName("other")] Other,
+}
+
+public enum TaskPriority
+{
+    [PgName("low")] Low,
+    [PgName("medium")] Medium,
+    [PgName("high")] High,
+    [PgName("critical")] Critical,
+    [PgName("urgent")] Urgent,
+}
+
+public enum TaskStatus
+{
+    [PgName("pending")] Pending,
+    [PgName("assigned")] Assigned,
+    [PgName("in_progress")] InProgress,
+    [PgName("completed")] Completed,
+    [PgName("blocked")] Blocked,
+    [PgName("cancelled")] Cancelled,
+}
+
+public enum ConsumableCategory
+{
+    [PgName("substrate")] Substrate,
+    [PgName("packaging")] Packaging,
+    [PgName("nutrient")] Nutrient,
+    [PgName("sanitation")] Sanitation,
+    [PgName("tray_supply")] TraySupply,
+    [PgName("equipment_part")] EquipmentPart,
+    [PgName("general")] General,
+}
+
+public enum SeedLotStatus
+{
+    [PgName("active")] Active,
+    [PgName("quarantine")] Quarantine,
+    [PgName("depleted")] Depleted,
+    [PgName("expired")] Expired,
+    [PgName("recalled")] Recalled,
+}
+
+public enum InventoryTransactionType
+{
+    [PgName("purchase_receipt")] PurchaseReceipt,
+    [PgName("batch_consumption")] BatchConsumption,
+    [PgName("internal_transfer_out")] InternalTransferOut,
+    [PgName("internal_transfer_in")] InternalTransferIn,
+    [PgName("cycle_count_adjustment")] CycleCountAdjustment,
+    [PgName("spoilage_waste")] SpoilageWaste,
+    [PgName("return_to_supplier")] ReturnToSupplier,
+}
+
+public enum HarvestQualityGrade
+{
+    [PgName("grade_a")] GradeA,
+    [PgName("grade_b")] GradeB,
+    [PgName("substandard")] Substandard,
+    [PgName("cull")] Cull,
+}
+
+public enum PackagedStockStatus
+{
+    [PgName("available")] Available,
+    [PgName("allocated")] Allocated,
+    [PgName("quarantine")] Quarantine,
+    [PgName("depleted")] Depleted,
+    [PgName("expired")] Expired,
+    [PgName("recalled")] Recalled,
+}
+
+public enum InventoryLocationType
+{
+    [PgName("room")] Room,
+    [PgName("rack_section")] RackSection,
+    [PgName("cabinet")] Cabinet,
+    [PgName("shelf")] Shelf,
+    [PgName("bin")] Bin,
+    [PgName("pallet_spot")] PalletSpot,
+    [PgName("staging_area")] StagingArea,
+    [PgName("other")] Other,
+}
+
+

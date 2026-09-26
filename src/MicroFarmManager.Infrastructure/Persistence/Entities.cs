@@ -424,3 +424,339 @@ public sealed class BatchRecord
 
     public Guid? UpdatedByUserId { get; set; }
 }
+
+public sealed class TaskRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public Guid? BatchId { get; set; }
+
+    public string TaskNumber { get; set; } = string.Empty;
+
+    public TaskCategory Category { get; set; } = TaskCategory.Other;
+
+    public string Title { get; set; } = string.Empty;
+
+    public string? Description { get; set; }
+
+    public TaskPriority Priority { get; set; } = TaskPriority.Medium;
+
+    public TaskStatus Status { get; set; } = TaskStatus.Pending;
+
+    public DateOnly DueDate { get; set; }
+
+    public DateTimeOffset? ScheduledStartAt { get; set; }
+
+    public DateTimeOffset? ScheduledEndAt { get; set; }
+
+    public DateTimeOffset? StartedAt { get; set; }
+
+    public DateTimeOffset? CompletedAt { get; set; }
+
+    public Guid? CompletedByUserId { get; set; }
+
+    public Guid? AssignedToUserId { get; set; }
+
+    public DateTimeOffset? AssignedAt { get; set; }
+
+    public string? CancellationReason { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class SalesOrderAllocationRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public Guid SalesOrderId { get; set; }
+
+    public Guid SalesOrderLineId { get; set; }
+
+    public Guid? PackagedStockId { get; set; }
+
+    public int QuantityAllocated { get; set; }
+
+    public int QuantityFulfilled { get; set; }
+
+    public DateTimeOffset AllocatedAt { get; set; }
+
+    public DateTimeOffset? FulfilledAt { get; set; }
+}
+
+public sealed class ConsumableItemRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public string Sku { get; set; } = string.Empty;
+
+    public ConsumableCategory Category { get; set; } = ConsumableCategory.General;
+
+    public string BaseUnit { get; set; } = "units";
+
+    public decimal DefaultCostPerUnit { get; set; }
+
+    public decimal ReorderPoint { get; set; }
+
+    public decimal ReorderQuantity { get; set; }
+
+    public string? Description { get; set; }
+
+    public bool IsActive { get; set; } = true;
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class SeedLotRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid CropVarietyId { get; set; }
+
+    public Guid? SupplierId { get; set; }
+
+    public string LotNumber { get; set; } = string.Empty;
+
+    public SeedLotStatus Status { get; set; } = SeedLotStatus.Active;
+
+    public decimal? GerminationRatePercent { get; set; }
+
+    public decimal? PurityPercent { get; set; }
+
+    public decimal? SeedsPerGram { get; set; }
+
+    public decimal InitialQuantityGrams { get; set; }
+
+    public decimal CostPerGram { get; set; }
+
+    public string? Notes { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class InventoryTransactionRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public Guid? ConsumableItemId { get; set; }
+
+    public Guid? SeedLotId { get; set; }
+
+    public Guid? BatchId { get; set; }
+
+    public InventoryTransactionType TransactionType { get; set; } = InventoryTransactionType.CycleCountAdjustment;
+
+    public decimal QuantityDelta { get; set; }
+
+    public decimal UnitCost { get; set; }
+
+    public string? ReferenceCode { get; set; }
+
+    public string? Reason { get; set; }
+
+    public string? Notes { get; set; }
+
+    public DateTimeOffset TransactedAt { get; set; }
+
+    public Guid? PerformedByUserId { get; set; }
+}
+
+public sealed class ProductRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public string Sku { get; set; } = string.Empty;
+
+    public Guid? CropVarietyId { get; set; }
+
+    public decimal? TargetNetWeightGrams { get; set; }
+
+    public decimal UnitPrice { get; set; }
+
+    public string Currency { get; set; } = "USD";
+
+    public bool IsActive { get; set; } = true;
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class HarvestLogRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public Guid BatchId { get; set; }
+
+    public string HarvestLotNumber { get; set; } = string.Empty;
+
+    public int TraysHarvested { get; set; }
+
+    public decimal GrossYieldGrams { get; set; }
+
+    public decimal CullWasteGrams { get; set; }
+
+    public decimal? NetYieldGrams { get; set; }
+
+    public HarvestQualityGrade QualityGrade { get; set; } = HarvestQualityGrade.GradeA;
+
+    public bool IsWashed { get; set; }
+
+    public decimal? WashWaterSanitizerPpm { get; set; }
+
+    public decimal? PostHarvestTempCelsius { get; set; }
+
+    public DateTimeOffset HarvestedAt { get; set; }
+
+    public Guid? HarvestedByUserId { get; set; }
+
+    public string? Notes { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+public sealed class PackagedStockRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public Guid ProductId { get; set; }
+
+    public Guid? LocationId { get; set; }
+
+    public string PackageLotNumber { get; set; } = string.Empty;
+
+    public Guid? PrimaryHarvestLogId { get; set; }
+
+    public PackagedStockStatus Status { get; set; } = PackagedStockStatus.Available;
+
+    public int UnitsPackaged { get; set; }
+
+    public int UnitsOnHand { get; set; }
+
+    public int UnitsReserved { get; set; }
+
+    public int? UnitsAvailable { get; set; }
+
+    public decimal? ActualNetWeightGrams { get; set; }
+
+    public decimal UnitCost { get; set; }
+
+    public DateOnly PackDate { get; set; }
+
+    public DateOnly BestByDate { get; set; }
+
+    public string? Notes { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class InventoryLocationRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public string Code { get; set; } = string.Empty;
+
+    public InventoryLocationType LocationType { get; set; } = InventoryLocationType.Shelf;
+
+    public bool IsTemperatureControlled { get; set; }
+
+    public bool IsActive { get; set; } = true;
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class InventoryBalanceRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public Guid LocationId { get; set; }
+
+    public Guid? ConsumableItemId { get; set; }
+
+    public Guid? SeedLotId { get; set; }
+
+    public string BaseUnit { get; set; } = "units";
+
+    public decimal QuantityOnHand { get; set; }
+
+    public decimal QuantityReserved { get; set; }
+
+    public decimal? QuantityAvailable { get; set; }
+
+    public decimal UnitCost { get; set; }
+
+    public string Currency { get; set; } = "USD";
+
+    public DateTimeOffset? LastCountedAt { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+
+
+

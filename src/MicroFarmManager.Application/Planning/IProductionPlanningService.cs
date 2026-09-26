@@ -14,4 +14,12 @@ public interface IProductionPlanningService
         DateOnly planningDate,
         DateOnly horizonEnd,
         CancellationToken cancellationToken = default);
+
+    /// <summary>Loads farm data, generates the plan, and persists batches to database.</summary>
+    Task<PlanCommitResult> CommitPlanAsync(
+        FarmId farmId,
+        Guid facilityId,
+        DateOnly planningDate,
+        DateOnly horizonEnd,
+        CancellationToken cancellationToken = default);
 }
