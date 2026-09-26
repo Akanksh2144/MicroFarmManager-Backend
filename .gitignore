@@ -18,6 +18,7 @@ TestResults/
 ## Environment
 .env
 .env.*
+!.env.example
 appsettings.Local.json
 
 ## OS
