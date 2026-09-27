@@ -42,6 +42,7 @@ public static class ServiceCollectionExtensions
         services.AddDbContext<MicroFarmDbContext>(options => options.UseNpgsql(dataSource));
         services.AddScoped<AmbientTenantContext>();
         services.AddScoped<ITenantContext>(provider => provider.GetRequiredService<AmbientTenantContext>());
+        services.AddScoped<ITenantMembershipLookup, TenantMembershipLookup>();
 
         services.AddScoped<MicroFarmManager.Application.Planning.IPlanningDataProvider, MicroFarmManager.Infrastructure.Planning.EfPlanningDataProvider>();
         services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanStore, MicroFarmManager.Infrastructure.Planning.EfProductionPlanStore>();

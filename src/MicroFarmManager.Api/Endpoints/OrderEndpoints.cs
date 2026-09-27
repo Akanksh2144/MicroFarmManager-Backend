@@ -148,6 +148,16 @@ public static class OrderEndpoints
                 return EndpointHelpers.Invalid(nameof(request.CustomerId), "Customer is required.");
             }
 
+            var customer = await db.Customers
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Id == request.CustomerId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (customer is null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.CustomerId), "Customer not found.");
+            }
+
             var facilityId = request.FacilityId;
             if (facilityId == Guid.Empty)
             {
