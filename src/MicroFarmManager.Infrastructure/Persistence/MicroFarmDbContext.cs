@@ -58,6 +58,8 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<InventoryBalanceRecord> InventoryBalances => Set<InventoryBalanceRecord>();
 
+    public DbSet<SystemAlertRecord> SystemAlerts => Set<SystemAlertRecord>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -210,6 +212,14 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.QuantityAvailable).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.Currency).HasColumnType("character(3)");
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<SystemAlertRecord>(entity =>
+        {
+            entity.ToTable("system_alerts");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.Metadata).HasColumnType("jsonb");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 

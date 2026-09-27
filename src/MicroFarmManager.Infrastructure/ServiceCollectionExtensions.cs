@@ -47,6 +47,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanStore, MicroFarmManager.Infrastructure.Planning.EfProductionPlanStore>();
         services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanningService, MicroFarmManager.Application.Planning.ProductionPlanningService>();
 
+        services.AddSingleton<IRealtimeEventService, MicroFarmManager.Infrastructure.Realtime.RealtimeEventService>();
+
         return services;
     }
 }

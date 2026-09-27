@@ -21,6 +21,7 @@ public static class HarvestAllocationEndpoints
             ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             if (request.BatchId == Guid.Empty)
@@ -125,21 +126,34 @@ public static class HarvestAllocationEndpoints
 
             return await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Created(
-                    $"/api/v1/harvest/logs/{log.Id}",
-                    new HarvestLogResponse(
-                        log.Id,
-                        batch.Id,
-                        batch.BatchNumber,
-                        log.HarvestLotNumber,
-                        log.TraysHarvested,
-                        log.GrossYieldGrams,
-                        log.CullWasteGrams,
-                        netYield,
-                        PgEnum.Label(log.QualityGrade),
-                        log.IsWashed,
-                        log.HarvestedAt,
-                        log.Notes)),
+                () =>
+                {
+                    realtime.Publish(tenant.FarmId.Value, "harvest.logged", new
+                    {
+                        harvestLogId = log.Id,
+                        batchId = batch.Id,
+                        lotNumber = log.HarvestLotNumber,
+                        traysHarvested = log.TraysHarvested,
+                        grossYieldGrams = log.GrossYieldGrams,
+                        netYieldGrams = netYield,
+                    });
+
+                    return Results.Created(
+                        $"/api/v1/harvest/logs/{log.Id}",
+                        new HarvestLogResponse(
+                            log.Id,
+                            batch.Id,
+                            batch.BatchNumber,
+                            log.HarvestLotNumber,
+                            log.TraysHarvested,
+                            log.GrossYieldGrams,
+                            log.CullWasteGrams,
+                            netYield,
+                            PgEnum.Label(log.QualityGrade),
+                            log.IsWashed,
+                            log.HarvestedAt,
+                            log.Notes));
+                },
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("LogHarvest");
@@ -198,6 +212,7 @@ public static class HarvestAllocationEndpoints
             ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             if (request.SalesOrderLineId == Guid.Empty)
@@ -320,19 +335,32 @@ public static class HarvestAllocationEndpoints
 
             return await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Created(
-                    $"/api/v1/harvest/allocations/{allocation.Id}",
-                    new SalesOrderAllocationResponse(
-                        allocation.Id,
-                        order.Id,
-                        order.OrderNumber,
-                        line.Id,
-                        line.ProductName,
-                        stock.Id,
-                        stock.PackageLotNumber,
-                        allocation.QuantityAllocated,
-                        allocation.QuantityFulfilled,
-                        allocation.AllocatedAt)),
+                () =>
+                {
+                    realtime.Publish(tenant.FarmId.Value, "harvest.allocated", new
+                    {
+                        allocationId = allocation.Id,
+                        orderId = order.Id,
+                        orderNumber = order.OrderNumber,
+                        lineId = line.Id,
+                        stockId = stock.Id,
+                        quantityAllocated = allocation.QuantityAllocated,
+                    });
+
+                    return Results.Created(
+                        $"/api/v1/harvest/allocations/{allocation.Id}",
+                        new SalesOrderAllocationResponse(
+                            allocation.Id,
+                            order.Id,
+                            order.OrderNumber,
+                            line.Id,
+                            line.ProductName,
+                            stock.Id,
+                            stock.PackageLotNumber,
+                            allocation.QuantityAllocated,
+                            allocation.QuantityFulfilled,
+                            allocation.AllocatedAt));
+                },
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("AllocateHarvest");

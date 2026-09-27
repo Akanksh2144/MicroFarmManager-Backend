@@ -187,6 +187,8 @@ public static class BatchEndpoints
             Guid id,
             AdvanceBatchRequest request,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             var batch = await db.Batches
@@ -233,7 +235,17 @@ public static class BatchEndpoints
 
             return await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Ok(BatchResponse.From(batch)),
+                () =>
+                {
+                    realtime.Publish(tenant.FarmId.Value, "batch.updated", new
+                    {
+                        batchId = batch.Id,
+                        batchNumber = batch.BatchNumber,
+                        status = PgEnum.Label(batch.Status),
+                        action = "advanced",
+                    });
+                    return Results.Ok(BatchResponse.From(batch));
+                },
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("AdvanceBatch");
@@ -242,6 +254,8 @@ public static class BatchEndpoints
             Guid id,
             HarvestBatchRequest request,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             var batch = await db.Batches
@@ -283,7 +297,18 @@ public static class BatchEndpoints
 
             return await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Ok(BatchResponse.From(batch)),
+                () =>
+                {
+                    realtime.Publish(tenant.FarmId.Value, "batch.updated", new
+                    {
+                        batchId = batch.Id,
+                        batchNumber = batch.BatchNumber,
+                        status = PgEnum.Label(batch.Status),
+                        actualYieldGrams = batch.ActualYieldTotalGrams,
+                        action = "harvested",
+                    });
+                    return Results.Ok(BatchResponse.From(batch));
+                },
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("HarvestBatch");
@@ -292,6 +317,8 @@ public static class BatchEndpoints
             Guid id,
             TerminateBatchRequest request,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             var batch = await db.Batches
@@ -317,7 +344,18 @@ public static class BatchEndpoints
 
             return await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Ok(BatchResponse.From(batch)),
+                () =>
+                {
+                    realtime.Publish(tenant.FarmId.Value, "batch.updated", new
+                    {
+                        batchId = batch.Id,
+                        batchNumber = batch.BatchNumber,
+                        status = PgEnum.Label(batch.Status),
+                        action = "terminated",
+                        reason = batch.TerminationReason,
+                    });
+                    return Results.Ok(BatchResponse.From(batch));
+                },
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("TerminateBatch");

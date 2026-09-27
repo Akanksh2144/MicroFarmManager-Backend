@@ -399,6 +399,7 @@ public static class TaskEndpoints
             ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
@@ -464,7 +465,17 @@ public static class TaskEndpoints
 
             return await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Ok(new { message = "Task completed successfully", completedAt }),
+                () =>
+                {
+                    realtime.Publish(tenant.FarmId.Value, "task.updated", new
+                    {
+                        taskId = id,
+                        batchId,
+                        completedAt,
+                        status = "completed",
+                    });
+                    return Results.Ok(new { message = "Task completed successfully", completedAt });
+                },
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("CompleteTask");
@@ -474,6 +485,8 @@ public static class TaskEndpoints
             RescheduleTaskRequest request,
             ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             var task = await db.Tasks.FirstOrDefaultAsync(t => t.Id == id, cancellationToken).ConfigureAwait(false);
@@ -510,7 +523,16 @@ public static class TaskEndpoints
 
             return await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Ok(new { message = "Task rescheduled successfully", newDueDate = request.NewDueDate }),
+                () =>
+                {
+                    realtime.Publish(tenant.FarmId.Value, "task.updated", new
+                    {
+                        taskId = id,
+                        newDueDate = request.NewDueDate,
+                        status = "rescheduled",
+                    });
+                    return Results.Ok(new { message = "Task rescheduled successfully", newDueDate = request.NewDueDate });
+                },
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("RescheduleTask");

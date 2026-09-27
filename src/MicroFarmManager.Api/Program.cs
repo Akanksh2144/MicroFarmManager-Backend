@@ -106,5 +106,9 @@ app.MapPlanningEndpoints();
 app.MapTaskEndpoints();
 app.MapInventoryEndpoints();
 app.MapHarvestAllocationEndpoints();
+app.MapPackagedStockEndpoints();
+app.MapReportEndpoints();
+app.MapNotificationEndpoints();
+app.MapRealtimeEndpoints();
 
 app.Run();

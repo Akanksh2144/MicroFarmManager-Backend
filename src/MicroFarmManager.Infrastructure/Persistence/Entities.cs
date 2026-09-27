@@ -779,6 +779,33 @@ public sealed class InventoryBalanceRecord
     public Guid? UpdatedByUserId { get; set; }
 }
 
+public sealed class SystemAlertRecord
+{
+    public Guid Id { get; set; }
 
+    public Guid OrganizationId { get; set; }
 
+    public Guid? FacilityId { get; set; }
 
+    public string AlertType { get; set; } = string.Empty;
+
+    public string Severity { get; set; } = "warning";
+
+    public string Title { get; set; } = string.Empty;
+
+    public string Message { get; set; } = string.Empty;
+
+    public string? EntityType { get; set; }
+
+    public Guid? EntityId { get; set; }
+
+    public string? Metadata { get; set; }
+
+    public bool IsRead { get; set; }
+
+    public bool IsDismissed { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+}
