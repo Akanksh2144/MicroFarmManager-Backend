@@ -201,6 +201,21 @@ public static class OnboardingEndpoints
             statusCode: StatusCodes.Status500InternalServerError);
     }
 
+    /// <summary>
+    /// A stable per-user key makes retries of the completion flow idempotent:
+    /// the RPC recognizes the replay instead of creating a second organization.
+    /// </summary>
+    private static Guid DeriveIdempotencyKey(Guid userId)
+    {
+        var hash = System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.ASCII.GetBytes($"mfm-onboarding:{userId:N}"));
+        var guidBytes = new byte[16];
+        Array.Copy(hash, guidBytes, 16);
+        guidBytes[6] = (byte)((guidBytes[6] & 0x0F) | 0x50); // version 5
+        guidBytes[8] = (byte)((guidBytes[8] & 0x3F) | 0x80); // RFC 4122 variant
+        return new Guid(guidBytes);
+    }
+
     private static async Task<IResult> GetOnboardingAsync(
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
@@ -454,6 +469,42 @@ public static class OnboardingEndpoints
                 if (val is Guid g) orgId = g;
             }
 
+            if (orgId.HasValue)
+            {
+                // Rewriting organization settings is an owner/manager action. The
+                // app_roles claim can be stale before a token refresh, so fall
+                // back to the roles table inside this transaction.
+                var isAdmin = OrganizationEndpoints.HasOrgAdminRole(user);
+                if (!isAdmin)
+                {
+                    await using var roleCmd = connection.CreateCommand();
+                    roleCmd.Transaction = transaction;
+                    roleCmd.CommandText = """
+                        select 1
+                        from public.organization_memberships m
+                        join public.membership_roles mr on mr.membership_id = m.id
+                        join public.roles r on r.id = mr.role_id
+                        where m.organization_id = @org_id
+                          and m.user_id = @user_id
+                          and m.status = 'active'
+                          and r.code in ('owner', 'manager')
+                        limit 1;
+                        """;
+                    roleCmd.Parameters.AddWithValue("org_id", orgId.Value);
+                    roleCmd.Parameters.AddWithValue("user_id", userId);
+                    isAdmin = await roleCmd.ExecuteScalarAsync(cancellationToken) is not null;
+                }
+
+                if (!isAdmin)
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                    return Results.Problem(
+                        title: "Insufficient role",
+                        detail: "Only owners and managers can update organization onboarding details.",
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+            }
+
             var farmName = string.IsNullOrWhiteSpace(request.Farm.Name) ? "My Micro Farm" : request.Farm.Name.Trim();
             var farmSlug = string.IsNullOrWhiteSpace(request.Farm.Handle) 
                 ? "my-farm-" + Guid.NewGuid().ToString("N")[..6] 
@@ -486,7 +537,7 @@ public static class OnboardingEndpoints
                 rpcCmd.Parameters.AddWithValue("timezone", timezone);
                 rpcCmd.Parameters.AddWithValue("measurement_system", units);
                 rpcCmd.Parameters.AddWithValue("country", country);
-                rpcCmd.Parameters.AddWithValue("idempotency_key", Guid.NewGuid());
+                rpcCmd.Parameters.AddWithValue("idempotency_key", DeriveIdempotencyKey(userId));
                 var createdId = await rpcCmd.ExecuteScalarAsync(cancellationToken);
                 if (createdId is Guid cGuid) orgId = cGuid;
             }

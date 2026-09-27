@@ -262,6 +262,22 @@ public static class CatalogEndpoints
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
 
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+
+            // Cross-tenant guard: the zone row carries our organization id, but an
+            // unchecked facility_id could point at another organization's facility
+            // and leak its name through the zones listing join.
+            await using (var facilityCheck = conn.CreateCommand())
+            {
+                facilityCheck.CommandText =
+                    "select 1 from public.facilities where id = @facility_id and organization_id = @org_id";
+                facilityCheck.Parameters.AddWithValue("facility_id", NpgsqlDbType.Uuid, request.FacilityId);
+                facilityCheck.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+                if (await facilityCheck.ExecuteScalarAsync(cancellationToken) is null)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
+                }
+            }
+
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 insert into public.facility_zones (

@@ -77,29 +77,7 @@ public static class OrganizationEndpoints
         [FromServices] NpgsqlDataSource dataSource,
         CancellationToken cancellationToken)
     {
-        var isAuthorized = HasOrgAdminRole(user);
-        if (!isAuthorized && Guid.TryParse(user.FindFirstValue("sub"), out var callerId) && tenant.FarmId.HasValue)
-        {
-            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                select 1
-                from public.organization_memberships m
-                join public.membership_roles mr on mr.membership_id = m.id
-                join public.roles r on r.id = mr.role_id
-                where m.organization_id = @org_id
-                  and m.user_id = @user_id
-                  and m.status = 'active'
-                  and r.code in ('owner', 'manager')
-                limit 1;
-            """;
-            cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
-            cmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, callerId);
-            var result = await cmd.ExecuteScalarAsync(cancellationToken);
-            isAuthorized = result is not null;
-        }
-
-        if (!isAuthorized)
+        if (!await IsOrgAdminAsync(user, tenant, dataSource, cancellationToken).ConfigureAwait(false))
         {
             return Results.Problem(
                 title: "Insufficient role",
@@ -218,6 +196,11 @@ public static class OrganizationEndpoints
         [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
+        if (!await IsOrgAdminAsync(user, tenant, dataSource, cancellationToken).ConfigureAwait(false))
+        {
+            return InsufficientRole("Only owners and managers can invite organization members.");
+        }
+
         if (string.IsNullOrWhiteSpace(request.Email))
             return Results.BadRequest(new { error = "Email is required." });
 
@@ -291,10 +274,16 @@ public static class OrganizationEndpoints
     private static async Task<IResult> UpdateOrganizationMemberAsync(
         Guid id,
         UpdateMemberRequest request,
+        ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
+        if (!await IsOrgAdminAsync(user, tenant, dataSource, cancellationToken).ConfigureAwait(false))
+        {
+            return InsufficientRole("Only owners and managers can update organization members.");
+        }
+
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
 
         await using (var cmd = conn.CreateCommand())
@@ -321,10 +310,16 @@ public static class OrganizationEndpoints
 
     private static async Task<IResult> RemoveOrganizationMemberAsync(
         Guid id,
+        ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
+        if (!await IsOrgAdminAsync(user, tenant, dataSource, cancellationToken).ConfigureAwait(false))
+        {
+            return InsufficientRole("Only owners and managers can remove organization members.");
+        }
+
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -336,6 +331,53 @@ public static class OrganizationEndpoints
         var count = await cmd.ExecuteNonQueryAsync(cancellationToken);
         return count > 0 ? Results.NoContent() : Results.NotFound();
     }
+
+    /// <summary>
+    /// Owner/manager check: the hook-issued app_roles claim first, then a
+    /// database fallback for tokens issued before the latest role change.
+    /// All organization write endpoints must call this before mutating.
+    /// </summary>
+    public static async Task<bool> IsOrgAdminAsync(
+        ClaimsPrincipal user,
+        ITenantContext tenant,
+        NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        if (HasOrgAdminRole(user))
+        {
+            return true;
+        }
+
+        if (!tenant.HasFarm
+            || !Guid.TryParse(user.FindFirstValue("sub"), out var callerId)
+            || callerId == Guid.Empty)
+        {
+            return false;
+        }
+
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            select 1
+            from public.organization_memberships m
+            join public.membership_roles mr on mr.membership_id = m.id
+            join public.roles r on r.id = mr.role_id
+            where m.organization_id = @org_id
+              and m.user_id = @user_id
+              and m.status = 'active'
+              and r.code in ('owner', 'manager')
+            limit 1;
+        """;
+        cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+        cmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, callerId);
+        var result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is not null;
+    }
+
+    private static IResult InsufficientRole(string detail) => Results.Problem(
+        title: "Insufficient role",
+        detail: detail,
+        statusCode: StatusCodes.Status403Forbidden);
 
     /// <summary>
     /// The hook issues app_roles as a JSON array; JWT bearer may either split
