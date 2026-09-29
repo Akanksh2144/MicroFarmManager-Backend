@@ -4,6 +4,8 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
+using MicroFarmManager.Api.Security;
+
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
@@ -391,7 +393,8 @@ public static class TaskEndpoints
                 () => Results.Created($"/api/v1/tasks/{task.Id}", TaskResponse.From(task, "today", cropName: string.Empty)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreateTask");
+        .WithName("CreateTask")
+        .RequirePermission("tasks:create");
 
         group.MapPost("/{id:guid}/complete", async (
             Guid id,
@@ -400,6 +403,7 @@ public static class TaskEndpoints
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
+            [FromServices] IPermissionChecker permissionChecker,
             CancellationToken cancellationToken) =>
         {
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
@@ -407,6 +411,22 @@ public static class TaskEndpoints
 
             var task = await db.Tasks.FirstOrDefaultAsync(t => t.Id == id, cancellationToken).ConfigureAwait(false);
             Guid? batchId = task?.BatchId;
+
+            // Mirrors policy_tasks_update in RLS: the assignee can complete
+            // their own task without holding tasks:complete.
+            if (!await permissionChecker.HasPermissionAsync("tasks:complete", cancellationToken).ConfigureAwait(false))
+            {
+                var isAssignee = task is not null
+                    && userId != Guid.Empty
+                    && task.AssignedToUserId == userId;
+                if (!isAssignee)
+                {
+                    return Results.Problem(
+                        title: "Permission denied",
+                        detail: "This action requires the tasks:complete permission, or being the task assignee.",
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+            }
 
             if (task is not null)
             {
@@ -535,7 +555,8 @@ public static class TaskEndpoints
                 },
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("RescheduleTask");
+        .WithName("RescheduleTask")
+        .RequirePermission("tasks:edit");
 
         return app;
     }

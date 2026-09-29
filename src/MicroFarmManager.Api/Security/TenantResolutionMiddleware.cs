@@ -18,10 +18,19 @@ public sealed class TenantResolutionMiddleware
     public async Task InvokeAsync(
         HttpContext context,
         AmbientTenantContext tenantContext,
+        AmbientCallerContext callerContext,
         ITenantMembershipLookup membershipLookup)
     {
         if (context.User.Identity?.IsAuthenticated == true)
         {
+            Guid? callerUserId = Guid.TryParse(context.User.FindFirst("sub")?.Value, out var subId) && subId != Guid.Empty
+                ? subId
+                : null;
+            Guid? callerMembershipId = Guid.TryParse(context.User.FindFirst("membership_id")?.Value, out var membershipId) && membershipId != Guid.Empty
+                ? membershipId
+                : null;
+            callerContext.Set(callerUserId, callerMembershipId);
+
             var farmClaim = context.User.FindFirst("farm_id")?.Value;
 
             if (Guid.TryParse(farmClaim, out var farmId) && farmId != Guid.Empty)

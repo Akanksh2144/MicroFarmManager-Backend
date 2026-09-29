@@ -4,6 +4,8 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
+using MicroFarmManager.Api.Security;
+
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
@@ -240,7 +242,8 @@ public static class InventoryEndpoints
                 () => Results.Created($"/api/v1/inventory/consumables/{item.Id}", ConsumableItemResponse.From(item)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreateConsumableItem");
+        .WithName("CreateConsumableItem")
+        .RequirePermission("inventory:adjust");
 
         // -------------------------------------------------------------
         // SEED LOTS
@@ -440,7 +443,8 @@ public static class InventoryEndpoints
                 }),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("AdjustStock");
+        .WithName("AdjustStock")
+        .RequirePermission("inventory:adjust");
 
         group.MapGet("/transactions", async (
             [FromServices] MicroFarmDbContext db,

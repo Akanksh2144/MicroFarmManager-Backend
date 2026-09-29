@@ -4,6 +4,8 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
+using MicroFarmManager.Api.Security;
+
 namespace MicroFarmManager.Api.Endpoints;
 
 public static class PackagedStockEndpoints
@@ -325,7 +327,8 @@ public static class PackagedStockEndpoints
                 },
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreatePackagedStock");
+        .WithName("CreatePackagedStock")
+        .RequirePermission("inventory:consume", "production:batch_edit");
 
         // 4. Adjust stock / write-off / recount / change status
         group.MapPatch("/{id:guid}/adjust", async (
@@ -399,7 +402,8 @@ public static class PackagedStockEndpoints
                 },
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("AdjustPackagedStock");
+        .WithName("AdjustPackagedStock")
+        .RequirePermission("inventory:adjust");
 
         // 5. Dispatch / Fulfill stock
         group.MapPost("/{id:guid}/dispatch", async (
@@ -470,7 +474,8 @@ public static class PackagedStockEndpoints
                 },
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("DispatchPackagedStock");
+        .WithName("DispatchPackagedStock")
+        .RequirePermission("orders:fulfill");
 
         return app;
     }
