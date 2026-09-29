@@ -6,6 +6,8 @@ using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
 
+using MicroFarmManager.Api.Security;
+
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
@@ -105,7 +107,8 @@ public static class CatalogEndpoints
                 () => Results.Created($"/api/v1/facilities/{facility.Id}", FacilityResponse.From(facility)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreateFacility");
+        .WithName("CreateFacility")
+        .RequirePermission("facilities:manage");
 
         group.MapPatch("/{id:guid}", async (
             Guid id,
@@ -147,7 +150,8 @@ public static class CatalogEndpoints
                 () => Results.Ok(FacilityResponse.From(facility)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("UpdateFacility");
+        .WithName("UpdateFacility")
+        .RequirePermission("facilities:manage");
 
         group.MapDelete("/{id:guid}", async (
             Guid id,
@@ -175,7 +179,8 @@ public static class CatalogEndpoints
                 () => Results.NoContent(),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("DeleteFacility");
+        .WithName("DeleteFacility")
+        .RequirePermission("facilities:manage");
 
         group.MapGet("/zones", async (
             [FromServices] NpgsqlDataSource dataSource,
@@ -343,7 +348,8 @@ public static class CatalogEndpoints
 
             return Results.Created($"/api/v1/facilities/zones/{zoneId}", new { id = zoneId, name = request.Name });
         })
-        .WithName("CreateFacilityZone");
+        .WithName("CreateFacilityZone")
+        .RequirePermission("facilities:manage");
 
         group.MapDelete("/zones/{id:guid}", async (
             Guid id,
@@ -360,7 +366,8 @@ public static class CatalogEndpoints
 
             return affected > 0 ? Results.NoContent() : Results.NotFound();
         })
-        .WithName("DeleteFacilityZone");
+        .WithName("DeleteFacilityZone")
+        .RequirePermission("facilities:manage");
     }
 
     private static void MapCrops(IEndpointRouteBuilder app)
@@ -424,7 +431,8 @@ public static class CatalogEndpoints
                 () => Results.Created($"/api/v1/crops/{crop.Id}", CropResponse.From(crop)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreateCrop");
+        .WithName("CreateCrop")
+        .RequirePermission("crops:manage");
     }
 
     private static void MapVarieties(IEndpointRouteBuilder app)
@@ -510,7 +518,8 @@ public static class CatalogEndpoints
                 () => Results.Created($"/api/v1/varieties/{variety.Id}", VarietyResponse.From(variety)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreateVariety");
+        .WithName("CreateVariety")
+        .RequirePermission("crops:manage");
 
         group.MapPatch("/{id:guid}", async (
             Guid id,
@@ -539,7 +548,8 @@ public static class CatalogEndpoints
                 () => Results.Ok(VarietyResponse.From(variety)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("UpdateVariety");
+        .WithName("UpdateVariety")
+        .RequirePermission("crops:manage");
     }
 
     private static void MapRecipes(IEndpointRouteBuilder app)
@@ -666,7 +676,8 @@ public static class CatalogEndpoints
                 () => Results.Created($"/api/v1/recipes/{recipe.Id}", RecipeResponse.From(recipe)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreateRecipe");
+        .WithName("CreateRecipe")
+        .RequirePermission("recipes:create");
     }
 }
 

@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -11,8 +12,9 @@ namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
 /// Settings for the caller's current organization (the tenant resolved from
-/// the farm_id claim). Reads are open to any member; writes require an
-/// owner or manager role from the hook-issued app_roles claim.
+/// the farm_id claim). Reads are open to any member; writes are gated by the
+/// RBAC permission catalog (organization:manage, staff:invite,
+/// staff:manage_roles, staff:remove).
 /// </summary>
 public static class OrganizationEndpoints
 {
@@ -27,6 +29,7 @@ public static class OrganizationEndpoints
 
         group.MapPatch("/", UpdateOrganizationAsync)
             .WithName("UpdateOrganization")
+            .RequirePermission("organization:manage")
             .Produces<OrganizationResponse>(StatusCodes.Status200OK)
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status403Forbidden)
@@ -38,16 +41,19 @@ public static class OrganizationEndpoints
 
         group.MapPost("/members", InviteOrganizationMemberAsync)
             .WithName("InviteOrganizationMember")
+            .RequirePermission("staff:invite")
             .Produces<OrgMemberResponse>(StatusCodes.Status201Created)
             .ProducesProblem(StatusCodes.Status400BadRequest);
 
         group.MapPatch("/members/{id:guid}", UpdateOrganizationMemberAsync)
             .WithName("UpdateOrganizationMember")
+            .RequirePermission("staff:manage_roles")
             .Produces(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
         group.MapDelete("/members/{id:guid}", RemoveOrganizationMemberAsync)
             .WithName("RemoveOrganizationMember")
+            .RequirePermission("staff:remove")
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status404NotFound);
 
@@ -73,18 +79,8 @@ public static class OrganizationEndpoints
         UpdateOrganizationRequest request,
         ClaimsPrincipal user,
         [FromServices] MicroFarmDbContext db,
-        [FromServices] ITenantContext tenant,
-        [FromServices] NpgsqlDataSource dataSource,
         CancellationToken cancellationToken)
     {
-        if (!await IsOrgAdminAsync(user, tenant, dataSource, cancellationToken).ConfigureAwait(false))
-        {
-            return Results.Problem(
-                title: "Insufficient role",
-                detail: "Only owners and managers can change organization settings.",
-                statusCode: StatusCodes.Status403Forbidden);
-        }
-
         var errors = OrganizationSettingsValidator.Validate(request);
         if (errors.Count != 0)
         {
@@ -196,11 +192,6 @@ public static class OrganizationEndpoints
         [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
-        if (!await IsOrgAdminAsync(user, tenant, dataSource, cancellationToken).ConfigureAwait(false))
-        {
-            return InsufficientRole("Only owners and managers can invite organization members.");
-        }
-
         if (string.IsNullOrWhiteSpace(request.Email))
             return Results.BadRequest(new { error = "Email is required." });
 
@@ -274,16 +265,10 @@ public static class OrganizationEndpoints
     private static async Task<IResult> UpdateOrganizationMemberAsync(
         Guid id,
         UpdateMemberRequest request,
-        ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
-        if (!await IsOrgAdminAsync(user, tenant, dataSource, cancellationToken).ConfigureAwait(false))
-        {
-            return InsufficientRole("Only owners and managers can update organization members.");
-        }
-
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
 
         await using (var cmd = conn.CreateCommand())
@@ -310,16 +295,10 @@ public static class OrganizationEndpoints
 
     private static async Task<IResult> RemoveOrganizationMemberAsync(
         Guid id,
-        ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
-        if (!await IsOrgAdminAsync(user, tenant, dataSource, cancellationToken).ConfigureAwait(false))
-        {
-            return InsufficientRole("Only owners and managers can remove organization members.");
-        }
-
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -331,53 +310,6 @@ public static class OrganizationEndpoints
         var count = await cmd.ExecuteNonQueryAsync(cancellationToken);
         return count > 0 ? Results.NoContent() : Results.NotFound();
     }
-
-    /// <summary>
-    /// Owner/manager check: the hook-issued app_roles claim first, then a
-    /// database fallback for tokens issued before the latest role change.
-    /// All organization write endpoints must call this before mutating.
-    /// </summary>
-    public static async Task<bool> IsOrgAdminAsync(
-        ClaimsPrincipal user,
-        ITenantContext tenant,
-        NpgsqlDataSource dataSource,
-        CancellationToken cancellationToken)
-    {
-        if (HasOrgAdminRole(user))
-        {
-            return true;
-        }
-
-        if (!tenant.HasFarm
-            || !Guid.TryParse(user.FindFirstValue("sub"), out var callerId)
-            || callerId == Guid.Empty)
-        {
-            return false;
-        }
-
-        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            select 1
-            from public.organization_memberships m
-            join public.membership_roles mr on mr.membership_id = m.id
-            join public.roles r on r.id = mr.role_id
-            where m.organization_id = @org_id
-              and m.user_id = @user_id
-              and m.status = 'active'
-              and r.code in ('owner', 'manager')
-            limit 1;
-        """;
-        cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
-        cmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, callerId);
-        var result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is not null;
-    }
-
-    private static IResult InsufficientRole(string detail) => Results.Problem(
-        title: "Insufficient role",
-        detail: detail,
-        statusCode: StatusCodes.Status403Forbidden);
 
     /// <summary>
     /// The hook issues app_roles as a JSON array; JWT bearer may either split

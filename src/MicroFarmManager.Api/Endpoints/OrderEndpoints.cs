@@ -4,6 +4,8 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
+using MicroFarmManager.Api.Security;
+
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
@@ -326,7 +328,8 @@ public static class OrderEndpoints
                 () => Results.Created($"/api/v1/orders/{order.Id}", OrderDetailResponse.From(order, customer.Name, lineRecords)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreateOrder");
+        .WithName("CreateOrder")
+        .RequirePermission("orders:create");
 
         group.MapPatch("/{id:guid}", async (
             Guid id,
@@ -376,7 +379,8 @@ public static class OrderEndpoints
                 () => Results.Ok(OrderSummaryResponse.From(order, string.Empty)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("UpdateOrder");
+        .WithName("UpdateOrder")
+        .RequirePermission("orders:edit");
 
         group.MapPost("/{id:guid}/status", async (
             Guid id,
@@ -431,7 +435,8 @@ public static class OrderEndpoints
                 () => Results.Ok(OrderSummaryResponse.From(order, string.Empty)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("UpdateOrderStatus");
+        .WithName("UpdateOrderStatus")
+        .RequirePermission("orders:edit", "orders:fulfill");
 
         group.MapPost("/{id:guid}/cancel", async (
             Guid id,
@@ -469,7 +474,8 @@ public static class OrderEndpoints
                 () => Results.Ok(OrderSummaryResponse.From(order, string.Empty)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CancelOrder");
+        .WithName("CancelOrder")
+        .RequirePermission("orders:edit");
 
         return app;
     }

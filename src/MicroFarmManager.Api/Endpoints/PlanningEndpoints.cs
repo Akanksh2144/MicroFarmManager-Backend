@@ -6,6 +6,8 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
+using MicroFarmManager.Api.Security;
+
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
@@ -25,7 +27,8 @@ public static class PlanningEndpoints
             var proposal = ProductionPlanner.Plan(request.ToDomain());
             return Results.Ok(PlanPreviewResponse.From(proposal));
         })
-        .WithName("PreviewProductionPlanStateless");
+        .WithName("PreviewProductionPlanStateless")
+        .RequirePermission("production:batch_view");
 
         // Live preview backed by current database orders and active batches
         group.MapGet("/live-preview", async (
@@ -50,7 +53,8 @@ public static class PlanningEndpoints
 
             return Results.Ok(PlanPreviewResponse.From(proposal));
         })
-        .WithName("PreviewProductionPlanLive");
+        .WithName("PreviewProductionPlanLive")
+        .RequirePermission("production:batch_view");
 
         // Commit plan: turns the calculated proposal into database batches and allocates order demand
         group.MapPost("/commit", async (
@@ -114,7 +118,8 @@ public static class PlanningEndpoints
                 }
             }
         })
-        .WithName("CommitProductionPlan");
+        .WithName("CommitProductionPlan")
+        .RequirePermission("production:batch_create");
 
         return app;
     }

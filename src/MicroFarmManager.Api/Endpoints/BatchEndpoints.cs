@@ -1,3 +1,4 @@
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -181,7 +182,8 @@ public static class BatchEndpoints
                 () => Results.Created($"/api/v1/batches/{batch.Id}", BatchResponse.From(batch)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreateBatch");
+        .WithName("CreateBatch")
+        .RequirePermission("production:batch_create");
 
         group.MapPost("/{id:guid}/advance", async (
             Guid id,
@@ -248,7 +250,8 @@ public static class BatchEndpoints
                 },
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("AdvanceBatch");
+        .WithName("AdvanceBatch")
+        .RequirePermission("production:batch_edit");
 
         group.MapPost("/{id:guid}/harvest", async (
             Guid id,
@@ -311,7 +314,8 @@ public static class BatchEndpoints
                 },
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("HarvestBatch");
+        .WithName("HarvestBatch")
+        .RequirePermission("production:yield_record");
 
         group.MapPost("/{id:guid}/terminate", async (
             Guid id,
@@ -358,7 +362,8 @@ public static class BatchEndpoints
                 },
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("TerminateBatch");
+        .WithName("TerminateBatch")
+        .RequirePermission("production:batch_terminate");
 
         return app;
     }

@@ -4,6 +4,8 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
+using MicroFarmManager.Api.Security;
+
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
@@ -160,7 +162,8 @@ public static class CustomerEndpoints
                 () => Results.Created($"/api/v1/customers/{customer.Id}", CustomerResponse.From(customer)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("CreateCustomer");
+        .WithName("CreateCustomer")
+        .RequirePermission("customers:manage");
 
         group.MapPatch("/{id:guid}", async (
             Guid id,
@@ -261,7 +264,8 @@ public static class CustomerEndpoints
                 () => Results.Ok(CustomerResponse.From(customer)),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("UpdateCustomer");
+        .WithName("UpdateCustomer")
+        .RequirePermission("customers:manage");
 
         group.MapDelete("/{id:guid}", async (
             Guid id,
@@ -296,7 +300,8 @@ public static class CustomerEndpoints
                 () => Results.NoContent(),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("DeleteCustomer");
+        .WithName("DeleteCustomer")
+        .RequirePermission("customers:manage");
 
         return app;
     }

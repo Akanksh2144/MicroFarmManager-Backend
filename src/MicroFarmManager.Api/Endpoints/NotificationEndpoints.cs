@@ -3,6 +3,8 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
+using MicroFarmManager.Api.Security;
+
 namespace MicroFarmManager.Api.Endpoints;
 
 public static class NotificationEndpoints
@@ -294,7 +296,8 @@ public static class NotificationEndpoints
                     a.CreatedAt)),
             });
         })
-        .WithName("TriggerOperationalAuditScan");
+        .WithName("TriggerOperationalAuditScan")
+        .RequirePermission("production:batch_view");
 
         return app;
     }

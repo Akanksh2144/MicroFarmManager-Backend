@@ -4,6 +4,8 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
+using MicroFarmManager.Api.Security;
+
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
@@ -156,7 +158,8 @@ public static class HarvestAllocationEndpoints
                 },
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("LogHarvest");
+        .WithName("LogHarvest")
+        .RequirePermission("production:yield_record");
 
         group.MapGet("/logs", async (
             [FromServices] MicroFarmDbContext db,
@@ -363,7 +366,8 @@ public static class HarvestAllocationEndpoints
                 },
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("AllocateHarvest");
+        .WithName("AllocateHarvest")
+        .RequirePermission("orders:fulfill");
 
         group.MapGet("/allocations", async (
             [FromServices] MicroFarmDbContext db,

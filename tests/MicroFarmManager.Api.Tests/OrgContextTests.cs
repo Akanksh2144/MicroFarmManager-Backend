@@ -23,7 +23,7 @@ public sealed class OrgContextMiddlewareTests
             return Task.CompletedTask;
         });
 
-        await middleware.InvokeAsync(AuthenticatedContext(method, path), new AmbientTenantContext(), new FakeTenantMembershipLookup());
+        await middleware.InvokeAsync(AuthenticatedContext(method, path), new AmbientTenantContext(), new AmbientCallerContext(), new FakeTenantMembershipLookup());
 
         Assert.True(nextCalled);
     }
@@ -43,7 +43,7 @@ public sealed class OrgContextMiddlewareTests
         });
         var context = AuthenticatedContext(method, path);
 
-        await middleware.InvokeAsync(context, new AmbientTenantContext(), new FakeTenantMembershipLookup());
+        await middleware.InvokeAsync(context, new AmbientTenantContext(), new AmbientCallerContext(), new FakeTenantMembershipLookup());
 
         Assert.False(nextCalled);
         Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
@@ -64,11 +64,54 @@ public sealed class OrgContextMiddlewareTests
         await middleware.InvokeAsync(
             AuthenticatedContext("GET", "/api/v1/facilities"),
             tenant,
+            new AmbientCallerContext(),
             new FakeTenantMembershipLookup(organizationId));
 
         Assert.True(nextCalled);
         Assert.True(tenant.HasFarm);
         Assert.Equal(organizationId, tenant.FarmId.Value);
+    }
+
+    [Fact]
+    public async Task CallerContextIsPopulatedFromClaims()
+    {
+        var userId = Guid.NewGuid();
+        var membershipId = Guid.NewGuid();
+        var middleware = new TenantResolutionMiddleware(_ => Task.CompletedTask);
+        var caller = new AmbientCallerContext();
+        var context = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity(
+                [
+                    new Claim("sub", userId.ToString()),
+                    new Claim("membership_id", membershipId.ToString()),
+                    new Claim("farm_id", Guid.NewGuid().ToString()),
+                ],
+                "test")),
+            Request = { Method = "GET", Path = "/api/v1/facilities" },
+        };
+
+        await middleware.InvokeAsync(context, new AmbientTenantContext(), caller, new FakeTenantMembershipLookup());
+
+        Assert.Equal(userId, caller.UserId);
+        Assert.Equal(membershipId, caller.MembershipId);
+    }
+
+    [Fact]
+    public async Task CallerContextIsNullForMissingClaims()
+    {
+        var middleware = new TenantResolutionMiddleware(_ => Task.CompletedTask);
+        var caller = new AmbientCallerContext();
+        var context = new DefaultHttpContext
+        {
+            User = new ClaimsPrincipal(new ClaimsIdentity([], "test")),
+            Request = { Method = "GET", Path = "/api/v1/me" },
+        };
+
+        await middleware.InvokeAsync(context, new AmbientTenantContext(), caller, new FakeTenantMembershipLookup());
+
+        Assert.Null(caller.UserId);
+        Assert.Null(caller.MembershipId);
     }
 
     private static DefaultHttpContext AuthenticatedContext(string method, string path) =>
