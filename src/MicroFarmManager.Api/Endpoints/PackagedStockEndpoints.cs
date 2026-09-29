@@ -12,7 +12,7 @@ public static class PackagedStockEndpoints
 {
     public static IEndpointRouteBuilder MapPackagedStockEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/packaged-stock").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/packaged-stock").RequireAuthorization().RequireActiveMember();
 
         // 1. List packaged stock items with joined product metadata
         group.MapGet("/", async (
@@ -41,18 +41,31 @@ public static class PackagedStockEndpoints
                 query = query.Where(p => p.Status == parsedStatus);
             }
 
-            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            var today = FarmClock.TodayInZone(timeZone, DateTimeOffset.UtcNow);
 
             if (expiringWithinDays.HasValue && expiringWithinDays.Value > 0)
             {
-                var threshold = today.AddDays(expiringWithinDays.Value);
+                var threshold = today.AddDays(Math.Min(expiringWithinDays.Value, 3650));
                 query = query.Where(p => p.BestByDate <= threshold && p.UnitsOnHand > 0);
             }
 
+            if (!string.IsNullOrWhiteSpace(search))
+            {
+                var pattern = $"%{search.Trim().Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_")}%";
+                var matchingProducts = db.Products
+                    .Where(p => EF.Functions.ILike(p.Name, pattern) || EF.Functions.ILike(p.Sku, pattern)
+                        || db.CropVarieties.Any(v => v.Id == p.CropVarietyId
+                            && db.Crops.Any(c => c.Id == v.CropId && EF.Functions.ILike(c.Name, pattern))))
+                    .Select(p => p.Id);
+                query = query.Where(p => EF.Functions.ILike(p.PackageLotNumber, pattern) || matchingProducts.Contains(p.ProductId));
+            }
+
             var items = await query
-                .OrderBy(p => p.BestByDate)
+                .OrderByDescending(p => p.UnitsOnHand > 0)
+                .ThenBy(p => p.BestByDate)
                 .ThenByDescending(p => p.CreatedAt)
-                .Take(250)
+                .Take(500)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
@@ -138,19 +151,10 @@ public static class PackagedStockEndpoints
                     item.UpdatedAt);
             });
 
-            if (!string.IsNullOrWhiteSpace(search))
-            {
-                var term = search.Trim().ToLowerInvariant();
-                result = result.Where(r =>
-                    r.ProductName.ToLowerInvariant().Contains(term) ||
-                    r.ProductSku.ToLowerInvariant().Contains(term) ||
-                    r.PackageLotNumber.ToLowerInvariant().Contains(term) ||
-                    (r.CropName != null && r.CropName.ToLowerInvariant().Contains(term)));
-            }
-
             return Results.Ok(result.ToList());
         })
-        .WithName("ListPackagedStock");
+        .WithName("ListPackagedStock")
+        .RequirePermission(ReadAccess.PackagedStock);
 
         // 2. Aggregated SKUs inventory view
         group.MapGet("/skus", async (
@@ -233,7 +237,8 @@ public static class PackagedStockEndpoints
 
             return Results.Ok(response);
         })
-        .WithName("ListPackagedStockSkus");
+        .WithName("ListPackagedStockSkus")
+        .RequirePermission(ReadAccess.PackagedStock);
 
         // 3. Create fresh packaged stock run
         group.MapPost("/", async (
@@ -308,7 +313,8 @@ public static class PackagedStockEndpoints
                 }
             }
 
-            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var farmTimeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            var today = FarmClock.TodayInZone(farmTimeZone, DateTimeOffset.UtcNow);
             var packDate = request.PackDate ?? today;
             var bestByDate = request.BestByDate ?? packDate.AddDays(product.ExpectedShelfLifeDays > 0 ? product.ExpectedShelfLifeDays : 7);
 
@@ -388,22 +394,68 @@ public static class PackagedStockEndpoints
                 return Results.NotFound(new { error = "Packaged stock lot not found." });
             }
 
-            if (request.UnitsDelta.HasValue)
+            if (request.UnitsDelta.HasValue && request.NewUnitsOnHand.HasValue)
             {
-                stock.UnitsOnHand = Math.Max(0, stock.UnitsOnHand + request.UnitsDelta.Value);
-            }
-            else if (request.NewUnitsOnHand.HasValue)
-            {
-                stock.UnitsOnHand = Math.Max(0, request.NewUnitsOnHand.Value);
+                return EndpointHelpers.Invalid(nameof(request.UnitsDelta), "Send either a units delta or a new count, not both.");
             }
 
-            if (stock.UnitsOnHand <= 0)
+            PackagedStockStatus? requestedStatus = null;
+            if (!string.IsNullOrWhiteSpace(request.Status))
+            {
+                if (!PgEnum.TryParse<PackagedStockStatus>(request.Status, out var parsedStatus))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Status), $"Unknown status. Expected one of: {string.Join(", ", PgEnum.Labels<PackagedStockStatus>())}.");
+                }
+
+                requestedStatus = parsedStatus;
+            }
+
+            var newUnitsOnHand = request.UnitsDelta.HasValue
+                ? (long)stock.UnitsOnHand + request.UnitsDelta.Value
+                : request.NewUnitsOnHand ?? stock.UnitsOnHand;
+
+            if (newUnitsOnHand < 0 || newUnitsOnHand > stock.UnitsPackaged)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.UnitsDelta),
+                    $"Units on hand must stay between 0 and the {stock.UnitsPackaged} units packaged.");
+            }
+
+            if (newUnitsOnHand < stock.UnitsReserved)
+            {
+                return Results.Problem(
+                    title: "Units reserved for orders",
+                    detail: $"{stock.UnitsReserved} units are reserved for orders. Cancel or reallocate those orders first.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (requestedStatus is not null and not (PackagedStockStatus.Available or PackagedStockStatus.Allocated or PackagedStockStatus.Depleted)
+                && stock.UnitsReserved > 0)
+            {
+                return Results.Problem(
+                    title: "Units reserved for orders",
+                    detail: "A lot with units reserved for orders cannot be quarantined, expired or recalled until those orders are cancelled or reallocated.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (requestedStatus == PackagedStockStatus.Depleted && newUnitsOnHand > 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Status), "A lot with units on hand cannot be marked depleted; write the units off instead.");
+            }
+
+            stock.UnitsOnHand = (int)newUnitsOnHand;
+
+            if (stock.UnitsOnHand == 0)
             {
                 stock.Status = PackagedStockStatus.Depleted;
             }
-            else if (!string.IsNullOrWhiteSpace(request.Status) && PgEnum.TryParse<PackagedStockStatus>(request.Status, out var newStatus))
+            else if (requestedStatus is { } newStatus)
             {
                 stock.Status = newStatus;
+            }
+            else if (stock.Status == PackagedStockStatus.Depleted)
+            {
+                stock.Status = PackagedStockStatus.Available;
             }
 
             if (!string.IsNullOrWhiteSpace(request.Notes))
@@ -468,16 +520,39 @@ public static class PackagedStockEndpoints
                 return Results.NotFound(new { error = "Packaged stock lot not found." });
             }
 
-            if (stock.UnitsOnHand < request.UnitsDispatched)
+            if (request.SalesOrderId.HasValue)
             {
-                return EndpointHelpers.Invalid(nameof(request.UnitsDispatched), $"Insufficient stock on hand ({stock.UnitsOnHand} available).");
+                return EndpointHelpers.Invalid(
+                    nameof(request.SalesOrderId),
+                    "Order stock ships when the order moves to out for delivery; dispatch is for unreserved sales.");
+            }
+
+            if (stock.Status is not (PackagedStockStatus.Available or PackagedStockStatus.Allocated))
+            {
+                return Results.Problem(
+                    title: "Lot not sellable",
+                    detail: $"This lot is '{PgEnum.Label(stock.Status)}' and cannot be dispatched.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            if (stock.BestByDate < FarmClock.TodayInZone(timeZone, DateTimeOffset.UtcNow))
+            {
+                return Results.Problem(
+                    title: "Lot past best-by",
+                    detail: $"This lot was best by {stock.BestByDate:yyyy-MM-dd} and cannot be sold.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            var unreserved = stock.UnitsOnHand - stock.UnitsReserved;
+            if (unreserved < request.UnitsDispatched)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.UnitsDispatched),
+                    $"Only {unreserved} units are free to sell; {stock.UnitsReserved} are reserved for orders.");
             }
 
             stock.UnitsOnHand -= request.UnitsDispatched;
-            if (stock.UnitsReserved > 0)
-            {
-                stock.UnitsReserved = Math.Max(0, stock.UnitsReserved - request.UnitsDispatched);
-            }
 
             if (stock.UnitsOnHand == 0)
             {

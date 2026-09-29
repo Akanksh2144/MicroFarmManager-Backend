@@ -18,6 +18,9 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class CatalogEndpoints
 {
+    private const int MaxRacksPerZone = 200;
+    private const int MaxTraySlotsPerZone = 100_000;
+
     public static IEndpointRouteBuilder MapCatalogEndpoints(this IEndpointRouteBuilder app)
     {
         MapFacilities(app);
@@ -46,7 +49,7 @@ public static class CatalogEndpoints
 
     private static void MapFacilities(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/facilities").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/facilities").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -256,6 +259,12 @@ public static class CatalogEndpoints
                 return EndpointHelpers.Invalid(nameof(request.Name), "Zone name is required.");
             if (request.FacilityId == Guid.Empty)
                 return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
+            if (request.Name.Trim().Length > 120)
+                return EndpointHelpers.Invalid(nameof(request.Name), "Zone name is too long.");
+            if (request.RacksCount is < 1 or > MaxRacksPerZone)
+                return EndpointHelpers.Invalid(nameof(request.RacksCount), $"A grow room needs between 1 and {MaxRacksPerZone} racks.");
+            if (request.TotalTraySlots is < 1 or > MaxTraySlotsPerZone)
+                return EndpointHelpers.Invalid(nameof(request.TotalTraySlots), $"Tray slots must be between 1 and {MaxTraySlotsPerZone:N0}.");
 
             var zoneId = Guid.NewGuid();
             var code = string.IsNullOrWhiteSpace(request.Code)
@@ -283,6 +292,8 @@ public static class CatalogEndpoints
                     return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
                 }
             }
+
+            await using var tx = await conn.BeginTransactionAsync(cancellationToken);
 
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = """
@@ -347,6 +358,8 @@ public static class CatalogEndpoints
                 await shelfCmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
+            await tx.CommitAsync(cancellationToken);
+
             return Results.Created($"/api/v1/facilities/zones/{zoneId}", new { id = zoneId, name = request.Name });
         })
         .WithName("CreateFacilityZone")
@@ -381,10 +394,10 @@ public static class CatalogEndpoints
 
             if (request.Name is not null && string.IsNullOrWhiteSpace(request.Name))
                 return EndpointHelpers.Invalid(nameof(request.Name), "Zone name cannot be blank.");
-            if (request.RacksCount is < 1)
-                return EndpointHelpers.Invalid(nameof(request.RacksCount), "A grow room needs at least one rack.");
-            if (request.TotalTraySlots is < 1)
-                return EndpointHelpers.Invalid(nameof(request.TotalTraySlots), "Tray slots must be at least one.");
+            if (request.RacksCount is < 1 or > MaxRacksPerZone)
+                return EndpointHelpers.Invalid(nameof(request.RacksCount), $"A grow room needs between 1 and {MaxRacksPerZone} racks.");
+            if (request.TotalTraySlots is < 1 or > MaxTraySlotsPerZone)
+                return EndpointHelpers.Invalid(nameof(request.TotalTraySlots), $"Tray slots must be between 1 and {MaxTraySlotsPerZone:N0}.");
 
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
 
@@ -506,7 +519,15 @@ public static class CatalogEndpoints
             cmd.CommandText = "delete from public.facility_zones where id = @id and organization_id = @org_id;";
             cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
             cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
-            var affected = await cmd.ExecuteNonQueryAsync(cancellationToken);
+            int affected;
+            try
+            {
+                affected = await cmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+            catch (PostgresException postgres) when (postgres.SqlState is PostgresErrorCodes.ForeignKeyViolation or PostgresErrorCodes.RaiseException)
+            {
+                return EndpointHelpers.InUse("This grow room still has trays, batches or history attached. Archive it instead.");
+            }
 
             return affected > 0 ? Results.NoContent() : Results.NotFound();
         })
@@ -516,7 +537,7 @@ public static class CatalogEndpoints
 
     private static void MapCrops(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/crops").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/crops").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -675,7 +696,7 @@ public static class CatalogEndpoints
 
     private static void MapVarieties(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/varieties").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/varieties").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -792,7 +813,7 @@ public static class CatalogEndpoints
 
     private static void MapRecipes(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/recipes").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/recipes").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,

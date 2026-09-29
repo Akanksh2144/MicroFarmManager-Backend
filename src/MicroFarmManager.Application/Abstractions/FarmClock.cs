@@ -12,7 +12,10 @@ public static class FarmClock
         DateInZone(utcNow, timeZoneId);
 
     public static DateOnly DateInZone(DateTimeOffset instant, string? timeZoneId) =>
-        DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(instant, FindZone(timeZoneId)).DateTime);
+        DateOnly.FromDateTime(LocalTimeInZone(instant, timeZoneId));
+
+    public static DateTime LocalTimeInZone(DateTimeOffset instant, string? timeZoneId) =>
+        TimeZoneInfo.ConvertTime(instant, FindZone(timeZoneId)).DateTime;
 
     public static DateTimeOffset ToUtc(DateOnly date, TimeOnly time, string? timeZoneId) =>
         ToUtc(new DateTime(date.Year, date.Month, date.Day, time.Hour, time.Minute, time.Second, DateTimeKind.Unspecified), timeZoneId);

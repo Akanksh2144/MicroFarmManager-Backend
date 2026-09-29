@@ -16,7 +16,7 @@ public static class CustomerEndpoints
 {
     public static IEndpointRouteBuilder MapCustomerEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/customers").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/customers").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -62,7 +62,8 @@ public static class CustomerEndpoints
 
             return Results.Ok(customers.Select(CustomerResponse.From).ToList());
         })
-        .WithName("ListCustomers");
+        .WithName("ListCustomers")
+        .RequirePermission(ReadAccess.Customers);
 
         group.MapGet("/{id:guid}", async (
             Guid id,
@@ -78,7 +79,8 @@ public static class CustomerEndpoints
                 ? Results.NotFound()
                 : Results.Ok(CustomerResponse.From(customer));
         })
-        .WithName("GetCustomer");
+        .WithName("GetCustomer")
+        .RequirePermission(ReadAccess.Customers);
 
         group.MapPost("/", async (
             CreateCustomerRequest request,

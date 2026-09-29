@@ -14,9 +14,27 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class TaskEndpoints
 {
+    private const int MaxListedTasks = 500;
+
+    private static readonly TimeOnly DefaultTaskStart = new(8, 0);
+
+    private static string BatchSuffix(string batchNumber) =>
+        batchNumber.Length > 4 ? batchNumber[^4..] : batchNumber;
+
+    /// <summary>Lifecycle order; task completion only ever moves a batch forward.</summary>
+    private static int Stage(BatchStatus status) => status switch
+    {
+        BatchStatus.Planned => 0,
+        BatchStatus.Soaking => 1,
+        BatchStatus.Germinating => 2,
+        BatchStatus.Growing => 3,
+        BatchStatus.Harvesting => 4,
+        _ => 5,
+    };
+
     public static IEndpointRouteBuilder MapTaskEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/tasks").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/tasks").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -27,8 +45,9 @@ public static class TaskEndpoints
             bool? synthesizeFromBatches,
             CancellationToken cancellationToken) =>
         {
-            var targetDate = date ?? DateOnly.FromDateTime(DateTime.UtcNow);
-            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            var today = FarmClock.TodayInZone(timeZone, DateTimeOffset.UtcNow);
+            var targetDate = date ?? today;
 
             var query = db.Tasks.AsNoTracking();
 
@@ -39,25 +58,34 @@ public static class TaskEndpoints
 
             if (!string.IsNullOrWhiteSpace(status))
             {
-                if (PgEnum.TryParse<OperationalTaskStatus>(status, out var parsedStatus))
+                if (!PgEnum.TryParse<OperationalTaskStatus>(status, out var parsedStatus))
                 {
-                    query = query.Where(t => t.Status == parsedStatus);
+                    return EndpointHelpers.Invalid(nameof(status), $"Unknown status. Expected one of: {string.Join(", ", PgEnum.Labels<OperationalTaskStatus>())}.");
                 }
+
+                query = query.Where(t => t.Status == parsedStatus);
             }
 
             if (!string.IsNullOrWhiteSpace(category))
             {
-                if (PgEnum.TryParse<TaskCategory>(category, out var parsedCategory))
+                if (!PgEnum.TryParse<TaskCategory>(category, out var parsedCategory))
                 {
-                    query = query.Where(t => t.Category == parsedCategory);
+                    return EndpointHelpers.Invalid(nameof(category), $"Unknown category. Expected one of: {string.Join(", ", PgEnum.Labels<TaskCategory>())}.");
                 }
+
+                query = query.Where(t => t.Category == parsedCategory);
             }
 
+            // Open tasks stay on the list however overdue they are; finished ones
+            // drop off after a week so history never pushes today's work out.
+            var closedCutoff = targetDate.AddDays(-7);
             var storedTasks = await query
-                .Where(t => t.DueDate <= targetDate || (t.Status == OperationalTaskStatus.Pending && t.DueDate < targetDate))
-                .OrderBy(t => t.DueDate)
+                .Where(t => t.DueDate <= targetDate
+                    && (t.DueDate >= closedCutoff
+                        || (t.Status != OperationalTaskStatus.Completed && t.Status != OperationalTaskStatus.Cancelled)))
+                .OrderByDescending(t => t.DueDate)
                 .ThenBy(t => t.ScheduledStartAt)
-                .Take(200)
+                .Take(MaxListedTasks)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
@@ -82,7 +110,8 @@ public static class TaskEndpoints
                 }
 
                 var activeBatches = await batchQuery
-                    .Take(200)
+                    .OrderBy(b => b.PlannedHarvestAt)
+                    .Take(MaxListedTasks)
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false);
 
@@ -120,7 +149,7 @@ public static class TaskEndpoints
                     // 1. Soak task (if recipe requires soaking)
                     if (b.PlannedSoakAt.HasValue && !b.ActualSoakAt.HasValue)
                     {
-                        var soakDate = DateOnly.FromDateTime(b.PlannedSoakAt.Value.UtcDateTime);
+                        var soakDate = FarmClock.DateInZone(b.PlannedSoakAt.Value, timeZone);
                         if (soakDate <= targetDate && !existingBatchCategories.Contains((b.Id, TaskCategory.Seeding)))
                         {
                             var dateType = soakDate < today ? "overdue" : (soakDate == today ? "today" : "upcoming");
@@ -128,7 +157,7 @@ public static class TaskEndpoints
                                 Id: b.Id,
                                 BatchId: b.Id,
                                 BatchNumber: b.BatchNumber,
-                                TaskNumber: $"TSK-{soakDate:yyyyMMdd}-{b.BatchNumber[^4..]}",
+                                TaskNumber: $"TSK-{soakDate:yyyyMMdd}-{BatchSuffix(b.BatchNumber)}",
                                 Name: "Pre-soak seed",
                                 Category: "seeding",
                                 Priority: "medium",
@@ -150,7 +179,7 @@ public static class TaskEndpoints
                     // 2. Sow / Plant task
                     if (!b.ActualSowAt.HasValue && b.Status is BatchStatus.Planned or BatchStatus.Soaking)
                     {
-                        var sowDate = DateOnly.FromDateTime(b.PlannedSowAt.UtcDateTime);
+                        var sowDate = FarmClock.DateInZone(b.PlannedSowAt, timeZone);
                         if (sowDate <= targetDate && !existingBatchCategories.Contains((b.Id, TaskCategory.Germination)))
                         {
                             var dateType = sowDate < today ? "overdue" : (sowDate == today ? "today" : "upcoming");
@@ -158,7 +187,7 @@ public static class TaskEndpoints
                                 Id: b.Id,
                                 BatchId: b.Id,
                                 BatchNumber: b.BatchNumber,
-                                TaskNumber: $"TSK-{sowDate:yyyyMMdd}-{b.BatchNumber[^4..]}",
+                                TaskNumber: $"TSK-{sowDate:yyyyMMdd}-{BatchSuffix(b.BatchNumber)}",
                                 Name: "Plant and humidity dome",
                                 Category: "germination",
                                 Priority: "high",
@@ -180,7 +209,7 @@ public static class TaskEndpoints
                     // 3. Move to light task
                     if (b.PlannedLightAt.HasValue && !b.ActualLightAt.HasValue && b.Status == BatchStatus.Germinating)
                     {
-                        var lightDate = DateOnly.FromDateTime(b.PlannedLightAt.Value.UtcDateTime);
+                        var lightDate = FarmClock.DateInZone(b.PlannedLightAt.Value, timeZone);
                         if (lightDate <= targetDate && !existingBatchCategories.Contains((b.Id, TaskCategory.LightCycle)))
                         {
                             var dateType = lightDate < today ? "overdue" : (lightDate == today ? "today" : "upcoming");
@@ -188,7 +217,7 @@ public static class TaskEndpoints
                                 Id: b.Id,
                                 BatchId: b.Id,
                                 BatchNumber: b.BatchNumber,
-                                TaskNumber: $"TSK-{lightDate:yyyyMMdd}-{b.BatchNumber[^4..]}",
+                                TaskNumber: $"TSK-{lightDate:yyyyMMdd}-{BatchSuffix(b.BatchNumber)}",
                                 Name: "Under lights",
                                 Category: "light_cycle",
                                 Priority: "medium",
@@ -210,7 +239,7 @@ public static class TaskEndpoints
                     // 4. Harvest task
                     if (!b.ActualHarvestAt.HasValue && b.Status is BatchStatus.Growing or BatchStatus.Harvesting)
                     {
-                        var harvestDate = DateOnly.FromDateTime(b.PlannedHarvestAt.UtcDateTime);
+                        var harvestDate = FarmClock.DateInZone(b.PlannedHarvestAt, timeZone);
                         if (harvestDate <= targetDate && !existingBatchCategories.Contains((b.Id, TaskCategory.Harvest)))
                         {
                             var dateType = harvestDate < today ? "overdue" : (harvestDate == today ? "today" : "upcoming");
@@ -218,7 +247,7 @@ public static class TaskEndpoints
                                 Id: b.Id,
                                 BatchId: b.Id,
                                 BatchNumber: b.BatchNumber,
-                                TaskNumber: $"TSK-{harvestDate:yyyyMMdd}-{b.BatchNumber[^4..]}",
+                                TaskNumber: $"TSK-{harvestDate:yyyyMMdd}-{BatchSuffix(b.BatchNumber)}",
                                 Name: "Harvest",
                                 Category: "harvest",
                                 Priority: "high",
@@ -247,7 +276,8 @@ public static class TaskEndpoints
 
             return Results.Ok(ordered);
         })
-        .WithName("ListTasks");
+        .WithName("ListTasks")
+        .RequirePermission(ReadAccess.Tasks);
 
         group.MapGet("/seed-prep", async (
             [FromServices] MicroFarmDbContext db,
@@ -282,6 +312,28 @@ public static class TaskEndpoints
                 .ToDictionaryAsync(v => v.Id, v => v.Name, cancellationToken)
                 .ConfigureAwait(false);
 
+            // Seed on hand per variety: ledger balances where they exist, else
+            // the lot's received quantity (as the inventory screen reports it).
+            var seedLots = await db.SeedLots
+                .AsNoTracking()
+                .Where(s => s.Status == SeedLotStatus.Active && varietyIds.Contains(s.CropVarietyId))
+                .Select(s => new { s.Id, s.CropVarietyId, s.InitialQuantityGrams })
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            var seedLotIds = seedLots.Select(s => s.Id).ToList();
+            var lotBalances = await db.InventoryBalances
+                .AsNoTracking()
+                .Where(b => b.SeedLotId != null && seedLotIds.Contains(b.SeedLotId.Value))
+                .GroupBy(b => b.SeedLotId!.Value)
+                .Select(g => new { LotId = g.Key, OnHand = g.Sum(b => b.QuantityOnHand) })
+                .ToDictionaryAsync(x => x.LotId, x => x.OnHand, cancellationToken)
+                .ConfigureAwait(false);
+            var seedOnHandGrams = seedLots
+                .GroupBy(s => s.CropVarietyId)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.Sum(s => lotBalances.TryGetValue(s.Id, out var onHand) ? onHand : s.InitialQuantityGrams));
+
             var grouped = upcomingBatches
                 .GroupBy(b => (b.CropVarietyId, b.RecipeName, b.SeedDensityGrams))
                 .Select(g =>
@@ -293,6 +345,12 @@ public static class TaskEndpoints
                     var totalTrays = g.Sum(b => b.TrayCountPlanned);
                     var seedRate = g.Key.SeedDensityGrams > 0 ? g.Key.SeedDensityGrams : 25m;
                     var totalDrySeedGrams = totalTrays * seedRate;
+                    var onHandGrams = g.Key.CropVarietyId is { } varietyId
+                        ? seedOnHandGrams.GetValueOrDefault(varietyId, 0m)
+                        : 0m;
+                    var inventoryStatus = onHandGrams < totalDrySeedGrams
+                        ? "Shortage"
+                        : onHandGrams < totalDrySeedGrams * 2 ? "Low Stock" : "In Stock";
 
                     return new SeedPrepResponse(
                         CropName: varietyName,
@@ -301,8 +359,8 @@ public static class TaskEndpoints
                         TraysNeeded: totalTrays,
                         SeedRateGrams: seedRate,
                         TotalDrySeedGrams: Math.Round(totalDrySeedGrams, 1),
-                        InventoryStatus: "In Stock",
-                        StockOnHandKg: 25.0m,
+                        InventoryStatus: inventoryStatus,
+                        StockOnHandKg: Math.Round(onHandGrams / 1000m, 3),
                         Prepped: false);
                 })
                 .OrderBy(s => s.CropName)
@@ -310,13 +368,15 @@ public static class TaskEndpoints
 
             return Results.Ok(grouped);
         })
-        .WithName("GetSeedPrep");
+        .WithName("GetSeedPrep")
+        .RequirePermission(ReadAccess.Tasks);
 
         group.MapPost("/", async (
             CreateTaskRequest request,
             ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissionChecker,
             CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(request.Title))
@@ -324,12 +384,19 @@ public static class TaskEndpoints
                 return EndpointHelpers.Invalid(nameof(request.Title), "Task title is required.");
             }
 
+            if (request.Title.Trim().Length > 200)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Title), "Task title must be 200 characters or fewer.");
+            }
+
             var facilityId = request.FacilityId;
             if (facilityId == Guid.Empty)
             {
                 var defaultFacility = await db.Facilities
                     .AsNoTracking()
-                    .Where(f => f.OrganizationId == tenant.FarmId.Value)
+                    .Where(f => f.IsActive)
+                    .OrderByDescending(f => f.IsPrimary)
+                    .ThenBy(f => f.CreatedAt)
                     .Select(f => (Guid?)f.Id)
                     .FirstOrDefaultAsync(cancellationToken)
                     .ConfigureAwait(false);
@@ -342,6 +409,21 @@ public static class TaskEndpoints
                 {
                     return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
                 }
+            }
+            else if (!await db.Facilities.AnyAsync(f => f.Id == facilityId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
+            }
+
+            if (!await permissionChecker.HasFacilityAccessAsync(facilityId, cancellationToken).ConfigureAwait(false))
+            {
+                return PermissionAuthorizationExtensions.FacilityAccessDenied();
+            }
+
+            if (request.BatchId is { } requestBatchId
+                && !await db.Batches.AnyAsync(b => b.Id == requestBatchId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.BatchId), "Batch not found.");
             }
 
             if (!string.IsNullOrWhiteSpace(request.Category)
@@ -360,8 +442,9 @@ public static class TaskEndpoints
                     $"Unknown priority. Expected one of: {string.Join(", ", PgEnum.Labels<TaskPriority>())}.");
             }
 
-            var dueDate = request.DueDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
-            var scheduledStart = request.ScheduledStartAt ?? new DateTimeOffset(dueDate.ToDateTime(new TimeOnly(8, 0)), TimeSpan.Zero);
+            var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            var dueDate = request.DueDate ?? FarmClock.TodayInZone(timeZone, DateTimeOffset.UtcNow);
+            var scheduledStart = request.ScheduledStartAt ?? FarmClock.ToUtc(dueDate, DefaultTaskStart, timeZone);
             var taskNumber = $"tsk-{dueDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..4]}";
 
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
@@ -407,10 +490,31 @@ public static class TaskEndpoints
             CancellationToken cancellationToken) =>
         {
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
-            var completedAt = request?.CompletedAt ?? DateTimeOffset.UtcNow;
+            var now = DateTimeOffset.UtcNow;
+            var completedAt = request?.CompletedAt ?? now;
+            if (completedAt > now.AddMinutes(5))
+            {
+                return EndpointHelpers.Invalid(nameof(CompleteTaskRequest.CompletedAt), "Completion time cannot be in the future.");
+            }
+
+            if (request?.ActualYieldGrams < 0 || request?.WasteGrams < 0)
+            {
+                return EndpointHelpers.Invalid(nameof(CompleteTaskRequest.ActualYieldGrams), "Yield and waste cannot be negative.");
+            }
 
             var task = await db.Tasks.FirstOrDefaultAsync(t => t.Id == id, cancellationToken).ConfigureAwait(false);
-            Guid? batchId = task?.BatchId;
+
+            // Batch-synthesized tasks carry the batch id as their task id.
+            var batch = task is null
+                ? await db.Batches.FirstOrDefaultAsync(b => b.Id == id, cancellationToken).ConfigureAwait(false)
+                : task.BatchId is { } linkedBatchId
+                    ? await db.Batches.FirstOrDefaultAsync(b => b.Id == linkedBatchId, cancellationToken).ConfigureAwait(false)
+                    : null;
+
+            if (task is null && batch is null)
+            {
+                return Results.NotFound(new { error = "Task not found" });
+            }
 
             // Mirrors policy_tasks_update in RLS: the assignee can complete
             // their own task without holding tasks:complete.
@@ -428,60 +532,97 @@ public static class TaskEndpoints
                 }
             }
 
+            var facilityId = task?.FacilityId ?? batch!.FacilityId;
+            if (!await permissionChecker.HasFacilityAccessAsync(facilityId, cancellationToken).ConfigureAwait(false))
+            {
+                return PermissionAuthorizationExtensions.FacilityAccessDenied();
+            }
+
+            if (task?.Status == OperationalTaskStatus.Cancelled)
+            {
+                return Results.Problem(
+                    title: "Task cancelled",
+                    detail: "This task was cancelled and cannot be completed.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            // A double tap or a retry must not replay the batch transition.
+            if (task?.Status == OperationalTaskStatus.Completed)
+            {
+                return Results.Ok(new { message = "Task already completed", completedAt = task.CompletedAt ?? completedAt });
+            }
+
             if (task is not null)
             {
                 task.Status = OperationalTaskStatus.Completed;
                 task.CompletedAt = completedAt;
                 task.CompletedByUserId = userId != Guid.Empty ? userId : null;
             }
-            else
-            {
-                var batchCandidate = await db.Batches.FirstOrDefaultAsync(b => b.Id == id, cancellationToken).ConfigureAwait(false);
-                if (batchCandidate is not null)
-                {
-                    batchId = batchCandidate.Id;
-                }
-            }
 
-            if (batchId.HasValue)
+            if (batch is not null && Stage(batch.Status) < Stage(BatchStatus.Completed))
             {
-                var batch = await db.Batches.FirstOrDefaultAsync(b => b.Id == batchId.Value, cancellationToken).ConfigureAwait(false);
-                if (batch is not null)
-                {
-                    var cat = task?.Category;
+                var cat = task?.Category;
 
-                    if (cat == TaskCategory.Seeding || (!cat.HasValue && batch.Status == BatchStatus.Planned && batch.PlannedSoakAt.HasValue))
+                if (cat == TaskCategory.Seeding || (!cat.HasValue && batch.Status == BatchStatus.Planned && batch.PlannedSoakAt.HasValue))
+                {
+                    if (Stage(batch.Status) < Stage(BatchStatus.Soaking))
                     {
                         batch.Status = BatchStatus.Soaking;
                         batch.ActualSoakAt = completedAt;
                     }
-                    else if (cat == TaskCategory.Germination || (!cat.HasValue && (batch.Status == BatchStatus.Planned || batch.Status == BatchStatus.Soaking)))
+                }
+                else if (cat == TaskCategory.Germination || (!cat.HasValue && (batch.Status == BatchStatus.Planned || batch.Status == BatchStatus.Soaking)))
+                {
+                    if (Stage(batch.Status) < Stage(BatchStatus.Germinating))
                     {
                         batch.Status = BatchStatus.Germinating;
                         batch.ActualSowAt = completedAt;
-                        batch.TrayCountStarted = batch.TrayCountPlanned;
+                        batch.TrayCountStarted ??= batch.TrayCountPlanned;
                     }
-                    else if (cat == TaskCategory.LightCycle || (!cat.HasValue && batch.Status == BatchStatus.Germinating))
+                }
+                else if (cat == TaskCategory.LightCycle || (!cat.HasValue && batch.Status == BatchStatus.Germinating))
+                {
+                    if (Stage(batch.Status) < Stage(BatchStatus.Growing))
                     {
                         batch.Status = BatchStatus.Growing;
                         batch.ActualLightAt = completedAt;
                     }
-                    else if (cat == TaskCategory.Harvest || (!cat.HasValue && (batch.Status == BatchStatus.Growing || batch.Status == BatchStatus.Harvesting)))
+                }
+                else if (cat == TaskCategory.Harvest || (!cat.HasValue && (batch.Status == BatchStatus.Growing || batch.Status == BatchStatus.Harvesting)))
+                {
+                    if (request?.ActualYieldGrams is { } yieldGrams)
+                    {
+                        // A weighed harvest goes through the recorder so it gets a
+                        // harvest log that packaged stock and traceability can use.
+                        var waste = request.WasteGrams ?? 0m;
+                        var remainingTrays = await HarvestRecorder.RemainingTraysAsync(db, batch, cancellationToken).ConfigureAwait(false);
+                        await HarvestRecorder.RecordAsync(
+                            db,
+                            batch,
+                            new HarvestEntry(
+                                TraysHarvested: Math.Max(1, remainingTrays),
+                                GrossYieldGrams: yieldGrams + waste,
+                                CullWasteGrams: waste,
+                                HarvestedAt: completedAt,
+                                Notes: request.Notes),
+                            userId != Guid.Empty ? userId : null,
+                            closeBatch: true,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    else
                     {
                         batch.Status = BatchStatus.Completed;
                         batch.ActualHarvestAt = completedAt;
                         batch.CompletedAt = completedAt;
-                        if (request?.ActualYieldGrams.HasValue == true)
+                        if (request?.WasteGrams is { } wasteGrams)
                         {
-                            batch.ActualYieldTotalGrams = Math.Round(request.ActualYieldGrams.Value, 1);
-                        }
-                        if (request?.WasteGrams.HasValue == true)
-                        {
-                            batch.WasteGrams = Math.Round(request.WasteGrams.Value, 1);
+                            batch.WasteGrams = Math.Round(wasteGrams, 1);
                         }
                     }
                 }
             }
+
+            var batchId = batch?.Id;
 
             return await EndpointHelpers.SaveAsync(
                 db,
@@ -507,37 +648,75 @@ public static class TaskEndpoints
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
+            [FromServices] IPermissionChecker permissionChecker,
             CancellationToken cancellationToken) =>
         {
+            if (request.NewDueDate == default)
+            {
+                return EndpointHelpers.Invalid(nameof(request.NewDueDate), "A new due date is required.");
+            }
+
+            var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            var newStart = request.NewScheduledStartAt ?? FarmClock.ToUtc(request.NewDueDate, DefaultTaskStart, timeZone);
+
             var task = await db.Tasks.FirstOrDefaultAsync(t => t.Id == id, cancellationToken).ConfigureAwait(false);
 
             if (task is not null)
             {
+                if (task.Status is OperationalTaskStatus.Completed or OperationalTaskStatus.Cancelled)
+                {
+                    return Results.Problem(
+                        title: "Task closed",
+                        detail: $"This task is {PgEnum.Label(task.Status)} and cannot be rescheduled.",
+                        statusCode: StatusCodes.Status409Conflict);
+                }
+
+                if (!await permissionChecker.HasFacilityAccessAsync(task.FacilityId, cancellationToken).ConfigureAwait(false))
+                {
+                    return PermissionAuthorizationExtensions.FacilityAccessDenied();
+                }
+
                 task.DueDate = request.NewDueDate;
-                task.ScheduledStartAt = request.NewScheduledStartAt ?? new DateTimeOffset(request.NewDueDate.ToDateTime(new TimeOnly(8, 0)), TimeSpan.Zero);
+                task.ScheduledStartAt = newStart;
             }
             else
             {
                 var batch = await db.Batches.FirstOrDefaultAsync(b => b.Id == id, cancellationToken).ConfigureAwait(false);
-                if (batch is not null)
+                if (batch is null)
                 {
-                    var newDue = request.NewScheduledStartAt ?? new DateTimeOffset(request.NewDueDate.ToDateTime(new TimeOnly(8, 0)), TimeSpan.Zero);
-                    if (batch.Status == BatchStatus.Planned)
-                    {
-                        batch.PlannedSowAt = newDue;
-                    }
-                    else if (batch.Status == BatchStatus.Germinating)
-                    {
-                        batch.PlannedLightAt = newDue;
-                    }
-                    else if (batch.Status == BatchStatus.Growing)
-                    {
-                        batch.PlannedHarvestAt = newDue;
-                    }
+                    return Results.NotFound(new { error = "Task not found" });
                 }
-                else
+
+                if (!await permissionChecker.HasFacilityAccessAsync(batch.FacilityId, cancellationToken).ConfigureAwait(false))
                 {
-                    return Results.NotFound();
+                    return PermissionAuthorizationExtensions.FacilityAccessDenied();
+                }
+
+                // Moving one step moves every later step by the same amount, so
+                // soak, sow, light and harvest stay in order.
+                TimeSpan shift;
+                switch (batch.Status)
+                {
+                    case BatchStatus.Planned:
+                        shift = newStart - batch.PlannedSowAt;
+                        batch.PlannedSoakAt += shift;
+                        batch.PlannedSowAt += shift;
+                        batch.PlannedLightAt += shift;
+                        batch.PlannedHarvestAt += shift;
+                        break;
+                    case BatchStatus.Germinating when batch.PlannedLightAt.HasValue:
+                        shift = newStart - batch.PlannedLightAt.Value;
+                        batch.PlannedLightAt += shift;
+                        batch.PlannedHarvestAt += shift;
+                        break;
+                    case BatchStatus.Growing:
+                        batch.PlannedHarvestAt = newStart;
+                        break;
+                    default:
+                        return Results.Problem(
+                            title: "Cannot reschedule",
+                            detail: $"A batch that is {PgEnum.Label(batch.Status)} has no step to reschedule.",
+                            statusCode: StatusCodes.Status409Conflict);
                 }
             }
 

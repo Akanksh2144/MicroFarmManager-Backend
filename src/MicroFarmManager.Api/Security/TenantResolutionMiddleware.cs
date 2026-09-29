@@ -37,19 +37,14 @@ public sealed class TenantResolutionMiddleware
             {
                 tenantContext.SetFarm(FarmId.From(farmId));
             }
-            else if (Guid.TryParse(context.User.FindFirst("sub")?.Value, out var userId) && userId != Guid.Empty)
+            else if (callerUserId is { } userId)
             {
-                try
+                // A database outage must surface as a 5xx, not as a misleading
+                // "no farm" 403 that sends the user back to onboarding.
+                var activeOrgId = await membershipLookup.FindActiveOrganizationIdAsync(userId, context.RequestAborted);
+                if (activeOrgId is { } orgId && orgId != Guid.Empty)
                 {
-                    var activeOrgId = await membershipLookup.FindActiveOrganizationIdAsync(userId, context.RequestAborted);
-                    if (activeOrgId is { } orgId && orgId != Guid.Empty)
-                    {
-                        tenantContext.SetFarm(FarmId.From(orgId));
-                    }
-                }
-                catch
-                {
-                    // Fallthrough to pre-tenant check
+                    tenantContext.SetFarm(FarmId.From(orgId));
                 }
             }
 
@@ -72,17 +67,20 @@ public sealed class TenantResolutionMiddleware
 
     /// <summary>
     /// The small set of API operations that legitimately run before the caller
-    /// has a farm_id claim: creating the first organization, reading the
-    /// session bootstrap, and choosing the active organization. The database
-    /// RPCs and queries behind these routes scope everything to the verified
-    /// sub claim instead of a tenant.
+    /// has a farm_id claim: the onboarding wizard (read, create the first
+    /// organization, complete), reading the session bootstrap, and choosing the
+    /// active organization. The database RPCs and queries behind these routes
+    /// scope everything to the verified sub claim instead of a tenant.
     /// </summary>
     public static bool IsPreTenantRequest(HttpRequest request) =>
         IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request);
 
     public static bool IsOrganizationOnboardingRequest(HttpRequest request) =>
-        HttpMethods.IsPost(request.Method)
-        && request.Path.Equals("/api/v1/onboarding/organization", StringComparison.OrdinalIgnoreCase);
+        (HttpMethods.IsPost(request.Method)
+            && (request.Path.Equals("/api/v1/onboarding/organization", StringComparison.OrdinalIgnoreCase)
+                || request.Path.Equals("/api/v1/onboarding/complete", StringComparison.OrdinalIgnoreCase)))
+        || (HttpMethods.IsGet(request.Method)
+            && request.Path.Equals("/api/v1/onboarding", StringComparison.OrdinalIgnoreCase));
 
     public static bool IsSelfContextRequest(HttpRequest request) =>
         (HttpMethods.IsGet(request.Method)

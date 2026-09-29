@@ -1,6 +1,12 @@
+using System.IO.Compression;
 using MicroFarmManager.Api.Contracts;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Api.Errors;
+using MicroFarmManager.Api.Hosting;
 using MicroFarmManager.Api.Security;
+using Microsoft.AspNetCore.Http.Timeouts;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.ResponseCompression;
 using MicroFarmManager.Domain.Scheduling;
 using MicroFarmManager.Infrastructure;
 using MicroFarmManager.Infrastructure.Operations;
@@ -41,13 +47,57 @@ if (!string.IsNullOrWhiteSpace(sentryDsn))
             .AddSentryOtlpExporter(sentryDsn));
 }
 
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestBodySize = 1024 * 1024;
+    options.AddServerHeader = false;
+});
+builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(25));
+
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
+builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 builder.Services.AddSupabaseAuthentication(builder.Configuration);
+
+// Railway terminates TLS and appends the client address; only the hop it adds is trusted.
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardLimit = 1;
+    options.KnownNetworks.Clear();
+    options.KnownProxies.Clear();
+});
+
+builder.Services.AddApiRateLimiting(builder.Configuration);
+builder.Services.AddRequestTimeouts(options =>
+    options.DefaultPolicy = new RequestTimeoutPolicy
+    {
+        Timeout = TimeSpan.FromSeconds(30),
+        TimeoutStatusCode = StatusCodes.Status504GatewayTimeout,
+    });
+builder.Services.AddResponseCompression(options =>
+{
+    options.EnableForHttps = true;
+    options.Providers.Add<BrotliCompressionProvider>();
+    options.Providers.Add<GzipCompressionProvider>();
+});
+builder.Services.Configure<BrotliCompressionProviderOptions>(options => options.Level = CompressionLevel.Fastest);
+builder.Services.Configure<GzipCompressionProviderOptions>(options => options.Level = CompressionLevel.Fastest);
+
 var connectionString = builder.Configuration.GetConnectionString("Postgres")
     ?? Environment.GetEnvironmentVariable("DATABASE_URL")
-    ?? Environment.GetEnvironmentVariable("POSTGRES_URL")
-    ?? "Host=localhost;Port=5432;Database=microfarm;Username=microfarm;Password=microfarm";
+    ?? Environment.GetEnvironmentVariable("POSTGRES_URL");
+
+if (string.IsNullOrWhiteSpace(connectionString))
+{
+    if (!builder.Environment.IsDevelopment())
+    {
+        throw new InvalidOperationException(
+            "No database configured. Set ConnectionStrings__Postgres or DATABASE_URL.");
+    }
+
+    connectionString = "Host=localhost;Port=5432;Database=microfarm;Username=microfarm;Password=microfarm";
+}
 
 if (connectionString.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) ||
     connectionString.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
@@ -98,12 +148,17 @@ builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 
 var app = builder.Build();
 
+app.UseForwardedHeaders();
 app.UseExceptionHandler();
+app.UseSecurityHeaders(app.Environment);
+app.UseResponseCompression();
 
 app.UseCors();
 app.UseAuthentication();
+app.UseRateLimiter();
 app.UseTenantResolution();
 app.UseAuthorization();
+app.UseRequestTimeouts();
 
 app.MapOpenApi().AllowAnonymous();
 
@@ -112,12 +167,15 @@ app.MapGet("/health", async (
     [Microsoft.AspNetCore.Mvc.FromServices] ILoggerFactory loggerFactory,
     CancellationToken cancellationToken) =>
 {
+    using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+    probeTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+
     try
     {
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var connection = await dataSource.OpenConnectionAsync(probeTimeout.Token);
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT 1";
-        await command.ExecuteScalarAsync(cancellationToken);
+        await command.ExecuteScalarAsync(probeTimeout.Token);
 
         return Results.Ok(new
         {

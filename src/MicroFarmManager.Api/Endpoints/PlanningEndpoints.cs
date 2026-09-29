@@ -19,7 +19,7 @@ public static class PlanningEndpoints
 {
     public static IEndpointRouteBuilder MapPlanningEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/planning").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/planning").RequireAuthorization().RequireActiveMember();
 
         // Stateless what-if planning
         group.MapPost("/preview", (PlanPreviewRequest request) =>
@@ -133,12 +133,7 @@ public static class PlanningEndpoints
     /// <summary>Today in the farm's local time zone (UTC when unconfigured).</summary>
     private static async Task<DateOnly> FarmTodayAsync(MicroFarmDbContext db, CancellationToken cancellationToken)
     {
-        var timeZone = await db.Organizations
-            .AsNoTracking()
-            .Select(o => o.Timezone)
-            .FirstOrDefaultAsync(cancellationToken)
-            .ConfigureAwait(false);
-
+        var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
         return FarmClock.TodayInZone(timeZone, DateTimeOffset.UtcNow);
     }
 }

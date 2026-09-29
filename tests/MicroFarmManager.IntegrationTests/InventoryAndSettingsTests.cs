@@ -49,6 +49,43 @@ public sealed class InventoryAndSettingsTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AdjustmentsApplyExactlyOnce()
+    {
+        var farm = await factory.CreateFarmAsync("ledger");
+        var item = await farm.Client.PostExpectingAsync("/api/v1/inventory/consumables", new
+        {
+            name = "Clamshell 50g",
+            sku = $"clm-{Guid.NewGuid():N}"[..16],
+            category = "packaging",
+        }, HttpStatusCode.Created);
+
+        var receipt = await farm.Client.PostExpectingAsync("/api/v1/inventory/adjust", new
+        {
+            consumableItemId = item.Id(),
+            quantityDelta = 25m,
+            transactionType = "purchase_receipt",
+        }, HttpStatusCode.OK);
+        Assert.Equal(25m, receipt.GetProperty("quantityOnHand").GetDecimal());
+
+        var spoilage = await farm.Client.PostExpectingAsync("/api/v1/inventory/adjust", new
+        {
+            consumableItemId = item.Id(),
+            quantityDelta = -10m,
+            transactionType = "spoilage_waste",
+            reason = "Crushed",
+        }, HttpStatusCode.OK);
+        Assert.Equal(15m, spoilage.GetProperty("quantityOnHand").GetDecimal());
+
+        using var negativeReceipt = await farm.Client.PostAsJsonAsync("/api/v1/inventory/adjust", new
+        {
+            consumableItemId = item.Id(),
+            quantityDelta = -1m,
+            transactionType = "purchase_receipt",
+        });
+        await negativeReceipt.AssertStatusAsync(HttpStatusCode.BadRequest);
+    }
+
+    [IntegrationFact]
     public async Task ConsumingMoreThanOnHandIsRefused()
     {
         var farm = await factory.CreateFarmAsync("overdraw");

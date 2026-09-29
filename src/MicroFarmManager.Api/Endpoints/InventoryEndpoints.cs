@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
@@ -15,9 +16,11 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static partial class InventoryEndpoints
 {
+    private const decimal MaxAdjustmentQuantity = 100_000_000m;
+
     public static IEndpointRouteBuilder MapInventoryEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/inventory").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/inventory").RequireAuthorization().RequireActiveMember();
 
         // -------------------------------------------------------------
         // UNIFIED ITEMS (For frontend shelf / master list)
@@ -118,7 +121,8 @@ public static partial class InventoryEndpoints
 
             return Results.Ok(items);
         })
-        .WithName("ListUnifiedInventoryItems");
+        .WithName("ListUnifiedInventoryItems")
+        .RequirePermission(ReadAccess.Inventory);
 
         // -------------------------------------------------------------
         // CONSUMABLES
@@ -151,7 +155,8 @@ public static partial class InventoryEndpoints
             var items = await query.OrderBy(c => c.Name).Take(200).ToListAsync(cancellationToken).ConfigureAwait(false);
             return Results.Ok(items.Select(ConsumableItemResponse.From).ToList());
         })
-        .WithName("ListConsumableItems");
+        .WithName("ListConsumableItems")
+        .RequirePermission(ReadAccess.Inventory);
 
         group.MapGet("/consumables/{id:guid}", async (
             Guid id,
@@ -187,7 +192,8 @@ public static partial class InventoryEndpoints
                 totalOnHand,
                 transactions.Select(InventoryTransactionResponse.From).ToList()));
         })
-        .WithName("GetConsumableItem");
+        .WithName("GetConsumableItem")
+        .RequirePermission(ReadAccess.Inventory);
 
         group.MapPost("/consumables", async (
             CreateConsumableRequest request,
@@ -465,7 +471,8 @@ public static partial class InventoryEndpoints
 
             return Results.Ok(responses);
         })
-        .WithName("ListSeedLots");
+        .WithName("ListSeedLots")
+        .RequirePermission(ReadAccess.Inventory);
 
         // -------------------------------------------------------------
         // ADJUSTMENTS & TRANSACTIONS
@@ -475,11 +482,12 @@ public static partial class InventoryEndpoints
             ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissionChecker,
             CancellationToken cancellationToken) =>
         {
-            if (!request.ConsumableItemId.HasValue && !request.SeedLotId.HasValue)
+            if (request.ConsumableItemId.HasValue == request.SeedLotId.HasValue)
             {
-                return EndpointHelpers.Invalid("ItemId", "Either ConsumableItemId or SeedLotId must be specified.");
+                return EndpointHelpers.Invalid("ItemId", "Specify exactly one of ConsumableItemId or SeedLotId.");
             }
 
             if (request.QuantityDelta == 0)
@@ -487,13 +495,52 @@ public static partial class InventoryEndpoints
                 return EndpointHelpers.Invalid(nameof(request.QuantityDelta), "Quantity delta cannot be zero.");
             }
 
-            var facility = await db.Facilities
-                .FirstOrDefaultAsync(f => f.IsActive, cancellationToken)
-                .ConfigureAwait(false);
+            if (Math.Abs(request.QuantityDelta) > MaxAdjustmentQuantity)
+            {
+                return EndpointHelpers.Invalid(nameof(request.QuantityDelta), $"Quantity delta cannot exceed {MaxAdjustmentQuantity:N0}.");
+            }
+
+            var txType = InventoryTransactionType.CycleCountAdjustment;
+            if (request.TransactionType is not null && !PgEnum.TryParse(request.TransactionType, out txType))
+            {
+                return EndpointHelpers.Invalid(nameof(request.TransactionType), "Unknown transaction type.");
+            }
+
+            switch (txType)
+            {
+                case InventoryTransactionType.InternalTransferIn or InventoryTransactionType.InternalTransferOut:
+                    return EndpointHelpers.Invalid(nameof(request.TransactionType), "Transfers cannot be recorded as adjustments.");
+                case InventoryTransactionType.PurchaseReceipt when request.QuantityDelta < 0:
+                    return EndpointHelpers.Invalid(nameof(request.QuantityDelta), "A receipt must add stock.");
+                case InventoryTransactionType.SpoilageWaste or InventoryTransactionType.ReturnToSupplier or InventoryTransactionType.BatchConsumption
+                    when request.QuantityDelta > 0:
+                    return EndpointHelpers.Invalid(nameof(request.QuantityDelta), "This transaction type must remove stock.");
+            }
+
+            if (request.ReferenceCode?.Trim().Length > 120 || request.Reason?.Trim().Length > 500 || request.Notes?.Trim().Length > 2000)
+            {
+                return EndpointHelpers.Invalid("Text", "Reference code, reason or notes are too long.");
+            }
+
+            var facility = request.FacilityId is { } requestedFacility
+                ? await db.Facilities.FirstOrDefaultAsync(f => f.Id == requestedFacility && f.IsActive, cancellationToken).ConfigureAwait(false)
+                : await db.Facilities
+                    .Where(f => f.IsActive)
+                    .OrderByDescending(f => f.IsPrimary)
+                    .ThenBy(f => f.CreatedAt)
+                    .FirstOrDefaultAsync(cancellationToken)
+                    .ConfigureAwait(false);
 
             if (facility is null)
             {
-                return Results.Problem(title: "No active facility", detail: "An active facility is required to record inventory.", statusCode: 409);
+                return request.FacilityId.HasValue
+                    ? Results.Problem(title: "Facility not found", statusCode: 404)
+                    : Results.Problem(title: "No active facility", detail: "An active facility is required to record inventory.", statusCode: 409);
+            }
+
+            if (!await permissionChecker.HasFacilityAccessAsync(facility.Id, cancellationToken).ConfigureAwait(false))
+            {
+                return PermissionAuthorizationExtensions.FacilityAccessDenied();
             }
 
             // Find or create default location
@@ -533,22 +580,28 @@ public static partial class InventoryEndpoints
             if (request.ConsumableItemId.HasValue)
             {
                 var consumable = await db.ConsumableItems.FirstOrDefaultAsync(c => c.Id == request.ConsumableItemId.Value, cancellationToken).ConfigureAwait(false);
-                if (consumable is not null)
+                if (consumable is null)
                 {
-                    unitCost = consumable.DefaultCostPerUnit;
-                    baseUnit = consumable.BaseUnit;
+                    return Results.Problem(title: "Consumable not found", statusCode: 404);
                 }
+
+                unitCost = consumable.DefaultCostPerUnit;
+                baseUnit = consumable.BaseUnit;
             }
-            else if (request.SeedLotId.HasValue)
+            else
             {
-                var seed = await db.SeedLots.FirstOrDefaultAsync(s => s.Id == request.SeedLotId.Value, cancellationToken).ConfigureAwait(false);
-                if (seed is not null)
+                var seed = await db.SeedLots.FirstOrDefaultAsync(s => s.Id == request.SeedLotId!.Value, cancellationToken).ConfigureAwait(false);
+                if (seed is null)
                 {
-                    unitCost = seed.CostPerGram;
-                    baseUnit = "g";
+                    return Results.Problem(title: "Seed lot not found", statusCode: 404);
                 }
+
+                unitCost = seed.CostPerGram;
+                baseUnit = "g";
             }
 
+            // The inventory_transactions triggers own quantity_on_hand: they reject overdraws and apply the
+            // delta. Writing the balance here as well would apply every adjustment twice.
             if (balance is null)
             {
                 balance = new InventoryBalanceRecord
@@ -560,7 +613,7 @@ public static partial class InventoryEndpoints
                     ConsumableItemId = request.ConsumableItemId,
                     SeedLotId = request.SeedLotId,
                     BaseUnit = baseUnit,
-                    QuantityOnHand = Math.Max(0, request.QuantityDelta),
+                    QuantityOnHand = 0m,
                     QuantityReserved = 0m,
                     UnitCost = unitCost,
                     Currency = "USD",
@@ -569,14 +622,8 @@ public static partial class InventoryEndpoints
                 };
                 db.InventoryBalances.Add(balance);
             }
-            else
-            {
-                balance.QuantityOnHand = Math.Max(0, balance.QuantityOnHand + request.QuantityDelta);
-                balance.UpdatedAt = now;
-            }
 
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
-            var txType = PgEnum.ParseOrDefault(request.TransactionType, InventoryTransactionType.CycleCountAdjustment);
 
             var transaction = new InventoryTransactionRecord
             {
@@ -600,15 +647,25 @@ public static partial class InventoryEndpoints
 
             db.InventoryTransactions.Add(transaction);
 
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () => Results.Ok(new
-                {
-                    balanceId = balance.Id,
-                    quantityOnHand = balance.QuantityOnHand,
-                    transaction = InventoryTransactionResponse.From(transaction),
-                }),
-                cancellationToken).ConfigureAwait(false);
+            var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
+            if (saved is not Ok)
+            {
+                return saved;
+            }
+
+            var quantityOnHand = await db.InventoryBalances
+                .AsNoTracking()
+                .Where(b => b.Id == balance.Id)
+                .Select(b => b.QuantityOnHand)
+                .FirstAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            return Results.Ok(new
+            {
+                balanceId = balance.Id,
+                quantityOnHand,
+                transaction = InventoryTransactionResponse.From(transaction),
+            });
         })
         .WithName("AdjustStock")
         .RequirePermission("inventory:adjust");
@@ -645,7 +702,8 @@ public static partial class InventoryEndpoints
 
             return Results.Ok(transactions.Select(InventoryTransactionResponse.From).ToList());
         })
-        .WithName("ListInventoryTransactions");
+        .WithName("ListInventoryTransactions")
+        .RequirePermission(ReadAccess.Inventory);
 
         return app;
     }
@@ -762,6 +820,7 @@ public sealed record SeedLotResponse(
 
 public sealed record AdjustStockRequest
 {
+    public Guid? FacilityId { get; init; }
     public Guid? ConsumableItemId { get; init; }
     public Guid? SeedLotId { get; init; }
     public decimal QuantityDelta { get; init; }

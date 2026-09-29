@@ -18,7 +18,7 @@ public static class StarterCatalogEndpoints
 {
     public static IEndpointRouteBuilder MapStarterCatalogEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/catalog").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/catalog").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/templates", () => Results.Ok(StarterTemplates.All))
             .WithName("ListStarterTemplates");

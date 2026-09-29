@@ -11,6 +11,8 @@ namespace MicroFarmManager.Infrastructure.Realtime;
 /// </summary>
 public sealed class RealtimeEventHub(ILogger<RealtimeEventHub> logger)
 {
+    private const int SubscriberBufferSize = 256;
+
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Guid, Channel<RealtimeEvent>>> _subscribers = new();
 
     public void Dispatch(RealtimeEvent @event)
@@ -34,10 +36,13 @@ public sealed class RealtimeEventHub(ILogger<RealtimeEventHub> logger)
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
     {
         var subscriberId = Guid.NewGuid();
-        var channel = Channel.CreateUnbounded<RealtimeEvent>(new UnboundedChannelOptions
+        // A stalled client must not grow server memory; it loses the oldest events and
+        // refetches on reconnect, which it has to do anyway after any gap.
+        var channel = Channel.CreateBounded<RealtimeEvent>(new BoundedChannelOptions(SubscriberBufferSize)
         {
             SingleWriter = false,
             SingleReader = true,
+            FullMode = BoundedChannelFullMode.DropOldest,
         });
 
         var channels = _subscribers.GetOrAdd(organizationId, _ => new ConcurrentDictionary<Guid, Channel<RealtimeEvent>>());

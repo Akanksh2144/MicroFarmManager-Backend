@@ -1,5 +1,8 @@
+using System.Security.Claims;
 using System.Text.Json;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
+using Microsoft.AspNetCore.Http.Timeouts;
 using Microsoft.AspNetCore.Mvc;
 
 namespace MicroFarmManager.Api.Endpoints;
@@ -7,82 +10,150 @@ namespace MicroFarmManager.Api.Endpoints;
 public static class RealtimeEndpoints
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly TimeSpan KeepAliveInterval = TimeSpan.FromSeconds(15);
+
+    /// <summary>Membership is re-read every this many keep-alives (one minute).</summary>
+    private const int MembershipRecheckEvery = 4;
 
     public static IEndpointRouteBuilder MapRealtimeEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/realtime").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/realtime").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/stream", async (
             HttpContext context,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
-            CancellationToken cancellationToken) =>
+            [FromServices] IPermissionChecker permissions,
+            [FromServices] IHostApplicationLifetime lifetime,
+            CancellationToken requestAborted) =>
         {
+            var farmId = tenant.FarmId.Value;
+
+            // The stream outlives the request's token check, so it ends when the token
+            // expires; the client reconnects with a fresh token.
+            using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, lifetime.ApplicationStopping);
+            var tokenExpired = false;
+            if (TokenExpiry(context.User) is { } expiresAt)
+            {
+                var remaining = expiresAt - DateTimeOffset.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    return Results.Unauthorized();
+                }
+
+                streamCts.CancelAfter(remaining);
+                streamCts.Token.Register(() => tokenExpired = !requestAborted.IsCancellationRequested
+                    && !lifetime.ApplicationStopping.IsCancellationRequested);
+            }
+
+            var token = streamCts.Token;
             var response = context.Response;
             response.Headers.ContentType = "text/event-stream; charset=utf-8";
             response.Headers.CacheControl = "no-cache, no-transform";
-            response.Headers["Connection"] = "keep-alive";
             response.Headers["X-Accel-Buffering"] = "no";
 
-            // 1. Initial connection handshake
-            await response.WriteAsync($"event: connected\ndata: {{\"status\":\"connected\",\"farmId\":\"{tenant.FarmId.Value}\"}}\n\n", cancellationToken).ConfigureAwait(false);
-            await response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
-
-            using var pingTimer = new PeriodicTimer(TimeSpan.FromSeconds(15));
-            var eventsEnumerator = realtime.SubscribeAsync(tenant.FarmId.Value, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            var events = realtime.SubscribeAsync(farmId, token).GetAsyncEnumerator(token);
+            using var pingTimer = new PeriodicTimer(KeepAliveInterval);
+            Task<bool>? nextEvent = null;
+            string? closingEvent = null;
 
             try
             {
-                var nextEventTask = eventsEnumerator.MoveNextAsync().AsTask();
-                var nextPingTask = pingTimer.WaitForNextTickAsync(cancellationToken).AsTask();
+                await WriteAsync(response, $"event: connected\ndata: {{\"status\":\"connected\",\"farmId\":\"{farmId}\"}}\n\n", token).ConfigureAwait(false);
 
-                while (!cancellationToken.IsCancellationRequested)
+                nextEvent = events.MoveNextAsync().AsTask();
+                var nextPing = pingTimer.WaitForNextTickAsync(token).AsTask();
+                var pings = 0;
+
+                while (true)
                 {
-                    var completedTask = await Task.WhenAny(nextEventTask, nextPingTask).ConfigureAwait(false);
+                    var completed = await Task.WhenAny(nextEvent, nextPing).ConfigureAwait(false);
 
-                    if (completedTask == nextPingTask)
+                    if (completed == nextPing)
                     {
-                        if (!await nextPingTask.ConfigureAwait(false))
+                        if (!await nextPing.ConfigureAwait(false))
                         {
                             break;
                         }
 
-                        // Send SSE comment as keep-alive heartbeat
-                        await response.WriteAsync(": keepalive\n\n", cancellationToken).ConfigureAwait(false);
-                        await response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
+                        if (++pings % MembershipRecheckEvery == 0)
+                        {
+                            permissions.Invalidate();
+                            if (!await permissions.IsActiveMemberAsync(token).ConfigureAwait(false))
+                            {
+                                closingEvent = "revoked";
+                                break;
+                            }
+                        }
 
-                        nextPingTask = pingTimer.WaitForNextTickAsync(cancellationToken).AsTask();
+                        await WriteAsync(response, ": keepalive\n\n", token).ConfigureAwait(false);
+                        nextPing = pingTimer.WaitForNextTickAsync(token).AsTask();
                     }
-                    else if (completedTask == nextEventTask)
+                    else
                     {
-                        var hasMore = await nextEventTask.ConfigureAwait(false);
-                        if (!hasMore)
+                        if (!await nextEvent.ConfigureAwait(false))
                         {
                             break;
                         }
 
-                        var current = eventsEnumerator.Current;
+                        var current = events.Current;
                         var payloadJson = JsonSerializer.Serialize(current.Data, JsonOptions);
-                        var sseChunk = $"event: {current.EventType}\ndata: {payloadJson}\n\n";
-
-                        await response.WriteAsync(sseChunk, cancellationToken).ConfigureAwait(false);
-                        await response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
-
-                        nextEventTask = eventsEnumerator.MoveNextAsync().AsTask();
+                        await WriteAsync(response, $"event: {current.EventType}\ndata: {payloadJson}\n\n", token).ConfigureAwait(false);
+                        nextEvent = events.MoveNextAsync().AsTask();
                     }
                 }
             }
             catch (OperationCanceledException)
             {
-                // Client closed SSE stream
+                if (tokenExpired)
+                {
+                    closingEvent = "expired";
+                }
             }
             finally
             {
-                await eventsEnumerator.DisposeAsync().ConfigureAwait(false);
+                await streamCts.CancelAsync().ConfigureAwait(false);
+                if (nextEvent is not null)
+                {
+                    try
+                    {
+                        await nextEvent.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                }
+
+                await events.DisposeAsync().ConfigureAwait(false);
             }
+
+            if (closingEvent is not null && !requestAborted.IsCancellationRequested)
+            {
+                try
+                {
+                    await WriteAsync(response, $"event: {closingEvent}\ndata: {{}}\n\n", requestAborted).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+
+            return Results.Empty;
         })
-        .WithName("StreamRealtimeEvents");
+        .WithName("StreamRealtimeEvents")
+        .DisableRequestTimeout();
 
         return app;
     }
+
+    private static async Task WriteAsync(HttpResponse response, string chunk, CancellationToken cancellationToken)
+    {
+        await response.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+        await response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static DateTimeOffset? TokenExpiry(ClaimsPrincipal user) =>
+        long.TryParse(user.FindFirstValue("exp"), out var seconds)
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds)
+            : null;
 }

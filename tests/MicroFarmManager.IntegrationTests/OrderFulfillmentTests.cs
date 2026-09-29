@@ -156,6 +156,97 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
         Assert.Equal(13, item.GetProperty("unitsOnHand").GetInt32());
     }
 
+    [IntegrationFact]
+    public async Task ShippingConsumesReservedStockAndCancellingReleasesIt()
+    {
+        var farm = await factory.CreateFarmAsync("reserve");
+        var (shipped, productId) = await CreateOrderAsync(farm, quantity: 6);
+        var lotId = await CreateLotAsync(farm, productId, units: 20);
+
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{shipped.Id()}/status", new { status = "confirmed" }, HttpStatusCode.OK);
+        await farm.Client.PostExpectingAsync("/api/v1/harvest/allocate", new
+        {
+            salesOrderLineId = shipped.GetProperty("lines")[0].Id(),
+            quantity = 6,
+            packagedStockId = lotId,
+        }, HttpStatusCode.Created);
+
+        var reserved = await LotAsync(farm, lotId);
+        Assert.Equal(20, reserved.GetProperty("unitsOnHand").GetInt32());
+        Assert.Equal(6, reserved.GetProperty("unitsReserved").GetInt32());
+
+        using var sellReserved = await farm.Client.PostAsJsonAsync($"/api/v1/packaged-stock/{lotId}/dispatch", new { unitsDispatched = 15 });
+        await sellReserved.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{shipped.Id()}/status", new { status = "out_for_delivery" }, HttpStatusCode.OK);
+        var afterShipping = await LotAsync(farm, lotId);
+        Assert.Equal(14, afterShipping.GetProperty("unitsOnHand").GetInt32());
+        Assert.Equal(0, afterShipping.GetProperty("unitsReserved").GetInt32());
+
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{shipped.Id()}/status", new { status = "delivered" }, HttpStatusCode.OK);
+        Assert.Equal(14, (await LotAsync(farm, lotId)).GetProperty("unitsOnHand").GetInt32());
+
+        var customerId = await farm.CreateCustomerAsync("Corner Deli");
+        var cancelled = await farm.Client.PostExpectingAsync("/api/v1/orders", new
+        {
+            customerId,
+            facilityId = farm.RequireFacility(),
+            status = "confirmed",
+            lines = new[] { new { productId, productName = "Sunflower 100g", quantityOrdered = 4, unitPrice = 150m } },
+        }, HttpStatusCode.Created);
+        await farm.Client.PostExpectingAsync("/api/v1/harvest/allocate", new
+        {
+            salesOrderLineId = cancelled.GetProperty("lines")[0].Id(),
+            quantity = 4,
+            packagedStockId = lotId,
+        }, HttpStatusCode.Created);
+        Assert.Equal(4, (await LotAsync(farm, lotId)).GetProperty("unitsReserved").GetInt32());
+
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{cancelled.Id()}/cancel", new { }, HttpStatusCode.OK);
+        var afterCancel = await LotAsync(farm, lotId);
+        Assert.Equal(14, afterCancel.GetProperty("unitsOnHand").GetInt32());
+        Assert.Equal(0, afterCancel.GetProperty("unitsReserved").GetInt32());
+    }
+
+    [IntegrationFact]
+    public async Task DraftOrdersCannotReserveStock()
+    {
+        var farm = await factory.CreateFarmAsync("draftalloc");
+        var (order, productId) = await CreateOrderAsync(farm, quantity: 2);
+        var lotId = await CreateLotAsync(farm, productId, units: 5);
+
+        using var response = await farm.Client.PostAsJsonAsync("/api/v1/harvest/allocate", new
+        {
+            salesOrderLineId = order.GetProperty("lines")[0].Id(),
+            quantity = 2,
+            packagedStockId = lotId,
+        });
+
+        await response.AssertStatusAsync(HttpStatusCode.Conflict);
+    }
+
+    [IntegrationFact]
+    public async Task OrderWithoutLinesIsRejected()
+    {
+        var farm = await factory.CreateFarmAsync("nolines");
+        var customerId = await farm.CreateCustomerAsync();
+
+        using var response = await farm.Client.PostAsJsonAsync("/api/v1/orders", new
+        {
+            customerId,
+            facilityId = farm.RequireFacility(),
+            lines = Array.Empty<object>(),
+        });
+
+        await response.AssertStatusAsync(HttpStatusCode.BadRequest);
+    }
+
+    private static async Task<JsonElement> LotAsync(TestFarm farm, Guid lotId)
+    {
+        var list = await farm.Client.GetExpectingOkAsync("/api/v1/packaged-stock");
+        return list.EnumerateArray().Single(entry => entry.Id() == lotId);
+    }
+
     private static async Task<Guid> CreateLotAsync(TestFarm farm, Guid productId, int units)
     {
         var lot = await farm.Client.PostExpectingAsync("/api/v1/packaged-stock", new

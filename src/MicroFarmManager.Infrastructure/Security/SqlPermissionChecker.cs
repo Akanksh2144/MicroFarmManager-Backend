@@ -20,6 +20,15 @@ public sealed class SqlPermissionChecker(
 {
     private CallerGrants? _grants;
 
+    public async Task<bool> IsActiveMemberAsync(CancellationToken cancellationToken = default)
+    {
+        var grants = await GetGrantsAsync(cancellationToken).ConfigureAwait(false);
+        return grants.IsActiveMember;
+    }
+
+    /// <summary>Drops the cached grants so a long-lived request (the realtime stream) sees membership changes.</summary>
+    public void Invalidate() => _grants = null;
+
     public async Task<bool> HasPermissionAsync(string permissionCode, CancellationToken cancellationToken = default)
     {
         var grants = await GetGrantsAsync(cancellationToken).ConfigureAwait(false);

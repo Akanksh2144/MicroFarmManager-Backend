@@ -21,7 +21,7 @@ public static class OrganizationEndpoints
 {
     public static IEndpointRouteBuilder MapOrganizationEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/organization").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/organization").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", GetOrganizationAsync)
             .WithName("GetOrganization")
@@ -200,10 +200,14 @@ public static class OrganizationEndpoints
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Email))
-            return Results.BadRequest(new { error = "Email is required." });
+            return EndpointHelpers.Invalid(nameof(request.Email), "Email is required.");
 
         var membershipId = Guid.NewGuid();
         var email = request.Email.Trim().ToLowerInvariant();
+        if (email.Length > 255 || !System.Net.Mail.MailAddress.TryCreate(email, out var parsedEmail) || parsedEmail.Address != email)
+            return EndpointHelpers.Invalid(nameof(request.Email), "Enter a valid email address.");
+        if (request.DisplayName?.Trim().Length > 100 || request.JobTitle?.Trim().Length > 100)
+            return EndpointHelpers.Invalid(nameof(request.DisplayName), "Display name and job title are limited to 100 characters.");
         var displayName = string.IsNullOrWhiteSpace(request.DisplayName) ? email.Split('@')[0] : request.DisplayName.Trim();
         var roleCode = string.IsNullOrWhiteSpace(request.Role) ? "grower" : request.Role.Trim().ToLowerInvariant();
         Guid.TryParse(user.FindFirstValue("sub"), out var inviterId);
@@ -256,7 +260,17 @@ public static class OrganizationEndpoints
         cmd.Parameters.AddWithValue("display_name", NpgsqlDbType.Varchar, (object?)displayName ?? DBNull.Value);
         cmd.Parameters.AddWithValue("job_title", NpgsqlDbType.Varchar, (object?)request.JobTitle ?? DBNull.Value);
         cmd.Parameters.AddWithValue("inviter_id", NpgsqlDbType.Uuid, inviterId == Guid.Empty ? DBNull.Value : (object)inviterId);
-        await cmd.ExecuteNonQueryAsync(cancellationToken);
+        try
+        {
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+        catch (PostgresException postgres) when (postgres.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            return Results.Problem(
+                title: "Already a member",
+                detail: $"{email} is already a member of this farm or has a pending invite.",
+                statusCode: StatusCodes.Status409Conflict);
+        }
 
         await using (var mrCmd = conn.CreateCommand())
         {
@@ -301,7 +315,18 @@ public static class OrganizationEndpoints
             return EndpointHelpers.Invalid(nameof(request.Status), "Status must be active, suspended or deactivated.");
         }
 
+        if (request.DisplayName?.Trim().Length > 100 || request.JobTitle?.Trim().Length > 100)
+        {
+            return EndpointHelpers.Invalid(nameof(request.DisplayName), "Display name and job title are limited to 100 characters.");
+        }
+
+        var roleCode = EndpointHelpers.NullIfBlank(request.Role)?.ToLowerInvariant();
+
         var callerIsOwner = await permissionChecker.HasRoleAsync(MemberChangeGuard.OwnerRole, cancellationToken).ConfigureAwait(false);
+        if (roleCode is not null && MemberChangeGuard.CheckRoleGrant(callerIsOwner, roleCode) is { } grantError)
+        {
+            return grantError;
+        }
 
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
@@ -312,10 +337,41 @@ public static class OrganizationEndpoints
             return Results.NotFound();
         }
 
-        var removesAccess = status is "suspended" or "deactivated";
+        var removesAccess = status is "suspended" or "deactivated"
+            || (roleCode is not null && roleCode != MemberChangeGuard.OwnerRole && target.HoldsOwnerRole);
         if (MemberChangeGuard.CheckMemberChange(callerIsOwner, target, removesAccess) is { } guardError)
         {
             return guardError;
+        }
+
+        if (roleCode is not null)
+        {
+            Guid? roleId = null;
+            await using (var roleCmd = conn.CreateCommand())
+            {
+                roleCmd.Transaction = tx;
+                roleCmd.CommandText = "select id from public.roles where organization_id = @org_id and code = @code and is_active limit 1;";
+                roleCmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+                roleCmd.Parameters.AddWithValue("code", NpgsqlDbType.Varchar, roleCode);
+                roleId = await roleCmd.ExecuteScalarAsync(cancellationToken) as Guid?;
+            }
+
+            if (roleId is null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Role), $"Unknown role '{roleCode}'.");
+            }
+
+            await using var assignCmd = conn.CreateCommand();
+            assignCmd.Transaction = tx;
+            assignCmd.CommandText = """
+                delete from public.membership_roles where membership_id = @membership_id and organization_id = @org_id;
+                insert into public.membership_roles (id, organization_id, membership_id, role_id, created_at)
+                values (gen_random_uuid(), @org_id, @membership_id, @role_id, now());
+                """;
+            assignCmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+            assignCmd.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, id);
+            assignCmd.Parameters.AddWithValue("role_id", NpgsqlDbType.Uuid, roleId.Value);
+            await assignCmd.ExecuteNonQueryAsync(cancellationToken);
         }
 
         await using (var cmd = conn.CreateCommand())
@@ -332,8 +388,8 @@ public static class OrganizationEndpoints
             cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
             cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
             cmd.Parameters.AddWithValue("status", NpgsqlDbType.Text, (object?)status ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("display_name", NpgsqlDbType.Varchar, (object?)request.DisplayName ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("job_title", NpgsqlDbType.Varchar, (object?)request.JobTitle ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("display_name", NpgsqlDbType.Varchar, (object?)EndpointHelpers.NullIfBlank(request.DisplayName)?.Trim() ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("job_title", NpgsqlDbType.Varchar, (object?)request.JobTitle?.Trim() ?? DBNull.Value);
             var count = await cmd.ExecuteNonQueryAsync(cancellationToken);
             if (count == 0) return Results.NotFound();
         }

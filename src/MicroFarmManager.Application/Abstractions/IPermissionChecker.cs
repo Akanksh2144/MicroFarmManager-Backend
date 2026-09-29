@@ -9,6 +9,13 @@ namespace MicroFarmManager.Application.Abstractions;
 /// </summary>
 public interface IPermissionChecker
 {
+    /// <summary>
+    /// True when the caller holds an active membership in the current tenant.
+    /// The farm_id claim outlives a removed membership until the token expires,
+    /// so routes without a finer permission still need this check.
+    /// </summary>
+    Task<bool> IsActiveMemberAsync(CancellationToken cancellationToken = default);
+
     /// <summary>True when the caller holds the permission in the current tenant.</summary>
     Task<bool> HasPermissionAsync(string permissionCode, CancellationToken cancellationToken = default);
 
@@ -23,4 +30,12 @@ public interface IPermissionChecker
 
     /// <summary>True when the caller holds the active role with this code (e.g. "owner").</summary>
     Task<bool> HasRoleAsync(string roleCode, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Drops grants cached for this request so the next check reads the database.
+    /// Long-lived requests (the realtime stream) call this before re-checking.
+    /// </summary>
+    void Invalidate()
+    {
+    }
 }

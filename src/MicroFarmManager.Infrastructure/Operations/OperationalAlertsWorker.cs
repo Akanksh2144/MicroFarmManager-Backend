@@ -1,6 +1,5 @@
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -8,10 +7,10 @@ using Microsoft.Extensions.Logging;
 namespace MicroFarmManager.Infrastructure.Operations;
 
 /// <summary>
-/// Operational monitoring worker: periodically scans for overdue batches,
+/// Operational monitoring worker: periodically scans every farm for overdue batches,
 /// pending order cutoffs, and expiring packaged stock, writing actionable alerts
 /// to the database and broadcasting events to connected operators.
-/// Runs inside every host that registers it, so register it in one process only.
+/// Every replica runs it; the scanner's advisory lock lets one pass run at a time.
 /// </summary>
 public sealed class OperationalAlertsWorker(
     ILogger<OperationalAlertsWorker> logger,
@@ -53,162 +52,36 @@ public sealed class OperationalAlertsWorker(
         using var scope = scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<MicroFarmDbContext>();
 
-        var now = DateTimeOffset.UtcNow;
-        var today = DateOnly.FromDateTime(now.UtcDateTime);
-        var newAlerts = new List<SystemAlertRecord>();
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
-        // 1. Check for active batches overdue for harvest
-        var overdueBatches = await db.Batches
-            .IgnoreQueryFilters()
-            .Where(b => (b.Status == BatchStatus.Growing || b.Status == BatchStatus.Harvesting)
-                && b.PlannedHarvestAt < now.AddHours(-6))
-            .Take(100)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        foreach (var b in overdueBatches)
+        if (!await OperationalAlertScanner.TryLockAsync(db, cancellationToken).ConfigureAwait(false))
         {
-            var alreadyAlerted = await db.SystemAlerts
-                .IgnoreQueryFilters()
-                .AnyAsync(a => a.OrganizationId == b.OrganizationId
-                            && a.EntityId == b.Id
-                            && a.AlertType == "harvest_overdue"
-                            && !a.IsDismissed, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!alreadyAlerted)
-            {
-                var alert = new SystemAlertRecord
-                {
-                    Id = Guid.NewGuid(),
-                    OrganizationId = b.OrganizationId,
-                    FacilityId = b.FacilityId,
-                    AlertType = "harvest_overdue",
-                    Severity = "critical",
-                    Title = $"Harvest Overdue: {b.BatchNumber}",
-                    Message = $"Batch {b.BatchNumber} was scheduled for harvest at {b.PlannedHarvestAt:g}. Quality and yield may deteriorate if not cut immediately.",
-                    EntityType = "batch",
-                    EntityId = b.Id,
-                    IsRead = false,
-                    IsDismissed = false,
-                    CreatedAt = DateTimeOffset.UtcNow,
-                    UpdatedAt = DateTimeOffset.UtcNow,
-                };
-
-                db.SystemAlerts.Add(alert);
-                newAlerts.Add(alert);
-            }
+            logger.LogDebug("Another replica is running the operational pass; skipping.");
+            return;
         }
 
-        // 2. Check for pending orders needing delivery / allocation for today or tomorrow
-        var upcomingOrders = await db.SalesOrders
-            .IgnoreQueryFilters()
-            .Where(o => o.TargetDeliveryDate <= today.AddDays(1)
-                && o.Status != SalesOrderStatus.Delivered
-                && o.Status != SalesOrderStatus.Cancelled
-                && o.FulfillmentStatus != OrderFulfillmentStatus.Fulfilled)
-            .Take(100)
-            .ToListAsync(cancellationToken)
+        var alerts = await OperationalAlertScanner.ScanAsync(db, organizationId: null, DateTimeOffset.UtcNow, cancellationToken)
             .ConfigureAwait(false);
 
-        foreach (var o in upcomingOrders)
-        {
-            var alreadyAlerted = await db.SystemAlerts
-                .IgnoreQueryFilters()
-                .AnyAsync(a => a.OrganizationId == o.OrganizationId
-                            && a.EntityId == o.Id
-                            && a.AlertType == "order_cutoff"
-                            && !a.IsDismissed, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!alreadyAlerted)
-            {
-                var alert = new SystemAlertRecord
-                {
-                    Id = Guid.NewGuid(),
-                    OrganizationId = o.OrganizationId,
-                    AlertType = "order_cutoff",
-                    Severity = "warning",
-                    Title = $"Approaching Delivery Cutoff: {o.OrderNumber}",
-                    Message = $"Sales order {o.OrderNumber} is scheduled for delivery on {o.TargetDeliveryDate:yyyy-MM-dd}. Verify harvest allocations and packaging status.",
-                    EntityType = "order",
-                    EntityId = o.Id,
-                    IsRead = false,
-                    IsDismissed = false,
-                    CreatedAt = DateTimeOffset.UtcNow,
-                    UpdatedAt = DateTimeOffset.UtcNow,
-                };
-
-                db.SystemAlerts.Add(alert);
-                newAlerts.Add(alert);
-            }
-        }
-
-        // 3. Check for expiring packaged stock in cold storage
-        var expiringStock = await db.PackagedStock
-            .IgnoreQueryFilters()
-            .Where(s => s.BestByDate <= today.AddDays(2) && s.UnitsOnHand > 0 && s.Status == PackagedStockStatus.Available)
-            .Take(100)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        foreach (var s in expiringStock)
-        {
-            var alreadyAlerted = await db.SystemAlerts
-                .IgnoreQueryFilters()
-                .AnyAsync(a => a.OrganizationId == s.OrganizationId
-                            && a.EntityId == s.Id
-                            && a.AlertType == "stock_expiry"
-                            && !a.IsDismissed, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!alreadyAlerted)
-            {
-                var isExpired = s.BestByDate < today;
-                var alert = new SystemAlertRecord
-                {
-                    Id = Guid.NewGuid(),
-                    OrganizationId = s.OrganizationId,
-                    FacilityId = s.FacilityId,
-                    AlertType = "stock_expiry",
-                    Severity = isExpired ? "critical" : "warning",
-                    Title = $"Cold Storage Alert: Lot {s.PackageLotNumber}",
-                    Message = $"{s.UnitsOnHand} units in Lot {s.PackageLotNumber} {(isExpired ? "expired" : "expire")} on {s.BestByDate:yyyy-MM-dd}.",
-                    EntityType = "packaged_stock",
-                    EntityId = s.Id,
-                    IsRead = false,
-                    IsDismissed = false,
-                    CreatedAt = DateTimeOffset.UtcNow,
-                    UpdatedAt = DateTimeOffset.UtcNow,
-                };
-
-                db.SystemAlerts.Add(alert);
-                newAlerts.Add(alert);
-            }
-        }
-
-        if (newAlerts.Count > 0)
+        if (alerts.Count > 0)
         {
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            logger.LogInformation("Worker generated and saved {Count} actionable alerts.", newAlerts.Count);
-
-            foreach (var alert in newAlerts)
-            {
-                realtime.Publish(alert.OrganizationId, "alert.created", new
-                {
-                    alertId = alert.Id,
-                    alertType = alert.AlertType,
-                    severity = alert.Severity,
-                    title = alert.Title,
-                    message = alert.Message,
-                });
-            }
         }
 
-        logger.LogInformation(
-            "Worker operational pass complete. Upcoming orders: {OrderCount}, Overdue batches: {BatchCount}, New alerts: {AlertCount}.",
-            upcomingOrders.Count,
-            overdueBatches.Count,
-            newAlerts.Count);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        foreach (var alert in alerts)
+        {
+            realtime.Publish(alert.OrganizationId, "alert.created", new
+            {
+                alertId = alert.Id,
+                alertType = alert.AlertType,
+                severity = alert.Severity,
+                title = alert.Title,
+                message = alert.Message,
+            });
+        }
+
+        logger.LogInformation("Operational pass complete. New alerts: {AlertCount}.", alerts.Count);
     }
 }
