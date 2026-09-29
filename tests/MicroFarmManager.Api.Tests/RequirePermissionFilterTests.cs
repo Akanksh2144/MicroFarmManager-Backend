@@ -100,5 +100,11 @@ public sealed class RequirePermissionFilterTests
             RequestedCodes = permissionCodes;
             return Task.FromResult(permissionCodes.Any(_granted.Contains));
         }
+
+        public Task<bool> HasFacilityAccessAsync(Guid facilityId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
+
+        public Task<bool> HasRoleAsync(string roleCode, CancellationToken cancellationToken = default) =>
+            Task.FromResult(false);
     }
 }

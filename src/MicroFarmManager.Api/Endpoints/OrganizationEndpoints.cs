@@ -14,7 +14,8 @@ namespace MicroFarmManager.Api.Endpoints;
 /// Settings for the caller's current organization (the tenant resolved from
 /// the farm_id claim). Reads are open to any member; writes are gated by the
 /// RBAC permission catalog (organization:manage, staff:invite,
-/// staff:manage_roles, staff:remove).
+/// staff:manage_roles, staff:remove) plus the owner rules in
+/// <see cref="MemberChangeGuard"/>.
 /// </summary>
 public static class OrganizationEndpoints
 {
@@ -49,13 +50,18 @@ public static class OrganizationEndpoints
             .WithName("UpdateOrganizationMember")
             .RequirePermission("staff:manage_roles")
             .Produces(StatusCodes.Status200OK)
-            .ProducesProblem(StatusCodes.Status404NotFound);
+            .ProducesValidationProblem()
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
 
         group.MapDelete("/members/{id:guid}", RemoveOrganizationMemberAsync)
             .WithName("RemoveOrganizationMember")
             .RequirePermission("staff:remove")
             .Produces(StatusCodes.Status204NoContent)
-            .ProducesProblem(StatusCodes.Status404NotFound);
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
 
         return app;
     }
@@ -190,6 +196,7 @@ public static class OrganizationEndpoints
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
+        [FromServices] IPermissionChecker permissionChecker,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Email))
@@ -201,23 +208,39 @@ public static class OrganizationEndpoints
         var roleCode = string.IsNullOrWhiteSpace(request.Role) ? "grower" : request.Role.Trim().ToLowerInvariant();
         Guid.TryParse(user.FindFirstValue("sub"), out var inviterId);
 
-        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-
-        Guid? roleId = null;
-        string roleName = "Grower";
-        await using (var roleCmd = conn.CreateCommand())
+        var callerIsOwner = await permissionChecker.HasRoleAsync(MemberChangeGuard.OwnerRole, cancellationToken).ConfigureAwait(false);
+        if (MemberChangeGuard.CheckRoleGrant(callerIsOwner, roleCode) is { } grantError)
         {
-            roleCmd.CommandText = "select id, name from public.roles where code = @code limit 1;";
-            roleCmd.Parameters.AddWithValue("code", NpgsqlDbType.Varchar, roleCode);
-            await using var roleReader = await roleCmd.ExecuteReaderAsync(cancellationToken);
-            if (await roleReader.ReadAsync(cancellationToken))
-            {
-                roleId = roleReader.GetGuid(0);
-                roleName = roleReader.GetString(1);
-            }
+            return grantError;
         }
 
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+
+        Guid roleId;
+        string roleName;
+        await using (var roleCmd = conn.CreateCommand())
+        {
+            roleCmd.CommandText = """
+                select id, name
+                from public.roles
+                where organization_id = @org_id and code = @code and is_active
+                limit 1;
+                """;
+            roleCmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+            roleCmd.Parameters.AddWithValue("code", NpgsqlDbType.Varchar, roleCode);
+            await using var roleReader = await roleCmd.ExecuteReaderAsync(cancellationToken);
+            if (!await roleReader.ReadAsync(cancellationToken))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Role), $"Unknown role '{roleCode}'.");
+            }
+
+            roleId = roleReader.GetGuid(0);
+            roleName = roleReader.GetString(1);
+        }
+
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             insert into public.organization_memberships (
                 id, organization_id, invited_email, status, display_name, job_title, all_facilities_access,
@@ -235,9 +258,9 @@ public static class OrganizationEndpoints
         cmd.Parameters.AddWithValue("inviter_id", NpgsqlDbType.Uuid, inviterId == Guid.Empty ? DBNull.Value : (object)inviterId);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
 
-        if (roleId.HasValue)
+        await using (var mrCmd = conn.CreateCommand())
         {
-            await using var mrCmd = conn.CreateCommand();
+            mrCmd.Transaction = tx;
             mrCmd.CommandText = """
                 insert into public.membership_roles (id, organization_id, membership_id, role_id, created_at)
                 values (@id, @org_id, @membership_id, @role_id, now());
@@ -245,9 +268,11 @@ public static class OrganizationEndpoints
             mrCmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, Guid.NewGuid());
             mrCmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
             mrCmd.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, membershipId);
-            mrCmd.Parameters.AddWithValue("role_id", NpgsqlDbType.Uuid, roleId.Value);
+            mrCmd.Parameters.AddWithValue("role_id", NpgsqlDbType.Uuid, roleId);
             await mrCmd.ExecuteNonQueryAsync(cancellationToken);
         }
+
+        await tx.CommitAsync(cancellationToken);
 
         return Results.Created($"/api/v1/organization/members/{membershipId}", new OrgMemberResponse(
             membershipId,
@@ -267,12 +292,35 @@ public static class OrganizationEndpoints
         UpdateMemberRequest request,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
+        [FromServices] IPermissionChecker permissionChecker,
         CancellationToken cancellationToken)
     {
+        var status = request.Status?.Trim().ToLowerInvariant();
+        if (status is not (null or "active" or "suspended" or "deactivated"))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Status), "Status must be active, suspended or deactivated.");
+        }
+
+        var callerIsOwner = await permissionChecker.HasRoleAsync(MemberChangeGuard.OwnerRole, cancellationToken).ConfigureAwait(false);
+
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+
+        var target = await LoadMemberTargetAsync(conn, tx, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false);
+        if (target is null)
+        {
+            return Results.NotFound();
+        }
+
+        var removesAccess = status is "suspended" or "deactivated";
+        if (MemberChangeGuard.CheckMemberChange(callerIsOwner, target, removesAccess) is { } guardError)
+        {
+            return guardError;
+        }
 
         await using (var cmd = conn.CreateCommand())
         {
+            cmd.Transaction = tx;
             cmd.CommandText = """
                 update public.organization_memberships
                 set status = coalesce(@status::membership_status, status),
@@ -283,13 +331,14 @@ public static class OrganizationEndpoints
             """;
             cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
             cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
-            cmd.Parameters.AddWithValue("status", NpgsqlDbType.Text, (object?)request.Status ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("status", NpgsqlDbType.Text, (object?)status ?? DBNull.Value);
             cmd.Parameters.AddWithValue("display_name", NpgsqlDbType.Varchar, (object?)request.DisplayName ?? DBNull.Value);
             cmd.Parameters.AddWithValue("job_title", NpgsqlDbType.Varchar, (object?)request.JobTitle ?? DBNull.Value);
             var count = await cmd.ExecuteNonQueryAsync(cancellationToken);
             if (count == 0) return Results.NotFound();
         }
 
+        await tx.CommitAsync(cancellationToken);
         return Results.Ok(new { message = "Member updated successfully." });
     }
 
@@ -297,10 +346,27 @@ public static class OrganizationEndpoints
         Guid id,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
+        [FromServices] IPermissionChecker permissionChecker,
         CancellationToken cancellationToken)
     {
+        var callerIsOwner = await permissionChecker.HasRoleAsync(MemberChangeGuard.OwnerRole, cancellationToken).ConfigureAwait(false);
+
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+
+        var target = await LoadMemberTargetAsync(conn, tx, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false);
+        if (target is null)
+        {
+            return Results.NotFound();
+        }
+
+        if (MemberChangeGuard.CheckMemberChange(callerIsOwner, target, removesAccess: true) is { } guardError)
+        {
+            return guardError;
+        }
+
         await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = """
             delete from public.membership_roles where membership_id = @id and organization_id = @org_id;
             delete from public.organization_memberships where id = @id and organization_id = @org_id;
@@ -308,7 +374,60 @@ public static class OrganizationEndpoints
         cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
         cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
         var count = await cmd.ExecuteNonQueryAsync(cancellationToken);
-        return count > 0 ? Results.NoContent() : Results.NotFound();
+        if (count == 0)
+        {
+            return Results.NotFound();
+        }
+
+        await tx.CommitAsync(cancellationToken);
+        return Results.NoContent();
+    }
+
+    /// <summary>
+    /// Reads the target membership's owner standing inside the caller's
+    /// transaction. The organization row is locked first so concurrent member
+    /// changes serialize and cannot each see "another owner remains".
+    /// </summary>
+    private static async Task<MemberTarget?> LoadMemberTargetAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid organizationId,
+        Guid membershipId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            with org_lock as (
+                select id from public.organizations where id = @org_id for update
+            ),
+            owners as (
+                select distinct m.id, m.status
+                from public.organization_memberships m
+                join public.membership_roles mr
+                  on mr.membership_id = m.id and mr.organization_id = m.organization_id
+                join public.roles r
+                  on r.id = mr.role_id and r.organization_id = m.organization_id and r.is_active
+                where m.organization_id = @org_id and r.code = 'owner'
+            )
+            select
+                exists (select 1 from owners o where o.id = @id) as holds_owner_role,
+                exists (select 1 from owners o where o.id = @id and o.status = 'active') as is_active_owner,
+                (select count(*) from owners o where o.id <> @id and o.status = 'active') as other_active_owners
+            from public.organization_memberships m
+            cross join org_lock
+            where m.id = @id and m.organization_id = @org_id;
+            """;
+        cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, organizationId);
+        cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, membershipId);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        return new MemberTarget(reader.GetBoolean(0), reader.GetBoolean(1), reader.GetInt64(2));
     }
 
     /// <summary>
@@ -353,6 +472,47 @@ public static class OrganizationEndpoints
 
         return [claimValue];
     }
+}
+
+/// <summary>Owner standing of a membership being changed or removed.</summary>
+public sealed record MemberTarget(bool HoldsOwnerRole, bool IsActiveOwner, long OtherActiveOwners);
+
+/// <summary>
+/// Owner protections layered on top of the staff:* permissions: managers hold
+/// staff:invite/manage_roles/remove too, so without these a manager could mint
+/// or remove owners, and any admin could leave the organization ownerless.
+/// </summary>
+public static class MemberChangeGuard
+{
+    public const string OwnerRole = "owner";
+
+    public static IResult? CheckRoleGrant(bool callerIsOwner, string roleCode) =>
+        roleCode == OwnerRole && !callerIsOwner
+            ? Forbidden("Only owners can grant the owner role.")
+            : null;
+
+    public static IResult? CheckMemberChange(bool callerIsOwner, MemberTarget target, bool removesAccess)
+    {
+        if (target.HoldsOwnerRole && !callerIsOwner)
+        {
+            return Forbidden("Only owners can change or remove another owner.");
+        }
+
+        if (removesAccess && target.IsActiveOwner && target.OtherActiveOwners == 0)
+        {
+            return Results.Problem(
+                title: "Last owner",
+                detail: "An organization must keep at least one active owner. Make another member an owner first.",
+                statusCode: StatusCodes.Status409Conflict);
+        }
+
+        return null;
+    }
+
+    private static IResult Forbidden(string detail) => Results.Problem(
+        title: "Permission denied",
+        detail: detail,
+        statusCode: StatusCodes.Status403Forbidden);
 }
 
 public static class OrganizationSettingsValidator

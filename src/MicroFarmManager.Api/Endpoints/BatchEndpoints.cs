@@ -72,6 +72,7 @@ public static class BatchEndpoints
             CreateBatchRequest request,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissionChecker,
             CancellationToken cancellationToken) =>
         {
             if (request.TrayCount <= 0)
@@ -119,6 +120,11 @@ public static class BatchEndpoints
                 {
                     return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
                 }
+            }
+
+            if (!await permissionChecker.HasFacilityAccessAsync(facilityId, cancellationToken).ConfigureAwait(false))
+            {
+                return PermissionAuthorizationExtensions.FacilityAccessDenied();
             }
 
             // Backwards scheduling, the same shape the planning engine uses:
