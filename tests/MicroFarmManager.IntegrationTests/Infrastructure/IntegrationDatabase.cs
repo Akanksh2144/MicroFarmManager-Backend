@@ -39,25 +39,6 @@ public static class IntegrationDatabase
         await command.ExecuteNonQueryAsync();
         return userId;
     }
-
-    /// <summary>
-    /// The API has no product endpoints yet, so orders and packaged stock
-    /// reference products inserted here.
-    /// </summary>
-    public static async Task<Guid> CreateProductAsync(Guid organizationId, Guid cropVarietyId, string name, decimal unitPrice)
-    {
-        await using var command = AdminDataSource.Value.CreateCommand("""
-            insert into public.products (organization_id, name, sku, currency, product_type, crop_variety_id, unit_price)
-            values (@org_id, @name, @sku, 'INR', 'single_variety_cut', @variety_id, @unit_price)
-            returning id;
-            """);
-        command.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, organizationId);
-        command.Parameters.AddWithValue("name", NpgsqlDbType.Text, name);
-        command.Parameters.AddWithValue("sku", NpgsqlDbType.Text, $"p-{Guid.NewGuid():N}"[..20]);
-        command.Parameters.AddWithValue("variety_id", NpgsqlDbType.Uuid, cropVarietyId);
-        command.Parameters.AddWithValue("unit_price", NpgsqlDbType.Numeric, unitPrice);
-        return (Guid)(await command.ExecuteScalarAsync())!;
-    }
 }
 
 /// <summary>A fact that is skipped when no integration database is configured.</summary>

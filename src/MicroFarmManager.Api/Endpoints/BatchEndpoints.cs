@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -262,6 +263,7 @@ public static class BatchEndpoints
         group.MapPost("/{id:guid}/harvest", async (
             Guid id,
             HarvestBatchRequest request,
+            ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
@@ -289,13 +291,35 @@ public static class BatchEndpoints
                 return EndpointHelpers.Invalid(nameof(request.ActualYieldGrams), "Yield cannot be negative.");
             }
 
-            var harvestedAt = request.HarvestedAt ?? DateTimeOffset.UtcNow;
+            var waste = request.WasteGrams ?? 0;
+            if (waste < 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.WasteGrams), "Waste cannot be negative.");
+            }
 
-            batch.ActualHarvestAt = harvestedAt;
-            batch.ActualYieldTotalGrams = Math.Round(request.ActualYieldGrams, 1);
-            batch.WasteGrams = request.WasteGrams is { } waste ? Math.Round(waste, 1) : batch.WasteGrams;
-            batch.Status = BatchStatus.Completed;
-            batch.CompletedAt = harvestedAt;
+            if (request.ActualYieldGrams + waste <= 0)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.ActualYieldGrams),
+                    "Record the harvested weight. Use terminate for a batch that produced nothing.");
+            }
+
+            // Harvests the trays not already covered by earlier partial harvest logs.
+            var remainingTrays = await HarvestRecorder.RemainingTraysAsync(db, batch, cancellationToken).ConfigureAwait(false);
+            Guid.TryParse(user.FindFirstValue("sub"), out var userId);
+
+            await HarvestRecorder.RecordAsync(
+                db,
+                batch,
+                new HarvestEntry(
+                    Math.Max(1, remainingTrays),
+                    request.ActualYieldGrams + waste,
+                    waste,
+                    HarvestedAt: request.HarvestedAt,
+                    Notes: request.Notes),
+                userId == Guid.Empty ? null : userId,
+                closeBatch: true,
+                cancellationToken).ConfigureAwait(false);
 
             if (!string.IsNullOrWhiteSpace(request.Notes))
             {

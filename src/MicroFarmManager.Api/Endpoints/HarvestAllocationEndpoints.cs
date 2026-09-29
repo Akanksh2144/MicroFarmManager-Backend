@@ -63,68 +63,45 @@ public static class HarvestAllocationEndpoints
                 return Results.NotFound(new { error = "Batch not found" });
             }
 
-            if (batch.Status == BatchStatus.Terminated)
+            if (batch.Status is BatchStatus.Completed or BatchStatus.Terminated)
             {
                 return Results.Problem(
-                    title: "Cannot harvest terminated batch",
-                    detail: "Terminated batches cannot be harvested.",
+                    title: "Batch already closed",
+                    detail: $"This batch is '{PgEnum.Label(batch.Status)}' and cannot be harvested again.",
                     statusCode: StatusCodes.Status409Conflict);
             }
 
+            if (request.CullWasteGrams > request.GrossYieldGrams)
+            {
+                return EndpointHelpers.Invalid(nameof(request.CullWasteGrams), "Cull waste cannot exceed gross yield.");
+            }
+
+            var remainingTrays = await HarvestRecorder.RemainingTraysAsync(db, batch, cancellationToken).ConfigureAwait(false);
+            if (request.TraysHarvested > remainingTrays)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.TraysHarvested),
+                    $"Only {remainingTrays} trays on this batch are still unharvested.");
+            }
+
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
-            var now = DateTimeOffset.UtcNow;
-            var qualityGrade = PgEnum.ParseOrDefault(request.QualityGrade, HarvestQualityGrade.GradeA);
-            var lotNumber = $"HL-{batch.BatchNumber}-{now:yyMMddHHmm}";
 
-            var log = new HarvestLogRecord
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = tenant.FarmId.Value,
-                FacilityId = batch.FacilityId,
-                BatchId = batch.Id,
-                HarvestLotNumber = lotNumber,
-                TraysHarvested = request.TraysHarvested,
-                GrossYieldGrams = Math.Round(request.GrossYieldGrams, 1),
-                CullWasteGrams = Math.Round(request.CullWasteGrams, 1),
-                QualityGrade = qualityGrade,
-                IsWashed = request.IsWashed,
-                WashWaterSanitizerPpm = request.WashWaterSanitizerPpm,
-                PostHarvestTempCelsius = request.PostHarvestTempCelsius,
-                HarvestedAt = now,
-                HarvestedByUserId = userId != Guid.Empty ? userId : null,
-                Notes = request.Notes?.Trim(),
-                CreatedAt = now,
-            };
-
-            db.HarvestLogs.Add(log);
-
-            var netYield = Math.Max(0, request.GrossYieldGrams - request.CullWasteGrams);
-            batch.ActualHarvestAt = now;
-            batch.ActualYieldTotalGrams = (batch.ActualYieldTotalGrams ?? 0) + netYield;
-            batch.WasteGrams = (batch.WasteGrams ?? 0) + request.CullWasteGrams;
-
-            if (request.TraysHarvested >= batch.TrayCountPlanned)
-            {
-                batch.Status = BatchStatus.Completed;
-                batch.CompletedAt = now;
-            }
-            else
-            {
-                batch.Status = BatchStatus.Harvesting;
-            }
-
-            // Complete any open harvest tasks for this batch
-            var harvestTasks = await db.Tasks
-                .Where(t => t.BatchId == batch.Id && t.Category == TaskCategory.Harvest && t.Status != OperationalTaskStatus.Completed)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            foreach (var task in harvestTasks)
-            {
-                task.Status = OperationalTaskStatus.Completed;
-                task.CompletedAt = now;
-                if (userId != Guid.Empty) task.CompletedByUserId = userId;
-            }
+            var log = await HarvestRecorder.RecordAsync(
+                db,
+                batch,
+                new HarvestEntry(
+                    request.TraysHarvested,
+                    request.GrossYieldGrams,
+                    request.CullWasteGrams,
+                    PgEnum.ParseOrDefault(request.QualityGrade, HarvestQualityGrade.GradeA),
+                    request.IsWashed,
+                    request.WashWaterSanitizerPpm,
+                    request.PostHarvestTempCelsius,
+                    Notes: request.Notes),
+                userId == Guid.Empty ? null : userId,
+                closeBatch: false,
+                cancellationToken).ConfigureAwait(false);
+            var netYield = log.GrossYieldGrams - log.CullWasteGrams;
 
             return await EndpointHelpers.SaveAsync(
                 db,
@@ -254,44 +231,65 @@ public static class HarvestAllocationEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
-            PackagedStockRecord? stock = null;
-            if (request.PackagedStockId.HasValue && request.PackagedStockId.Value != Guid.Empty)
+            // Stock has to come from a packaged lot, so every allocated unit traces
+            // back to a real packaging run (and through it, a harvest).
+            if (request.PackagedStockId is not { } stockId || stockId == Guid.Empty)
             {
-                stock = await db.PackagedStock
-                    .FirstOrDefaultAsync(p => p.Id == request.PackagedStockId.Value, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (stock is null)
-                {
-                    return Results.NotFound(new { error = "Packaged stock not found" });
-                }
-
-                stock.UnitsReserved += request.Quantity;
+                return EndpointHelpers.Invalid(
+                    nameof(request.PackagedStockId),
+                    "Choose the packaged stock lot to allocate from.");
             }
-            else
+
+            var unallocated = line.QuantityOrdered - line.QuantityAllocated;
+            if (request.Quantity > unallocated)
             {
-                // Auto-create packaged stock bucket for this product fulfillment if not specified
-                var nowPack = DateOnly.FromDateTime(DateTime.UtcNow);
-                stock = new PackagedStockRecord
-                {
-                    Id = Guid.NewGuid(),
-                    OrganizationId = tenant.FarmId.Value,
-                    FacilityId = order.FacilityId,
-                    ProductId = line.ProductId,
-                    PackageLotNumber = $"PKG-{DateTime.UtcNow:yyMMddHHmm}",
-                    Status = PackagedStockStatus.Allocated,
-                    UnitsPackaged = request.Quantity,
-                    UnitsOnHand = request.Quantity,
-                    UnitsReserved = request.Quantity,
-                    UnitCost = line.UnitPrice,
-                    PackDate = nowPack,
-                    BestByDate = nowPack.AddDays(7),
-                    Notes = request.Notes?.Trim(),
-                    CreatedAt = DateTimeOffset.UtcNow,
-                    UpdatedAt = DateTimeOffset.UtcNow,
-                };
-                db.PackagedStock.Add(stock);
+                return Results.Problem(
+                    title: "Over-allocation",
+                    detail: $"Only {unallocated} of {line.QuantityOrdered} units on this line are still unallocated.",
+                    statusCode: StatusCodes.Status409Conflict);
             }
+
+            var stock = await db.PackagedStock
+                .FirstOrDefaultAsync(p => p.Id == stockId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (stock is null)
+            {
+                return Results.NotFound(new { error = "Packaged stock not found" });
+            }
+
+            if (stock.ProductId != line.ProductId)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.PackagedStockId),
+                    "This lot is a different product from the order line.");
+            }
+
+            if (stock.FacilityId != order.FacilityId)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.PackagedStockId),
+                    "This lot is at a different facility from the order.");
+            }
+
+            if (stock.Status is not (PackagedStockStatus.Available or PackagedStockStatus.Allocated))
+            {
+                return Results.Problem(
+                    title: "Lot not allocatable",
+                    detail: $"This lot is '{PgEnum.Label(stock.Status)}' and cannot be allocated.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            var available = stock.UnitsOnHand - stock.UnitsReserved;
+            if (request.Quantity > available)
+            {
+                return Results.Problem(
+                    title: "Insufficient stock",
+                    detail: $"This lot has {available} units available; {request.Quantity} requested.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            stock.UnitsReserved += request.Quantity;
 
             var now = DateTimeOffset.UtcNow;
 

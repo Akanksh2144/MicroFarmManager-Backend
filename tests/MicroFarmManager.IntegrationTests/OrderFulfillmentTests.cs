@@ -51,6 +51,44 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AllocationRequiresARealMatchingLotWithEnoughStock()
+    {
+        var farm = await factory.CreateFarmAsync("alloc");
+        var (order, productId) = await CreateOrderAsync(farm, quantity: 10);
+        var lineId = order.GetProperty("lines")[0].Id();
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{order.Id()}/status", new { status = "confirmed" }, HttpStatusCode.OK);
+
+        var smallLot = await CreateLotAsync(farm, productId, units: 4);
+        var otherProduct = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync("Radish")), "Radish 50g");
+        var otherLot = await CreateLotAsync(farm, otherProduct, units: 50);
+
+        using var withoutLot = await farm.Client.PostAsJsonAsync("/api/v1/harvest/allocate", new { salesOrderLineId = lineId, quantity = 2 });
+        await withoutLot.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        using var wrongProduct = await farm.Client.PostAsJsonAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = lineId, quantity = 2, packagedStockId = otherLot });
+        await wrongProduct.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        using var tooMuchFromLot = await farm.Client.PostAsJsonAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = lineId, quantity = 5, packagedStockId = smallLot });
+        await tooMuchFromLot.AssertStatusAsync(HttpStatusCode.Conflict);
+
+        var bigLot = await CreateLotAsync(farm, productId, units: 50);
+        using var moreThanOrdered = await farm.Client.PostAsJsonAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = lineId, quantity = 11, packagedStockId = bigLot });
+        await moreThanOrdered.AssertStatusAsync(HttpStatusCode.Conflict);
+
+        await farm.Client.PostExpectingAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = lineId, quantity = 4, packagedStockId = smallLot }, HttpStatusCode.Created);
+        var partial = await farm.Client.GetExpectingOkAsync($"/api/v1/orders/{order.Id()}");
+        Assert.Equal("partially_fulfilled", partial.Text("fulfillmentStatus"));
+
+        using var lotNowReserved = await farm.Client.PostAsJsonAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = lineId, quantity = 1, packagedStockId = smallLot });
+        await lotNowReserved.AssertStatusAsync(HttpStatusCode.Conflict);
+    }
+
+    [IntegrationFact]
     public async Task OrderTotalsAreComputedFromLines()
     {
         var farm = await factory.CreateFarmAsync("totals");
@@ -94,8 +132,7 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
     public async Task PackagedStockCanBeAdjustedAndDispatched()
     {
         var farm = await factory.CreateFarmAsync("stock");
-        var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
-        var productId = await IntegrationDatabase.CreateProductAsync(farm.OrganizationId, varietyId, "Sunflower 100g", 150m);
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
 
         var stock = await farm.Client.PostExpectingAsync("/api/v1/packaged-stock", new
         {
@@ -119,6 +156,17 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
         Assert.Equal(13, item.GetProperty("unitsOnHand").GetInt32());
     }
 
+    private static async Task<Guid> CreateLotAsync(TestFarm farm, Guid productId, int units)
+    {
+        var lot = await farm.Client.PostExpectingAsync("/api/v1/packaged-stock", new
+        {
+            facilityId = farm.RequireFacility(),
+            productId,
+            unitsPackaged = units,
+        }, HttpStatusCode.Created);
+        return lot.Id();
+    }
+
     private static async Task<(JsonElement Order, Guid ProductId)> CreateOrderAsync(
         TestFarm farm,
         int quantity,
@@ -127,8 +175,8 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
         decimal taxRatePercent = 0m)
     {
         var customerId = await farm.CreateCustomerAsync();
-        var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
-        var productId = await IntegrationDatabase.CreateProductAsync(farm.OrganizationId, varietyId, "Sunflower 100g", unitPrice);
+        var productId = await farm.CreateProductAsync(
+            await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: unitPrice);
 
         var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
         {

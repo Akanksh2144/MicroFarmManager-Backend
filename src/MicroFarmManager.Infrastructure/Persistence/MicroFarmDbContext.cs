@@ -191,8 +191,7 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
 
-            // Mirrors fk_order_alloc_stock_org, so stock created during an
-            // allocation is inserted before the allocation row.
+            // Mirrors fk_order_alloc_stock_org.
             entity.HasOne<PackagedStockRecord>()
                 .WithMany()
                 .HasForeignKey(record => new { record.PackagedStockId, record.OrganizationId })
@@ -258,6 +257,15 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("product_recipe_items");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_recipe_items_product_org and uq_recipe_items_prod_variety,
+            // so a new product is inserted before its items and replacing a blend
+            // deletes the old rows before inserting the new ones.
+            entity.HasOne<ProductRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.ProductId, record.OrganizationId })
+                .HasPrincipalKey(product => new { product.Id, product.OrganizationId });
+            entity.HasIndex(record => new { record.ProductId, record.CropVarietyId }).IsUnique();
         });
 
         modelBuilder.Entity<ProductionPlanVersionRecord>(entity =>
