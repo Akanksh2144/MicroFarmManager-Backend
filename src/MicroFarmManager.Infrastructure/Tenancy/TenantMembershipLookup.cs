@@ -7,7 +7,8 @@ namespace MicroFarmManager.Infrastructure.Tenancy;
 /// <summary>
 /// Reads the user's explicit active-organization selection first, then falls
 /// back to an active membership — mirroring how the custom access token hook
-/// stamps the farm_id claim on the next token refresh.
+/// stamps the farm_id claim on the next token refresh. The selection only
+/// counts while the user still holds an active membership in that org.
 /// </summary>
 public sealed class TenantMembershipLookup(NpgsqlDataSource dataSource) : ITenantMembershipLookup
 {
@@ -16,13 +17,12 @@ public sealed class TenantMembershipLookup(NpgsqlDataSource dataSource) : ITenan
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            select organization_id
-            from public.user_active_organizations
-            where user_id = @user_id
-            union all
-            select organization_id
-            from public.organization_memberships
-            where user_id = @user_id and status = 'active'
+            select m.organization_id
+            from public.organization_memberships m
+            left join public.user_active_organizations uao
+              on uao.user_id = m.user_id and uao.organization_id = m.organization_id
+            where m.user_id = @user_id and m.status = 'active'
+            order by (uao.organization_id is not null) desc, m.created_at, m.organization_id
             limit 1;
             """;
         cmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
