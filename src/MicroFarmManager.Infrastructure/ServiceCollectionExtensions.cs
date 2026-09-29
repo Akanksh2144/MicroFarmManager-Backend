@@ -11,34 +11,43 @@ namespace MicroFarmManager.Infrastructure;
 
 public static class ServiceCollectionExtensions
 {
+    // CLR enums and the PostgreSQL enum types owned by the schema repo. Each must
+    // be mapped on the data source (parameters, readers) and on the EF options
+    // (model and query translation); EF otherwise treats the column as integer.
+    internal static readonly (Type ClrType, string PgName)[] EnumMappings =
+    [
+        (typeof(CropCategory), "crop_category"),
+        (typeof(BatchStatus), "batch_status"),
+        (typeof(BatchProductionType), "batch_production_type"),
+        (typeof(TraySize), "tray_size"),
+        (typeof(GrowingMedium), "growing_medium"),
+        (typeof(CustomerType), "customer_type"),
+        (typeof(PaymentTermsType), "payment_terms_type"),
+        (typeof(SalesOrderStatus), "sales_order_status"),
+        (typeof(OrderFulfillmentStatus), "order_fulfillment_status"),
+        (typeof(OrderPaymentStatus), "order_payment_status"),
+        (typeof(RecipeType), "recipe_type"),
+        (typeof(TaskCategory), "task_category"),
+        (typeof(TaskPriority), "task_priority"),
+        (typeof(OperationalTaskStatus), "task_status"),
+        (typeof(ConsumableCategory), "consumable_category"),
+        (typeof(SeedLotStatus), "seed_lot_status"),
+        (typeof(InventoryTransactionType), "inventory_transaction_type"),
+        (typeof(HarvestQualityGrade), "harvest_quality_grade"),
+        (typeof(PackagedStockStatus), "packaged_stock_status"),
+        (typeof(InventoryLocationType), "inventory_location_type"),
+        (typeof(ProductType), "product_type"),
+    ];
+
     public static IServiceCollection AddMicroFarmInfrastructure(
         this IServiceCollection services,
         string connectionString)
     {
-        // Enum mappings must live on the data source so EF Core translates the
-        // CLR enums to the PostgreSQL enum types owned by the schema repo.
         var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
-        dataSourceBuilder.MapEnum<CropCategory>("crop_category");
-        dataSourceBuilder.MapEnum<BatchStatus>("batch_status");
-        dataSourceBuilder.MapEnum<BatchProductionType>("batch_production_type");
-        dataSourceBuilder.MapEnum<TraySize>("tray_size");
-        dataSourceBuilder.MapEnum<GrowingMedium>("growing_medium");
-        dataSourceBuilder.MapEnum<CustomerType>("customer_type");
-        dataSourceBuilder.MapEnum<PaymentTermsType>("payment_terms_type");
-        dataSourceBuilder.MapEnum<SalesOrderStatus>("sales_order_status");
-        dataSourceBuilder.MapEnum<OrderFulfillmentStatus>("order_fulfillment_status");
-        dataSourceBuilder.MapEnum<OrderPaymentStatus>("order_payment_status");
-        dataSourceBuilder.MapEnum<RecipeType>("recipe_type");
-        dataSourceBuilder.MapEnum<TaskCategory>("task_category");
-        dataSourceBuilder.MapEnum<TaskPriority>("task_priority");
-        dataSourceBuilder.MapEnum<OperationalTaskStatus>("task_status");
-        dataSourceBuilder.MapEnum<ConsumableCategory>("consumable_category");
-        dataSourceBuilder.MapEnum<SeedLotStatus>("seed_lot_status");
-        dataSourceBuilder.MapEnum<InventoryTransactionType>("inventory_transaction_type");
-        dataSourceBuilder.MapEnum<HarvestQualityGrade>("harvest_quality_grade");
-        dataSourceBuilder.MapEnum<PackagedStockStatus>("packaged_stock_status");
-        dataSourceBuilder.MapEnum<InventoryLocationType>("inventory_location_type");
-        dataSourceBuilder.MapEnum<ProductType>("product_type");
+        foreach (var (clrType, pgName) in EnumMappings)
+        {
+            dataSourceBuilder.MapEnum(clrType, pgName);
+        }
 
         // Queries outside a recorded request trace (health checks, unsampled
         // requests) would otherwise surface as standalone database traces.
@@ -48,7 +57,13 @@ public static class ServiceCollectionExtensions
         var dataSource = dataSourceBuilder.Build();
 
         services.AddSingleton(dataSource);
-        services.AddDbContext<MicroFarmDbContext>(options => options.UseNpgsql(dataSource));
+        services.AddDbContext<MicroFarmDbContext>(options => options.UseNpgsql(dataSource, npgsql =>
+        {
+            foreach (var (clrType, pgName) in EnumMappings)
+            {
+                npgsql.MapEnum(clrType, pgName);
+            }
+        }));
         services.AddScoped<AmbientTenantContext>();
         services.AddScoped<ITenantContext>(provider => provider.GetRequiredService<AmbientTenantContext>());
         services.AddScoped<AmbientCallerContext>();
