@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
+using MicroFarmManager.Infrastructure.Realtime;
 using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -59,7 +60,11 @@ public static class ServiceCollectionExtensions
         services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanStore, MicroFarmManager.Infrastructure.Planning.EfProductionPlanStore>();
         services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanningService, MicroFarmManager.Application.Planning.ProductionPlanningService>();
 
-        services.AddSingleton<IRealtimeEventService, MicroFarmManager.Infrastructure.Realtime.RealtimeEventService>();
+        services.AddSingleton<RealtimeEventHub>();
+        services.AddSingleton<PostgresRealtimeEventService>();
+        services.AddSingleton<IRealtimeEventService>(provider => provider.GetRequiredService<PostgresRealtimeEventService>());
+        services.AddHostedService<RealtimeNotifyPublisher>();
+        services.AddHostedService<RealtimeNotifyListener>();
 
         return services;
     }

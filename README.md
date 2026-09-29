@@ -11,9 +11,10 @@ A **modular monolith** on ASP.NET Core 9 and PostgreSQL (aligned directly with t
 src/
   MicroFarmManager.Domain/          Pure domain model + reverse-scheduling engine (zero dependencies)
   MicroFarmManager.Application/     Use cases, planning orchestration, and data provider interfaces
-  MicroFarmManager.Infrastructure/  EF Core persistence, Supabase PostgreSQL enum mappings, tenant isolation
-  MicroFarmManager.Api/             ASP.NET Core minimal API + OpenAPI + JWT tenant claims authentication
-  MicroFarmManager.Worker/          Background jobs (planning heartbeat, batch overdue & order cutoff alerts)
+  MicroFarmManager.Infrastructure/  EF Core persistence, Supabase PostgreSQL enum mappings, tenant isolation,
+                                    realtime over LISTEN/NOTIFY, operational alert checks
+  MicroFarmManager.Api/             ASP.NET Core minimal API + OpenAPI + JWT tenant claims authentication;
+                                    hosts the background jobs
 tests/
   MicroFarmManager.Domain.Tests/    Scheduling engine unit tests
   MicroFarmManager.Api.Tests/       API endpoint, validation, integration, and enum parsing tests
@@ -78,7 +79,7 @@ tests/
 ```bash
 docker compose up --build
 ```
-This starts PostgreSQL, the ASP.NET Core API on port `8080`, and the background worker.
+This starts PostgreSQL and the ASP.NET Core API on port `8080`, which also runs the background jobs.
 
 ### Running with .NET 9 CLI
 

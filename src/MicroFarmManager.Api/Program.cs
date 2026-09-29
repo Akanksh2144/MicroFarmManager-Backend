@@ -3,6 +3,7 @@ using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Domain.Scheduling;
 using MicroFarmManager.Infrastructure;
+using MicroFarmManager.Infrastructure.Operations;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 
@@ -66,6 +67,7 @@ if (connectionString.StartsWith("postgres://", StringComparison.OrdinalIgnoreCas
 }
 
 builder.Services.AddMicroFarmInfrastructure(connectionString);
+builder.Services.AddHostedService<OperationalAlertsWorker>();
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Outside Development the API refuses to start without an

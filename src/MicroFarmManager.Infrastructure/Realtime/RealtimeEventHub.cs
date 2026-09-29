@@ -5,29 +5,26 @@ using Microsoft.Extensions.Logging;
 
 namespace MicroFarmManager.Infrastructure.Realtime;
 
-public sealed class RealtimeEventService(ILogger<RealtimeEventService> logger) : IRealtimeEventService
+/// <summary>
+/// Fans events out to the stream subscribers connected to this process,
+/// keyed by organization so one tenant never receives another's events.
+/// </summary>
+public sealed class RealtimeEventHub(ILogger<RealtimeEventHub> logger)
 {
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Guid, Channel<RealtimeEvent>>> _subscribers = new();
 
-    public void Publish(Guid organizationId, string eventType, object data)
+    public void Dispatch(RealtimeEvent @event)
     {
-        if (organizationId == Guid.Empty)
+        if (!_subscribers.TryGetValue(@event.OrganizationId, out var channels) || channels.IsEmpty)
         {
             return;
         }
-
-        if (!_subscribers.TryGetValue(organizationId, out var channels) || channels.IsEmpty)
-        {
-            return;
-        }
-
-        var @event = new RealtimeEvent(organizationId, eventType, data, DateTimeOffset.UtcNow);
 
         foreach (var (subscriberId, channel) in channels)
         {
             if (!channel.Writer.TryWrite(@event))
             {
-                logger.LogWarning("Failed to write realtime event {EventType} to subscriber {SubscriberId}.", eventType, subscriberId);
+                logger.LogWarning("Failed to write realtime event {EventType} to subscriber {SubscriberId}.", @event.EventType, subscriberId);
             }
         }
     }
@@ -60,14 +57,11 @@ public sealed class RealtimeEventService(ILogger<RealtimeEventService> logger) :
         }
         finally
         {
+            // The per-organization map is kept even when empty: removing it could
+            // orphan a subscriber registering concurrently on the same instance.
             if (channels.TryRemove(subscriberId, out _))
             {
                 channel.Writer.TryComplete();
-            }
-
-            if (channels.IsEmpty)
-            {
-                _subscribers.TryRemove(organizationId, out _);
             }
 
             logger.LogDebug("Subscriber {SubscriberId} unregistered for organization {OrgId}.", subscriberId, organizationId);
