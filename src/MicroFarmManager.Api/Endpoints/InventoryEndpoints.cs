@@ -265,6 +265,153 @@ public static partial class InventoryEndpoints
         .WithName("CreateConsumableItem")
         .RequirePermission("inventory:adjust");
 
+        group.MapPatch("/consumables/{id:guid}", async (
+            Guid id,
+            UpdateConsumableRequest request,
+            ClaimsPrincipal user,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var item = await db.ConsumableItems
+                .FirstOrDefaultAsync(c => c.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (item is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (request.Name is not null)
+            {
+                if (string.IsNullOrWhiteSpace(request.Name))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Name), "Name cannot be blank.");
+                }
+
+                item.Name = request.Name.Trim();
+            }
+
+            if (request.Sku is not null)
+            {
+                var sku = request.Sku.Trim().ToLowerInvariant();
+                if (!SkuPattern().IsMatch(sku))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Sku), "SKU must be 2-50 characters: letters, numbers, hyphens or underscores.");
+                }
+
+                item.Sku = sku;
+            }
+
+            if (request.Category is not null)
+            {
+                if (!PgEnum.TryParse<ConsumableCategory>(request.Category, out var category))
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.Category),
+                        $"Unknown category. Expected one of: {string.Join(", ", PgEnum.Labels<ConsumableCategory>())}.");
+                }
+
+                item.Category = category;
+            }
+
+            if (request.BaseUnit is not null)
+            {
+                if (!TryResolveBaseUnit(request.BaseUnit, out var uomDimension, out var baseUnit))
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.BaseUnit),
+                        "Base unit must be each, gram or milliliter. Record larger quantities in these units (1 kg = 1000 gram).");
+                }
+
+                // Every balance and ledger row is counted in the base unit.
+                if (baseUnit != item.BaseUnit
+                    && await db.InventoryBalances.AnyAsync(b => b.ConsumableItemId == id, cancellationToken).ConfigureAwait(false))
+                {
+                    return EndpointHelpers.InUse("The unit cannot change once stock has been recorded. Create a new item instead.");
+                }
+
+                item.UomDimension = uomDimension;
+                item.BaseUnit = baseUnit;
+            }
+
+            if (request.DefaultCostPerUnit is < 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.DefaultCostPerUnit), "Cost cannot be negative.");
+            }
+
+            if (request.ReorderPoint is < 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.ReorderPoint), "Reorder point cannot be negative.");
+            }
+
+            if (request.ReorderQuantity is <= 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.ReorderQuantity), "Reorder quantity must be greater than zero when set.");
+            }
+
+            item.DefaultCostPerUnit = request.DefaultCostPerUnit ?? item.DefaultCostPerUnit;
+            item.ReorderPoint = request.ReorderPoint ?? item.ReorderPoint;
+            item.ReorderQuantity = request.ReorderQuantity ?? item.ReorderQuantity;
+            if (request.Description is not null) item.Description = EndpointHelpers.NullIfBlank(request.Description);
+            if (request.IsActive is { } isActive) item.IsActive = isActive;
+
+            Guid.TryParse(user.FindFirstValue("sub"), out var userId);
+            item.UpdatedAt = DateTimeOffset.UtcNow;
+            item.UpdatedByUserId = userId != Guid.Empty ? userId : null;
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Ok(ConsumableItemResponse.From(item)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("UpdateConsumableItem")
+        .RequirePermission("inventory:adjust");
+
+        // An item with ledger history is archived; one that never moved is
+        // removed together with its empty balance rows.
+        group.MapDelete("/consumables/{id:guid}", async (
+            Guid id,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var item = await db.ConsumableItems
+                .FirstOrDefaultAsync(c => c.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (item is null)
+            {
+                return Results.NotFound();
+            }
+
+            var hasHistory = await db.InventoryTransactions
+                .AnyAsync(t => t.ConsumableItemId == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            var balances = await db.InventoryBalances
+                .Where(b => b.ConsumableItemId == id)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!hasHistory && balances.All(b => b.QuantityOnHand == 0 && b.QuantityReserved == 0))
+            {
+                db.InventoryBalances.RemoveRange(balances);
+                db.ConsumableItems.Remove(item);
+                if (await EndpointHelpers.TryDeleteAsync(db, cancellationToken).ConfigureAwait(false))
+                {
+                    return Results.NoContent();
+                }
+
+                item = await db.ConsumableItems.FirstAsync(c => c.Id == id, cancellationToken).ConfigureAwait(false);
+            }
+
+            item.IsActive = false;
+            item.UpdatedAt = DateTimeOffset.UtcNow;
+
+            return await EndpointHelpers.SaveAsync(db, () => Results.NoContent(), cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("DeleteConsumableItem")
+        .RequirePermission("inventory:adjust");
+
         // -------------------------------------------------------------
         // SEED LOTS
         // -------------------------------------------------------------
@@ -584,6 +731,19 @@ public sealed record CreateConsumableRequest
     public decimal? ReorderPoint { get; init; }
     public decimal? ReorderQuantity { get; init; }
     public string? Description { get; init; }
+}
+
+public sealed record UpdateConsumableRequest
+{
+    public string? Name { get; init; }
+    public string? Sku { get; init; }
+    public string? Category { get; init; }
+    public string? BaseUnit { get; init; }
+    public decimal? DefaultCostPerUnit { get; init; }
+    public decimal? ReorderPoint { get; init; }
+    public decimal? ReorderQuantity { get; init; }
+    public string? Description { get; init; }
+    public bool? IsActive { get; init; }
 }
 
 public sealed record SeedLotResponse(
