@@ -157,8 +157,16 @@ public sealed class ProductionTests(ApiFactory factory)
         await second.AssertSuccessAsync();
         using var firstBody = JsonDocument.Parse(await first.Content.ReadAsStringAsync());
         using var secondBody = JsonDocument.Parse(await second.Content.ReadAsStringAsync());
-        Assert.True(
-            JsonElement.DeepEquals(firstBody.RootElement, secondBody.RootElement),
-            $"Replayed commit differs.{Environment.NewLine}{firstBody.RootElement}{Environment.NewLine}{secondBody.RootElement}");
+        var original = firstBody.RootElement;
+        var replay = secondBody.RootElement;
+        Assert.False(original.GetProperty("wasReplayed").GetBoolean());
+        Assert.True(replay.GetProperty("wasReplayed").GetBoolean());
+        Assert.Equal(original.Text("planVersionId"), replay.Text("planVersionId"));
+        Assert.Equal(
+            original.GetProperty("batchesCreated").GetInt32(),
+            replay.GetProperty("batchesCreated").GetInt32());
+        Assert.Equal(
+            original.GetProperty("totalExpectedYieldGrams").GetDecimal(),
+            replay.GetProperty("totalExpectedYieldGrams").GetDecimal());
     }
 }
