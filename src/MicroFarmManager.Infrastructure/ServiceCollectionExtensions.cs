@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using MicroFarmManager.Infrastructure.Tenancy;
@@ -37,6 +38,12 @@ public static class ServiceCollectionExtensions
         dataSourceBuilder.MapEnum<PackagedStockStatus>("packaged_stock_status");
         dataSourceBuilder.MapEnum<InventoryLocationType>("inventory_location_type");
         dataSourceBuilder.MapEnum<ProductType>("product_type");
+
+        // Queries outside a recorded request trace (health checks, unsampled
+        // requests) would otherwise surface as standalone database traces.
+        dataSourceBuilder.ConfigureTracing(tracing => tracing
+            .ConfigureCommandFilter(_ => Activity.Current is { Recorded: true })
+            .ConfigureBatchFilter(_ => Activity.Current is { Recorded: true }));
         var dataSource = dataSourceBuilder.Build();
 
         services.AddSingleton(dataSource);
