@@ -52,10 +52,12 @@ public sealed class SqlPermissionChecker(
             return _grantedCodes;
         }
 
-        if (tenantContext.FarmId is not { } farmId)
+        if (!tenantContext.HasFarm)
         {
             return _grantedCodes = new HashSet<string>(StringComparer.Ordinal);
         }
+
+        var farmId = tenantContext.FarmId.Value;
 
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
