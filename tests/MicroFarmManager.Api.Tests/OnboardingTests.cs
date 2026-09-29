@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Http;
@@ -68,7 +69,7 @@ public sealed class TenantResolutionMiddlewareTests
         });
         var context = AuthenticatedContext("POST", "/api/v1/onboarding/organization");
 
-        await middleware.InvokeAsync(context, new AmbientTenantContext());
+        await middleware.InvokeAsync(context, new AmbientTenantContext(), new FakeTenantMembershipLookup());
 
         Assert.True(nextCalled);
     }
@@ -87,7 +88,7 @@ public sealed class TenantResolutionMiddlewareTests
         });
         var context = AuthenticatedContext(method, path);
 
-        await middleware.InvokeAsync(context, new AmbientTenantContext());
+        await middleware.InvokeAsync(context, new AmbientTenantContext(), new FakeTenantMembershipLookup());
 
         Assert.False(nextCalled);
         Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
@@ -101,7 +102,7 @@ public sealed class TenantResolutionMiddlewareTests
         var context = AuthenticatedContext("GET", "/api/v1/facilities", farmId);
         var tenant = new AmbientTenantContext();
 
-        await middleware.InvokeAsync(context, tenant);
+        await middleware.InvokeAsync(context, tenant, new FakeTenantMembershipLookup());
 
         Assert.True(tenant.HasFarm);
         Assert.Equal(farmId, tenant.FarmId.Value);
@@ -127,5 +128,11 @@ public sealed class TenantResolutionMiddlewareTests
                 Path = path,
             },
         };
+    }
+
+    private sealed class FakeTenantMembershipLookup(Guid? organizationId = null) : ITenantMembershipLookup
+    {
+        public Task<Guid?> FindActiveOrganizationIdAsync(Guid userId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(organizationId);
     }
 }

@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Http;
@@ -22,7 +23,7 @@ public sealed class OrgContextMiddlewareTests
             return Task.CompletedTask;
         });
 
-        await middleware.InvokeAsync(AuthenticatedContext(method, path), new AmbientTenantContext());
+        await middleware.InvokeAsync(AuthenticatedContext(method, path), new AmbientTenantContext(), new FakeTenantMembershipLookup());
 
         Assert.True(nextCalled);
     }
@@ -42,10 +43,32 @@ public sealed class OrgContextMiddlewareTests
         });
         var context = AuthenticatedContext(method, path);
 
-        await middleware.InvokeAsync(context, new AmbientTenantContext());
+        await middleware.InvokeAsync(context, new AmbientTenantContext(), new FakeTenantMembershipLookup());
 
         Assert.False(nextCalled);
         Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task MissingFarmClaimFallsBackToActiveMembership()
+    {
+        var organizationId = Guid.NewGuid();
+        var nextCalled = false;
+        var middleware = new TenantResolutionMiddleware(_ =>
+        {
+            nextCalled = true;
+            return Task.CompletedTask;
+        });
+        var tenant = new AmbientTenantContext();
+
+        await middleware.InvokeAsync(
+            AuthenticatedContext("GET", "/api/v1/facilities"),
+            tenant,
+            new FakeTenantMembershipLookup(organizationId));
+
+        Assert.True(nextCalled);
+        Assert.True(tenant.HasFarm);
+        Assert.Equal(organizationId, tenant.FarmId.Value);
     }
 
     private static DefaultHttpContext AuthenticatedContext(string method, string path) =>
@@ -56,6 +79,12 @@ public sealed class OrgContextMiddlewareTests
                 "test")),
             Request = { Method = method, Path = path },
         };
+
+    private sealed class FakeTenantMembershipLookup(Guid? organizationId = null) : ITenantMembershipLookup
+    {
+        public Task<Guid?> FindActiveOrganizationIdAsync(Guid userId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(organizationId);
+    }
 }
 
 public sealed class OrgAdminRoleTests

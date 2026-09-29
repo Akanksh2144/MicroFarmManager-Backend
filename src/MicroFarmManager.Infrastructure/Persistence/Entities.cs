@@ -626,6 +626,9 @@ public sealed class ProductRecord
 
     public decimal? TargetNetWeightGrams { get; set; }
 
+    /// <summary>Matches the schema default (expected_shelf_life_days smallint default 10).</summary>
+    public short ExpectedShelfLifeDays { get; set; } = 10;
+
     public decimal UnitPrice { get; set; }
 
     public string Currency { get; set; } = "USD";

@@ -387,9 +387,8 @@ public static class ReportEndpoints
             var activeBatches = await db.Batches
                 .AsNoTracking()
                 .Where(b => b.Status == BatchStatus.Planned ||
-                            b.Status == BatchStatus.Seeded ||
+                            b.Status == BatchStatus.Soaking ||
                             b.Status == BatchStatus.Germinating ||
-                            b.Status == BatchStatus.Blackout ||
                             b.Status == BatchStatus.Growing ||
                             b.Status == BatchStatus.Harvesting)
                 .ToListAsync(cancellationToken)

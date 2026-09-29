@@ -1,3 +1,4 @@
+using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Domain.Common;
 using MicroFarmManager.Infrastructure.Tenancy;
 
@@ -17,7 +18,7 @@ public sealed class TenantResolutionMiddleware
     public async Task InvokeAsync(
         HttpContext context,
         AmbientTenantContext tenantContext,
-        Npgsql.NpgsqlDataSource dataSource)
+        ITenantMembershipLookup membershipLookup)
     {
         if (context.User.Identity?.IsAuthenticated == true)
         {
@@ -31,23 +32,10 @@ public sealed class TenantResolutionMiddleware
             {
                 try
                 {
-                    await using var conn = await dataSource.OpenConnectionAsync(context.RequestAborted);
-                    await using var cmd = conn.CreateCommand();
-                    cmd.CommandText = """
-                        select organization_id
-                        from public.user_active_organizations
-                        where user_id = @user_id
-                        union all
-                        select organization_id
-                        from public.organization_memberships
-                        where user_id = @user_id and status = 'active'
-                        limit 1;
-                        """;
-                    cmd.Parameters.AddWithValue("user_id", NpgsqlTypes.NpgsqlDbType.Uuid, userId);
-                    var orgIdObj = await cmd.ExecuteScalarAsync(context.RequestAborted);
-                    if (orgIdObj is Guid activeOrgId && activeOrgId != Guid.Empty)
+                    var activeOrgId = await membershipLookup.FindActiveOrganizationIdAsync(userId, context.RequestAborted);
+                    if (activeOrgId is { } orgId && orgId != Guid.Empty)
                     {
-                        tenantContext.SetFarm(FarmId.From(activeOrgId));
+                        tenantContext.SetFarm(FarmId.From(orgId));
                     }
                 }
                 catch
