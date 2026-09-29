@@ -18,10 +18,19 @@ public sealed class InventoryAndSettingsTests(ApiFactory factory)
             name = "Coco coir block",
             sku = $"coir-{Guid.NewGuid():N}"[..16],
             category = "substrate",
-            baseUnit = "kg",
-            defaultCostPerUnit = 40m,
+            baseUnit = "g",
+            defaultCostPerUnit = 0.04m,
         }, HttpStatusCode.Created);
         var itemId = item.Id();
+        Assert.Equal("gram", item.Text("baseUnit"));
+
+        using var nonCanonicalUnit = await farm.Client.PostAsJsonAsync("/api/v1/inventory/consumables", new
+        {
+            name = "Coco coir bale",
+            sku = $"bale-{Guid.NewGuid():N}"[..16],
+            baseUnit = "kg",
+        });
+        await nonCanonicalUnit.AssertStatusAsync(HttpStatusCode.BadRequest);
 
         using var receipt = await farm.Client.PostAsJsonAsync("/api/v1/inventory/adjust", new
         {

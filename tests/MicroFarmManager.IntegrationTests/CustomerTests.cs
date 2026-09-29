@@ -18,7 +18,9 @@ public sealed class CustomerTests(ApiFactory factory)
         using var response = await farm.Client.GetAsync($"/api/v1/customers/{customerId}");
 
         await response.AssertStatusAsync(HttpStatusCode.OK);
-        Assert.Contains("Green Bowl Cafe", await response.Content.ReadAsStringAsync());
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.Contains("Green Bowl Cafe", body);
+        Assert.Contains("\"cust-001\"", body);
     }
 
     [IntegrationFact]
@@ -41,6 +43,7 @@ public sealed class CustomerTests(ApiFactory factory)
         using var response = await farm.Client.PostAsJsonAsync("/api/v1/customers", new
         {
             name,
+            accountNumber = "CUST-001",
             customerType = "restaurant",
             currency = "INR",
             deliveryCountry = "IN",

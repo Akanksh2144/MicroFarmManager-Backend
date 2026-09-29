@@ -31,6 +31,7 @@ public static class ServiceCollectionExtensions
         (typeof(TaskPriority), "task_priority"),
         (typeof(OperationalTaskStatus), "task_status"),
         (typeof(ConsumableCategory), "consumable_category"),
+        (typeof(UomDimension), "uom_dimension"),
         (typeof(SeedLotStatus), "seed_lot_status"),
         (typeof(InventoryTransactionType), "inventory_transaction_type"),
         (typeof(HarvestQualityGrade), "harvest_quality_grade"),

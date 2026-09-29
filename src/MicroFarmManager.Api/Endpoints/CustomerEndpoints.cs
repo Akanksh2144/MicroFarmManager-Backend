@@ -127,7 +127,7 @@ public static class CustomerEndpoints
                 Id = Guid.NewGuid(),
                 OrganizationId = tenant.FarmId.Value,
                 Name = request.Name.Trim(),
-                AccountNumber = string.IsNullOrWhiteSpace(request.AccountNumber) ? null : request.AccountNumber.Trim(),
+                AccountNumber = string.IsNullOrWhiteSpace(request.AccountNumber) ? null : request.AccountNumber.Trim().ToLowerInvariant(),
                 CustomerType = PgEnum.ParseOrDefault(request.CustomerType, CustomerType.Restaurant),
                 CompanyName = string.IsNullOrWhiteSpace(request.CompanyName) ? null : request.CompanyName.Trim(),
                 ContactName = string.IsNullOrWhiteSpace(request.ContactName) ? null : request.ContactName.Trim(),
@@ -232,7 +232,7 @@ public static class CustomerEndpoints
                 customer.DeliveryCountry = country;
             }
 
-            if (request.AccountNumber is not null) customer.AccountNumber = string.IsNullOrWhiteSpace(request.AccountNumber) ? null : request.AccountNumber.Trim();
+            if (request.AccountNumber is not null) customer.AccountNumber = string.IsNullOrWhiteSpace(request.AccountNumber) ? null : request.AccountNumber.Trim().ToLowerInvariant();
             if (request.CompanyName is not null) customer.CompanyName = string.IsNullOrWhiteSpace(request.CompanyName) ? null : request.CompanyName.Trim();
             if (request.ContactName is not null) customer.ContactName = string.IsNullOrWhiteSpace(request.ContactName) ? null : request.ContactName.Trim();
             if (request.Email is not null) customer.Email = string.IsNullOrWhiteSpace(request.Email) ? null : request.Email.Trim().ToLowerInvariant();

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -42,12 +43,33 @@ public sealed class ProductionTests(ApiFactory factory)
             isWashed = false,
         }, HttpStatusCode.Created);
 
-        var harvested = await farm.Client.PostExpectingAsync(
-            $"/api/v1/batches/{batchId}/harvest", new { actualYieldGrams = 1650m, wasteGrams = 50m }, HttpStatusCode.OK);
+        var harvested = await farm.Client.GetExpectingOkAsync($"/api/v1/batches/{batchId}");
         Assert.Equal("completed", harvested.Text("status"));
 
         var logs = await farm.Client.GetExpectingOkAsync($"/api/v1/harvest/logs?batchId={batchId}");
         Assert.Equal(1, logs.GetArrayLength());
+
+        using var harvestAgain = await farm.Client.PostAsJsonAsync($"/api/v1/batches/{batchId}/harvest", new { actualYieldGrams = 100m });
+        await harvestAgain.AssertStatusAsync(HttpStatusCode.Conflict);
+    }
+
+    [IntegrationFact]
+    public async Task BatchCanBeHarvestedDirectly()
+    {
+        var farm = await factory.CreateFarmAsync("direct");
+        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var batch = await farm.Client.PostExpectingAsync("/api/v1/batches", new
+        {
+            facilityId = farm.RequireFacility(),
+            recipeId,
+            trayCount = 2,
+            targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
+        }, HttpStatusCode.Created);
+
+        var harvested = await farm.Client.PostExpectingAsync(
+            $"/api/v1/batches/{batch.Id()}/harvest", new { actualYieldGrams = 820m, wasteGrams = 20m }, HttpStatusCode.OK);
+
+        Assert.Equal("completed", harvested.Text("status"));
     }
 
     [IntegrationFact]
@@ -133,6 +155,10 @@ public sealed class ProductionTests(ApiFactory factory)
 
         await first.AssertSuccessAsync();
         await second.AssertSuccessAsync();
-        Assert.Equal(await first.Content.ReadAsStringAsync(), await second.Content.ReadAsStringAsync());
+        using var firstBody = JsonDocument.Parse(await first.Content.ReadAsStringAsync());
+        using var secondBody = JsonDocument.Parse(await second.Content.ReadAsStringAsync());
+        Assert.True(
+            JsonElement.DeepEquals(firstBody.RootElement, secondBody.RootElement),
+            $"Replayed commit differs.{Environment.NewLine}{firstBody.RootElement}{Environment.NewLine}{secondBody.RootElement}");
     }
 }

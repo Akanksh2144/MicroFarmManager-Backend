@@ -197,8 +197,8 @@ public static class OrderEndpoints
                 : request.TargetDeliveryDate;
 
             var orderNumber = string.IsNullOrWhiteSpace(request.OrderNumber)
-                ? $"SO-{targetDeliveryDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..4].ToUpperInvariant()}"
-                : request.OrderNumber.Trim();
+                ? $"so-{targetDeliveryDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..4]}"
+                : request.OrderNumber.Trim().ToLowerInvariant();
 
             var currency = string.IsNullOrWhiteSpace(request.Currency) ? customer.Currency : request.Currency.Trim().ToUpperInvariant();
             var recipientName = string.IsNullOrWhiteSpace(request.DeliveryRecipientName)

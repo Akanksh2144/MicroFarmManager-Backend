@@ -507,13 +507,15 @@ public sealed class ConsumableItemRecord
 
     public ConsumableCategory Category { get; set; } = ConsumableCategory.General;
 
-    public string BaseUnit { get; set; } = "units";
+    public UomDimension UomDimension { get; set; } = UomDimension.Count;
+
+    public string BaseUnit { get; set; } = "each";
 
     public decimal DefaultCostPerUnit { get; set; }
 
     public decimal ReorderPoint { get; set; }
 
-    public decimal ReorderQuantity { get; set; }
+    public decimal? ReorderQuantity { get; set; }
 
     public string? Description { get; set; }
 
