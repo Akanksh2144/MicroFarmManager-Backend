@@ -1,3 +1,4 @@
+using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Application.Planning;
 using MicroFarmManager.Domain.Common;
 using MicroFarmManager.Domain.Scheduling;
@@ -7,8 +8,19 @@ using Microsoft.EntityFrameworkCore;
 namespace MicroFarmManager.Infrastructure.Planning;
 
 /// <summary>
-/// Reads stored recipes, pending sales order demand, and currently growing
+/// Reads stored products, pending sales order demand, and currently growing
 /// batches from the database to build the deterministic PlanningRequest.
+///
+/// Unit handling: sales order lines are ordered in product units. Demand is
+/// converted to planner grams through the product's net weight (blends split
+/// across varieties by recipe percentage, live trays stay as whole trays) via
+/// the shared <see cref="ProductDemandConverter"/>. Lines whose product
+/// cannot be mapped produce a provider warning instead of silently planning
+/// the wrong quantity.
+///
+/// Supply handling: an active batch's expected yield is reduced by demand
+/// that is already allocated to order lines, so yield grown for someone else
+/// is never counted as free supply for new demand.
 /// Tenant isolation is enforced automatically by MicroFarmDbContext query filters.
 /// </summary>
 public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDataProvider
@@ -21,6 +33,41 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
         DateOnly horizonEnd,
         CancellationToken cancellationToken = default)
     {
+        // 0. Products, blend components, and the farm time zone
+        var products = await _db.Products
+            .AsNoTracking()
+            .ToDictionaryAsync(product => product.Id, cancellationToken)
+            .ConfigureAwait(false);
+
+        var blendProductIds = products.Values
+            .Where(product => product.ProductType == ProductType.BlendMixCut)
+            .Select(product => product.Id)
+            .ToList();
+
+        var itemsByProduct = new Dictionary<Guid, List<ProductRecipeItemRecord>>();
+        if (blendProductIds.Count > 0)
+        {
+            var items = await _db.ProductRecipeItems
+                .AsNoTracking()
+                .Where(item => blendProductIds.Contains(item.ProductId))
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            foreach (var group in items.GroupBy(item => item.ProductId))
+            {
+                itemsByProduct[group.Key] = group.ToList();
+            }
+        }
+
+        var farmTimeZone = await _db.Organizations
+            .AsNoTracking()
+            .Select(organization => organization.Timezone)
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var warnings = new List<PlanWarning>();
+        var warnedKeys = new HashSet<string>(StringComparer.Ordinal);
+
         // 1. Fetch active growing recipes with assigned variety
         var recipes = await _db.GrowingRecipes
             .AsNoTracking()
@@ -47,6 +94,7 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
             where o.TargetDeliveryDate >= planningDate
                && o.TargetDeliveryDate <= horizonEnd
                && (o.Status == SalesOrderStatus.Confirmed || o.Status == SalesOrderStatus.Draft || o.Status == SalesOrderStatus.InPreparation)
+               && o.Status != SalesOrderStatus.Cancelled
                && o.FulfillmentStatus != OrderFulfillmentStatus.Fulfilled
                && o.FulfillmentStatus != OrderFulfillmentStatus.Cancelled
             select new
@@ -64,25 +112,41 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
         var demandItems = new List<DemandItem>();
         foreach (var line in orderLines)
         {
+            if (!products.TryGetValue(line.ProductId, out var product))
+            {
+                AddWarningOnce(warnings, warnedKeys,
+                    $"missing-product:{line.ProductId}",
+                    new PlanWarning(
+                        PlanWarningCode.UnplannableProduct,
+                        $"Order line {line.LineId} references a product that no longer exists, so its demand is excluded from the plan."));
+                continue;
+            }
+
             var unallocated = Math.Max(0, line.QuantityOrdered - line.QuantityAllocated);
             if (unallocated <= 0)
             {
                 continue;
             }
 
-            demandItems.Add(new DemandItem
+            var conversion = ProductDemandConverter.ConvertUnits(product, ItemsFor(product), unallocated);
+            AddWarningsOnce(warnings, warnedKeys, $"demand:{product.Id}", conversion.Warnings);
+
+            foreach (var converted in conversion.Demands)
             {
-                OrderLineId = OrderLineId.From(line.LineId),
-                CustomerId = CustomerId.From(line.CustomerId),
-                VarietyId = VarietyId.From(line.ProductId),
-                DeliveryDate = line.DeliveryDate,
-                FulfillmentForm = FulfillmentForm.FreshCut,
-                QuantityGrams = unallocated,
-                LiveTrayCount = 0,
-            });
+                demandItems.Add(new DemandItem
+                {
+                    OrderLineId = OrderLineId.From(line.LineId),
+                    CustomerId = CustomerId.From(line.CustomerId),
+                    VarietyId = VarietyId.From(converted.VarietyId),
+                    DeliveryDate = line.DeliveryDate,
+                    FulfillmentForm = converted.Form,
+                    QuantityGrams = converted.Grams,
+                    LiveTrayCount = converted.Form == FulfillmentForm.LiveTray ? converted.Units : 0,
+                });
+            }
         }
 
-        // 3. Fetch active growing batches as existing supply to offset against demand
+        // 3. Fetch active growing batches, netted against already-allocated demand
         var activeBatches = await _db.Batches
             .AsNoTracking()
             .Where(b => b.CropVarietyId != null
@@ -90,16 +154,95 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
                     || b.Status == BatchStatus.Soaking
                     || b.Status == BatchStatus.Germinating
                     || b.Status == BatchStatus.Growing))
+            .OrderBy(b => b.PlannedHarvestAt)
+            .ThenBy(b => b.Id)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        var existingSupply = activeBatches.Select(b => new ExistingSupply
+        // Yield already promised to allocated order lines, per variety. All
+        // open orders count here, not just the horizon: allocated demand
+        // anywhere holds a claim on growing supply.
+        var allocatedLines = await (
+            from o in _db.SalesOrders.AsNoTracking()
+            join l in _db.SalesOrderLines.AsNoTracking() on o.Id equals l.SalesOrderId
+            where l.QuantityAllocated > 0
+               && o.Status != SalesOrderStatus.Cancelled
+               && o.FulfillmentStatus != OrderFulfillmentStatus.Fulfilled
+               && o.FulfillmentStatus != OrderFulfillmentStatus.Cancelled
+            select new
+            {
+                ProductId = l.ProductId,
+                AllocatedUnits = Math.Min(l.QuantityAllocated, l.QuantityOrdered),
+            })
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var promisedGramsByVariety = new Dictionary<Guid, decimal>();
+        foreach (var line in allocatedLines)
         {
-            BatchId = BatchId.From(b.Id),
-            VarietyId = VarietyId.From(b.CropVarietyId!.Value),
-            ExpectedHarvestDate = DateOnly.FromDateTime(b.PlannedHarvestAt.UtcDateTime),
-            UnallocatedGrams = b.ExpectedYieldTotalGrams,
-        }).ToList();
+            if (!products.TryGetValue(line.ProductId, out var product))
+            {
+                continue;
+            }
+
+            var conversion = ProductDemandConverter.ConvertUnits(product, ItemsFor(product), line.AllocatedUnits);
+            AddWarningsOnce(warnings, warnedKeys, $"supply:{product.Id}", conversion.Warnings);
+
+            foreach (var converted in conversion.Demands)
+            {
+                if (converted.Form == FulfillmentForm.LiveTray)
+                {
+                    // Live-tray demand is planned tray-for-tray; gram supply
+                    // ledgers cannot cover it, so it is excluded from netting.
+                    continue;
+                }
+
+                promisedGramsByVariety.TryGetValue(converted.VarietyId, out var promised);
+                promisedGramsByVariety[converted.VarietyId] = promised + converted.Grams;
+            }
+        }
+
+        var yieldByVariety = new Dictionary<Guid, decimal>();
+        foreach (var batch in activeBatches)
+        {
+            var varietyId = batch.CropVarietyId!.Value;
+            var yield = Math.Max(0m, batch.ExpectedYieldTotalGrams);
+            yieldByVariety.TryGetValue(varietyId, out var total);
+            yieldByVariety[varietyId] = total + yield;
+        }
+
+        var freeGramsByVariety = new Dictionary<Guid, decimal>();
+        foreach (var (varietyId, yield) in yieldByVariety)
+        {
+            promisedGramsByVariety.TryGetValue(varietyId, out var promised);
+            freeGramsByVariety[varietyId] = Math.Max(0m, yield - promised);
+        }
+
+        var existingSupply = new List<ExistingSupply>();
+        foreach (var batch in activeBatches)
+        {
+            var varietyId = batch.CropVarietyId!.Value;
+            var free = freeGramsByVariety.GetValueOrDefault(varietyId);
+            if (free <= 0m)
+            {
+                continue;
+            }
+
+            var unallocated = Math.Min(Math.Max(0m, batch.ExpectedYieldTotalGrams), free);
+            freeGramsByVariety[varietyId] = free - unallocated;
+            if (unallocated <= 0m)
+            {
+                continue;
+            }
+
+            existingSupply.Add(new ExistingSupply
+            {
+                BatchId = BatchId.From(batch.Id),
+                VarietyId = VarietyId.From(varietyId),
+                ExpectedHarvestDate = FarmClock.DateInZone(batch.PlannedHarvestAt, farmTimeZone),
+                UnallocatedGrams = unallocated,
+            });
+        }
 
         return new PlanningRequest
         {
@@ -108,8 +251,38 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
             Demand = demandItems,
             Recipes = domainRecipes,
             ExistingSupply = existingSupply,
+            ProviderWarnings = warnings,
             Policy = PlanningPolicy.Default,
             Capacity = CapacitySnapshot.Unlimited(),
         };
+
+        IReadOnlyList<ProductRecipeItemRecord> ItemsFor(ProductRecord product) =>
+            itemsByProduct.TryGetValue(product.Id, out var items)
+                ? items
+                : Array.Empty<ProductRecipeItemRecord>();
+    }
+
+    private static void AddWarningsOnce(
+        List<PlanWarning> warnings,
+        HashSet<string> warnedKeys,
+        string scope,
+        IReadOnlyList<PlanWarning> candidates)
+    {
+        foreach (var warning in candidates)
+        {
+            AddWarningOnce(warnings, warnedKeys, $"{scope}:{(int)warning.Code}", warning);
+        }
+    }
+
+    private static void AddWarningOnce(
+        List<PlanWarning> warnings,
+        HashSet<string> warnedKeys,
+        string key,
+        PlanWarning warning)
+    {
+        if (warnedKeys.Add(key))
+        {
+            warnings.Add(warning);
+        }
     }
 }

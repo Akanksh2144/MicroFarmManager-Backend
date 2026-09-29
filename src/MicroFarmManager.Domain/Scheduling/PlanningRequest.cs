@@ -18,6 +18,12 @@ public sealed record PlanningRequest
 
     public IReadOnlyList<ExistingSupply> ExistingSupply { get; init; } = Array.Empty<ExistingSupply>();
 
+    /// <summary>
+    /// Warnings raised while materializing the request (unmappable products,
+    /// missing weights). The engine carries them into the proposal unchanged.
+    /// </summary>
+    public IReadOnlyList<PlanWarning> ProviderWarnings { get; init; } = Array.Empty<PlanWarning>();
+
     public PlanningPolicy Policy { get; init; } = PlanningPolicy.Default;
 
     public CapacitySnapshot Capacity { get; init; } = CapacitySnapshot.Unlimited();

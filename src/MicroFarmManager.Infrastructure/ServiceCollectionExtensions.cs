@@ -36,6 +36,7 @@ public static class ServiceCollectionExtensions
         dataSourceBuilder.MapEnum<HarvestQualityGrade>("harvest_quality_grade");
         dataSourceBuilder.MapEnum<PackagedStockStatus>("packaged_stock_status");
         dataSourceBuilder.MapEnum<InventoryLocationType>("inventory_location_type");
+        dataSourceBuilder.MapEnum<ProductType>("product_type");
         var dataSource = dataSourceBuilder.Build();
 
         services.AddSingleton(dataSource);

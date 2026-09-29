@@ -108,6 +108,15 @@ public enum RecipeType
     [PgName("pre_harvest_blend")] PreHarvestBlend,
 }
 
+public enum ProductType
+{
+    [PgName("single_variety_cut")] SingleVarietyCut,
+    [PgName("blend_mix_cut")] BlendMixCut,
+    [PgName("live_tray")] LiveTray,
+    [PgName("bulk_cut")] BulkCut,
+    [PgName("other")] Other,
+}
+
 public enum TaskCategory
 {
     [PgName("seeding")] Seeding,

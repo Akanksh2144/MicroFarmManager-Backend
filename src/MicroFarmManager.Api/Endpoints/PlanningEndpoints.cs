@@ -10,7 +10,8 @@ namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
 /// Planning endpoints: stateless preview, live data-backed preview from stored
-/// orders and active batches, and plan commit to materialize batches in the database.
+/// orders and active batches, and idempotent plan commit to materialize batches
+/// in the database.
 /// </summary>
 public static class PlanningEndpoints
 {
@@ -30,11 +31,12 @@ public static class PlanningEndpoints
         group.MapGet("/live-preview", async (
             [FromServices] IProductionPlanningService planningService,
             [FromServices] ITenantContext tenant,
+            [FromServices] MicroFarmDbContext db,
             DateOnly? planningDate,
             DateOnly? horizonEnd,
             CancellationToken cancellationToken) =>
         {
-            var planDate = planningDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
+            var planDate = planningDate ?? await FarmTodayAsync(db, cancellationToken).ConfigureAwait(false);
             var horizon = horizonEnd ?? planDate.AddDays(14);
 
             if (horizon < planDate)
@@ -63,6 +65,11 @@ public static class PlanningEndpoints
                 return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
             }
 
+            if (request.IdempotencyKey == Guid.Empty)
+            {
+                return EndpointHelpers.Invalid(nameof(request.IdempotencyKey), "Idempotency key is required.");
+            }
+
             var facilityExists = await db.Facilities
                 .AsNoTracking()
                 .AnyAsync(f => f.Id == request.FacilityId, cancellationToken)
@@ -73,7 +80,7 @@ public static class PlanningEndpoints
                 return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
             }
 
-            var planDate = request.PlanningDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
+            var planDate = request.PlanningDate ?? await FarmTodayAsync(db, cancellationToken).ConfigureAwait(false);
             var horizon = request.HorizonEnd ?? planDate.AddDays(14);
 
             if (horizon < planDate)
@@ -81,21 +88,55 @@ public static class PlanningEndpoints
                 return EndpointHelpers.Invalid(nameof(request.HorizonEnd), "Horizon end must be on or after planning date.");
             }
 
-            var result = await planningService
-                .CommitPlanAsync(tenant.FarmId, request.FacilityId, planDate, horizon, cancellationToken)
-                .ConfigureAwait(false);
+            var result = await TryCommitAsync().ConfigureAwait(false);
+            if (result is not null)
+            {
+                return Results.Json(result, statusCode: StatusCodes.Status201Created);
+            }
 
-            return Results.Json(result, statusCode: StatusCodes.Status201Created);
+            return Results.Problem(
+                title: "Idempotency key reused",
+                detail: "Idempotency key was already used with a different request.",
+                statusCode: StatusCodes.Status409Conflict);
+
+            async Task<PlanCommitResult?> TryCommitAsync()
+            {
+                try
+                {
+                    return await planningService
+                        .CommitPlanAsync(tenant.FarmId, request.FacilityId, planDate, horizon, request.IdempotencyKey, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (InvalidOperationException ex) when (ex.Message.StartsWith(
+                    "Idempotency key was already used", StringComparison.Ordinal))
+                {
+                    return null;
+                }
+            }
         })
         .WithName("CommitProductionPlan");
 
         return app;
+    }
+
+    /// <summary>Today in the farm's local time zone (UTC when unconfigured).</summary>
+    private static async Task<DateOnly> FarmTodayAsync(MicroFarmDbContext db, CancellationToken cancellationToken)
+    {
+        var timeZone = await db.Organizations
+            .AsNoTracking()
+            .Select(o => o.Timezone)
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        return FarmClock.TodayInZone(timeZone, DateTimeOffset.UtcNow);
     }
 }
 
 public sealed record CommitPlanApiRequest
 {
     public Guid FacilityId { get; init; }
+
+    public Guid IdempotencyKey { get; init; }
 
     public DateOnly? PlanningDate { get; init; }
 

@@ -17,7 +17,7 @@ public static class ProductionPlanner
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        var warnings = new List<PlanWarning>();
+        var warnings = new List<PlanWarning>(request.ProviderWarnings);
         var groups = new List<ProductionPlanGroup>();
 
         var recipes = new Dictionary<VarietyId, CultivationRecipe>();
@@ -72,6 +72,7 @@ public static class ProductionPlanner
         {
             FarmId = request.FarmId,
             PlanningDate = request.PlanningDate,
+            Policy = request.Policy,
             Groups = groups,
             Warnings = warnings,
         };

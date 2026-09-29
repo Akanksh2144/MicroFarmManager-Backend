@@ -30,13 +30,14 @@ public sealed class ProductionPlanningService(
         Guid facilityId,
         DateOnly planningDate,
         DateOnly horizonEnd,
+        Guid idempotencyKey,
         CancellationToken cancellationToken = default)
     {
         var proposal = await PreviewAsync(farmId, planningDate, horizonEnd, cancellationToken)
             .ConfigureAwait(false);
 
         return await _planStore
-            .SaveBatchesAndAllocateDemandAsync(farmId, facilityId, proposal, cancellationToken)
+            .SaveBatchesAndAllocateDemandAsync(farmId, facilityId, proposal, idempotencyKey, horizonEnd, cancellationToken)
             .ConfigureAwait(false);
     }
 }

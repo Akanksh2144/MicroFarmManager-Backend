@@ -29,7 +29,7 @@ public sealed class PlanningIntegrationTests
         Assert.True(proposal.TotalTrays > 0);
 
         // 2. Commit
-        var commitResult = await service.CommitPlanAsync(farmId, facilityId, planningDate, horizonEnd);
+        var commitResult = await service.CommitPlanAsync(farmId, facilityId, planningDate, horizonEnd, Guid.NewGuid());
         Assert.NotNull(commitResult);
         Assert.Equal(1, commitResult.BatchesCreated);
         Assert.Equal(proposal.TotalTrays, commitResult.TotalTraysPlanned);
@@ -88,6 +88,8 @@ public sealed class PlanningIntegrationTests
             FarmId farmId,
             Guid facilityId,
             ProductionPlanProposal proposal,
+            Guid idempotencyKey,
+            DateOnly horizonEnd,
             CancellationToken cancellationToken = default)
         {
             SaveBatchesCalled = true;

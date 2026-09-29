@@ -60,6 +60,10 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<SystemAlertRecord> SystemAlerts => Set<SystemAlertRecord>();
 
+    public DbSet<ProductRecipeItemRecord> ProductRecipeItems => Set<ProductRecipeItemRecord>();
+
+    public DbSet<ProductionPlanVersionRecord> ProductionPlanVersions => Set<ProductionPlanVersionRecord>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -220,6 +224,21 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("system_alerts");
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Metadata).HasColumnType("jsonb");
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<ProductRecipeItemRecord>(entity =>
+        {
+            entity.ToTable("product_recipe_items");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<ProductionPlanVersionRecord>(entity =>
+        {
+            entity.ToTable("production_plan_versions");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.Summary).HasColumnType("jsonb");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 

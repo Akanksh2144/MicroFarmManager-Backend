@@ -21,5 +21,6 @@ public interface IProductionPlanningService
         Guid facilityId,
         DateOnly planningDate,
         DateOnly horizonEnd,
+        Guid idempotencyKey,
         CancellationToken cancellationToken = default);
 }
