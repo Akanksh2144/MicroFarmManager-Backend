@@ -96,6 +96,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("crop_varieties");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_crop_varieties_crop_org, so a new crop is inserted first.
+            entity.HasOne<CropRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.CropId, record.OrganizationId })
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId });
         });
 
         modelBuilder.Entity<GrowingRecipeRecord>(entity =>
@@ -103,6 +109,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("growing_recipes");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_growing_recipes_variety_org, so a new variety is inserted first.
+            entity.HasOne<CropVarietyRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.CropVarietyId, record.OrganizationId })
+                .HasPrincipalKey(variety => new { variety.Id, variety.OrganizationId });
         });
 
         modelBuilder.Entity<CustomerRecord>(entity =>
@@ -204,6 +216,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_products_variety_org, so a new variety is inserted first.
+            entity.HasOne<CropVarietyRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.CropVarietyId, record.OrganizationId })
+                .HasPrincipalKey(variety => new { variety.Id, variety.OrganizationId });
         });
 
         modelBuilder.Entity<HarvestLogRecord>(entity =>

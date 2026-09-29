@@ -297,10 +297,10 @@ public static partial class ProductEndpoints
         return app;
     }
 
-    private static string NormalizeSku(string raw) =>
+    internal static string NormalizeSku(string raw) =>
         WhitespacePattern().Replace(raw.Trim().ToLowerInvariant(), "-");
 
-    private static string SkuFromName(string name)
+    internal static string SkuFromName(string name)
     {
         var slug = NonSkuCharacters().Replace(name.ToLowerInvariant(), "-").Trim('-');
         return slug.Length > 50 ? slug[..50].TrimEnd('-') : slug;
@@ -387,7 +387,7 @@ public static partial class ProductEndpoints
     }
 
     [GeneratedRegex("^[a-z0-9_-]{2,50}$")]
-    private static partial Regex SkuPattern();
+    internal static partial Regex SkuPattern();
 
     [GeneratedRegex("^[A-Z]{3}$")]
     private static partial Regex CurrencyPattern();
