@@ -4,8 +4,9 @@ using MicroFarmManager.Domain.Scheduling;
 namespace MicroFarmManager.Application.Planning;
 
 /// <summary>
-/// Persists batches generated from a committed production plan proposal
-/// and marks corresponding demand allocations.
+/// Persists batches generated from a committed production plan proposal,
+/// advances demand allocation on the covered order lines, and records an
+/// idempotent plan version.
 /// </summary>
 public interface IProductionPlanStore
 {
@@ -13,5 +14,7 @@ public interface IProductionPlanStore
         FarmId farmId,
         Guid facilityId,
         ProductionPlanProposal proposal,
+        Guid idempotencyKey,
+        DateOnly horizonEnd,
         CancellationToken cancellationToken = default);
 }
