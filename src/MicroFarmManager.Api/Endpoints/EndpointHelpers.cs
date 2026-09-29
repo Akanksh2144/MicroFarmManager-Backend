@@ -5,6 +5,9 @@ namespace MicroFarmManager.Api.Endpoints;
 
 internal static class EndpointHelpers
 {
+    // Raised by the schema's plan-limit triggers (enforce_plan_limits).
+    private const string PlanLimitReached = "53400";
+
     /// <summary>
     /// The schema carries real constraints (unique batch numbers, production
     /// type integrity, timeline ordering). Translating them into HTTP responses
@@ -41,6 +44,14 @@ internal static class EndpointHelpers
                     title: "Missing required value",
                     detail: Describe(postgres),
                     statusCode: StatusCodes.Status400BadRequest),
+                PostgresErrorCodes.RaiseException => Results.Problem(
+                    title: "Business rule violated",
+                    detail: Describe(postgres),
+                    statusCode: StatusCodes.Status409Conflict),
+                PlanLimitReached => Results.Problem(
+                    title: "Plan limit reached",
+                    detail: Describe(postgres),
+                    statusCode: StatusCodes.Status402PaymentRequired),
                 _ => Results.Problem(
                     title: "Database error",
                     detail: Describe(postgres),

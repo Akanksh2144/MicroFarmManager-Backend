@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.RegularExpressions;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -12,7 +13,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// Inventory and consumables tracking: consumables, seed lots, balances, and ledger adjustments.
 /// Directly maps to Supabase tables: consumable_items, seed_lots, inventory_balances, inventory_transactions, and inventory_locations.
 /// </summary>
-public static class InventoryEndpoints
+public static partial class InventoryEndpoints
 {
     public static IEndpointRouteBuilder MapInventoryEndpoints(this IEndpointRouteBuilder app)
     {
@@ -213,6 +214,24 @@ public static class InventoryEndpoints
                     $"Unknown category. Expected one of: {string.Join(", ", PgEnum.Labels<ConsumableCategory>())}.");
             }
 
+            var sku = request.Sku.Trim().ToLowerInvariant();
+            if (!SkuPattern().IsMatch(sku))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Sku), "SKU must be 2-50 characters: letters, numbers, hyphens or underscores.");
+            }
+
+            if (!TryResolveBaseUnit(request.BaseUnit, out var uomDimension, out var baseUnit))
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.BaseUnit),
+                    "Base unit must be each, gram or milliliter. Record larger quantities in these units (1 kg = 1000 gram).");
+            }
+
+            if (request.ReorderQuantity is <= 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.ReorderQuantity), "Reorder quantity must be greater than zero when set.");
+            }
+
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
             var category = PgEnum.ParseOrDefault(request.Category, ConsumableCategory.General);
             var now = DateTimeOffset.UtcNow;
@@ -222,12 +241,13 @@ public static class InventoryEndpoints
                 Id = Guid.NewGuid(),
                 OrganizationId = tenant.FarmId.Value,
                 Name = request.Name.Trim(),
-                Sku = request.Sku.Trim().ToUpperInvariant(),
+                Sku = sku,
                 Category = category,
-                BaseUnit = string.IsNullOrWhiteSpace(request.BaseUnit) ? "units" : request.BaseUnit.Trim(),
+                UomDimension = uomDimension,
+                BaseUnit = baseUnit,
                 DefaultCostPerUnit = request.DefaultCostPerUnit ?? 0m,
                 ReorderPoint = request.ReorderPoint ?? 0m,
-                ReorderQuantity = request.ReorderQuantity ?? 0m,
+                ReorderQuantity = request.ReorderQuantity,
                 Description = request.Description?.Trim(),
                 IsActive = true,
                 CreatedAt = now,
@@ -342,7 +362,7 @@ public static class InventoryEndpoints
                     OrganizationId = tenant.FarmId.Value,
                     FacilityId = facility.Id,
                     Name = "Main Storage",
-                    Code = "MAIN-01",
+                    Code = "main-01",
                     LocationType = InventoryLocationType.Shelf,
                     IsActive = true,
                     CreatedAt = DateTimeOffset.UtcNow,
@@ -482,6 +502,30 @@ public static class InventoryEndpoints
 
         return app;
     }
+
+    // chk_consumables_canonical_uom: quantities are stored in one base unit
+    // per dimension so balances and costs never mix grams with kilograms.
+    private static bool TryResolveBaseUnit(string? input, out UomDimension dimension, out string baseUnit)
+    {
+        switch (input?.Trim().ToLowerInvariant())
+        {
+            case null or "" or "each" or "unit" or "units" or "piece" or "pieces" or "pcs":
+                (dimension, baseUnit) = (UomDimension.Count, "each");
+                return true;
+            case "gram" or "grams" or "g":
+                (dimension, baseUnit) = (UomDimension.Mass, "gram");
+                return true;
+            case "milliliter" or "milliliters" or "millilitre" or "millilitres" or "ml":
+                (dimension, baseUnit) = (UomDimension.Volume, "milliliter");
+                return true;
+            default:
+                (dimension, baseUnit) = (UomDimension.Count, string.Empty);
+                return false;
+        }
+    }
+
+    [GeneratedRegex("^[a-z0-9_-]{2,50}$")]
+    private static partial Regex SkuPattern();
 }
 
 public sealed record UnifiedInventoryItemResponse(
@@ -508,7 +552,7 @@ public sealed record ConsumableItemResponse(
     string BaseUnit,
     decimal DefaultCostPerUnit,
     decimal ReorderPoint,
-    decimal ReorderQuantity,
+    decimal? ReorderQuantity,
     string? Description,
     bool IsActive)
 {

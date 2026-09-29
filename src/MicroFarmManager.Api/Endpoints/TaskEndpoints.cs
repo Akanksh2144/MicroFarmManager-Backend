@@ -362,7 +362,7 @@ public static class TaskEndpoints
 
             var dueDate = request.DueDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
             var scheduledStart = request.ScheduledStartAt ?? new DateTimeOffset(dueDate.ToDateTime(new TimeOnly(8, 0)), TimeSpan.Zero);
-            var taskNumber = $"TSK-{dueDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..4].ToUpperInvariant()}";
+            var taskNumber = $"tsk-{dueDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..4]}";
 
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
 

@@ -134,6 +134,13 @@ public sealed class MicroFarmDbContext : DbContext
             entity.Property(record => record.LineTax).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.LineTotal).ValueGeneratedOnAddOrUpdate();
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_sales_order_lines_order_org. Declaring it is what makes
+            // EF insert the order before its lines in a single SaveChanges.
+            entity.HasOne<SalesOrderRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.SalesOrderId, record.OrganizationId })
+                .HasPrincipalKey(order => new { order.Id, order.OrganizationId });
         });
 
         modelBuilder.Entity<BatchRecord>(entity =>
@@ -170,6 +177,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_inv_tx_balance_org, so a new balance is inserted first.
+            entity.HasOne<InventoryBalanceRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.BalanceId, record.OrganizationId })
+                .HasPrincipalKey(balance => new { balance.Id, balance.OrganizationId });
         });
 
         modelBuilder.Entity<SalesOrderAllocationRecord>(entity =>
@@ -177,6 +190,13 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("sales_order_allocations");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_order_alloc_stock_org, so stock created during an
+            // allocation is inserted before the allocation row.
+            entity.HasOne<PackagedStockRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.PackagedStockId, record.OrganizationId })
+                .HasPrincipalKey(stock => new { stock.Id, stock.OrganizationId });
         });
 
         modelBuilder.Entity<ProductRecord>(entity =>
@@ -217,6 +237,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.Property(record => record.QuantityAvailable).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_inv_balances_location_org, so a new location is inserted first.
+            entity.HasOne<InventoryLocationRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.LocationId, record.FacilityId, record.OrganizationId })
+                .HasPrincipalKey(location => new { location.Id, location.FacilityId, location.OrganizationId });
         });
 
         modelBuilder.Entity<SystemAlertRecord>(entity =>

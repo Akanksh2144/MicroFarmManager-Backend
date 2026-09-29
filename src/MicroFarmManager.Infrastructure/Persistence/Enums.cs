@@ -151,6 +151,13 @@ public enum OperationalTaskStatus
     [PgName("cancelled")] Cancelled,
 }
 
+public enum UomDimension
+{
+    [PgName("count")] Count,
+    [PgName("mass")] Mass,
+    [PgName("volume")] Volume,
+}
+
 public enum ConsumableCategory
 {
     [PgName("substrate")] Substrate,
