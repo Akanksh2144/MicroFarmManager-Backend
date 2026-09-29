@@ -39,6 +39,14 @@ public static class IntegrationDatabase
         await command.ExecuteNonQueryAsync();
         return userId;
     }
+
+    /// <summary>Reads a single value for asserting on rows the API does not expose.</summary>
+    public static async Task<T> ScalarAsync<T>(string sql, Guid id)
+    {
+        await using var command = AdminDataSource.Value.CreateCommand(sql);
+        command.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
+        return (T)(await command.ExecuteScalarAsync())!;
+    }
 }
 
 /// <summary>A fact that is skipped when no integration database is configured.</summary>

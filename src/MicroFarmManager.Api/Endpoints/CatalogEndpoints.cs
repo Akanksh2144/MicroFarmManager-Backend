@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -205,15 +206,15 @@ public static class CatalogEndpoints
                     z.target_dli,
                     z.display_order,
                     z.is_active,
-                    count(distinct r.id) as racks_count,
-                    coalesce(sum(s.tray_capacity), 0) as total_tray_capacity
+                    (select count(*) from public.racks r where r.zone_id = z.id and r.is_active) as racks_count,
+                    (select coalesce(sum(s.tray_capacity), 0)
+                       from public.shelves s
+                       join public.racks r on r.id = s.rack_id and r.is_active
+                      where s.zone_id = z.id and s.is_active) as total_tray_capacity
                 from public.facility_zones z
                 join public.facilities f on f.id = z.facility_id
-                left join public.racks r on r.zone_id = z.id and r.is_active = true
-                left join public.shelves s on s.zone_id = z.id and s.is_active = true
                 where z.organization_id = @org_id
                   and (@facility_id is null or z.facility_id = @facility_id)
-                group by z.id, f.name
                 order by z.display_order, z.name;
             """;
             cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
@@ -351,6 +352,149 @@ public static class CatalogEndpoints
         .WithName("CreateFacilityZone")
         .RequirePermission("facilities:manage");
 
+        // Read as raw JSON because an explicit null clears an environment target
+        // while a missing field leaves it alone.
+        group.MapPatch("/zones/{id:guid}", async (
+            Guid id,
+            [FromBody] JsonElement body,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            ClaimsPrincipal user,
+            CancellationToken cancellationToken) =>
+        {
+            if (body.ValueKind != JsonValueKind.Object)
+            {
+                return EndpointHelpers.Invalid("body", "Expected a JSON object.");
+            }
+
+            UpdateZoneRequest request;
+            try
+            {
+                request = body.Deserialize<UpdateZoneRequest>(JsonSerializerOptions.Web)!;
+            }
+            catch (JsonException)
+            {
+                return EndpointHelpers.Invalid("body", "One or more fields have the wrong type.");
+            }
+
+            bool Sent(string field) => body.TryGetProperty(field, out _);
+
+            if (request.Name is not null && string.IsNullOrWhiteSpace(request.Name))
+                return EndpointHelpers.Invalid(nameof(request.Name), "Zone name cannot be blank.");
+            if (request.RacksCount is < 1)
+                return EndpointHelpers.Invalid(nameof(request.RacksCount), "A grow room needs at least one rack.");
+            if (request.TotalTraySlots is < 1)
+                return EndpointHelpers.Invalid(nameof(request.TotalTraySlots), "Tray slots must be at least one.");
+
+            Guid.TryParse(user.FindFirstValue("sub"), out var userId);
+
+            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+
+            Guid facilityId;
+            string code;
+            await using (var load = new NpgsqlCommand(
+                "select facility_id, code from public.facility_zones where id = @id and organization_id = @org_id for update;",
+                conn,
+                tx))
+            {
+                load.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
+                load.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+                await using var reader = await load.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken))
+                {
+                    return Results.NotFound();
+                }
+
+                facilityId = reader.GetGuid(0);
+                code = reader.GetString(1);
+            }
+
+            // Racks and shelves carry the facility in their keys, so a room
+            // cannot be carried over to another site.
+            if (request.FacilityId is { } requestedFacility && requestedFacility != facilityId)
+            {
+                return EndpointHelpers.InUse("A grow room cannot move to another facility. Create it there instead.");
+            }
+
+            try
+            {
+                await using (var update = new NpgsqlCommand("""
+                    update public.facility_zones set
+                        name = coalesce(@name, name),
+                        code = coalesce(@code, code),
+                        zone_type = coalesce(@zone_type::zone_type, zone_type),
+                        environment_type = coalesce(@env_type::environment_type, environment_type),
+                        target_temp_celsius = case when @set_temp then @target_temp else target_temp_celsius end,
+                        target_humidity_percent = case when @set_rh then @target_rh else target_humidity_percent end,
+                        target_co2_ppm = case when @set_co2 then @co2 else target_co2_ppm end,
+                        target_dli = case when @set_dli then @dli else target_dli end,
+                        updated_at = now(),
+                        updated_by_user_id = @user_id
+                    where id = @id
+                    returning code;
+                    """, conn, tx))
+                {
+                    update.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
+                    update.Parameters.AddWithValue("name", NpgsqlDbType.Varchar, (object?)request.Name?.Trim() ?? DBNull.Value);
+                    update.Parameters.AddWithValue("code", NpgsqlDbType.Varchar, (object?)EndpointHelpers.NullIfBlank(request.Code) ?? DBNull.Value);
+                    update.Parameters.AddWithValue("zone_type", NpgsqlDbType.Text, (object?)EndpointHelpers.NullIfBlank(request.ZoneType)?.ToLowerInvariant() ?? DBNull.Value);
+                    update.Parameters.AddWithValue("env_type", NpgsqlDbType.Text, (object?)EndpointHelpers.NullIfBlank(request.EnvironmentType)?.ToLowerInvariant() ?? DBNull.Value);
+                    update.Parameters.AddWithValue("set_temp", NpgsqlDbType.Boolean, Sent("targetTempCelsius"));
+                    update.Parameters.AddWithValue("target_temp", NpgsqlDbType.Numeric, (object?)request.TargetTempCelsius ?? DBNull.Value);
+                    update.Parameters.AddWithValue("set_rh", NpgsqlDbType.Boolean, Sent("targetHumidityPercent"));
+                    update.Parameters.AddWithValue("target_rh", NpgsqlDbType.Numeric, (object?)request.TargetHumidityPercent ?? DBNull.Value);
+                    update.Parameters.AddWithValue("set_co2", NpgsqlDbType.Boolean, Sent("targetCo2Ppm"));
+                    update.Parameters.AddWithValue("co2", NpgsqlDbType.Integer, (object?)request.TargetCo2Ppm ?? DBNull.Value);
+                    update.Parameters.AddWithValue("set_dli", NpgsqlDbType.Boolean, Sent("targetDli"));
+                    update.Parameters.AddWithValue("dli", NpgsqlDbType.Numeric, (object?)request.TargetDli ?? DBNull.Value);
+                    update.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId == Guid.Empty ? DBNull.Value : (object)userId);
+                    code = (string)(await update.ExecuteScalarAsync(cancellationToken))!;
+                }
+
+                if (request.RacksCount.HasValue || request.TotalTraySlots.HasValue)
+                {
+                    await ZoneRacks.SyncAsync(
+                        conn,
+                        tx,
+                        tenant.FarmId.Value,
+                        facilityId,
+                        id,
+                        code,
+                        request.RacksCount,
+                        request.TotalTraySlots,
+                        cancellationToken);
+                }
+
+                await tx.CommitAsync(cancellationToken);
+            }
+            catch (PostgresException postgres) when (postgres.SqlState == PostgresErrorCodes.InvalidTextRepresentation)
+            {
+                return Results.Problem(
+                    title: "Invalid value",
+                    detail: postgres.MessageText,
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+            catch (PostgresException postgres) when (postgres.SqlState == PostgresErrorCodes.UniqueViolation)
+            {
+                return Results.Problem(
+                    title: "Duplicate value",
+                    detail: "Another grow room at this facility already uses that code.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+            catch (PostgresException postgres) when (postgres.SqlState == PostgresErrorCodes.CheckViolation)
+            {
+                return Results.Problem(
+                    title: "Constraint violated",
+                    detail: $"{postgres.MessageText} (constraint: {postgres.ConstraintName})",
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+
+            return Results.NoContent();
+        })
+        .WithName("UpdateFacilityZone")
+        .RequirePermission("facilities:manage");
+
         group.MapDelete("/zones/{id:guid}", async (
             Guid id,
             [FromServices] NpgsqlDataSource dataSource,
@@ -432,6 +576,100 @@ public static class CatalogEndpoints
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateCrop")
+        .RequirePermission("crops:manage");
+
+        group.MapPatch("/{id:guid}", async (
+            Guid id,
+            UpdateCropRequest request,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var crop = await db.Crops
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (crop is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (request.Name is not null)
+            {
+                if (string.IsNullOrWhiteSpace(request.Name))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Name), "Name cannot be blank.");
+                }
+
+                crop.Name = request.Name.Trim();
+            }
+
+            if (request.Category is not null)
+            {
+                if (!PgEnum.TryParse<CropCategory>(request.Category, out var category))
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.Category),
+                        $"Unknown category. Expected one of: {string.Join(", ", PgEnum.Labels<CropCategory>())}.");
+                }
+
+                crop.CropCategory = category;
+            }
+
+            if (request.BotanicalName is not null) crop.BotanicalName = EndpointHelpers.NullIfBlank(request.BotanicalName);
+            if (request.ColorHex is not null) crop.ColorHex = EndpointHelpers.NullIfBlank(request.ColorHex);
+            if (request.Description is not null) crop.Description = EndpointHelpers.NullIfBlank(request.Description);
+            if (request.IsActive is { } isActive) crop.IsActive = isActive;
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Ok(CropResponse.From(crop)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("UpdateCrop")
+        .RequirePermission("crops:manage");
+
+        // An unused crop is removed along with its varieties and recipes. Once
+        // anything was grown, stocked or sold from it, it is archived instead so
+        // that history keeps pointing at a real record.
+        group.MapDelete("/{id:guid}", async (
+            Guid id,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var crop = await db.Crops
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (crop is null)
+            {
+                return Results.NotFound();
+            }
+
+            db.Crops.Remove(crop);
+            if (await EndpointHelpers.TryDeleteAsync(db, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.NoContent();
+            }
+
+            var archived = await db.Crops.FirstAsync(record => record.Id == id, cancellationToken).ConfigureAwait(false);
+            archived.IsActive = false;
+
+            var varieties = await db.CropVarieties
+                .Where(variety => variety.CropId == id)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            var varietyIds = varieties.Select(variety => (Guid?)variety.Id).ToList();
+            varieties.ForEach(variety => variety.IsActive = false);
+
+            var recipes = await db.GrowingRecipes
+                .Where(recipe => varietyIds.Contains(recipe.CropVarietyId))
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            recipes.ForEach(recipe => recipe.IsActive = false);
+
+            return await EndpointHelpers.SaveAsync(db, () => Results.NoContent(), cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("DeleteCrop")
         .RequirePermission("crops:manage");
     }
 
@@ -678,6 +916,162 @@ public static class CatalogEndpoints
         })
         .WithName("CreateRecipe")
         .RequirePermission("recipes:create");
+
+        // Batches snapshot the recipe when they are planned, so edits here only
+        // shape future batches.
+        group.MapPatch("/{id:guid}", async (
+            Guid id,
+            UpdateRecipeRequest request,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var recipe = await db.GrowingRecipes
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (recipe is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (request.RecipeType is not null
+                && (!PgEnum.TryParse<RecipeType>(request.RecipeType, out var recipeType) || recipeType != recipe.RecipeType))
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.RecipeType),
+                    "A recipe's type cannot change. Create a new recipe instead.");
+            }
+
+            if (request.Name is not null)
+            {
+                if (string.IsNullOrWhiteSpace(request.Name))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Name), "Name cannot be blank.");
+                }
+
+                recipe.Name = request.Name.Trim();
+            }
+
+            if (request.SeedDensityGrams is { } density)
+            {
+                if (density <= 0)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.SeedDensityGrams), "Seed density must be greater than zero.");
+                }
+
+                recipe.SeedDensityGrams = density;
+            }
+
+            if (request.ExpectedYieldGrams is { } yield)
+            {
+                if (yield <= 0)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.ExpectedYieldGrams), "Expected yield must be greater than zero.");
+                }
+
+                recipe.ExpectedYieldGrams = yield;
+            }
+
+            if (request.SoakHours is { } soak)
+            {
+                if (soak is < 0 or > 168)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.SoakHours), "Soak hours must be between 0 and 168.");
+                }
+
+                recipe.SoakHours = soak;
+            }
+
+            if (request.GerminationDays is < 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.GerminationDays), "Germination days cannot be negative.");
+            }
+
+            if (request.LightDays is < 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.LightDays), "Light days cannot be negative.");
+            }
+
+            recipe.GerminationDays = request.GerminationDays ?? recipe.GerminationDays;
+            recipe.LightDays = request.LightDays ?? recipe.LightDays;
+            if (recipe.GerminationDays + recipe.LightDays <= 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.LightDays), "The grow cycle must be at least part of a day.");
+            }
+
+            if (request.TraySize is not null)
+            {
+                if (!PgEnum.TryParse<TraySize>(request.TraySize, out var traySize))
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.TraySize),
+                        $"Unknown tray size. Expected one of: {string.Join(", ", PgEnum.Labels<TraySize>())}.");
+                }
+
+                recipe.TraySize = traySize;
+            }
+
+            if (request.Medium is not null)
+            {
+                if (!PgEnum.TryParse<GrowingMedium>(request.Medium, out var medium))
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.Medium),
+                        $"Unknown medium. Expected one of: {string.Join(", ", PgEnum.Labels<GrowingMedium>())}.");
+                }
+
+                recipe.Medium = medium;
+            }
+
+            if (request.Description is not null) recipe.Description = EndpointHelpers.NullIfBlank(request.Description);
+            if (request.IsActive is { } isActive) recipe.IsActive = isActive;
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Ok(RecipeResponse.From(recipe)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("UpdateRecipe")
+        .RequirePermission("recipes:edit");
+
+        // Deleting would null out growing_recipe_id on past batches, so a recipe
+        // that has been used is archived instead.
+        group.MapDelete("/{id:guid}", async (
+            Guid id,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var recipe = await db.GrowingRecipes
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (recipe is null)
+            {
+                return Results.NotFound();
+            }
+
+            var used = await db.Batches
+                .AnyAsync(batch => batch.GrowingRecipeId == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!used)
+            {
+                db.GrowingRecipes.Remove(recipe);
+                if (await EndpointHelpers.TryDeleteAsync(db, cancellationToken).ConfigureAwait(false))
+                {
+                    return Results.NoContent();
+                }
+
+                recipe = await db.GrowingRecipes.FirstAsync(record => record.Id == id, cancellationToken).ConfigureAwait(false);
+            }
+
+            recipe.IsActive = false;
+            recipe.IsDefault = false;
+
+            return await EndpointHelpers.SaveAsync(db, () => Results.NoContent(), cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("DeleteRecipe")
+        .RequirePermission("recipes:delete");
     }
 }
 
@@ -778,6 +1172,21 @@ public sealed record CreateZoneRequest(
     int? RacksCount,
     int? TotalTraySlots);
 
+public sealed record UpdateZoneRequest
+{
+    public Guid? FacilityId { get; init; }
+    public string? Name { get; init; }
+    public string? Code { get; init; }
+    public string? ZoneType { get; init; }
+    public string? EnvironmentType { get; init; }
+    public decimal? TargetTempCelsius { get; init; }
+    public decimal? TargetHumidityPercent { get; init; }
+    public int? TargetCo2Ppm { get; init; }
+    public decimal? TargetDli { get; init; }
+    public int? RacksCount { get; init; }
+    public int? TotalTraySlots { get; init; }
+}
+
 public sealed record CreateCropRequest
 {
     public string Name { get; init; } = string.Empty;
@@ -789,6 +1198,21 @@ public sealed record CreateCropRequest
     public string? ColorHex { get; init; }
 
     public string? Description { get; init; }
+}
+
+public sealed record UpdateCropRequest
+{
+    public string? Name { get; init; }
+
+    public string? BotanicalName { get; init; }
+
+    public string? Category { get; init; }
+
+    public string? ColorHex { get; init; }
+
+    public string? Description { get; init; }
+
+    public bool? IsActive { get; init; }
 }
 
 public sealed record CropResponse(
@@ -890,6 +1314,31 @@ public sealed record CreateRecipeRequest
     public string? Instructions { get; init; }
 
     public bool IsDefault { get; init; }
+}
+
+public sealed record UpdateRecipeRequest
+{
+    public string? Name { get; init; }
+
+    public string? Description { get; init; }
+
+    public string? RecipeType { get; init; }
+
+    public string? TraySize { get; init; }
+
+    public string? Medium { get; init; }
+
+    public decimal? SeedDensityGrams { get; init; }
+
+    public decimal? SoakHours { get; init; }
+
+    public decimal? GerminationDays { get; init; }
+
+    public decimal? LightDays { get; init; }
+
+    public decimal? ExpectedYieldGrams { get; init; }
+
+    public bool? IsActive { get; init; }
 }
 
 public sealed record RecipeResponse(

@@ -395,6 +395,203 @@ public static class BatchEndpoints
         .WithName("TerminateBatch")
         .RequirePermission("production:batch_terminate");
 
+        group.MapPatch("/{id:guid}", async (
+            Guid id,
+            UpdateBatchRequest request,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissionChecker,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            var batch = await db.Batches
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (batch is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (batch.Status is BatchStatus.Completed or BatchStatus.Terminated)
+            {
+                return Results.Problem(
+                    title: "Batch already closed",
+                    detail: $"This batch is '{PgEnum.Label(batch.Status)}' and can no longer be edited.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (request.Status is not null && request.Status != PgEnum.Label(batch.Status))
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.Status),
+                    "Change the stage with advance, harvest or terminate.");
+            }
+
+            var facilityChanges = request.FacilityId is { } newFacility && newFacility != batch.FacilityId;
+            var replans = request.TrayCountPlanned.HasValue || request.PlannedSowAt.HasValue
+                || request.PlannedHarvestAt.HasValue || facilityChanges;
+
+            if (replans && batch.Status != BatchStatus.Planned)
+            {
+                return Results.Problem(
+                    title: "Batch already started",
+                    detail: "Trays, schedule and facility can only change while the batch is planned.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (request.BatchNumber is not null)
+            {
+                if (string.IsNullOrWhiteSpace(request.BatchNumber))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.BatchNumber), "Batch number cannot be blank.");
+                }
+
+                batch.BatchNumber = request.BatchNumber.Trim();
+            }
+
+            if (request.TrayCountPlanned is { } trays)
+            {
+                if (trays <= 0)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.TrayCountPlanned), "Tray count must be greater than zero.");
+                }
+
+                batch.TrayCountPlanned = trays;
+                batch.ExpectedYieldTotalGrams = Math.Round(batch.ExpectedYieldPerTrayGrams * trays, 1);
+            }
+
+            var tasks = await db.Tasks
+                .Where(task => task.BatchId == id)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (facilityChanges)
+            {
+                // Tasks reference the batch together with its facility, so the
+                // schema cannot move one without the other.
+                if (tasks.Count > 0)
+                {
+                    return EndpointHelpers.InUse(
+                        "This batch already has scheduled tasks at its facility. Delete the batch and plan it again at the new facility.");
+                }
+
+                var facilityId = request.FacilityId!.Value;
+                if (!await db.Facilities.AnyAsync(facility => facility.Id == facilityId, cancellationToken).ConfigureAwait(false))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
+                }
+
+                if (!await permissionChecker.HasFacilityAccessAsync(facilityId, cancellationToken).ConfigureAwait(false))
+                {
+                    return PermissionAuthorizationExtensions.FacilityAccessDenied();
+                }
+
+                batch.FacilityId = facilityId;
+            }
+
+            if (request.PlannedSowAt.HasValue || request.PlannedHarvestAt.HasValue)
+            {
+                var cycle = batch.PlannedHarvestAt - batch.PlannedSowAt;
+                var sowAt = request.PlannedSowAt ?? request.PlannedHarvestAt!.Value - cycle;
+                var harvestAt = request.PlannedHarvestAt ?? sowAt + cycle;
+
+                if (harvestAt < sowAt)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.PlannedHarvestAt), "Harvest cannot be before sowing.");
+                }
+
+                var shift = sowAt - batch.PlannedSowAt;
+                var lightAt = sowAt + TimeSpan.FromDays((double)batch.GerminationDays);
+
+                batch.PlannedSowAt = sowAt;
+                batch.PlannedHarvestAt = harvestAt;
+                batch.PlannedLightAt = lightAt > harvestAt ? harvestAt : lightAt;
+                batch.PlannedSoakAt = batch.SoakHours > 0 ? sowAt - TimeSpan.FromHours((double)batch.SoakHours) : null;
+
+                foreach (var task in tasks.Where(task => task.Status is OperationalTaskStatus.Pending or OperationalTaskStatus.Assigned))
+                {
+                    task.DueDate = DateOnly.FromDateTime((task.DueDate.ToDateTime(TimeOnly.MinValue) + shift).Date);
+                    task.ScheduledStartAt += shift;
+                    task.ScheduledEndAt += shift;
+                }
+            }
+
+            if (request.Notes is not null) batch.Notes = EndpointHelpers.NullIfBlank(request.Notes);
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () =>
+                {
+                    realtime.Publish(tenant.FarmId.Value, "batch.updated", new
+                    {
+                        batchId = batch.Id,
+                        batchNumber = batch.BatchNumber,
+                        status = PgEnum.Label(batch.Status),
+                        action = "edited",
+                    });
+                    return Results.Ok(BatchResponse.From(batch));
+                },
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("UpdateBatch")
+        .RequirePermission("production:batch_edit");
+
+        // Only a plan can be withdrawn. Once seed has been soaked or sown the
+        // batch is part of the production record and must be terminated.
+        group.MapDelete("/{id:guid}", async (
+            Guid id,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            var batch = await db.Batches
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (batch is null)
+            {
+                return Results.NotFound();
+            }
+
+            if (batch.Status != BatchStatus.Planned)
+            {
+                return EndpointHelpers.InUse(
+                    $"This batch is '{PgEnum.Label(batch.Status)}'. Only planned batches can be deleted; terminate it instead.");
+            }
+
+            var tasks = await db.Tasks
+                .Where(task => task.BatchId == id)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (tasks.Any(task => task.Status is OperationalTaskStatus.InProgress or OperationalTaskStatus.Completed))
+            {
+                return EndpointHelpers.InUse(
+                    "Work has already been recorded against this batch's tasks. Terminate the batch instead.");
+            }
+
+            db.Tasks.RemoveRange(tasks);
+            db.Batches.Remove(batch);
+
+            if (!await EndpointHelpers.TryDeleteAsync(db, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.InUse(
+                    "Stock, labour or harvest records point at this batch. Terminate it instead.");
+            }
+
+            realtime.Publish(tenant.FarmId.Value, "batch.updated", new
+            {
+                batchId = id,
+                batchNumber = batch.BatchNumber,
+                action = "deleted",
+            });
+            return Results.NoContent();
+        })
+        .WithName("DeleteBatch")
+        .RequirePermission("production:batch_create");
+
         return app;
     }
 
@@ -447,6 +644,24 @@ public sealed record HarvestBatchRequest
     public DateTimeOffset? HarvestedAt { get; init; }
 
     public string? Notes { get; init; }
+}
+
+public sealed record UpdateBatchRequest
+{
+    public string? BatchNumber { get; init; }
+
+    public int? TrayCountPlanned { get; init; }
+
+    public DateTimeOffset? PlannedSowAt { get; init; }
+
+    public DateTimeOffset? PlannedHarvestAt { get; init; }
+
+    public Guid? FacilityId { get; init; }
+
+    public string? Notes { get; init; }
+
+    /// <summary>Accepted only when unchanged; stages move through their own endpoints.</summary>
+    public string? Status { get; init; }
 }
 
 public sealed record TerminateBatchRequest
