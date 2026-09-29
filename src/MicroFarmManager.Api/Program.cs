@@ -3,8 +3,42 @@ using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Domain.Scheduling;
 using MicroFarmManager.Infrastructure;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Sentry reads its settings from the "Sentry" section (Sentry__Dsn etc.) and stays
+// disabled when no DSN is configured, so local runs and tests send nothing.
+var sentryDsn = builder.Configuration["Sentry:Dsn"];
+var sentryEnvironment = builder.Configuration["Sentry:Environment"]
+    ?? builder.Environment.EnvironmentName.ToLowerInvariant();
+
+builder.WebHost.UseSentry(options =>
+{
+    options.Environment = sentryEnvironment;
+    options.Release ??= Environment.GetEnvironmentVariable("RAILWAY_GIT_COMMIT_SHA");
+    options.UseOtlp();
+});
+
+if (!string.IsNullOrWhiteSpace(sentryDsn))
+{
+    var traceSampleRate = builder.Configuration.GetValue<double?>("Sentry:TracesSampleRate") ?? 0;
+
+    builder.Services.AddOpenTelemetry()
+        .ConfigureResource(resource => resource
+            .AddService("microfarmmanager-backend")
+            .AddAttributes([new KeyValuePair<string, object>("deployment.environment.name", sentryEnvironment)]))
+        .WithTracing(tracing => tracing
+            .SetSampler(new ParentBasedSampler(new TraceIdRatioBasedSampler(traceSampleRate)))
+            .AddAspNetCoreInstrumentation(options =>
+                options.Filter = context => !context.Request.Path.StartsWithSegments("/health"))
+            .AddHttpClientInstrumentation(options =>
+                options.FilterHttpRequestMessage = request =>
+                    request.RequestUri?.Host.EndsWith(".sentry.io", StringComparison.OrdinalIgnoreCase) != true)
+            .AddSource("Npgsql")
+            .AddSentryOtlpExporter(sentryDsn));
+}
 
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
