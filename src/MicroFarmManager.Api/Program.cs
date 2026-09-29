@@ -160,3 +160,5 @@ app.MapNotificationEndpoints();
 app.MapRealtimeEndpoints();
 
 app.Run();
+
+public partial class Program;

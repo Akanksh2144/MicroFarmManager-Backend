@@ -59,3 +59,72 @@ jobs:
             echo '```'
           } > ci-failure.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file ci-failure.md
+
+  # Runs the API against a database rebuilt from the schema repo's migrations,
+  # so SQL that does not match the real schema fails here instead of in production.
+  integration-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout database schema
+        uses: actions/checkout@v4
+        with:
+          repository: Akanksh2144/MicroFarmManager-DB
+          ref: main
+          path: schema
+          # github.token can only read this repository; while the schema repo
+          # is private, DB_REPO_TOKEN must grant contents:read on it.
+          token: ${{ secrets.DB_REPO_TOKEN || github.token }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Install Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Start Supabase from the schema migrations
+        working-directory: schema
+        run: supabase start --exclude studio,imgproxy,vector,logflare,edge-runtime
+
+      - name: Build
+        run: |
+          set -o pipefail
+          dotnet build tests/MicroFarmManager.IntegrationTests --configuration Release 2>&1 | tee -a build.log
+
+      - name: Integration tests
+        env:
+          INTEGRATION_DATABASE_URL: Host=127.0.0.1;Port=54322;Database=postgres;Username=postgres;Password=postgres
+        run: |
+          set -o pipefail
+          dotnet test tests/MicroFarmManager.IntegrationTests --configuration Release --no-build --verbosity normal 2>&1 | tee -a build.log
+
+      - name: Report failure on the pull request
+        if: failure() && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "## CI failure report"
+            echo
+            echo "Commit \`${GITHUB_SHA}\`"
+            echo
+            echo "### Errors"
+            echo
+            echo '```text'
+            grep -E "error [A-Z]+[0-9]+|: error|Build FAILED|Failed!" build.log | head -n 60 || echo "(no matching error lines)"
+            echo '```'
+            echo
+            echo "### Last 80 lines"
+            echo
+            echo '```text'
+            tail -n 80 build.log || echo "(no log captured)"
+            echo '```'
+          } > ci-failure.md
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file ci-failure.md
