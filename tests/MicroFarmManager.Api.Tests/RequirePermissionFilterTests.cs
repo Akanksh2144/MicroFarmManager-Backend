@@ -76,6 +76,7 @@ public sealed class RequirePermissionFilterTests
         IPermissionChecker checker)
     {
         var services = new ServiceCollection()
+            .AddLogging()
             .AddSingleton(checker)
             .BuildServiceProvider();
         var context = new DefaultHttpContext { RequestServices = services };
