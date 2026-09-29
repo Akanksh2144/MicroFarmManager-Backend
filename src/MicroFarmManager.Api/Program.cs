@@ -27,7 +27,6 @@ if (connectionString.StartsWith("postgres://", StringComparison.OrdinalIgnoreCas
         Username = userInfo.Length > 0 ? Uri.UnescapeDataString(userInfo[0]) : "postgres",
         Password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "",
         SslMode = Npgsql.SslMode.Require,
-        TrustServerCertificate = true,
     };
     connectionString = csb.ConnectionString;
 }
@@ -35,8 +34,17 @@ if (connectionString.StartsWith("postgres://", StringComparison.OrdinalIgnoreCas
 builder.Services.AddMicroFarmInfrastructure(connectionString);
 
 // The browser client is served from a different origin, so CORS is part of the
-// deployment contract. Configure Cors:AllowedOrigins in production.
-var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+// deployment contract. Outside Development the API refuses to start without an
+// explicit origin list rather than silently accepting every origin.
+var allowedOrigins = CorsOrigins.Normalize(
+    builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>());
+
+if (allowedOrigins.Length == 0 && !builder.Environment.IsDevelopment())
+{
+    throw new InvalidOperationException(
+        "Cors:AllowedOrigins is empty. Set Cors__AllowedOrigins__0 (and __1, ...) to the web app origins, " +
+        "e.g. https://app.microfarmmanager.com.");
+}
 
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 {
@@ -65,6 +73,7 @@ app.MapOpenApi().AllowAnonymous();
 
 app.MapGet("/health", async (
     [Microsoft.AspNetCore.Mvc.FromServices] Npgsql.NpgsqlDataSource dataSource,
+    [Microsoft.AspNetCore.Mvc.FromServices] ILoggerFactory loggerFactory,
     CancellationToken cancellationToken) =>
 {
     try
@@ -81,13 +90,16 @@ app.MapGet("/health", async (
             timestampUtc = DateTimeOffset.UtcNow,
         });
     }
-    catch (Exception ex)
+    catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
     {
+        // The endpoint is anonymous; connection errors name hosts and users, so
+        // they go to the logs only.
+        loggerFactory.CreateLogger("Health").LogError(ex, "Health check could not reach the database.");
+
         return Results.Json(new
         {
             status = "unhealthy",
             database = "disconnected",
-            error = ex.Message,
             timestampUtc = DateTimeOffset.UtcNow,
         }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
