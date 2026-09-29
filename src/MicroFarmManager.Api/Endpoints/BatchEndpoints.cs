@@ -572,14 +572,20 @@ public static class BatchEndpoints
                     "Work has already been recorded against this batch's tasks. Terminate the batch instead.");
             }
 
+            // The task-to-batch key is not in the EF model, so EF cannot order
+            // these deletes itself.
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
             db.Tasks.RemoveRange(tasks);
-            db.Batches.Remove(batch);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
+            db.Batches.Remove(batch);
             if (!await EndpointHelpers.TryDeleteAsync(db, cancellationToken).ConfigureAwait(false))
             {
                 return EndpointHelpers.InUse(
                     "Stock, labour or harvest records point at this batch. Terminate it instead.");
             }
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
             realtime.Publish(tenant.FarmId.Value, "batch.updated", new
             {
