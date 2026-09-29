@@ -1,4 +1,5 @@
 using MicroFarmManager.Domain.Scheduling;
+using MicroFarmManager.Infrastructure.Persistence;
 
 namespace MicroFarmManager.Infrastructure.Planning;
 
