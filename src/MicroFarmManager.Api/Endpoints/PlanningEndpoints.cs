@@ -62,6 +62,7 @@ public static class PlanningEndpoints
             [FromServices] IProductionPlanningService planningService,
             [FromServices] ITenantContext tenant,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] IPermissionChecker permissionChecker,
             CancellationToken cancellationToken) =>
         {
             if (request.FacilityId == Guid.Empty)
@@ -82,6 +83,11 @@ public static class PlanningEndpoints
             if (!facilityExists)
             {
                 return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility not found.");
+            }
+
+            if (!await permissionChecker.HasFacilityAccessAsync(request.FacilityId, cancellationToken).ConfigureAwait(false))
+            {
+                return PermissionAuthorizationExtensions.FacilityAccessDenied();
             }
 
             var planDate = request.PlanningDate ?? await FarmTodayAsync(db, cancellationToken).ConfigureAwait(false);

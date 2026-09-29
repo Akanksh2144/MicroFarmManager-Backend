@@ -387,6 +387,7 @@ public static class OrderEndpoints
             UpdateOrderStatusRequest request,
             ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] IPermissionChecker permissionChecker,
             CancellationToken cancellationToken) =>
         {
             var order = await db.SalesOrders
@@ -403,6 +404,12 @@ public static class OrderEndpoints
                 return EndpointHelpers.Invalid(
                     nameof(request.Status),
                     $"Unknown status. Expected one of: {string.Join(", ", PgEnum.Labels<SalesOrderStatus>())}.");
+            }
+
+            var requiredPermission = RequiredPermissionForStatus(targetStatus);
+            if (!await permissionChecker.HasPermissionAsync(requiredPermission, cancellationToken).ConfigureAwait(false))
+            {
+                return PermissionAuthorizationExtensions.PermissionDenied(requiredPermission);
             }
 
             if (!IsAllowedOrderTransition(order.Status, targetStatus))
@@ -479,6 +486,19 @@ public static class OrderEndpoints
 
         return app;
     }
+
+    /// <summary>
+    /// Floor staff move orders through packing and delivery; commercial changes
+    /// (confirming or cancelling) stay with whoever edits orders.
+    /// </summary>
+    public static string RequiredPermissionForStatus(SalesOrderStatus target) => target switch
+    {
+        SalesOrderStatus.InPreparation
+            or SalesOrderStatus.Packed
+            or SalesOrderStatus.OutForDelivery
+            or SalesOrderStatus.Delivered => "orders:fulfill",
+        _ => "orders:edit",
+    };
 
     private static bool IsAllowedOrderTransition(SalesOrderStatus current, SalesOrderStatus target) => (current, target) switch
     {

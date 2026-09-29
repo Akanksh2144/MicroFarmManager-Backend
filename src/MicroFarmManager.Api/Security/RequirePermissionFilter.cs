@@ -43,4 +43,16 @@ public static class PermissionAuthorizationExtensions
 
         return builder.AddEndpointFilter(new RequirePermissionFilter(anyOf));
     }
+
+    /// <summary>403 problem for handlers that check a permission after loading the target.</summary>
+    public static IResult PermissionDenied(string permissionCode) => Results.Problem(
+        title: "Permission denied",
+        detail: $"This action requires: {permissionCode}.",
+        statusCode: StatusCodes.Status403Forbidden);
+
+    /// <summary>403 problem when the caller's membership does not cover the facility.</summary>
+    public static IResult FacilityAccessDenied() => Results.Problem(
+        title: "Permission denied",
+        detail: "Your membership does not have access to this facility.",
+        statusCode: StatusCodes.Status403Forbidden);
 }
