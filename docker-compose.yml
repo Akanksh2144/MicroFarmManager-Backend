@@ -32,17 +32,5 @@ services:
       postgres:
         condition: service_healthy
 
-  worker:
-    build:
-      context: .
-      dockerfile: Dockerfile.worker
-    container_name: microfarm-worker
-    environment:
-      - DOTNET_ENVIRONMENT=Development
-      - ConnectionStrings__Postgres=Host=postgres;Port=5432;Database=microfarm;Username=microfarm;Password=microfarm
-    depends_on:
-      postgres:
-        condition: service_healthy
-
 volumes:
   microfarm-postgres-data:

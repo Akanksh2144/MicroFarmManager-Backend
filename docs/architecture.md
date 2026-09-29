@@ -19,9 +19,20 @@ MicroFarmManager.Api  ->  Application  ->  Domain
 - **Application** holds use cases and abstractions such as `ITenantContext` and
   `IPlanningDataProvider`.
 - **Infrastructure** implements those abstractions with EF Core and PostgreSQL.
-- **Api** is a thin HTTP surface: minimal APIs, DTOs, OpenAPI.
-- **Worker** runs scheduled work: plan refresh, task generation, subscription
-  cutoffs, reminders.
+- **Api** is a thin HTTP surface: minimal APIs, DTOs, OpenAPI. It also hosts
+  scheduled work (operational alerts today; plan refresh, task generation,
+  subscription cutoffs and reminders later) as background services. These move
+  to a separate Worker deployable only when that need is measured.
+
+## Realtime
+
+Any process publishes an event with `pg_notify` on the `mfm_realtime` channel.
+Each API instance holds one connection that `LISTEN`s on that channel and
+forwards events to its connected `/api/v1/realtime/stream` clients of the same
+organization. The listener needs a session-level connection: Supabase's
+transaction pooler (port 6543) does not deliver notifications. Delivery is
+best-effort: events raised while the listener is reconnecting are not replayed,
+so the database stays the source of truth.
 
 ## Scheduling engine
 

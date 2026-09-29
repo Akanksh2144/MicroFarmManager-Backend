@@ -5,22 +5,24 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
-namespace MicroFarmManager.Worker;
+namespace MicroFarmManager.Infrastructure.Operations;
 
 /// <summary>
 /// Operational monitoring worker: periodically scans for overdue batches,
-/// pending order cutoffs, and low seed inventory, writing actionable alerts
+/// pending order cutoffs, and expiring packaged stock, writing actionable alerts
 /// to the database and broadcasting events to connected operators.
+/// Runs inside every host that registers it, so register it in one process only.
 /// </summary>
-public sealed class PlanningHeartbeatWorker(
-    ILogger<PlanningHeartbeatWorker> logger,
-    IServiceScopeFactory scopeFactory) : BackgroundService
+public sealed class OperationalAlertsWorker(
+    ILogger<OperationalAlertsWorker> logger,
+    IServiceScopeFactory scopeFactory,
+    IRealtimeEventService realtime) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMinutes(5);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        logger.LogInformation("Planning and operations worker started.");
+        logger.LogInformation("Operational alerts worker started.");
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -43,24 +45,17 @@ public sealed class PlanningHeartbeatWorker(
             }
         }
 
-        logger.LogInformation("Planning and operations worker stopped.");
+        logger.LogInformation("Operational alerts worker stopped.");
     }
 
     private async Task PerformOperationalCheckAsync(CancellationToken cancellationToken)
     {
         using var scope = scopeFactory.CreateScope();
-        var db = scope.ServiceProvider.GetService<MicroFarmDbContext>();
-        var realtime = scope.ServiceProvider.GetService<IRealtimeEventService>();
-
-        if (db is null)
-        {
-            logger.LogInformation("Worker heartbeat tick at {TimestampUtc}.", DateTimeOffset.UtcNow);
-            return;
-        }
+        var db = scope.ServiceProvider.GetRequiredService<MicroFarmDbContext>();
 
         var now = DateTimeOffset.UtcNow;
         var today = DateOnly.FromDateTime(now.UtcDateTime);
-        var createdAlertsCount = 0;
+        var newAlerts = new List<SystemAlertRecord>();
 
         // 1. Check for active batches overdue for harvest
         var overdueBatches = await db.Batches
@@ -101,14 +96,7 @@ public sealed class PlanningHeartbeatWorker(
                 };
 
                 db.SystemAlerts.Add(alert);
-                createdAlertsCount++;
-
-                realtime?.Publish(b.OrganizationId, "alert.created", new
-                {
-                    alertId = alert.Id,
-                    title = alert.Title,
-                    severity = alert.Severity,
-                });
+                newAlerts.Add(alert);
             }
         }
 
@@ -152,14 +140,7 @@ public sealed class PlanningHeartbeatWorker(
                 };
 
                 db.SystemAlerts.Add(alert);
-                createdAlertsCount++;
-
-                realtime?.Publish(o.OrganizationId, "alert.created", new
-                {
-                    alertId = alert.Id,
-                    title = alert.Title,
-                    severity = alert.Severity,
-                });
+                newAlerts.Add(alert);
             }
         }
 
@@ -202,27 +183,32 @@ public sealed class PlanningHeartbeatWorker(
                 };
 
                 db.SystemAlerts.Add(alert);
-                createdAlertsCount++;
-
-                realtime?.Publish(s.OrganizationId, "alert.created", new
-                {
-                    alertId = alert.Id,
-                    title = alert.Title,
-                    severity = alert.Severity,
-                });
+                newAlerts.Add(alert);
             }
         }
 
-        if (createdAlertsCount > 0)
+        if (newAlerts.Count > 0)
         {
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            logger.LogInformation("Worker generated and saved {Count} actionable alerts.", createdAlertsCount);
+            logger.LogInformation("Worker generated and saved {Count} actionable alerts.", newAlerts.Count);
+
+            foreach (var alert in newAlerts)
+            {
+                realtime.Publish(alert.OrganizationId, "alert.created", new
+                {
+                    alertId = alert.Id,
+                    alertType = alert.AlertType,
+                    severity = alert.Severity,
+                    title = alert.Title,
+                    message = alert.Message,
+                });
+            }
         }
 
         logger.LogInformation(
             "Worker operational pass complete. Upcoming orders: {OrderCount}, Overdue batches: {BatchCount}, New alerts: {AlertCount}.",
             upcomingOrders.Count,
             overdueBatches.Count,
-            createdAlertsCount);
+            newAlerts.Count);
     }
 }
