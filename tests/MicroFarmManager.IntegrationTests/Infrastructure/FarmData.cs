@@ -42,6 +42,34 @@ public static class FarmData
         return recipe.Id();
     }
 
+    public static async Task<Guid> CreateProductAsync(
+        this TestFarm farm,
+        Guid varietyId,
+        string name = "Sunflower 100g",
+        decimal unitPrice = 150m)
+    {
+        var product = await farm.Client.PostExpectingAsync("/api/v1/products", new
+        {
+            name = $"{name} {Guid.NewGuid():N}"[..(name.Length + 7)],
+            cropVarietyId = varietyId,
+            targetNetWeightGrams = 100m,
+            unitPrice,
+        }, HttpStatusCode.Created);
+        return product.Id();
+    }
+
+    public static async Task<Guid> CreateBatchAsync(this TestFarm farm, Guid recipeId, int trayCount)
+    {
+        var batch = await farm.Client.PostExpectingAsync("/api/v1/batches", new
+        {
+            facilityId = farm.RequireFacility(),
+            recipeId,
+            trayCount,
+            targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
+        }, HttpStatusCode.Created);
+        return batch.Id();
+    }
+
     public static async Task<Guid> CreateCustomerAsync(this TestFarm farm, string name = "Green Bowl Cafe")
     {
         var customer = await farm.Client.PostExpectingAsync("/api/v1/customers", new

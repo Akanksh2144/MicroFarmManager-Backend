@@ -70,6 +70,86 @@ public sealed class ProductionTests(ApiFactory factory)
             $"/api/v1/batches/{batch.Id()}/harvest", new { actualYieldGrams = 820m, wasteGrams = 20m }, HttpStatusCode.OK);
 
         Assert.Equal("completed", harvested.Text("status"));
+
+        var logs = await farm.Client.GetExpectingOkAsync($"/api/v1/harvest/logs?batchId={batch.Id()}");
+        var log = Assert.Single(logs.EnumerateArray());
+        Assert.Equal(2, log.GetProperty("traysHarvested").GetInt32());
+        Assert.Equal(840m, log.GetProperty("grossYieldGrams").GetDecimal());
+        Assert.Equal(820m, log.GetProperty("netYieldGrams").GetDecimal());
+    }
+
+    [IntegrationFact]
+    public async Task PartialHarvestsAddUpAndTheFinalHarvestClosesTheBatch()
+    {
+        var farm = await factory.CreateFarmAsync("partial");
+        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var batchId = await farm.CreateBatchAsync(recipeId, trayCount: 4);
+
+        await farm.Client.PostExpectingAsync(
+            "/api/v1/harvest/log", new { batchId, traysHarvested = 1, grossYieldGrams = 400m, cullWasteGrams = 10m }, HttpStatusCode.Created);
+        var afterFirst = await farm.Client.GetExpectingOkAsync($"/api/v1/batches/{batchId}");
+        Assert.Equal("harvesting", afterFirst.Text("status"));
+
+        using var tooManyTrays = await farm.Client.PostAsJsonAsync(
+            "/api/v1/harvest/log", new { batchId, traysHarvested = 4, grossYieldGrams = 1600m });
+        await tooManyTrays.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        var closed = await farm.Client.PostExpectingAsync(
+            $"/api/v1/batches/{batchId}/harvest", new { actualYieldGrams = 1200m, wasteGrams = 30m }, HttpStatusCode.OK);
+        Assert.Equal("completed", closed.Text("status"));
+        Assert.Equal(1590m, closed.GetProperty("actualYieldTotalGrams").GetDecimal());
+        Assert.Equal(40m, closed.GetProperty("wasteGrams").GetDecimal());
+
+        var logs = await farm.Client.GetExpectingOkAsync($"/api/v1/harvest/logs?batchId={batchId}");
+        Assert.Equal(4, logs.EnumerateArray().Sum(log => log.GetProperty("traysHarvested").GetInt32()));
+
+        using var logAfterClose = await farm.Client.PostAsJsonAsync(
+            "/api/v1/harvest/log", new { batchId, traysHarvested = 1, grossYieldGrams = 100m });
+        await logAfterClose.AssertStatusAsync(HttpStatusCode.Conflict);
+    }
+
+    [IntegrationFact]
+    public async Task EmptyHarvestIsRejected()
+    {
+        var farm = await factory.CreateFarmAsync("empty");
+        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var batchId = await farm.CreateBatchAsync(recipeId, trayCount: 2);
+
+        using var response = await farm.Client.PostAsJsonAsync($"/api/v1/batches/{batchId}/harvest", new { actualYieldGrams = 0m });
+
+        await response.AssertStatusAsync(HttpStatusCode.BadRequest);
+    }
+
+    [IntegrationFact]
+    public async Task PackagedLotMustComeFromAHarvestOfTheSameVariety()
+    {
+        var farm = await factory.CreateFarmAsync("lotsrc");
+        var sunflower = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
+        var radish = await farm.CreateVarietyAsync(await farm.CreateCropAsync("Radish"));
+        var batchId = await farm.CreateBatchAsync(await farm.CreateRecipeAsync(sunflower), trayCount: 2);
+        await farm.Client.PostExpectingAsync(
+            $"/api/v1/batches/{batchId}/harvest", new { actualYieldGrams = 800m }, HttpStatusCode.OK);
+        var logs = await farm.Client.GetExpectingOkAsync($"/api/v1/harvest/logs?batchId={batchId}");
+        var harvestLogId = logs[0].Id();
+
+        var radishProduct = await farm.CreateProductAsync(radish, "Radish 50g");
+        using var mismatched = await farm.Client.PostAsJsonAsync("/api/v1/packaged-stock", new
+        {
+            facilityId = farm.RequireFacility(),
+            productId = radishProduct,
+            primaryHarvestLogId = harvestLogId,
+            unitsPackaged = 8,
+        });
+        await mismatched.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        var sunflowerProduct = await farm.CreateProductAsync(sunflower);
+        await farm.Client.PostExpectingAsync("/api/v1/packaged-stock", new
+        {
+            facilityId = farm.RequireFacility(),
+            productId = sunflowerProduct,
+            primaryHarvestLogId = harvestLogId,
+            unitsPackaged = 8,
+        }, HttpStatusCode.Created);
     }
 
     [IntegrationFact]

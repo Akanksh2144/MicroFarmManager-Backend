@@ -269,6 +269,45 @@ public static class PackagedStockEndpoints
                 return Results.NotFound(new { error = "Product not found." });
             }
 
+            if (request.PrimaryHarvestLogId is { } harvestLogId)
+            {
+                var harvest = await db.HarvestLogs
+                    .AsNoTracking()
+                    .Where(log => log.Id == harvestLogId)
+                    .Select(log => new { log.FacilityId, log.BatchId })
+                    .FirstOrDefaultAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (harvest is null)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.PrimaryHarvestLogId), "Harvest not found.");
+                }
+
+                if (harvest.FacilityId != request.FacilityId)
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.PrimaryHarvestLogId),
+                        "The harvest was recorded at a different facility.");
+                }
+
+                if (product.ProductType == ProductType.SingleVarietyCut)
+                {
+                    var harvestVarietyId = await db.Batches
+                        .AsNoTracking()
+                        .Where(batch => batch.Id == harvest.BatchId)
+                        .Select(batch => batch.CropVarietyId)
+                        .FirstOrDefaultAsync(cancellationToken)
+                        .ConfigureAwait(false);
+
+                    if (harvestVarietyId != product.CropVarietyId)
+                    {
+                        return EndpointHelpers.Invalid(
+                            nameof(request.PrimaryHarvestLogId),
+                            "The harvest is a different variety from this product.");
+                    }
+                }
+            }
+
             var today = DateOnly.FromDateTime(DateTime.UtcNow);
             var packDate = request.PackDate ?? today;
             var bestByDate = request.BestByDate ?? packDate.AddDays(product.ExpectedShelfLifeDays > 0 ? product.ExpectedShelfLifeDays : 7);

@@ -147,6 +147,7 @@ app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
 app.MapCatalogEndpoints();
+app.MapProductEndpoints();
 app.MapCustomerEndpoints();
 app.MapOrderEndpoints();
 app.MapBatchEndpoints();
