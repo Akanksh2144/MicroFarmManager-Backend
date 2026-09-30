@@ -1,0 +1,154 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+
+namespace MicroFarmManager.Infrastructure.Push;
+
+/// <summary>The fields of a Google service-account key file that FCM needs.</summary>
+public sealed record FirebaseServiceAccount(string ProjectId, string ClientEmail, string PrivateKey, string TokenUri)
+{
+    public static FirebaseServiceAccount Parse(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var root = document.RootElement;
+        string Read(string name) => root.TryGetProperty(name, out var value) && value.GetString() is { Length: > 0 } text
+            ? text
+            : throw new InvalidOperationException($"Firebase service account is missing '{name}'.");
+
+        return new FirebaseServiceAccount(
+            Read("project_id"),
+            Read("client_email"),
+            Read("private_key"),
+            root.TryGetProperty("token_uri", out var uri) && uri.GetString() is { Length: > 0 } tokenUri
+                ? tokenUri
+                : "https://oauth2.googleapis.com/token");
+    }
+}
+
+public enum PushResult
+{
+    Sent,
+    InvalidToken,
+    Failed,
+}
+
+/// <summary>
+/// Sends through the FCM HTTP v1 API, authenticating with a service-account
+/// JWT exchanged for a short-lived OAuth token.
+/// </summary>
+public sealed class FcmSender(FirebaseServiceAccount account, ILogger<FcmSender> logger) : IDisposable
+{
+    private const string Scope = "https://www.googleapis.com/auth/firebase.messaging";
+
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly SemaphoreSlim _tokenLock = new(1, 1);
+    private string? _accessToken;
+    private DateTimeOffset _accessTokenExpiresAt;
+
+    public async Task<PushResult> SendAsync(
+        string deviceToken,
+        string title,
+        string body,
+        IReadOnlyDictionary<string, string> data,
+        CancellationToken cancellationToken)
+    {
+        var accessToken = await GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"https://fcm.googleapis.com/v1/projects/{account.ProjectId}/messages:send")
+        {
+            Content = JsonContent.Create(new
+            {
+                message = new
+                {
+                    token = deviceToken,
+                    notification = new { title, body },
+                    data,
+                    android = new { priority = "high" },
+                    apns = new { payload = new { aps = new { sound = "default" } } },
+                },
+            }),
+        };
+        request.Headers.Authorization = new("Bearer", accessToken);
+
+        using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        if (response.IsSuccessStatusCode)
+        {
+            return PushResult.Sent;
+        }
+
+        var error = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound || error.Contains("UNREGISTERED", StringComparison.Ordinal))
+        {
+            return PushResult.InvalidToken;
+        }
+
+        logger.LogWarning("FCM send failed with {Status}: {Error}", (int)response.StatusCode, error);
+        return PushResult.Failed;
+    }
+
+    private async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken)
+    {
+        if (_accessToken is not null && DateTimeOffset.UtcNow < _accessTokenExpiresAt)
+        {
+            return _accessToken;
+        }
+
+        await _tokenLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_accessToken is not null && DateTimeOffset.UtcNow < _accessTokenExpiresAt)
+            {
+                return _accessToken;
+            }
+
+            using var content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                ["assertion"] = CreateAssertion(),
+            });
+            using var response = await _http.PostAsync(account.TokenUri, content, cancellationToken).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
+            _accessToken = json.RootElement.GetProperty("access_token").GetString()
+                ?? throw new InvalidOperationException("Google token response had no access_token.");
+            var lifetime = json.RootElement.TryGetProperty("expires_in", out var expires) ? expires.GetInt32() : 3600;
+            _accessTokenExpiresAt = DateTimeOffset.UtcNow.AddSeconds(Math.Max(60, lifetime - 120));
+            return _accessToken;
+        }
+        finally
+        {
+            _tokenLock.Release();
+        }
+    }
+
+    private string CreateAssertion()
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var header = Base64Url(JsonSerializer.SerializeToUtf8Bytes(new { alg = "RS256", typ = "JWT" }));
+        var claims = Base64Url(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            iss = account.ClientEmail,
+            scope = Scope,
+            aud = account.TokenUri,
+            iat = now,
+            exp = now + 3600,
+        }));
+        var signingInput = $"{header}.{claims}";
+
+        using var rsa = RSA.Create();
+        rsa.ImportFromPem(account.PrivateKey);
+        var signature = rsa.SignData(Encoding.ASCII.GetBytes(signingInput), HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        return $"{signingInput}.{Base64Url(signature)}";
+    }
+
+    private static string Base64Url(byte[] bytes) =>
+        Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    public void Dispose()
+    {
+        _http.Dispose();
+        _tokenLock.Dispose();
+    }
+}

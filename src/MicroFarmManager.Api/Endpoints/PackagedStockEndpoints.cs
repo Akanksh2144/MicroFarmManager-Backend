@@ -1,13 +1,20 @@
 using System.Security.Claims;
+using System.Text.Json;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
+using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace MicroFarmManager.Api.Endpoints;
 
 public static class PackagedStockEndpoints
 {
+    private static readonly string[] ViewPermissions = ["inventory:view", "orders:view", "orders:fulfill", "production:batch_view"];
+
     public static IEndpointRouteBuilder MapPackagedStockEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/packaged-stock").RequireAuthorization();
@@ -15,6 +22,8 @@ public static class PackagedStockEndpoints
         // 1. List packaged stock items with joined product metadata
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] CallerAccess caller,
             string? search,
             string? status,
             Guid? productId,
@@ -22,7 +31,10 @@ public static class PackagedStockEndpoints
             int? expiringWithinDays,
             CancellationToken cancellationToken) =>
         {
-            var query = db.PackagedStock.AsNoTracking();
+            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var allFacilities = scope.AllFacilities;
+            var allowed = scope.Ids;
+            var query = db.PackagedStock.AsNoTracking().Where(p => allFacilities || allowed.Contains(p.FacilityId));
 
             if (productId.HasValue && productId.Value != Guid.Empty)
             {
@@ -148,13 +160,20 @@ public static class PackagedStockEndpoints
 
             return Results.Ok(result.ToList());
         })
-        .WithName("ListPackagedStock");
+        .WithName("ListPackagedStock")
+        .RequirePermission(ViewPermissions);
 
         // 2. Aggregated SKUs inventory view
         group.MapGet("/skus", async (
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] CallerAccess caller,
             CancellationToken cancellationToken) =>
         {
+            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var allFacilities = scope.AllFacilities;
+            var allowed = scope.Ids;
+
             var products = await db.Products
                 .AsNoTracking()
                 .Where(p => p.IsActive)
@@ -164,19 +183,15 @@ public static class PackagedStockEndpoints
 
             var stocks = await db.PackagedStock
                 .AsNoTracking()
+                .Where(s => allFacilities || allowed.Contains(s.FacilityId))
                 .Where(s => s.Status == PackagedStockStatus.Available || s.Status == PackagedStockStatus.Allocated)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
+            var today = DateOnly.FromDateTime(DateTime.UtcNow);
             var stockByProduct = stocks
                 .GroupBy(s => s.ProductId)
-                .ToDictionary(
-                    g => g.Key,
-                    g => new
-                    {
-                        OnHand = g.Sum(x => x.UnitsOnHand),
-                        Reserved = g.Sum(x => x.UnitsReserved),
-                    });
+                .ToDictionary(g => g.Key, g => SkuCounts.From(g, today));
 
             var varietyIds = products.Where(p => p.CropVarietyId.HasValue).Select(p => p.CropVarietyId!.Value).Distinct().ToList();
             var varieties = await db.CropVarieties
@@ -194,10 +209,7 @@ public static class PackagedStockEndpoints
 
             var response = products.Select(p =>
             {
-                stockByProduct.TryGetValue(p.Id, out var counts);
-                var currentStock = counts?.OnHand ?? 0;
-                var committed = counts?.Reserved ?? 0;
-                var available = Math.Max(0, currentStock - committed);
+                var counts = stockByProduct.GetValueOrDefault(p.Id, SkuCounts.Empty);
 
                 CropVarietyRecord? variety = null;
                 CropRecord? crop = null;
@@ -206,207 +218,269 @@ public static class PackagedStockEndpoints
                     crops.TryGetValue(variety.CropId, out crop);
                 }
 
-                string status = available switch
-                {
-                    > 10 => "In Stock",
-                    > 0 => "Low Stock",
-                    _ => "Out of Stock",
-                };
-
                 return new FinishedGoodSkuResponse(
                     p.Id,
                     p.Sku,
                     p.Name,
-                    crop?.Name ?? "Microgreen",
-                    variety?.Name ?? string.Empty,
+                    crop?.Name,
+                    variety?.Name,
                     p.UnitPrice,
                     p.Currency.Trim(),
-                    p.TargetNetWeightGrams ?? 0m,
+                    p.TargetNetWeightGrams,
                     p.ExpectedShelfLifeDays,
-                    currentStock,
-                    committed,
-                    available,
-                    status);
+                    counts.OnHand,
+                    counts.Reserved,
+                    counts.Available,
+                    SkuStatus(counts.Available, lowStockThreshold: null),
+                    counts.Expired,
+                    null);
             });
 
             return Results.Ok(response);
         })
-        .WithName("ListPackagedStockSkus");
+        .WithName("ListPackagedStockSkus")
+        .RequirePermission(ViewPermissions);
 
-        // 3. Create fresh packaged stock run
+        // 3. Record a packaging run: harvested grams become packaged units.
         group.MapPost("/", async (
             CreatePackagedStockRequest request,
             ClaimsPrincipal user,
-            [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] CallerAccess caller,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
-            if (request.ProductId == Guid.Empty)
-            {
-                return EndpointHelpers.Invalid(nameof(request.ProductId), "Product is required.");
-            }
-
-            if (request.FacilityId == Guid.Empty)
-            {
-                return EndpointHelpers.Invalid(nameof(request.FacilityId), "Facility is required.");
-            }
-
-            if (request.UnitsPackaged <= 0)
-            {
-                return EndpointHelpers.Invalid(nameof(request.UnitsPackaged), "Units packaged must be greater than zero.");
-            }
-
-            var product = await db.Products
-                .AsNoTracking()
-                .FirstOrDefaultAsync(p => p.Id == request.ProductId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (product is null)
-            {
-                return Results.NotFound(new { error = "Product not found." });
-            }
-
             var today = DateOnly.FromDateTime(DateTime.UtcNow);
-            var packDate = request.PackDate ?? today;
-            var bestByDate = request.BestByDate ?? packDate.AddDays(product.ExpectedShelfLifeDays > 0 ? product.ExpectedShelfLifeDays : 7);
+            var errors = ValidatePackagingRun(request, today);
+            if (errors.Count > 0)
+            {
+                return Results.ValidationProblem(errors);
+            }
 
+            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            if (!scope.Allows(request.FacilityId))
+            {
+                return EndpointHelpers.FacilityForbidden();
+            }
+
+            var orgId = tenant.FarmId.Value;
             var lotNumber = string.IsNullOrWhiteSpace(request.PackageLotNumber)
                 ? $"PKG-{DateTime.UtcNow:yyyyMMdd}-{Random.Shared.Next(1000, 9999)}"
                 : request.PackageLotNumber.Trim().ToUpperInvariant();
 
-            Guid.TryParse(user.FindFirstValue("sub"), out var userId);
-
-            var stock = new PackagedStockRecord
+            PackagingRunResponse? created = null;
+            var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
             {
-                Id = Guid.NewGuid(),
-                OrganizationId = tenant.FarmId.Value,
-                FacilityId = request.FacilityId,
-                ProductId = request.ProductId,
-                LocationId = request.LocationId,
-                PackageLotNumber = lotNumber,
-                PrimaryHarvestLogId = request.PrimaryHarvestLogId,
-                Status = PackagedStockStatus.Available,
-                UnitsPackaged = request.UnitsPackaged,
-                UnitsOnHand = request.UnitsPackaged,
-                UnitsReserved = 0,
-                ActualNetWeightGrams = request.ActualNetWeightGrams ?? product.TargetNetWeightGrams,
-                UnitCost = request.UnitCost ?? 0m,
-                PackDate = packDate,
-                BestByDate = bestByDate,
-                Notes = request.Notes?.Trim(),
-                CreatedAt = DateTimeOffset.UtcNow,
-                UpdatedAt = DateTimeOffset.UtcNow,
-                UpdatedByUserId = userId == Guid.Empty ? null : userId,
-            };
-
-            db.PackagedStock.Add(stock);
-
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () =>
+                decimal? targetNetWeight;
+                await using (var product = EndpointHelpers.Sql(connection, transaction,
+                    "select target_net_weight_grams from public.products where id = @id and organization_id = @org_id"))
                 {
-                    realtime.Publish(tenant.FarmId.Value, "stock.packaged", new
+                    product.Parameters.AddTyped("id", NpgsqlDbType.Uuid, request.ProductId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    await using var reader = await product.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        stockId = stock.Id,
-                        lotNumber = stock.PackageLotNumber,
-                        productId = stock.ProductId,
-                        units = stock.UnitsPackaged,
-                    });
+                        return EndpointHelpers.Invalid(nameof(request.ProductId), "Product not found.");
+                    }
 
-                    return Results.Created($"/api/v1/packaged-stock/{stock.Id}", new
+                    targetNetWeight = reader.IsDBNull(0) ? null : reader.GetDecimal(0);
+                }
+
+                var allocations = request.HarvestAllocations is { Count: > 0 }
+                    ? request.HarvestAllocations
+                    : null;
+                if (allocations is null)
+                {
+                    var gramsPerUnit = request.ActualNetWeightGrams ?? targetNetWeight;
+                    if (gramsPerUnit is not > 0)
                     {
-                        id = stock.Id,
-                        packageLotNumber = stock.PackageLotNumber,
-                        unitsPackaged = stock.UnitsPackaged,
-                        packDate = stock.PackDate,
-                        bestByDate = stock.BestByDate,
-                    });
-                },
-                cancellationToken).ConfigureAwait(false);
+                        return EndpointHelpers.Invalid(
+                            nameof(request.HarvestAllocations),
+                            "The product has no target net weight, so give harvestAllocations with the grams used from each harvest.");
+                    }
+
+                    allocations = [new PackagingHarvestAllocation(request.PrimaryHarvestLogId!.Value, gramsPerUnit.Value * request.UnitsPackaged)];
+                }
+
+                var payload = JsonSerializer.Serialize(allocations.Select(a => new Dictionary<string, object>
+                {
+                    ["harvest_log_id"] = a.HarvestLogId,
+                    ["grams_used"] = a.Grams,
+                }));
+
+                Guid stockId;
+                await using (var run = EndpointHelpers.Sql(connection, transaction, """
+                    select public.execute_packaging_run(
+                        @org_id, @facility_id, @product_id, @location_id, @lot_number, @units, @allocations,
+                        @best_by, @net_weight, @packaging_balance_id, @packaging_quantity, @unit_cost, @notes)
+                    """))
+                {
+                    run.Parameters
+                        .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                        .AddTyped("facility_id", NpgsqlDbType.Uuid, request.FacilityId)
+                        .AddTyped("product_id", NpgsqlDbType.Uuid, request.ProductId)
+                        .AddTyped("location_id", NpgsqlDbType.Uuid, request.LocationId)
+                        .AddTyped("lot_number", NpgsqlDbType.Varchar, lotNumber)
+                        .AddTyped("units", NpgsqlDbType.Integer, request.UnitsPackaged)
+                        .AddTyped("allocations", NpgsqlDbType.Jsonb, payload)
+                        .AddTyped("best_by", NpgsqlDbType.Date, request.BestByDate)
+                        .AddTyped("net_weight", NpgsqlDbType.Numeric, request.ActualNetWeightGrams ?? targetNetWeight)
+                        .AddTyped("packaging_balance_id", NpgsqlDbType.Uuid, request.PackagingBalanceId)
+                        .AddTyped("packaging_quantity", NpgsqlDbType.Numeric, request.PackagingQuantity)
+                        .AddTyped("unit_cost", NpgsqlDbType.Numeric, request.UnitCost ?? 0m)
+                        .AddTyped("notes", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Notes));
+                    stockId = (Guid)(await run.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+                }
+
+                await using (var read = EndpointHelpers.Sql(connection, transaction,
+                    "select package_lot_number, units_packaged, units_on_hand, pack_date, best_by_date, primary_harvest_log_id from public.packaged_stock where id = @id"))
+                {
+                    read.Parameters.AddTyped("id", NpgsqlDbType.Uuid, stockId);
+                    await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    created = new PackagingRunResponse(
+                        stockId,
+                        reader.GetString(0),
+                        reader.GetInt32(1),
+                        reader.GetInt32(2),
+                        reader.GetFieldValue<DateOnly>(3),
+                        reader.GetFieldValue<DateOnly>(4),
+                        reader.IsDBNull(5) ? null : reader.GetGuid(5),
+                        allocations);
+                }
+
+                return Results.Created($"/api/v1/packaged-stock/{stockId}", created);
+            }, cancellationToken).ConfigureAwait(false);
+
+            if (created is not null && EndpointHelpers.IsSuccess(result))
+            {
+                realtime.Publish(orgId, "stock.packaged", new
+                {
+                    stockId = created.Id,
+                    lotNumber = created.PackageLotNumber,
+                    productId = request.ProductId,
+                    units = created.UnitsPackaged,
+                });
+            }
+
+            return result;
         })
-        .WithName("CreatePackagedStock");
+        .WithName("CreatePackagedStock")
+        .RequirePermission("production:batch_edit", "inventory:adjust")
+        .WithIdempotency();
 
         // 4. Adjust stock / write-off / recount / change status
         group.MapPatch("/{id:guid}/adjust", async (
             Guid id,
             AdjustPackagedStockRequest request,
             ClaimsPrincipal user,
-            [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] CallerAccess caller,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
-            var stock = await db.PackagedStock
-                .FirstOrDefaultAsync(s => s.Id == id, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (stock is null)
+            PackagedStockStatus? newStatus = null;
+            if (!string.IsNullOrWhiteSpace(request.Status))
             {
-                return Results.NotFound(new { error = "Packaged stock lot not found." });
-            }
-
-            if (request.UnitsDelta.HasValue)
-            {
-                stock.UnitsOnHand = Math.Max(0, stock.UnitsOnHand + request.UnitsDelta.Value);
-            }
-            else if (request.NewUnitsOnHand.HasValue)
-            {
-                stock.UnitsOnHand = Math.Max(0, request.NewUnitsOnHand.Value);
-            }
-
-            if (stock.UnitsOnHand <= 0)
-            {
-                stock.Status = PackagedStockStatus.Depleted;
-            }
-            else if (!string.IsNullOrWhiteSpace(request.Status) && PgEnum.TryParse<PackagedStockStatus>(request.Status, out var newStatus))
-            {
-                stock.Status = newStatus;
-            }
-
-            if (!string.IsNullOrWhiteSpace(request.Notes))
-            {
-                stock.Notes = string.IsNullOrWhiteSpace(stock.Notes)
-                    ? request.Notes.Trim()
-                    : $"{stock.Notes} | {request.Notes.Trim()}";
-            }
-
-            stock.UpdatedAt = DateTimeOffset.UtcNow;
-            if (Guid.TryParse(user.FindFirstValue("sub"), out var userId))
-            {
-                stock.UpdatedByUserId = userId;
-            }
-
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () =>
+                if (!PgEnum.TryParse<PackagedStockStatus>(request.Status, out var parsed))
                 {
-                    realtime.Publish(tenant.FarmId.Value, "stock.adjusted", new
-                    {
-                        stockId = stock.Id,
-                        lotNumber = stock.PackageLotNumber,
-                        unitsOnHand = stock.UnitsOnHand,
-                        status = PgEnum.Label(stock.Status),
-                    });
+                    return EndpointHelpers.Invalid(
+                        nameof(request.Status),
+                        $"Unknown status. Expected one of: {string.Join(", ", PgEnum.Labels<PackagedStockStatus>())}.");
+                }
+                newStatus = parsed;
+            }
 
-                    return Results.Ok(new
-                    {
-                        id = stock.Id,
-                        packageLotNumber = stock.PackageLotNumber,
-                        unitsOnHand = stock.UnitsOnHand,
-                        status = PgEnum.Label(stock.Status),
-                    });
-                },
-                cancellationToken).ConfigureAwait(false);
+            if (request.NewUnitsOnHand is < 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.NewUnitsOnHand), "Units on hand cannot be negative.");
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var userId = OrganizationAuthorization.CallerId(user);
+            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+
+            (string LotNumber, int UnitsOnHand, string Status)? stock = null;
+            var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
+            {
+                var current = await LockStockAsync(connection, transaction, orgId, id, cancellationToken).ConfigureAwait(false);
+                if (current is null)
+                {
+                    return EndpointHelpers.NotFound("Packaged stock lot not found.");
+                }
+
+                if (!scope.Allows(current.Value.FacilityId))
+                {
+                    return EndpointHelpers.FacilityForbidden();
+                }
+
+                var delta = request.UnitsDelta ?? (request.NewUnitsOnHand - current.Value.UnitsOnHand) ?? 0;
+                if (delta != 0)
+                {
+                    await InsertStockTransactionAsync(
+                        connection, transaction, orgId, id, current.Value.FacilityId,
+                        delta < 0 && request.UnitsDelta.HasValue ? "spoilage_waste" : "cycle_count_adjustment",
+                        delta, salesOrderId: null, request.Reason, request.Notes, userId, cancellationToken).ConfigureAwait(false);
+                }
+
+                await using (var update = EndpointHelpers.Sql(connection, transaction,
+                    """
+                    update public.packaged_stock
+                    set status = case when @status::packaged_stock_status is not null and units_on_hand > 0
+                                      then @status::packaged_stock_status else status end,
+                        notes = case when @notes is null then notes
+                                     when coalesce(notes, '') = '' then @notes
+                                     else notes || ' | ' || @notes end,
+                        updated_by_user_id = coalesce(@user_id, updated_by_user_id),
+                        updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """))
+                {
+                    update.Parameters
+                        .AddTyped("status", NpgsqlDbType.Text, newStatus is { } s ? PgEnum.Label(s) : null)
+                        .AddTyped("notes", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Notes))
+                        .AddTyped("user_id", NpgsqlDbType.Uuid, userId)
+                        .AddTyped("id", NpgsqlDbType.Uuid, id)
+                        .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                var read = await ReadStockAsync(connection, transaction, orgId, id, cancellationToken).ConfigureAwait(false);
+                stock = read;
+                return Results.Ok(new
+                {
+                    id,
+                    packageLotNumber = read.LotNumber,
+                    unitsOnHand = read.UnitsOnHand,
+                    status = read.Status,
+                });
+            }, cancellationToken).ConfigureAwait(false);
+
+            if (stock is { } done && EndpointHelpers.IsSuccess(result))
+            {
+                realtime.Publish(orgId, "stock.adjusted", new
+                {
+                    stockId = id,
+                    lotNumber = done.LotNumber,
+                    unitsOnHand = done.UnitsOnHand,
+                    status = done.Status,
+                });
+            }
+
+            return result;
         })
-        .WithName("AdjustPackagedStock");
+        .WithName("AdjustPackagedStock")
+        .RequirePermission("inventory:adjust")
+        .WithIdempotency();
 
         // 5. Dispatch / Fulfill stock
         group.MapPost("/{id:guid}/dispatch", async (
             Guid id,
             DispatchPackagedStockRequest request,
             ClaimsPrincipal user,
-            [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] CallerAccess caller,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
@@ -416,65 +490,267 @@ public static class PackagedStockEndpoints
                 return EndpointHelpers.Invalid(nameof(request.UnitsDispatched), "Units dispatched must be greater than zero.");
             }
 
-            var stock = await db.PackagedStock
-                .FirstOrDefaultAsync(s => s.Id == id, cancellationToken)
-                .ConfigureAwait(false);
+            var orgId = tenant.FarmId.Value;
+            var userId = OrganizationAuthorization.CallerId(user);
+            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
 
-            if (stock is null)
+            (string LotNumber, int UnitsOnHand, string Status)? stock = null;
+            var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
             {
-                return Results.NotFound(new { error = "Packaged stock lot not found." });
-            }
-
-            if (stock.UnitsOnHand < request.UnitsDispatched)
-            {
-                return EndpointHelpers.Invalid(nameof(request.UnitsDispatched), $"Insufficient stock on hand ({stock.UnitsOnHand} available).");
-            }
-
-            stock.UnitsOnHand -= request.UnitsDispatched;
-            if (stock.UnitsReserved > 0)
-            {
-                stock.UnitsReserved = Math.Max(0, stock.UnitsReserved - request.UnitsDispatched);
-            }
-
-            if (stock.UnitsOnHand == 0)
-            {
-                stock.Status = PackagedStockStatus.Depleted;
-            }
-
-            stock.UpdatedAt = DateTimeOffset.UtcNow;
-            if (Guid.TryParse(user.FindFirstValue("sub"), out var userId))
-            {
-                stock.UpdatedByUserId = userId;
-            }
-
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () =>
+                // Lock the order before the lot, matching fulfill_sales_order's lock order.
+                Guid? orderFacilityId = null;
+                if (request.SalesOrderId is { } salesOrderId)
                 {
-                    realtime.Publish(tenant.FarmId.Value, "stock.dispatched", new
+                    var order = await LockOrderAsync(connection, transaction, orgId, salesOrderId, cancellationToken).ConfigureAwait(false);
+                    if (order is null)
                     {
-                        stockId = stock.Id,
-                        lotNumber = stock.PackageLotNumber,
-                        dispatchedUnits = request.UnitsDispatched,
-                        unitsOnHand = stock.UnitsOnHand,
-                    });
+                        return EndpointHelpers.Invalid(nameof(request.SalesOrderId), "Sales order not found.");
+                    }
 
-                    return Results.Ok(new
+                    if (order.Value.Status is "draft" or "delivered" or "cancelled")
                     {
-                        id = stock.Id,
-                        packageLotNumber = stock.PackageLotNumber,
-                        unitsDispatched = request.UnitsDispatched,
-                        unitsOnHand = stock.UnitsOnHand,
-                        status = PgEnum.Label(stock.Status),
-                    });
-                },
-                cancellationToken).ConfigureAwait(false);
+                        return Results.Problem(
+                            title: "Order cannot receive stock",
+                            detail: $"Stock cannot be dispatched against an order in '{order.Value.Status}' status.",
+                            statusCode: StatusCodes.Status409Conflict);
+                    }
+
+                    orderFacilityId = order.Value.FacilityId;
+                }
+
+                var current = await LockStockAsync(connection, transaction, orgId, id, cancellationToken).ConfigureAwait(false);
+                if (current is null)
+                {
+                    return EndpointHelpers.NotFound("Packaged stock lot not found.");
+                }
+
+                if (!scope.Allows(current.Value.FacilityId))
+                {
+                    return EndpointHelpers.FacilityForbidden();
+                }
+
+                if (current.Value.Status is not ("available" or "allocated"))
+                {
+                    return Results.Problem(
+                        title: "Lot cannot be dispatched",
+                        detail: $"A lot in '{current.Value.Status}' status cannot be dispatched.",
+                        statusCode: StatusCodes.Status409Conflict);
+                }
+
+                if (orderFacilityId.HasValue && orderFacilityId != current.Value.FacilityId)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.SalesOrderId), "The order ships from a different facility than this lot.");
+                }
+
+                // Only unreserved units can be dispatched here; reserved units
+                // leave through fulfill_sales_order so allocations stay consistent.
+                var available = current.Value.UnitsOnHand - current.Value.UnitsReserved;
+                if (available < request.UnitsDispatched)
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.UnitsDispatched),
+                        $"Insufficient unreserved stock ({available} available, {current.Value.UnitsReserved} reserved for orders).");
+                }
+
+                await InsertStockTransactionAsync(
+                    connection, transaction, orgId, id, current.Value.FacilityId, "order_fulfillment",
+                    -request.UnitsDispatched, request.SalesOrderId, request.Reason, request.Notes, userId, cancellationToken).ConfigureAwait(false);
+
+                var read = await ReadStockAsync(connection, transaction, orgId, id, cancellationToken).ConfigureAwait(false);
+                stock = read;
+                return Results.Ok(new
+                {
+                    id,
+                    packageLotNumber = read.LotNumber,
+                    unitsDispatched = request.UnitsDispatched,
+                    unitsOnHand = read.UnitsOnHand,
+                    status = read.Status,
+                });
+            }, cancellationToken).ConfigureAwait(false);
+
+            if (stock is { } done && EndpointHelpers.IsSuccess(result))
+            {
+                realtime.Publish(orgId, "stock.dispatched", new
+                {
+                    stockId = id,
+                    lotNumber = done.LotNumber,
+                    dispatchedUnits = request.UnitsDispatched,
+                    unitsOnHand = done.UnitsOnHand,
+                });
+            }
+
+            return result;
         })
-        .WithName("DispatchPackagedStock");
+        .WithName("DispatchPackagedStock")
+        .RequirePermission("orders:fulfill")
+        .WithIdempotency();
 
         return app;
     }
+
+    /// <summary>products has no reorder column, so without a threshold a SKU is only in or out of stock.</summary>
+    public static string SkuStatus(int available, int? lowStockThreshold) =>
+        available <= 0 ? "Out of Stock"
+        : lowStockThreshold is { } threshold && available <= threshold ? "Low Stock"
+        : "In Stock";
+
+    public static Dictionary<string, string[]> ValidatePackagingRun(CreatePackagedStockRequest request, DateOnly today)
+    {
+        var errors = new Dictionary<string, string[]>();
+
+        if (request.ProductId == Guid.Empty)
+        {
+            errors[nameof(request.ProductId)] = ["Product is required."];
+        }
+
+        if (request.FacilityId == Guid.Empty)
+        {
+            errors[nameof(request.FacilityId)] = ["Facility is required."];
+        }
+
+        if (request.UnitsPackaged <= 0)
+        {
+            errors[nameof(request.UnitsPackaged)] = ["Units packaged must be greater than zero."];
+        }
+
+        if (request.HarvestAllocations is { Count: > 0 } allocations)
+        {
+            if (allocations.Any(a => a.HarvestLogId == Guid.Empty || a.Grams <= 0))
+            {
+                errors[nameof(request.HarvestAllocations)] = ["Each harvest allocation needs a harvestLogId and grams greater than zero."];
+            }
+            else if (allocations.Select(a => a.HarvestLogId).Distinct().Count() != allocations.Count)
+            {
+                errors[nameof(request.HarvestAllocations)] = ["Each harvest can appear only once in a packaging run."];
+            }
+        }
+        else if (request.PrimaryHarvestLogId is not { } primary || primary == Guid.Empty)
+        {
+            errors[nameof(request.HarvestAllocations)] = ["Give harvestAllocations (harvestLogId and grams) for the harvests being packed."];
+        }
+
+        if (request.PackDate is { } packDate && packDate != today)
+        {
+            errors[nameof(request.PackDate)] = ["Packaging runs are recorded with today's pack date; backdated runs are not supported."];
+        }
+
+        if (request.BestByDate is { } bestBy && bestBy < today)
+        {
+            errors[nameof(request.BestByDate)] = ["Best-by date cannot be in the past."];
+        }
+
+        if (request.ActualNetWeightGrams is <= 0)
+        {
+            errors[nameof(request.ActualNetWeightGrams)] = ["Net weight must be greater than zero."];
+        }
+
+        if (request.UnitCost is < 0)
+        {
+            errors[nameof(request.UnitCost)] = ["Unit cost cannot be negative."];
+        }
+
+        if (request.PackagingQuantity is <= 0 || (request.PackagingQuantity.HasValue != request.PackagingBalanceId.HasValue))
+        {
+            errors[nameof(request.PackagingQuantity)] = ["Give both packagingBalanceId and a positive packagingQuantity, or neither."];
+        }
+
+        return errors;
+    }
+
+    private sealed record SkuCounts(int OnHand, int Reserved, int Available, int Expired)
+    {
+        public static readonly SkuCounts Empty = new(0, 0, 0, 0);
+
+        public static SkuCounts From(IEnumerable<PackagedStockRecord> lots, DateOnly today)
+        {
+            var list = lots.ToList();
+            var sellable = list.Where(s => s.BestByDate >= today).ToList();
+            var onHand = sellable.Sum(s => s.UnitsOnHand);
+            var reserved = sellable.Sum(s => s.UnitsReserved);
+            return new SkuCounts(onHand, reserved, Math.Max(0, onHand - reserved), list.Where(s => s.BestByDate < today).Sum(s => s.UnitsOnHand));
+        }
+    }
+
+    private static async Task<(Guid FacilityId, int UnitsOnHand, int UnitsReserved, string Status)?> LockStockAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid id, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "select facility_id, units_on_hand, units_reserved, status::text from public.packaged_stock where id = @id and organization_id = @org_id for update",
+            connection, transaction);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("org_id", orgId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? (reader.GetGuid(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetString(3))
+            : null;
+    }
+
+    private static async Task<(Guid FacilityId, string Status)?> LockOrderAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid orderId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "select facility_id, status::text from public.sales_orders where id = @id and organization_id = @org_id for update",
+            connection, transaction);
+        command.Parameters.AddWithValue("id", orderId);
+        command.Parameters.AddWithValue("org_id", orgId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? (reader.GetGuid(0), reader.GetString(1))
+            : null;
+    }
+
+    private static async Task<(string LotNumber, int UnitsOnHand, string Status)> ReadStockAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid id, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "select package_lot_number, units_on_hand, status::text from public.packaged_stock where id = @id and organization_id = @org_id",
+            connection, transaction);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("org_id", orgId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        return (reader.GetString(0), reader.GetInt32(1), reader.GetString(2));
+    }
+
+    /// <summary>
+    /// The packaged_stock_transactions insert trigger applies the delta to
+    /// packaged_stock, rejects negative or over-reserved stock and updates
+    /// the depleted/available status.
+    /// </summary>
+    private static async Task InsertStockTransactionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid stockId,
+        Guid facilityId,
+        string transactionType,
+        int unitsDelta,
+        Guid? salesOrderId,
+        string? reason,
+        string? notes,
+        Guid? userId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            insert into public.packaged_stock_transactions
+                (organization_id, packaged_stock_id, facility_id, sales_order_id, transaction_type, units_delta, reserved_delta, reason, notes, performed_by_user_id)
+            values (@org_id, @stock_id, @facility_id, @sales_order_id, @type::packaged_stock_tx_type, @units_delta, 0, @reason, @notes, @user_id)
+            """, connection, transaction);
+        command.Parameters.AddWithValue("org_id", orgId);
+        command.Parameters.AddWithValue("stock_id", stockId);
+        command.Parameters.AddWithValue("facility_id", facilityId);
+        command.Parameters.AddWithValue("sales_order_id", NpgsqlDbType.Uuid, (object?)salesOrderId ?? DBNull.Value);
+        command.Parameters.AddWithValue("type", transactionType);
+        command.Parameters.AddWithValue("units_delta", unitsDelta);
+        command.Parameters.AddWithValue("reason", NpgsqlDbType.Text, string.IsNullOrWhiteSpace(reason) ? DBNull.Value : reason.Trim());
+        command.Parameters.AddWithValue("notes", NpgsqlDbType.Text, string.IsNullOrWhiteSpace(notes) ? DBNull.Value : notes.Trim());
+        command.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, (object?)userId ?? DBNull.Value);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
 }
+
+public sealed record PackagingHarvestAllocation(Guid HarvestLogId, decimal Grams);
 
 public sealed record CreatePackagedStockRequest(
     Guid FacilityId,
@@ -487,7 +763,20 @@ public sealed record CreatePackagedStockRequest(
     decimal? UnitCost,
     DateOnly? PackDate,
     DateOnly? BestByDate,
-    string? Notes);
+    string? Notes,
+    IReadOnlyList<PackagingHarvestAllocation>? HarvestAllocations = null,
+    Guid? PackagingBalanceId = null,
+    decimal? PackagingQuantity = null);
+
+public sealed record PackagingRunResponse(
+    Guid Id,
+    string PackageLotNumber,
+    int UnitsPackaged,
+    int UnitsOnHand,
+    DateOnly PackDate,
+    DateOnly BestByDate,
+    Guid? PrimaryHarvestLogId,
+    IReadOnlyList<PackagingHarvestAllocation> HarvestAllocations);
 
 public sealed record AdjustPackagedStockRequest(
     int? UnitsDelta,
@@ -533,13 +822,15 @@ public sealed record FinishedGoodSkuResponse(
     Guid Id,
     string Sku,
     string Name,
-    string CropName,
-    string VarietyName,
+    string? CropName,
+    string? VarietyName,
     decimal WholesalePrice,
     string Currency,
-    decimal NetWeightGrams,
+    decimal? NetWeightGrams,
     short ShelfLifeDays,
     int CurrentStockPacks,
     int CommittedPacks,
     int AvailablePacks,
-    string Status);
+    string Status,
+    int ExpiredPacks,
+    int? LowStockThreshold);

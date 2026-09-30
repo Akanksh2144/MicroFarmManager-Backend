@@ -14,29 +14,23 @@ public sealed class ProductionPlanningService(
 
     public async Task<ProductionPlanProposal> PreviewAsync(
         FarmId farmId,
+        Guid? facilityId,
         DateOnly planningDate,
         DateOnly horizonEnd,
         CancellationToken cancellationToken = default)
     {
         var request = await _dataProvider
-            .BuildRequestAsync(farmId, planningDate, horizonEnd, cancellationToken)
+            .BuildRequestAsync(farmId, facilityId, planningDate, horizonEnd, cancellationToken)
             .ConfigureAwait(false);
 
         return ProductionPlanner.Plan(request);
     }
 
-    public async Task<PlanCommitResult> CommitPlanAsync(
-        FarmId farmId,
-        Guid facilityId,
-        DateOnly planningDate,
-        DateOnly horizonEnd,
-        CancellationToken cancellationToken = default)
-    {
-        var proposal = await PreviewAsync(farmId, planningDate, horizonEnd, cancellationToken)
-            .ConfigureAwait(false);
-
-        return await _planStore
-            .SaveBatchesAndAllocateDemandAsync(farmId, facilityId, proposal, cancellationToken)
-            .ConfigureAwait(false);
-    }
+    public Task<PlanCommitOutcome> CommitPlanAsync(
+        PlanCommitCommand command,
+        CancellationToken cancellationToken = default) =>
+        _planStore.CommitAsync(
+            command,
+            ct => PreviewAsync(command.FarmId, command.FacilityId, command.PlanningDate, command.HorizonEnd, ct),
+            cancellationToken);
 }

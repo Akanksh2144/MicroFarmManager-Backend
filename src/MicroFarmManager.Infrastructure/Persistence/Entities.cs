@@ -109,6 +109,10 @@ public sealed class CropVarietyRecord
 
     public decimal? AverageSeedCountPerGram { get; set; }
 
+    public decimal? ReorderPointGrams { get; set; }
+
+    public decimal? ReorderQuantityGrams { get; set; }
+
     public bool IsActive { get; set; } = true;
 
     public DateTimeOffset CreatedAt { get; set; }
@@ -204,6 +208,8 @@ public sealed class CustomerRecord
 
     public bool IsTaxExempt { get; set; }
 
+    public string? TaxExemptCertificateNumber { get; set; }
+
     public string DeliveryAddressLine1 { get; set; } = string.Empty;
 
     public string? DeliveryAddressLine2 { get; set; }
@@ -221,6 +227,18 @@ public sealed class CustomerRecord
     public string? DeliveryInstructions { get; set; }
 
     public bool BillingAddressSameAsDelivery { get; set; } = true;
+
+    public string? BillingAddressLine1 { get; set; }
+
+    public string? BillingAddressLine2 { get; set; }
+
+    public string? BillingCity { get; set; }
+
+    public string? BillingStateProvince { get; set; }
+
+    public string? BillingPostalCode { get; set; }
+
+    public string? BillingCountry { get; set; }
 
     public string? Notes { get; set; }
 
@@ -507,13 +525,15 @@ public sealed class ConsumableItemRecord
 
     public ConsumableCategory Category { get; set; } = ConsumableCategory.General;
 
-    public string BaseUnit { get; set; } = "units";
+    public UomDimension UomDimension { get; set; } = UomDimension.Count;
 
-    public decimal DefaultCostPerUnit { get; set; }
+    public string BaseUnit { get; set; } = "each";
 
-    public decimal ReorderPoint { get; set; }
+    public decimal? DefaultCostPerUnit { get; set; }
 
-    public decimal ReorderQuantity { get; set; }
+    public decimal? ReorderPoint { get; set; }
+
+    public decimal? ReorderQuantity { get; set; }
 
     public string? Description { get; set; }
 
@@ -534,9 +554,13 @@ public sealed class SeedLotRecord
 
     public Guid CropVarietyId { get; set; }
 
-    public Guid? SupplierId { get; set; }
+    public Guid SupplierId { get; set; }
 
     public string LotNumber { get; set; } = string.Empty;
+
+    public DateOnly ReceivedDate { get; set; }
+
+    public DateOnly? ExpiresAt { get; set; }
 
     public SeedLotStatus Status { get; set; } = SeedLotStatus.Active;
 
@@ -625,6 +649,8 @@ public sealed class ProductRecord
     public Guid? CropVarietyId { get; set; }
 
     public decimal? TargetNetWeightGrams { get; set; }
+
+    public short ExpectedShelfLifeDays { get; set; } = 10;
 
     public decimal UnitPrice { get; set; }
 

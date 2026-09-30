@@ -23,6 +23,7 @@ RUN dotnet publish src/MicroFarmManager.Api/MicroFarmManager.Api.csproj -c Relea
 FROM mcr.microsoft.com/dotnet/aspnet:9.0 AS runtime
 WORKDIR /app
 COPY --from=build /app/publish .
+USER $APP_UID
 
 # Railway injects $PORT at runtime; bind Kestrel to it with 8080 fallback
 CMD ["sh", "-c", "ASPNETCORE_URLS=http://+:${PORT:-8080} dotnet MicroFarmManager.Api.dll"]

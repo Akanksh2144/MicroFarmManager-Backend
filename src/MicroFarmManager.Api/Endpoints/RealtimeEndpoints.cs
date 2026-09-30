@@ -1,3 +1,4 @@
+using MicroFarmManager.Api.Security;
 using System.Text.Json;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
@@ -81,7 +82,8 @@ public static class RealtimeEndpoints
                 await eventsEnumerator.DisposeAsync().ConfigureAwait(false);
             }
         })
-        .WithName("StreamRealtimeEvents");
+        .WithName("StreamRealtimeEvents")
+        .RequireRateLimiting(RateLimiting.Realtime);
 
         return app;
     }

@@ -1,4 +1,6 @@
 using System.Security.Claims;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using NpgsqlTypes;
@@ -13,10 +15,29 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class OnboardingEndpoints
 {
+    private const int MaxOwnedOrganizations = 5;
+
+    /// <summary>
+    /// Serializes onboarding writes per user so concurrent submissions cannot each create an organization.
+    /// </summary>
+    private static async Task LockOnboardingAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "select pg_advisory_xact_lock(hashtextextended('onboarding:' || @user_id, 0))";
+        command.Parameters.AddWithValue("user_id", NpgsqlDbType.Text, userId.ToString());
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     public static IEndpointRouteBuilder MapOnboardingEndpoints(this IEndpointRouteBuilder app)
     {
         app.MapPost("/api/v1/onboarding/organization", CreateOrganizationAsync)
             .WithName("CreateOrganization")
+            .RequireRateLimiting(RateLimiting.Onboarding)
             .RequireAuthorization()
             .Produces<CreateOrganizationResponse>(StatusCodes.Status201Created)
             .ProducesValidationProblem()
@@ -30,6 +51,7 @@ public static class OnboardingEndpoints
 
         app.MapPost("/api/v1/onboarding/complete", CompleteOnboardingAsync)
             .WithName("CompleteOnboarding")
+            .RequireRateLimiting(RateLimiting.Onboarding)
             .RequireAuthorization();
 
         return app;
@@ -91,6 +113,37 @@ public static class OnboardingEndpoints
                 identityCommand.CommandText = "select set_config('request.jwt.claim.sub', @user_id, true)";
                 identityCommand.Parameters.AddWithValue("user_id", NpgsqlDbType.Text, userId.ToString());
                 await identityCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await LockOnboardingAsync(connection, transaction, userId, cancellationToken).ConfigureAwait(false);
+
+            await using (var capCommand = connection.CreateCommand())
+            {
+                capCommand.Transaction = transaction;
+                capCommand.CommandText = """
+                    select
+                        exists (
+                            select 1 from public.organization_onboarding_requests
+                            where user_id = @user_id and idempotency_key = @idempotency_key),
+                        (select count(*)
+                         from public.organization_memberships m
+                         join public.membership_roles mr on mr.membership_id = m.id
+                         join public.roles r on r.id = mr.role_id
+                         where m.user_id = @user_id and m.status = 'active' and r.code = 'owner')
+                    """;
+                capCommand.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
+                capCommand.Parameters.AddWithValue("idempotency_key", NpgsqlDbType.Uuid, idempotencyKey);
+                await using var capReader = await capCommand.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await capReader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                var isReplay = capReader.GetBoolean(0);
+                var owned = capReader.GetInt64(1);
+                if (!isReplay && owned >= MaxOwnedOrganizations)
+                {
+                    return Results.Problem(
+                        title: "Organization limit reached",
+                        detail: $"You can own at most {MaxOwnedOrganizations} organizations.",
+                        statusCode: StatusCodes.Status409Conflict);
+                }
             }
 
             await using var command = connection.CreateCommand();
@@ -195,10 +248,7 @@ public static class OnboardingEndpoints
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
-        return Results.Problem(
-            title: "Organization onboarding failed",
-            detail: detail,
-            statusCode: StatusCodes.Status500InternalServerError);
+        return EndpointHelpers.DatabaseProblem(exception);
     }
 
     private static async Task<IResult> GetOnboardingAsync(
@@ -225,7 +275,7 @@ public static class OnboardingEndpoints
             await using var reader = await userCmd.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
             {
-                email = reader.GetString(0);
+                email = reader.IsDBNull(0) ? "" : reader.GetString(0);
                 rawMetadata = reader.IsDBNull(1) ? null : reader.GetString(1);
                 phone = reader.IsDBNull(2) ? null : reader.GetString(2);
                 emailConfirmed = reader.GetBoolean(3);
@@ -424,12 +474,22 @@ public static class OnboardingEndpoints
         SaveOnboardingRequest request,
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
         if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
         {
             return Results.Problem("Invalid identity", statusCode: StatusCodes.Status401Unauthorized);
         }
+
+        var completionErrors = OnboardingCompletionRules.Validate(request);
+        if (completionErrors.Count != 0)
+        {
+            return Results.ValidationProblem(completionErrors);
+        }
+
+        var currency = OnboardingCompletionRules.NormalizeCurrency(request.Currency);
+        var jobTitle = EndpointHelpers.TrimOrNull(request.Profile.JobTitle);
 
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -444,27 +504,51 @@ public static class OnboardingEndpoints
                 await identityCmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
+            await LockOnboardingAsync(connection, transaction, userId, cancellationToken);
+
             Guid? orgId = null;
             await using (var checkCmd = connection.CreateCommand())
             {
                 checkCmd.Transaction = transaction;
-                checkCmd.CommandText = "SELECT organization_id FROM public.organization_memberships WHERE user_id = @id AND status = 'active' LIMIT 1";
+                checkCmd.CommandText = """
+                    SELECT organization_id FROM public.organization_memberships
+                    WHERE user_id = @id AND status = 'active'
+                    ORDER BY (organization_id = @tenant_id) DESC, created_at
+                    LIMIT 1;
+                    """;
                 checkCmd.Parameters.AddWithValue("id", userId);
+                checkCmd.Parameters.AddWithValue("tenant_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
                 var val = await checkCmd.ExecuteScalarAsync(cancellationToken);
                 if (val is Guid g) orgId = g;
             }
+
+            // Farm-level settings belong to owners and managers. Anyone else
+            // completing onboarding only updates their own profile.
+            var canEditFarm = !orgId.HasValue
+                || (await OrganizationAuthorization.GetCallerRolesAsync(
+                        connection, transaction, orgId.Value, userId, cancellationToken))
+                    .Overlaps(OrganizationAuthorization.AdminRoles);
 
             var farmName = string.IsNullOrWhiteSpace(request.Farm.Name) ? "My Micro Farm" : request.Farm.Name.Trim();
             var farmSlug = string.IsNullOrWhiteSpace(request.Farm.Handle) 
                 ? "my-farm-" + Guid.NewGuid().ToString("N")[..6] 
                 : request.Farm.Handle.Trim().ToLowerInvariant();
-            var timezone = string.IsNullOrWhiteSpace(request.Farm.Timezone) ? "UTC" : request.Farm.Timezone.Trim();
+            var timezone = FarmClock.IsKnownTimeZone(request.Farm.Timezone) ? request.Farm.Timezone!.Trim() : "UTC";
             var units = request.Farm.Units?.Trim().ToLowerInvariant() == "imperial" ? "imperial" : "metric";
             var country = string.IsNullOrWhiteSpace(request.Farm.CountryCode) ? "IN" : request.Farm.CountryCode.Trim().ToUpperInvariant();
             if (country.Length > 2) country = country[..2];
             var city = request.Farm.City?.Trim() ?? "";
 
             var detailsJson = System.Text.Json.JsonSerializer.Serialize(request);
+
+            if (!orgId.HasValue && OnboardingCompletionRules.IsJoinPath(request.Path))
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return Results.Problem(
+                    title: "No organization to join",
+                    detail: "You are not a member of any organization yet. Accept the invitation link you were sent, then finish onboarding.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
 
             if (!orgId.HasValue)
             {
@@ -475,12 +559,14 @@ public static class OnboardingEndpoints
                         p_name => @name,
                         p_slug => @slug,
                         p_timezone => @timezone,
-                        p_currency => 'USD'::char(3),
+                        p_currency => cast(@currency as character(3)),
                         p_measurement_system => @measurement_system,
                         p_country => cast(@country as character(2)),
-                        p_idempotency_key => @idempotency_key
+                        p_idempotency_key => @idempotency_key,
+                        p_invite_token => null::uuid
                     ) ->> 'organization_id')::uuid;
                     """;
+                rpcCmd.Parameters.AddWithValue("currency", NpgsqlDbType.Text, currency ?? OnboardingCompletionRules.DefaultCurrency);
                 rpcCmd.Parameters.AddWithValue("name", farmName);
                 rpcCmd.Parameters.AddWithValue("slug", farmSlug);
                 rpcCmd.Parameters.AddWithValue("timezone", timezone);
@@ -491,20 +577,43 @@ public static class OnboardingEndpoints
                 if (createdId is Guid cGuid) orgId = cGuid;
             }
 
-            if (orgId.HasValue)
+            if (orgId.HasValue && !string.IsNullOrWhiteSpace(request.Profile.FullName))
+            {
+                await using var updateMemCmd = connection.CreateCommand();
+                updateMemCmd.Transaction = transaction;
+                updateMemCmd.CommandText = """
+                    UPDATE public.organization_memberships 
+                    SET display_name = @display_name,
+                        job_title = coalesce(@job_title, job_title),
+                        updated_at = now()
+                    WHERE organization_id = @org_id AND user_id = @user_id;
+                    """;
+                updateMemCmd.Parameters.AddWithValue("display_name", request.Profile.FullName.Trim());
+                updateMemCmd.Parameters.AddWithValue("job_title", NpgsqlDbType.Varchar, (object?)jobTitle ?? DBNull.Value);
+                updateMemCmd.Parameters.AddWithValue("org_id", orgId.Value);
+                updateMemCmd.Parameters.AddWithValue("user_id", userId);
+                await updateMemCmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            if (orgId.HasValue && canEditFarm)
             {
                 await using var updateOrgCmd = connection.CreateCommand();
                 updateOrgCmd.Transaction = transaction;
                 updateOrgCmd.CommandText = """
                     UPDATE public.organizations 
-                    SET name = @name, 
+                    SET name = coalesce(@name, name), 
                         timezone = @timezone, 
                         measurement_system = @units, 
+                        currency = coalesce(cast(@currency as character(3)), currency),
                         onboarding_details = @details::jsonb,
                         updated_at = now()
                     WHERE id = @org_id;
                     """;
-                updateOrgCmd.Parameters.AddWithValue("name", farmName);
+                updateOrgCmd.Parameters.AddWithValue("currency", NpgsqlDbType.Text, (object?)currency ?? DBNull.Value);
+                updateOrgCmd.Parameters.AddWithValue(
+                    "name",
+                    NpgsqlDbType.Varchar,
+                    string.IsNullOrWhiteSpace(request.Farm.Name) ? DBNull.Value : farmName);
                 updateOrgCmd.Parameters.AddWithValue("timezone", timezone);
                 updateOrgCmd.Parameters.AddWithValue("units", units);
                 updateOrgCmd.Parameters.AddWithValue("details", detailsJson);
@@ -526,24 +635,6 @@ public static class OnboardingEndpoints
                 updateFacCmd.Parameters.AddWithValue("timezone", timezone);
                 updateFacCmd.Parameters.AddWithValue("org_id", orgId.Value);
                 await updateFacCmd.ExecuteNonQueryAsync(cancellationToken);
-
-                if (!string.IsNullOrWhiteSpace(request.Profile.FullName))
-                {
-                    await using var updateMemCmd = connection.CreateCommand();
-                    updateMemCmd.Transaction = transaction;
-                    updateMemCmd.CommandText = """
-                        UPDATE public.organization_memberships 
-                        SET display_name = @display_name,
-                            job_title = @job_title,
-                            updated_at = now()
-                        WHERE organization_id = @org_id AND user_id = @user_id;
-                        """;
-                    updateMemCmd.Parameters.AddWithValue("display_name", request.Profile.FullName.Trim());
-                    updateMemCmd.Parameters.AddWithValue("job_title", request.Profile.Role ?? "Owner");
-                    updateMemCmd.Parameters.AddWithValue("org_id", orgId.Value);
-                    updateMemCmd.Parameters.AddWithValue("user_id", userId);
-                    await updateMemCmd.ExecuteNonQueryAsync(cancellationToken);
-                }
 
                 var cropsToInsert = new List<(string name, string cat)>();
                 if (request.Crops?.Selected != null)
@@ -571,28 +662,27 @@ public static class OnboardingEndpoints
                     }
                 }
 
-                foreach (var (cName, cCat) in cropsToInsert)
+                var validCrops = cropsToInsert
+                    .Where(c => !string.IsNullOrWhiteSpace(c.Item1) && c.Item1.Length <= 100
+                        && PgEnum.TryParse<MicroFarmManager.Infrastructure.Persistence.CropCategory>(c.Item2, out _))
+                    .DistinctBy(c => c.Item1.ToLowerInvariant())
+                    .Take(200);
+
+                foreach (var (cName, cCat) in validCrops)
                 {
                     await using var cropCmd = connection.CreateCommand();
                     cropCmd.Transaction = transaction;
                     cropCmd.CommandText = """
-                        DO $$
-                        DECLARE
-                            v_crop_id uuid;
-                        BEGIN
-                            SELECT id INTO v_crop_id 
-                            FROM public.crops 
-                            WHERE organization_id = @org_id AND lower(name) = lower(@name);
-
-                            IF v_crop_id IS NULL THEN
-                                INSERT INTO public.crops (organization_id, name, crop_category, is_active)
-                                VALUES (@org_id, @name, @cat::public.crop_category, true)
-                                RETURNING id INTO v_crop_id;
-
-                                INSERT INTO public.crop_varieties (organization_id, crop_id, name, is_active)
-                                VALUES (@org_id, v_crop_id, 'Standard', true);
-                            END IF;
-                        END $$;
+                        with inserted as (
+                            insert into public.crops (organization_id, name, crop_category, is_active)
+                            select @org_id, @name, @cat::public.crop_category, true
+                            where not exists (
+                                select 1 from public.crops
+                                where organization_id = @org_id and lower(name) = lower(@name))
+                            returning id
+                        )
+                        insert into public.crop_varieties (organization_id, crop_id, name, is_active)
+                        select @org_id, id, 'Standard', true from inserted;
                         """;
                     cropCmd.Parameters.AddWithValue("org_id", orgId.Value);
                     cropCmd.Parameters.AddWithValue("name", cName);
@@ -616,14 +706,8 @@ public static class OnboardingEndpoints
             await using (var updateMetaCmd = connection.CreateCommand())
             {
                 updateMetaCmd.Transaction = transaction;
-                updateMetaCmd.CommandText = """
-                    UPDATE auth.users 
-                    SET raw_user_meta_data = coalesce(raw_user_meta_data, '{}'::jsonb) || @meta::jsonb,
-                        phone = coalesce(nullif(@phone, ''), phone)
-                    WHERE id = @user_id;
-                    """;
+                updateMetaCmd.CommandText = "select private.merge_user_metadata(@user_id, @meta::jsonb)";
                 updateMetaCmd.Parameters.AddWithValue("meta", userMetaJson);
-                updateMetaCmd.Parameters.AddWithValue("phone", request.Profile.Phone ?? "");
                 updateMetaCmd.Parameters.AddWithValue("user_id", userId);
                 await updateMetaCmd.ExecuteNonQueryAsync(cancellationToken);
             }
@@ -660,9 +744,9 @@ public static class OnboardingRequestValidator
                 ["Use lowercase letters, numbers, and single hyphens."];
         }
 
-        if (string.IsNullOrWhiteSpace(request.Timezone))
+        if (!FarmClock.IsKnownTimeZone(request.Timezone))
         {
-            errors[nameof(request.Timezone)] = ["An IANA timezone is required."];
+            errors[nameof(request.Timezone)] = ["A valid IANA timezone such as Asia/Kolkata is required."];
         }
 
         if (string.IsNullOrWhiteSpace(request.Currency)
@@ -680,6 +764,51 @@ public static class OnboardingRequestValidator
         if (!string.IsNullOrWhiteSpace(request.Country) && request.Country.Trim().Length != 2)
         {
             errors[nameof(request.Country)] = ["Country must be a 2-letter ISO code."];
+        }
+
+        return errors;
+    }
+}
+
+/// <summary>Rules for POST /onboarding/complete that do not need the database.</summary>
+public static class OnboardingCompletionRules
+{
+    public const string DefaultCurrency = "USD";
+
+    public const int ProfileTextMaxLength = 100;
+
+    public static bool IsJoinPath(string? path) =>
+        string.Equals(path?.Trim(), "join", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Upper-cased ISO code, or null when none was sent.</summary>
+    public static string? NormalizeCurrency(string? currency) =>
+        string.IsNullOrWhiteSpace(currency) ? null : currency.Trim().ToUpperInvariant();
+
+    public static Dictionary<string, string[]> Validate(SaveOnboardingRequest request)
+    {
+        var errors = new Dictionary<string, string[]>();
+
+        if (NormalizeCurrency(request.Currency) is { } currency
+            && !System.Text.RegularExpressions.Regex.IsMatch(currency, "^[A-Z]{3}$"))
+        {
+            errors[nameof(request.Currency)] = ["Currency must be a 3-letter ISO code."];
+        }
+
+        if (request.Path is { } path
+            && !string.IsNullOrWhiteSpace(path)
+            && path.Trim().ToLowerInvariant() is not ("create" or "join"))
+        {
+            errors[nameof(request.Path)] = ["Path must be create or join."];
+        }
+
+        if (request.Profile?.FullName is { } fullName && fullName.Trim().Length > ProfileTextMaxLength)
+        {
+            errors["Profile.FullName"] = [$"Full name must be at most {ProfileTextMaxLength} characters."];
+        }
+
+        if (request.Profile?.JobTitle is { } jobTitle && jobTitle.Trim().Length > ProfileTextMaxLength)
+        {
+            errors["Profile.JobTitle"] = [$"Job title must be at most {ProfileTextMaxLength} characters."];
         }
 
         return errors;
@@ -724,7 +853,8 @@ public sealed record OnboardingProfileDto(
     string Email,
     bool EmailConfirmed,
     string Phone,
-    string Role);
+    string Role,
+    string? JobTitle = null);
 
 public sealed record OnboardingFarmDto(
     string Name,
@@ -750,5 +880,7 @@ public sealed record SaveOnboardingRequest(
     OnboardingProfileDto Profile,
     OnboardingFarmDto Farm,
     OnboardingCropsDto Crops,
-    OnboardingPersonalizeDto Personalize);
+    OnboardingPersonalizeDto Personalize,
+    string? Path = null,
+    string? Currency = null);
 

@@ -1,0 +1,164 @@
+using System.Text.Json;
+using System.Threading.Channels;
+using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Realtime;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+
+namespace MicroFarmManager.Infrastructure.Push;
+
+/// <summary>
+/// Turns realtime events into phone notifications: new alerts go to every
+/// active member's devices, task assignments to the assignee's devices.
+/// Registered in the worker only, so each event is pushed once.
+/// </summary>
+public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender, ILogger<PushDispatcher> logger)
+    : BackgroundService, IRealtimeEventObserver
+{
+    private const string TaskUpdated = "task.updated";
+
+    private const string DeliveryAssigned = "delivery.assigned";
+
+    private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
+
+    private static readonly HashSet<string> QuietSeverities = new(StringComparer.OrdinalIgnoreCase) { "info", "low" };
+
+    private readonly Channel<RealtimeEvent> _queue = Channel.CreateBounded<RealtimeEvent>(new BoundedChannelOptions(1024)
+    {
+        FullMode = BoundedChannelFullMode.DropOldest,
+        SingleReader = true,
+        SingleWriter = false,
+    });
+
+    public void OnEvent(RealtimeEvent @event)
+    {
+        if (@event.EventType is AlertCreatedEvent.EventType or TaskUpdated or DeliveryAssigned)
+        {
+            _queue.Writer.TryWrite(@event);
+        }
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await foreach (var @event in _queue.Reader.ReadAllAsync(stoppingToken).ConfigureAwait(false))
+        {
+            try
+            {
+                await HandleAsync(@event, stoppingToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Push for {EventType} failed.", @event.EventType);
+            }
+        }
+    }
+
+    private async Task HandleAsync(RealtimeEvent @event, CancellationToken cancellationToken)
+    {
+        var data = @event.Data is JsonElement element ? element : JsonSerializer.SerializeToElement(@event.Data, WebJson);
+        string? Text(string name) => data.ValueKind == JsonValueKind.Object
+            && data.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
+
+        if (@event.EventType == AlertCreatedEvent.EventType)
+        {
+            if (QuietSeverities.Contains(Text("severity") ?? string.Empty))
+            {
+                return;
+            }
+
+            var payload = new Dictionary<string, string>
+            {
+                ["type"] = "alert",
+                ["alertId"] = Text("id") ?? Text("alertId") ?? string.Empty,
+                ["entityType"] = Text("entityType") ?? string.Empty,
+                ["entityId"] = Text("entityId") ?? string.Empty,
+            };
+            await SendAsync(@event.OrganizationId, userId: null, Text("title") ?? "New alert", Text("message") ?? string.Empty, payload, cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (@event.EventType == DeliveryAssigned)
+        {
+            if (!Guid.TryParse(Text("assignedDriverUserId"), out var driver)
+                || Text("assignedByUserId") == driver.ToString()
+                || !Guid.TryParse(Text("orderId"), out var orderId))
+            {
+                return;
+            }
+
+            await SendAsync(
+                @event.OrganizationId,
+                driver,
+                "New delivery stop",
+                $"Order {Text("orderNumber")} was added to your route.",
+                new Dictionary<string, string> { ["type"] = "delivery", ["orderId"] = orderId.ToString() },
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // Only the assign endpoint includes assignedToUserId, so reopen and completion updates are ignored.
+        if (Text("status") != "assigned" || !Guid.TryParse(Text("assignedToUserId"), out var assignee) || !Guid.TryParse(Text("taskId"), out var taskId))
+        {
+            return;
+        }
+
+        var title = await TaskTitleAsync(@event.OrganizationId, taskId, cancellationToken).ConfigureAwait(false);
+        await SendAsync(
+            @event.OrganizationId,
+            assignee,
+            "New task for you",
+            title ?? "Open MFM Ops to see it.",
+            new Dictionary<string, string> { ["type"] = "task", ["taskId"] = taskId.ToString() },
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<string?> TaskTitleAsync(Guid organizationId, Guid taskId, CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand(
+            "select title from public.tasks where id = @id and organization_id = @org");
+        command.Parameters.AddWithValue("id", taskId);
+        command.Parameters.AddWithValue("org", organizationId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+    }
+
+    private async Task SendAsync(
+        Guid organizationId,
+        Guid? userId,
+        string title,
+        string body,
+        IReadOnlyDictionary<string, string> payload,
+        CancellationToken cancellationToken)
+    {
+        var tokens = new List<string>();
+        await using (var command = dataSource.CreateCommand("""
+            select d.token
+            from public.device_push_tokens d
+            join public.organization_memberships m
+              on m.organization_id = d.organization_id and m.user_id = d.user_id and m.status = 'active'
+            where d.organization_id = @org and (@user::uuid is null or d.user_id = @user::uuid)
+            """))
+        {
+            command.Parameters.AddWithValue("org", organizationId);
+            command.Parameters.Add(new NpgsqlParameter("user", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)userId ?? DBNull.Value });
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                tokens.Add(reader.GetString(0));
+            }
+        }
+
+        foreach (var token in tokens)
+        {
+            if (await sender.SendAsync(token, title, body, payload, cancellationToken).ConfigureAwait(false) == PushResult.InvalidToken)
+            {
+                await using var delete = dataSource.CreateCommand("delete from public.device_push_tokens where token = @token");
+                delete.Parameters.AddWithValue("token", token);
+                await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+}

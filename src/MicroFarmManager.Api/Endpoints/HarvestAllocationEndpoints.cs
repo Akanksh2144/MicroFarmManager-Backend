@@ -1,8 +1,13 @@
 using System.Security.Claims;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
+using MicroFarmManager.Infrastructure.Tenancy;
+using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace MicroFarmManager.Api.Endpoints;
 
@@ -19,151 +24,61 @@ public static class HarvestAllocationEndpoints
         group.MapPost("/log", async (
             LogHarvestRequest request,
             ClaimsPrincipal user,
-            [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] CallerAccess caller,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
-            if (request.BatchId == Guid.Empty)
+            var errors = ValidateHarvest(request);
+            if (errors.Count > 0)
             {
-                return EndpointHelpers.Invalid(nameof(request.BatchId), "Batch ID is required.");
+                return Results.ValidationProblem(errors);
             }
 
-            if (request.TraysHarvested <= 0)
+            var orgId = tenant.FarmId.Value;
+            var userId = OrganizationAuthorization.CallerId(user);
+            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+
+            HarvestLogResponse? created = null;
+            var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
             {
-                return EndpointHelpers.Invalid(nameof(request.TraysHarvested), "Trays harvested must be greater than zero.");
-            }
+                var outcome = await RecordHarvestAsync(connection, transaction, orgId, userId, scope, request, cancellationToken).ConfigureAwait(false);
+                created = outcome.Response;
+                return outcome.Result;
+            }, cancellationToken).ConfigureAwait(false);
 
-            if (request.GrossYieldGrams <= 0)
+            if (created is not null && EndpointHelpers.IsSuccess(result))
             {
-                return EndpointHelpers.Invalid(nameof(request.GrossYieldGrams), "Gross yield must be greater than zero.");
-            }
-
-            if (request.CullWasteGrams < 0)
-            {
-                return EndpointHelpers.Invalid(nameof(request.CullWasteGrams), "Cull waste cannot be negative.");
-            }
-
-            if (!string.IsNullOrWhiteSpace(request.QualityGrade)
-                && !PgEnum.TryParse<HarvestQualityGrade>(request.QualityGrade, out _))
-            {
-                return EndpointHelpers.Invalid(
-                    nameof(request.QualityGrade),
-                    $"Unknown quality grade. Expected one of: {string.Join(", ", PgEnum.Labels<HarvestQualityGrade>())}.");
-            }
-
-            var batch = await db.Batches
-                .FirstOrDefaultAsync(b => b.Id == request.BatchId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (batch is null)
-            {
-                return Results.NotFound(new { error = "Batch not found" });
-            }
-
-            if (batch.Status == BatchStatus.Terminated)
-            {
-                return Results.Problem(
-                    title: "Cannot harvest terminated batch",
-                    detail: "Terminated batches cannot be harvested.",
-                    statusCode: StatusCodes.Status409Conflict);
-            }
-
-            Guid.TryParse(user.FindFirstValue("sub"), out var userId);
-            var now = DateTimeOffset.UtcNow;
-            var qualityGrade = PgEnum.ParseOrDefault(request.QualityGrade, HarvestQualityGrade.GradeA);
-            var lotNumber = $"HL-{batch.BatchNumber}-{now:yyMMddHHmm}";
-
-            var log = new HarvestLogRecord
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = tenant.FarmId.Value,
-                FacilityId = batch.FacilityId,
-                BatchId = batch.Id,
-                HarvestLotNumber = lotNumber,
-                TraysHarvested = request.TraysHarvested,
-                GrossYieldGrams = Math.Round(request.GrossYieldGrams, 1),
-                CullWasteGrams = Math.Round(request.CullWasteGrams, 1),
-                QualityGrade = qualityGrade,
-                IsWashed = request.IsWashed,
-                WashWaterSanitizerPpm = request.WashWaterSanitizerPpm,
-                PostHarvestTempCelsius = request.PostHarvestTempCelsius,
-                HarvestedAt = now,
-                HarvestedByUserId = userId != Guid.Empty ? userId : null,
-                Notes = request.Notes?.Trim(),
-                CreatedAt = now,
-            };
-
-            db.HarvestLogs.Add(log);
-
-            var netYield = Math.Max(0, request.GrossYieldGrams - request.CullWasteGrams);
-            batch.ActualHarvestAt = now;
-            batch.ActualYieldTotalGrams = (batch.ActualYieldTotalGrams ?? 0) + netYield;
-            batch.WasteGrams = (batch.WasteGrams ?? 0) + request.CullWasteGrams;
-
-            if (request.TraysHarvested >= batch.TrayCountPlanned)
-            {
-                batch.Status = BatchStatus.Completed;
-                batch.CompletedAt = now;
-            }
-            else
-            {
-                batch.Status = BatchStatus.Harvesting;
-            }
-
-            // Complete any open harvest tasks for this batch
-            var harvestTasks = await db.Tasks
-                .Where(t => t.BatchId == batch.Id && t.Category == TaskCategory.Harvest && t.Status != OperationalTaskStatus.Completed)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            foreach (var task in harvestTasks)
-            {
-                task.Status = OperationalTaskStatus.Completed;
-                task.CompletedAt = now;
-                if (userId != Guid.Empty) task.CompletedByUserId = userId;
-            }
-
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () =>
+                realtime.Publish(orgId, "harvest.logged", new
                 {
-                    realtime.Publish(tenant.FarmId.Value, "harvest.logged", new
-                    {
-                        harvestLogId = log.Id,
-                        batchId = batch.Id,
-                        lotNumber = log.HarvestLotNumber,
-                        traysHarvested = log.TraysHarvested,
-                        grossYieldGrams = log.GrossYieldGrams,
-                        netYieldGrams = netYield,
-                    });
+                    harvestLogId = created.Id,
+                    batchId = created.BatchId,
+                    lotNumber = created.HarvestLotNumber,
+                    traysHarvested = created.TraysHarvested,
+                    grossYieldGrams = created.GrossYieldGrams,
+                    netYieldGrams = created.NetYieldGrams,
+                    batchStatus = created.BatchStatus,
+                });
+            }
 
-                    return Results.Created(
-                        $"/api/v1/harvest/logs/{log.Id}",
-                        new HarvestLogResponse(
-                            log.Id,
-                            batch.Id,
-                            batch.BatchNumber,
-                            log.HarvestLotNumber,
-                            log.TraysHarvested,
-                            log.GrossYieldGrams,
-                            log.CullWasteGrams,
-                            netYield,
-                            PgEnum.Label(log.QualityGrade),
-                            log.IsWashed,
-                            log.HarvestedAt,
-                            log.Notes));
-                },
-                cancellationToken).ConfigureAwait(false);
+            return result;
         })
-        .WithName("LogHarvest");
+        .WithName("LogHarvest")
+        .RequirePermission("production:yield_record", "production:batch_edit")
+        .WithIdempotency();
 
         group.MapGet("/logs", async (
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] CallerAccess caller,
             Guid? batchId,
             CancellationToken cancellationToken) =>
         {
-            var query = db.HarvestLogs.AsNoTracking();
+            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var allFacilities = scope.AllFacilities;
+            var allowed = scope.Ids;
+            var query = db.HarvestLogs.AsNoTracking().Where(l => allFacilities || allowed.Contains(l.FacilityId));
 
             if (batchId.HasValue)
             {
@@ -205,19 +120,31 @@ public static class HarvestAllocationEndpoints
 
             return Results.Ok(responses);
         })
-        .WithName("ListHarvestLogs");
+        .WithName("ListHarvestLogs")
+        .RequirePermission("production:batch_view", "production:yield_record", "inventory:view");
 
         group.MapPost("/allocate", async (
             AllocateHarvestRequest request,
             ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
+            if (OrganizationAuthorization.CallerId(user) is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
             if (request.SalesOrderLineId == Guid.Empty)
             {
                 return EndpointHelpers.Invalid(nameof(request.SalesOrderLineId), "Sales order line ID is required.");
+            }
+
+            if (request.PackagedStockId is not { } packagedStockId || packagedStockId == Guid.Empty)
+            {
+                return EndpointHelpers.Invalid(nameof(request.PackagedStockId), "Packaged stock ID is required.");
             }
 
             if (request.Quantity <= 0)
@@ -226,144 +153,83 @@ public static class HarvestAllocationEndpoints
             }
 
             var line = await db.SalesOrderLines
+                .AsNoTracking()
                 .FirstOrDefaultAsync(l => l.Id == request.SalesOrderLineId, cancellationToken)
                 .ConfigureAwait(false);
 
             if (line is null)
             {
-                return Results.NotFound(new { error = "Sales order line not found" });
+                return EndpointHelpers.NotFound("Sales order line not found.");
             }
 
-            var order = await db.SalesOrders
-                .FirstOrDefaultAsync(o => o.Id == line.SalesOrderId, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (order is null)
+            if (!await db.PackagedStock.AnyAsync(p => p.Id == packagedStockId, cancellationToken).ConfigureAwait(false))
             {
-                return Results.NotFound(new { error = "Associated sales order not found" });
+                return EndpointHelpers.NotFound("Packaged stock not found.");
             }
 
-            if (order.Status is SalesOrderStatus.Delivered or SalesOrderStatus.Cancelled)
-            {
-                return Results.Problem(
-                    title: "Order closed",
-                    detail: $"Cannot allocate to an order that is '{PgEnum.Label(order.Status)}'.",
-                    statusCode: StatusCodes.Status409Conflict);
-            }
-
-            PackagedStockRecord? stock = null;
-            if (request.PackagedStockId.HasValue && request.PackagedStockId.Value != Guid.Empty)
-            {
-                stock = await db.PackagedStock
-                    .FirstOrDefaultAsync(p => p.Id == request.PackagedStockId.Value, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (stock is null)
+            // allocate_sales_order_line locks the line and the stock, rejects
+            // overallocation and records the reservation in one transaction.
+            var result = await EndpointHelpers.CallFunctionAsync(
+                dataSource,
+                userId,
+                "select public.allocate_sales_order_line(@org_id, @line_id, @stock_id, @quantity)",
+                p =>
                 {
-                    return Results.NotFound(new { error = "Packaged stock not found" });
-                }
-
-                stock.UnitsReserved += request.Quantity;
-            }
-            else
-            {
-                // Auto-create packaged stock bucket for this product fulfillment if not specified
-                var nowPack = DateOnly.FromDateTime(DateTime.UtcNow);
-                stock = new PackagedStockRecord
-                {
-                    Id = Guid.NewGuid(),
-                    OrganizationId = tenant.FarmId.Value,
-                    FacilityId = order.FacilityId,
-                    ProductId = line.ProductId,
-                    PackageLotNumber = $"PKG-{DateTime.UtcNow:yyMMddHHmm}",
-                    Status = PackagedStockStatus.Allocated,
-                    UnitsPackaged = request.Quantity,
-                    UnitsOnHand = request.Quantity,
-                    UnitsReserved = request.Quantity,
-                    UnitCost = line.UnitPrice,
-                    PackDate = nowPack,
-                    BestByDate = nowPack.AddDays(7),
-                    Notes = request.Notes?.Trim(),
-                    CreatedAt = DateTimeOffset.UtcNow,
-                    UpdatedAt = DateTimeOffset.UtcNow,
-                };
-                db.PackagedStock.Add(stock);
-            }
-
-            var now = DateTimeOffset.UtcNow;
-
-            var allocation = new SalesOrderAllocationRecord
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = tenant.FarmId.Value,
-                FacilityId = order.FacilityId,
-                SalesOrderId = order.Id,
-                SalesOrderLineId = line.Id,
-                PackagedStockId = stock.Id,
-                QuantityAllocated = request.Quantity,
-                QuantityFulfilled = request.Quantity,
-                AllocatedAt = now,
-                FulfilledAt = now,
-            };
-
-            db.SalesOrderAllocations.Add(allocation);
-
-            // Update line fulfillment progress
-            line.QuantityAllocated += request.Quantity;
-            line.QuantityFulfilled += request.Quantity;
-
-            // Check if all lines for this order are fulfilled
-            var siblingLines = await db.SalesOrderLines
-                .Where(l => l.SalesOrderId == order.Id)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            var allFulfilled = siblingLines.All(l => (l.Id == line.Id ? line.QuantityFulfilled : l.QuantityFulfilled) >= l.QuantityOrdered);
-
-            if (allFulfilled)
-            {
-                order.FulfillmentStatus = OrderFulfillmentStatus.Fulfilled;
-                if (order.Status is SalesOrderStatus.Confirmed or SalesOrderStatus.InPreparation)
-                {
-                    order.Status = SalesOrderStatus.Packed;
-                }
-            }
-            else
-            {
-                order.FulfillmentStatus = OrderFulfillmentStatus.PartiallyFulfilled;
-            }
-
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () =>
-                {
-                    realtime.Publish(tenant.FarmId.Value, "harvest.allocated", new
-                    {
-                        allocationId = allocation.Id,
-                        orderId = order.Id,
-                        orderNumber = order.OrderNumber,
-                        lineId = line.Id,
-                        stockId = stock.Id,
-                        quantityAllocated = allocation.QuantityAllocated,
-                    });
-
-                    return Results.Created(
-                        $"/api/v1/harvest/allocations/{allocation.Id}",
-                        new SalesOrderAllocationResponse(
-                            allocation.Id,
-                            order.Id,
-                            order.OrderNumber,
-                            line.Id,
-                            line.ProductName,
-                            stock.Id,
-                            stock.PackageLotNumber,
-                            allocation.QuantityAllocated,
-                            allocation.QuantityFulfilled,
-                            allocation.AllocatedAt));
+                    p.AddWithValue("org_id", tenant.FarmId.Value);
+                    p.AddWithValue("line_id", line.Id);
+                    p.AddWithValue("stock_id", packagedStockId);
+                    p.AddWithValue("quantity", request.Quantity);
                 },
+                value => Results.Ok(value),
                 cancellationToken).ConfigureAwait(false);
+
+            if (result is not Ok<object?> { Value: Guid allocationId })
+            {
+                return result;
+            }
+
+            var allocation = await db.SalesOrderAllocations
+                .AsNoTracking()
+                .FirstAsync(a => a.Id == allocationId, cancellationToken)
+                .ConfigureAwait(false);
+            var orderNumber = await db.SalesOrders
+                .Where(o => o.Id == line.SalesOrderId)
+                .Select(o => o.OrderNumber)
+                .FirstAsync(cancellationToken)
+                .ConfigureAwait(false);
+            var lotNumber = await db.PackagedStock
+                .Where(p => p.Id == packagedStockId)
+                .Select(p => p.PackageLotNumber)
+                .FirstAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            realtime.Publish(tenant.FarmId.Value, "harvest.allocated", new
+            {
+                allocationId = allocation.Id,
+                orderId = line.SalesOrderId,
+                orderNumber,
+                lineId = line.Id,
+                stockId = packagedStockId,
+                quantityAllocated = allocation.QuantityAllocated,
+            });
+
+            return Results.Created(
+                $"/api/v1/harvest/allocations/{allocation.Id}",
+                new SalesOrderAllocationResponse(
+                    allocation.Id,
+                    line.SalesOrderId,
+                    orderNumber,
+                    line.Id,
+                    line.ProductName,
+                    packagedStockId,
+                    lotNumber,
+                    allocation.QuantityAllocated,
+                    allocation.QuantityFulfilled,
+                    allocation.AllocatedAt));
         })
-        .WithName("AllocateHarvest");
+        .WithName("AllocateHarvest")
+        .RequirePermission("orders:fulfill", "orders:edit")
+        .WithIdempotency();
 
         group.MapGet("/allocations", async (
             [FromServices] MicroFarmDbContext db,
@@ -437,9 +303,315 @@ public static class HarvestAllocationEndpoints
 
             return Results.Ok(responses);
         })
-        .WithName("ListHarvestAllocations");
+        .WithName("ListHarvestAllocations")
+        .RequirePermission("orders:view", "orders:fulfill");
 
         return app;
+    }
+
+    public static Dictionary<string, string[]> ValidateHarvest(LogHarvestRequest request)
+    {
+        var errors = new Dictionary<string, string[]>();
+
+        if (request.BatchId == Guid.Empty)
+        {
+            errors[nameof(request.BatchId)] = ["Batch ID is required."];
+        }
+
+        var trayCount = request.TrayIds is { Count: > 0 } trayIds ? trayIds.Count : request.TraysHarvested;
+        if (trayCount <= 0)
+        {
+            errors[nameof(request.TraysHarvested)] = ["Trays harvested must be greater than zero."];
+        }
+        else if (request.TrayIds is { Count: > 0 } ids)
+        {
+            if (request.TraysHarvested > 0 && request.TraysHarvested != ids.Count)
+            {
+                errors[nameof(request.TraysHarvested)] = ["Trays harvested must match the number of trayIds."];
+            }
+
+            if (ids.Distinct().Count() != ids.Count || ids.Contains(Guid.Empty))
+            {
+                errors[nameof(request.TrayIds)] = ["Tray ids must be distinct and non-empty."];
+            }
+        }
+
+        if (request.TrayYieldsGrams is { } yields)
+        {
+            if (request.TrayIds is not { Count: > 0 } || yields.Count != request.TrayIds.Count)
+            {
+                errors[nameof(request.TrayYieldsGrams)] = ["Per-tray yields need one value for each of the trayIds."];
+            }
+            else if (yields.Any(y => y <= 0))
+            {
+                errors[nameof(request.TrayYieldsGrams)] = ["Each tray yield must be greater than zero."];
+            }
+            else if (Math.Abs(yields.Sum() - request.GrossYieldGrams) > 0.01m)
+            {
+                errors[nameof(request.TrayYieldsGrams)] = ["Per-tray yields must add up to the gross yield."];
+            }
+        }
+
+        if (request.GrossYieldGrams <= 0)
+        {
+            errors[nameof(request.GrossYieldGrams)] = ["Gross yield must be greater than zero."];
+        }
+
+        if (request.CullWasteGrams < 0)
+        {
+            errors[nameof(request.CullWasteGrams)] = ["Cull waste cannot be negative."];
+        }
+        else if (request.CullWasteGrams > request.GrossYieldGrams)
+        {
+            errors[nameof(request.CullWasteGrams)] = ["Cull waste cannot exceed the gross yield."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.QualityGrade)
+            && !PgEnum.TryParse<HarvestQualityGrade>(request.QualityGrade, out _))
+        {
+            errors[nameof(request.QualityGrade)] =
+                [$"Unknown quality grade. Expected one of: {string.Join(", ", PgEnum.Labels<HarvestQualityGrade>())}."];
+        }
+
+        if (!request.IsWashed && request.WashWaterSanitizerPpm is not null)
+        {
+            errors[nameof(request.WashWaterSanitizerPpm)] = ["Sanitizer concentration applies only to washed harvests."];
+        }
+        else if (request.WashWaterSanitizerPpm is < 0)
+        {
+            errors[nameof(request.WashWaterSanitizerPpm)] = ["Sanitizer concentration cannot be negative."];
+        }
+
+        return errors;
+    }
+
+    private static async Task<(IResult Result, HarvestLogResponse? Response)> RecordHarvestAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid? userId,
+        FacilityScope scope,
+        LogHarvestRequest request,
+        CancellationToken cancellationToken)
+    {
+        Guid facilityId;
+        string batchNumber;
+        string status;
+        int traysInBatch;
+        // Serializes concurrent harvest logs for one batch so tray selection,
+        // yield totals and the completion check see every earlier log.
+        await using (var lockBatch = EndpointHelpers.Sql(connection, transaction, """
+            select facility_id, batch_number, status::text, coalesce(tray_count_started, tray_count_planned)
+            from public.batches where id = @id and organization_id = @org_id
+            for update
+            """))
+        {
+            lockBatch.Parameters.AddTyped("id", NpgsqlDbType.Uuid, request.BatchId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var reader = await lockBatch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return (EndpointHelpers.NotFound("Batch not found."), null);
+            }
+
+            (facilityId, batchNumber, status, traysInBatch) = (reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3));
+        }
+
+        if (!scope.Allows(facilityId))
+        {
+            return (EndpointHelpers.FacilityForbidden(), null);
+        }
+
+        if (status is not ("growing" or "harvesting"))
+        {
+            return (Results.Problem(
+                title: "Batch not ready for harvest",
+                detail: $"Only growing or harvesting batches can be harvested; this batch is '{status}'.",
+                statusCode: StatusCodes.Status409Conflict), null);
+        }
+
+        await EnsureTraysAsync(connection, transaction, orgId, request.BatchId, batchNumber, traysInBatch, cancellationToken).ConfigureAwait(false);
+
+        Guid[] trayIds;
+        if (request.TrayIds is { Count: > 0 } requested)
+        {
+            trayIds = [.. requested];
+        }
+        else
+        {
+            await using var pick = EndpointHelpers.Sql(connection, transaction, """
+                select id from public.batch_trays
+                where batch_id = @batch_id and organization_id = @org_id and status not in ('harvested', 'culled')
+                order by tray_number
+                limit @count
+                """);
+            pick.Parameters
+                .AddTyped("batch_id", NpgsqlDbType.Uuid, request.BatchId)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("count", NpgsqlDbType.Integer, request.TraysHarvested);
+            var picked = new List<Guid>();
+            await using (var reader = await pick.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    picked.Add(reader.GetGuid(0));
+                }
+            }
+
+            if (picked.Count < request.TraysHarvested)
+            {
+                return (EndpointHelpers.Invalid(
+                    nameof(request.TraysHarvested),
+                    $"Only {picked.Count} of {traysInBatch} trays remain to harvest."), null);
+            }
+
+            trayIds = [.. picked];
+        }
+
+        var qualityGrade = PgEnum.ParseOrDefault(request.QualityGrade, HarvestQualityGrade.GradeA);
+        var lotNumber = $"HL-{batchNumber}-{DateTime.UtcNow:yyMMddHHmm}-{Guid.NewGuid().ToString("N")[..4]}".ToUpperInvariant();
+        var grossYield = Math.Round(request.GrossYieldGrams, 2);
+        var cullWaste = Math.Round(request.CullWasteGrams, 2);
+
+        Guid harvestLogId;
+        await using (var harvest = EndpointHelpers.Sql(connection, transaction, """
+            select public.record_batch_harvest(
+                @org_id, @batch_id, @lot_number, @gross, @cull, @tray_ids, @tray_yields,
+                @grade::harvest_quality_grade, @is_washed, @sanitizer_ppm, @temp_celsius, @notes)
+            """))
+        {
+            harvest.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("batch_id", NpgsqlDbType.Uuid, request.BatchId)
+                .AddTyped("lot_number", NpgsqlDbType.Varchar, lotNumber)
+                .AddTyped("gross", NpgsqlDbType.Numeric, grossYield)
+                .AddTyped("cull", NpgsqlDbType.Numeric, cullWaste)
+                .AddTyped("tray_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, trayIds)
+                .AddTyped("tray_yields", NpgsqlDbType.Array | NpgsqlDbType.Numeric, request.TrayYieldsGrams?.ToArray())
+                .AddTyped("grade", NpgsqlDbType.Text, PgEnum.Label(qualityGrade))
+                .AddTyped("is_washed", NpgsqlDbType.Boolean, request.IsWashed)
+                .AddTyped("sanitizer_ppm", NpgsqlDbType.Numeric, request.WashWaterSanitizerPpm)
+                .AddTyped("temp_celsius", NpgsqlDbType.Numeric, request.PostHarvestTempCelsius)
+                .AddTyped("notes", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Notes));
+            harvestLogId = (Guid)(await harvest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        }
+
+        var netYield = Math.Max(0, grossYield - cullWaste);
+        string batchStatus;
+        await using (var update = EndpointHelpers.Sql(connection, transaction, """
+            with remaining as (
+                select count(*) as trays from public.batch_trays
+                where batch_id = @batch_id and organization_id = @org_id and status not in ('harvested', 'culled')
+            )
+            update public.batches b
+            set status = case when r.trays = 0 then 'completed'::batch_status else 'harvesting'::batch_status end,
+                completed_at = case when r.trays = 0 then now() else b.completed_at end,
+                actual_harvest_at = now(),
+                actual_yield_total_grams = coalesce(b.actual_yield_total_grams, 0) + @net,
+                waste_grams = coalesce(b.waste_grams, 0) + @cull
+            from remaining r
+            where b.id = @batch_id and b.organization_id = @org_id
+            returning b.status::text
+            """))
+        {
+            update.Parameters
+                .AddTyped("batch_id", NpgsqlDbType.Uuid, request.BatchId)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("net", NpgsqlDbType.Numeric, netYield)
+                .AddTyped("cull", NpgsqlDbType.Numeric, cullWaste);
+            batchStatus = (string)(await update.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        }
+
+        if (batchStatus == "completed")
+        {
+            await using var tasks = EndpointHelpers.Sql(connection, transaction, """
+                update public.tasks
+                set status = 'completed', completed_at = now(), completed_by_user_id = coalesce(@user_id, completed_by_user_id)
+                where batch_id = @batch_id and organization_id = @org_id
+                  and category = 'harvest' and status not in ('completed', 'cancelled')
+                """);
+            tasks.Parameters
+                .AddTyped("user_id", NpgsqlDbType.Uuid, userId)
+                .AddTyped("batch_id", NpgsqlDbType.Uuid, request.BatchId)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await tasks.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        DateTimeOffset harvestedAt;
+        await using (var read = EndpointHelpers.Sql(connection, transaction, "select harvested_at from public.harvest_logs where id = @id"))
+        {
+            read.Parameters.AddTyped("id", NpgsqlDbType.Uuid, harvestLogId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            harvestedAt = reader.GetFieldValue<DateTimeOffset>(0);
+        }
+
+        var response = new HarvestLogResponse(
+            harvestLogId,
+            request.BatchId,
+            batchNumber,
+            lotNumber,
+            trayIds.Length,
+            grossYield,
+            cullWaste,
+            netYield,
+            PgEnum.Label(qualityGrade),
+            request.IsWashed,
+            harvestedAt,
+            EndpointHelpers.TrimOrNull(request.Notes),
+            batchStatus);
+
+        return (Results.Created($"/api/v1/harvest/logs/{harvestLogId}", response), response);
+    }
+
+    /// <summary>
+    /// record_batch_harvest works on batch_trays rows, which batches created
+    /// through the API do not have yet. Missing trays are created here; trays
+    /// already covered by earlier tray-less harvest logs are created as harvested.
+    /// </summary>
+    private static async Task EnsureTraysAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid batchId,
+        string batchNumber,
+        int traysInBatch,
+        CancellationToken cancellationToken)
+    {
+        await using var ensure = EndpointHelpers.Sql(connection, transaction, """
+            with existing as (
+                select count(*)::int as trays,
+                       count(*) filter (where status = 'harvested')::int as harvested
+                from public.batch_trays where batch_id = @batch_id and organization_id = @org_id
+            ),
+            logged as (
+                select coalesce(sum(trays_harvested), 0)::int as trays
+                from public.harvest_logs where batch_id = @batch_id and organization_id = @org_id
+            ),
+            numbers as (
+                select n from generate_series(1, @tray_count) as n
+                where not exists (
+                    select 1 from public.batch_trays t
+                    where t.batch_id = @batch_id and t.organization_id = @org_id and t.tray_number = n)
+                order by n
+                limit greatest(@tray_count - (select trays from existing), 0)
+            ),
+            numbered as (
+                select n, row_number() over (order by n) as position from numbers
+            )
+            insert into public.batch_trays (organization_id, batch_id, tray_number, barcode, status, harvested_at)
+            select @org_id, @batch_id, n, @batch_number || '-T' || lpad(n::text, 3, '0'),
+                   case when position <= greatest((select trays from logged) - (select harvested from existing), 0)
+                        then 'harvested'::tray_status else 'growing'::tray_status end,
+                   case when position <= greatest((select trays from logged) - (select harvested from existing), 0)
+                        then now() end
+            from numbered
+            """);
+        ensure.Parameters
+            .AddTyped("batch_id", NpgsqlDbType.Uuid, batchId)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("tray_count", NpgsqlDbType.Integer, traysInBatch)
+            .AddTyped("batch_number", NpgsqlDbType.Varchar, batchNumber);
+        await ensure.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 }
 
@@ -454,6 +626,8 @@ public sealed record LogHarvestRequest
     public decimal? WashWaterSanitizerPpm { get; init; }
     public decimal? PostHarvestTempCelsius { get; init; }
     public string? Notes { get; init; }
+    public IReadOnlyList<Guid>? TrayIds { get; init; }
+    public IReadOnlyList<decimal>? TrayYieldsGrams { get; init; }
 }
 
 public sealed record HarvestLogResponse(
@@ -468,7 +642,8 @@ public sealed record HarvestLogResponse(
     string QualityGrade,
     bool IsWashed,
     DateTimeOffset HarvestedAt,
-    string? Notes);
+    string? Notes,
+    string? BatchStatus = null);
 
 public sealed record AllocateHarvestRequest
 {

@@ -17,42 +17,31 @@ public sealed class TenantResolutionMiddleware
     public async Task InvokeAsync(
         HttpContext context,
         AmbientTenantContext tenantContext,
-        Npgsql.NpgsqlDataSource dataSource)
+        CallerAccess callerAccess,
+        IMembershipDirectory memberships)
     {
-        if (context.User.Identity?.IsAuthenticated == true)
+        if (context.User.Identity?.IsAuthenticated == true
+            && Guid.TryParse(context.User.FindFirst("sub")?.Value, out var userId)
+            && userId != Guid.Empty)
         {
-            var farmClaim = context.User.FindFirst("farm_id")?.Value;
+            callerAccess.UserId = userId;
+            Guid? organizationId = Guid.TryParse(context.User.FindFirst("farm_id")?.Value, out var farmId) && farmId != Guid.Empty
+                ? farmId
+                : await memberships.FindActiveOrganizationAsync(userId, context.RequestAborted);
 
-            if (Guid.TryParse(farmClaim, out var farmId) && farmId != Guid.Empty)
+            // The claim is minted at token issue; a membership removed or
+            // suspended since then must stop working immediately.
+            var membershipRevoked = false;
+            if (organizationId is { } orgId)
             {
-                tenantContext.SetFarm(FarmId.From(farmId));
-            }
-            else if (Guid.TryParse(context.User.FindFirst("sub")?.Value, out var userId) && userId != Guid.Empty)
-            {
-                try
+                callerAccess.Membership = await memberships.GetAccessAsync(userId, orgId, context.RequestAborted);
+                if (callerAccess.Membership is not null)
                 {
-                    await using var conn = await dataSource.OpenConnectionAsync(context.RequestAborted);
-                    await using var cmd = conn.CreateCommand();
-                    cmd.CommandText = """
-                        select organization_id
-                        from public.user_active_organizations
-                        where user_id = @user_id
-                        union all
-                        select organization_id
-                        from public.organization_memberships
-                        where user_id = @user_id and status = 'active'
-                        limit 1;
-                        """;
-                    cmd.Parameters.AddWithValue("user_id", NpgsqlTypes.NpgsqlDbType.Uuid, userId);
-                    var orgIdObj = await cmd.ExecuteScalarAsync(context.RequestAborted);
-                    if (orgIdObj is Guid activeOrgId && activeOrgId != Guid.Empty)
-                    {
-                        tenantContext.SetFarm(FarmId.From(activeOrgId));
-                    }
+                    tenantContext.SetFarm(FarmId.From(orgId));
                 }
-                catch
+                else
                 {
-                    // Fallthrough to pre-tenant check
+                    membershipRevoked = true;
                 }
             }
 
@@ -61,13 +50,26 @@ public sealed class TenantResolutionMiddleware
                 && !IsPreTenantRequest(context.Request))
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                await context.Response.WriteAsJsonAsync(new
-                {
-                    error = "tenant_missing",
-                    message = "The access token has no farm_id claim. Complete organization onboarding or refresh the token after joining a farm.",
-                });
+                await context.Response.WriteAsJsonAsync(membershipRevoked
+                    ? new
+                    {
+                        error = "membership_inactive",
+                        message = "Your membership in this farm is no longer active. Switch farms or ask an owner to restore access.",
+                    }
+                    : new
+                    {
+                        error = "tenant_missing",
+                        message = "The access token has no farm_id claim. Complete organization onboarding or refresh the token after joining a farm.",
+                    });
                 return;
             }
+        }
+        else if (context.User.Identity?.IsAuthenticated == true
+            && context.Request.Path.StartsWithSegments("/api")
+            && !IsPreTenantRequest(context.Request))
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
         }
 
         await _next(context);
@@ -84,14 +86,18 @@ public sealed class TenantResolutionMiddleware
         IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request);
 
     public static bool IsOrganizationOnboardingRequest(HttpRequest request) =>
-        HttpMethods.IsPost(request.Method)
-        && request.Path.Equals("/api/v1/onboarding/organization", StringComparison.OrdinalIgnoreCase);
+        (HttpMethods.IsPost(request.Method)
+            && (request.Path.Equals("/api/v1/onboarding/organization", StringComparison.OrdinalIgnoreCase)
+                || request.Path.Equals("/api/v1/onboarding/complete", StringComparison.OrdinalIgnoreCase)))
+        || (HttpMethods.IsGet(request.Method)
+            && request.Path.Equals("/api/v1/onboarding", StringComparison.OrdinalIgnoreCase));
 
     public static bool IsSelfContextRequest(HttpRequest request) =>
         (HttpMethods.IsGet(request.Method)
             && request.Path.Equals("/api/v1/me", StringComparison.OrdinalIgnoreCase))
         || (HttpMethods.IsPost(request.Method)
-            && request.Path.Equals("/api/v1/me/active-organization", StringComparison.OrdinalIgnoreCase));
+            && request.Path.Equals("/api/v1/me/active-organization", StringComparison.OrdinalIgnoreCase))
+        || request.Path.StartsWithSegments("/api/v1/me/invitations", StringComparison.OrdinalIgnoreCase);
 }
 
 public static class TenantResolutionMiddlewareExtensions

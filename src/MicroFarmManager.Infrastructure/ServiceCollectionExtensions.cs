@@ -16,6 +16,7 @@ public static class ServiceCollectionExtensions
         // Enum mappings must live on the data source so EF Core translates the
         // CLR enums to the PostgreSQL enum types owned by the schema repo.
         var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
+        dataSourceBuilder.MapEnum<UomDimension>("uom_dimension");
         dataSourceBuilder.MapEnum<CropCategory>("crop_category");
         dataSourceBuilder.MapEnum<BatchStatus>("batch_status");
         dataSourceBuilder.MapEnum<BatchProductionType>("batch_production_type");
@@ -39,15 +40,22 @@ public static class ServiceCollectionExtensions
         var dataSource = dataSourceBuilder.Build();
 
         services.AddSingleton(dataSource);
-        services.AddDbContext<MicroFarmDbContext>(options => options.UseNpgsql(dataSource));
+        services.AddScoped<CallerClaimInterceptor>();
+        services.AddDbContext<MicroFarmDbContext>((provider, options) => options
+            .UseNpgsql(dataSource)
+            .AddInterceptors(provider.GetRequiredService<CallerClaimInterceptor>()));
         services.AddScoped<AmbientTenantContext>();
         services.AddScoped<ITenantContext>(provider => provider.GetRequiredService<AmbientTenantContext>());
+        services.AddSingleton<IMembershipDirectory, MembershipDirectory>();
+        services.AddScoped<CallerAccess>();
 
         services.AddScoped<MicroFarmManager.Application.Planning.IPlanningDataProvider, MicroFarmManager.Infrastructure.Planning.EfPlanningDataProvider>();
         services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanStore, MicroFarmManager.Infrastructure.Planning.EfProductionPlanStore>();
         services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanningService, MicroFarmManager.Application.Planning.ProductionPlanningService>();
 
-        services.AddSingleton<IRealtimeEventService, MicroFarmManager.Infrastructure.Realtime.RealtimeEventService>();
+        services.AddSingleton<MicroFarmManager.Infrastructure.Realtime.RealtimeEventService>();
+        services.AddSingleton<IRealtimeEventService>(provider => provider.GetRequiredService<MicroFarmManager.Infrastructure.Realtime.RealtimeEventService>());
+        services.AddHostedService<MicroFarmManager.Infrastructure.Realtime.PostgresRealtimeBridge>();
 
         return services;
     }

@@ -5,6 +5,13 @@ using NpgsqlTypes;
 
 namespace MicroFarmManager.Infrastructure.Persistence;
 
+public enum UomDimension
+{
+    [PgName("count")] Count,
+    [PgName("mass")] Mass,
+    [PgName("volume")] Volume,
+}
+
 public enum CropCategory
 {
     [PgName("microgreens")] Microgreens,

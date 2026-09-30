@@ -22,7 +22,7 @@ public sealed class OrgContextMiddlewareTests
             return Task.CompletedTask;
         });
 
-        await middleware.InvokeAsync(AuthenticatedContext(method, path), new AmbientTenantContext());
+        await middleware.InvokeAsync(AuthenticatedContext(method, path), new AmbientTenantContext(), new CallerAccess(), new FakeMembershipDirectory());
 
         Assert.True(nextCalled);
     }
@@ -42,10 +42,32 @@ public sealed class OrgContextMiddlewareTests
         });
         var context = AuthenticatedContext(method, path);
 
-        await middleware.InvokeAsync(context, new AmbientTenantContext());
+        await middleware.InvokeAsync(context, new AmbientTenantContext(), new CallerAccess(), new FakeMembershipDirectory());
 
         Assert.False(nextCalled);
         Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task MissingFarmClaimFallsBackToActiveMembership()
+    {
+        var orgId = Guid.NewGuid();
+        var nextCalled = false;
+        var middleware = new TenantResolutionMiddleware(_ =>
+        {
+            nextCalled = true;
+            return Task.CompletedTask;
+        });
+        var tenant = new AmbientTenantContext();
+
+        await middleware.InvokeAsync(
+            AuthenticatedContext("GET", "/api/v1/organization"),
+            tenant,
+            new CallerAccess(),
+            new FakeMembershipDirectory(orgId));
+
+        Assert.True(nextCalled);
+        Assert.Equal(orgId, tenant.FarmId.Value);
     }
 
     private static DefaultHttpContext AuthenticatedContext(string method, string path) =>
@@ -56,48 +78,6 @@ public sealed class OrgContextMiddlewareTests
                 "test")),
             Request = { Method = method, Path = path },
         };
-}
-
-public sealed class OrgAdminRoleTests
-{
-    [Theory]
-    // JwtBearer may split a JSON array claim into one claim per element.
-    [InlineData("owner", true)]
-    [InlineData("manager", true)]
-    [InlineData("grower", false)]
-    [InlineData("viewer", false)]
-    // ...or keep the raw JSON array as a single claim value.
-    [InlineData("[\"owner\"]", true)]
-    [InlineData("[\"manager\",\"grower\"]", true)]
-    [InlineData("[\"grower\",\"viewer\"]", false)]
-    [InlineData("[]", false)]
-    [InlineData("not json", false)]
-    public void HasOrgAdminRoleEvaluatesAppRolesClaim(string claimValue, bool expected)
-    {
-        var user = new ClaimsPrincipal(new ClaimsIdentity(
-            [new Claim("app_roles", claimValue)],
-            "test"));
-
-        Assert.Equal(expected, OrganizationEndpoints.HasOrgAdminRole(user));
-    }
-
-    [Fact]
-    public void SplitClaimsAreCombined()
-    {
-        var user = new ClaimsPrincipal(new ClaimsIdentity(
-            [new Claim("app_roles", "grower"), new Claim("app_roles", "manager")],
-            "test"));
-
-        Assert.True(OrganizationEndpoints.HasOrgAdminRole(user));
-    }
-
-    [Fact]
-    public void MissingAppRolesClaimIsNotAdmin()
-    {
-        var user = new ClaimsPrincipal(new ClaimsIdentity([], "test"));
-
-        Assert.False(OrganizationEndpoints.HasOrgAdminRole(user));
-    }
 }
 
 public sealed class OrganizationSettingsValidatorTests

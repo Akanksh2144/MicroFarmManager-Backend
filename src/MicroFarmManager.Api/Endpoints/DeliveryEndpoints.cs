@@ -1,0 +1,511 @@
+using System.Security.Claims;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Tenancy;
+using Microsoft.AspNetCore.Http.HttpResults;
+using Microsoft.AspNetCore.Mvc;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// Delivery routes for the MFM Ops driver screens. Drivers see stops assigned
+/// to them plus unassigned ones they can claim; members who manage orders see
+/// every stop. Proof photos and signatures are uploaded by the app straight to
+/// the private delivery-proofs bucket under &lt;org&gt;/&lt;order&gt;/ and recorded here.
+/// </summary>
+public static class DeliveryEndpoints
+{
+    private static readonly string[] Dispatchers = ["orders:edit", "orders:fulfill"];
+
+    private static readonly HashSet<string> ProofTypes = ["photo", "signature"];
+
+    public static IEndpointRouteBuilder MapDeliveryEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/v1/deliveries").RequireAuthorization();
+
+        group.MapGet("/", async (
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] CallerAccess caller,
+            DateOnly? date,
+            Guid? facilityId,
+            CancellationToken cancellationToken) =>
+        {
+            if (caller.UserId is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
+            var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+            var day = date ?? DateOnly.FromDateTime(DateTime.UtcNow);
+
+            await using var command = dataSource.CreateCommand("""
+                select o.id, o.order_number, o.status::text, o.fulfillment_status::text, o.facility_id,
+                       o.target_delivery_date, c.name, o.delivery_recipient_name, o.delivery_phone,
+                       o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
+                       o.delivery_state_province, o.delivery_postal_code, o.delivery_country,
+                       o.delivery_instructions, o.assigned_driver_user_id, o.delivery_stop_sequence,
+                       o.delivery_started_at, o.delivered_at,
+                       (select count(*) from public.sales_order_lines l where l.sales_order_id = o.id)::int,
+                       (select coalesce(sum(l.quantity_ordered), 0) from public.sales_order_lines l where l.sales_order_id = o.id)::int,
+                       (select count(*) from public.delivery_proofs p where p.sales_order_id = o.id)::int
+                from public.sales_orders o
+                join public.customers c on c.id = o.customer_id
+                where o.organization_id = @org_id
+                  and (@all_facilities or o.facility_id = any(@facility_ids))
+                  and (@facility_id is null or o.facility_id = @facility_id)
+                  and (
+                        (o.target_delivery_date = @day and o.status in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery', 'delivered'))
+                     or (o.target_delivery_date < @day and o.status in ('packed', 'out_for_delivery'))
+                  )
+                  and (@see_all or o.assigned_driver_user_id = @user_id or o.assigned_driver_user_id is null)
+                order by o.delivery_stop_sequence nulls last, o.delivery_postal_code, o.order_number
+                limit 300
+                """);
+            command.Parameters.AddWithValue("org_id", tenant.FarmId.Value);
+            command.Parameters.AddWithValue("all_facilities", scope.AllFacilities);
+            command.Parameters.Add(new NpgsqlParameter("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = scope.FacilityIds });
+            command.Parameters.AddTyped("facility_id", NpgsqlDbType.Uuid, facilityId);
+            command.Parameters.AddWithValue("day", day);
+            command.Parameters.AddWithValue("see_all", caller.HasAnyPermission(Dispatchers));
+            command.Parameters.AddWithValue("user_id", userId);
+
+            var stops = new List<DeliveryStopResponse>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                string? Text(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
+                stops.Add(new DeliveryStopResponse(
+                    reader.GetGuid(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetString(3),
+                    reader.GetGuid(4),
+                    reader.GetFieldValue<DateOnly>(5),
+                    reader.GetString(6),
+                    reader.GetString(7),
+                    Text(8),
+                    reader.GetString(9),
+                    Text(10),
+                    reader.GetString(11),
+                    Text(12),
+                    reader.GetString(13),
+                    reader.GetString(14).Trim(),
+                    Text(15),
+                    reader.IsDBNull(16) ? null : reader.GetGuid(16),
+                    reader.IsDBNull(17) ? null : reader.GetInt16(17),
+                    reader.IsDBNull(18) ? null : reader.GetFieldValue<DateTimeOffset>(18),
+                    reader.IsDBNull(19) ? null : reader.GetFieldValue<DateTimeOffset>(19),
+                    reader.GetInt32(20),
+                    reader.GetInt32(21),
+                    reader.GetInt32(22)));
+            }
+
+            return Results.Ok(stops);
+        })
+        .WithName("ListDeliveries")
+        .RequirePermission("deliveries:view");
+
+        group.MapGet("/drivers", async (
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            CancellationToken cancellationToken) =>
+        {
+            await using var command = dataSource.CreateCommand("""
+                select distinct m.user_id, coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1), 'Driver')
+                from public.organization_memberships m
+                join auth.users u on u.id = m.user_id
+                join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
+                join public.roles r on r.id = mr.role_id and r.is_active
+                join public.role_permissions rp on rp.role_id = r.id
+                join public.permissions p on p.id = rp.permission_id and p.code = 'deliveries:complete'
+                where m.organization_id = @org_id and m.status = 'active' and m.user_id is not null
+                order by 2
+                """);
+            command.Parameters.AddWithValue("org_id", tenant.FarmId.Value);
+
+            var drivers = new List<DriverResponse>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                drivers.Add(new DriverResponse(reader.GetGuid(0), reader.GetString(1)));
+            }
+
+            return Results.Ok(drivers);
+        })
+        .WithName("ListDrivers")
+        .RequirePermission("orders:edit", "orders:fulfill");
+
+        group.MapPost("/{id:guid}/assign", async (
+            Guid id,
+            AssignDeliveryRequest request,
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] CallerAccess caller,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            if (caller.UserId is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
+            if (request.StopSequence is < 1 or > 999)
+            {
+                return EndpointHelpers.Invalid(nameof(request.StopSequence), "Stop number must be between 1 and 999.");
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var stop = await LoadStopAsync(dataSource, orgId, id, cancellationToken).ConfigureAwait(false);
+            if (stop is null || !(await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false)).Allows(stop.FacilityId))
+            {
+                return Results.NotFound();
+            }
+
+            var dispatcher = caller.HasAnyPermission(Dispatchers);
+            var selfService = request.DriverUserId == userId
+                ? stop.DriverUserId is null || stop.DriverUserId == userId
+                : request.DriverUserId is null && stop.DriverUserId == userId;
+            if (!dispatcher && !selfService)
+            {
+                return Results.Problem(
+                    title: "Forbidden",
+                    detail: "Only a dispatcher can hand a stop to another driver.",
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (stop.Status is "delivered" or "cancelled")
+            {
+                return Results.Problem(
+                    title: "Order closed",
+                    detail: $"This order is already {stop.Status}.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (request.DriverUserId is { } driverId
+                && !await IsDriverAsync(dataSource, orgId, driverId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.DriverUserId), "That person is not an active driver in this organization.");
+            }
+
+            await using var command = dataSource.CreateCommand("""
+                update public.sales_orders
+                set assigned_driver_user_id = @driver,
+                    delivery_stop_sequence = coalesce(@sequence, delivery_stop_sequence),
+                    updated_by_user_id = @user_id,
+                    updated_at = now()
+                where id = @id and organization_id = @org_id
+                """);
+            command.Parameters.AddTyped("driver", NpgsqlDbType.Uuid, request.DriverUserId);
+            command.Parameters.AddTyped("sequence", NpgsqlDbType.Smallint, request.StopSequence is { } s ? (short)s : null);
+            command.Parameters.AddWithValue("user_id", userId);
+            command.Parameters.AddWithValue("id", id);
+            command.Parameters.AddWithValue("org_id", orgId);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+            realtime.Publish(orgId, "delivery.assigned", new
+            {
+                orderId = id,
+                orderNumber = stop.OrderNumber,
+                assignedDriverUserId = request.DriverUserId,
+                assignedByUserId = userId,
+            });
+            return Results.NoContent();
+        })
+        .WithName("AssignDelivery")
+        .RequirePermission("orders:edit", "orders:fulfill", "deliveries:complete")
+        .WithIdempotency();
+
+        group.MapPost("/{id:guid}/start", async (
+            Guid id,
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] CallerAccess caller,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            if (caller.UserId is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, caller, orgId, id, userId, cancellationToken).ConfigureAwait(false);
+            if (denied is not null)
+            {
+                return denied;
+            }
+
+            if (stop!.Status is "out_for_delivery" or "delivered")
+            {
+                return Results.NoContent();
+            }
+
+            if (stop.Status != "packed")
+            {
+                return Results.Problem(
+                    title: "Not ready",
+                    detail: stop.Status == "cancelled" ? "This order was cancelled." : "This order has not been packed yet.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            await using var command = dataSource.CreateCommand("""
+                update public.sales_orders
+                set status = 'out_for_delivery',
+                    assigned_driver_user_id = coalesce(assigned_driver_user_id, @user_id),
+                    delivery_started_at = now(),
+                    updated_by_user_id = @user_id,
+                    updated_at = now()
+                where id = @id and organization_id = @org_id and status = 'packed'
+                """);
+            command.Parameters.AddWithValue("user_id", userId);
+            command.Parameters.AddWithValue("id", id);
+            command.Parameters.AddWithValue("org_id", orgId);
+            if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            {
+                return Results.Problem(
+                    title: "Order changed",
+                    detail: "The order changed while this request was in flight. Reload and try again.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, status = "out_for_delivery" });
+            return Results.NoContent();
+        })
+        .WithName("StartDelivery")
+        .RequirePermission("deliveries:complete")
+        .WithIdempotency();
+
+        group.MapPost("/{id:guid}/proof", async (
+            Guid id,
+            DeliveryProofRequest request,
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] CallerAccess caller,
+            CancellationToken cancellationToken) =>
+        {
+            if (caller.UserId is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var errors = new Dictionary<string, string[]>();
+            var proofType = request.ProofType?.Trim().ToLowerInvariant() ?? string.Empty;
+            if (!ProofTypes.Contains(proofType))
+            {
+                errors[nameof(request.ProofType)] = ["Proof type must be photo or signature."];
+            }
+
+            var path = request.StoragePath?.Trim() ?? string.Empty;
+            if (!path.StartsWith($"{orgId}/{id}/", StringComparison.Ordinal) || path.Contains("..", StringComparison.Ordinal) || path.Length > 300)
+            {
+                errors[nameof(request.StoragePath)] = ["The file must be stored under this organization and order."];
+            }
+
+            if (request.Latitude is < -90 or > 90 || request.Longitude is < -180 or > 180)
+            {
+                errors[nameof(request.Latitude)] = ["Location is out of range."];
+            }
+
+            if (errors.Count > 0)
+            {
+                return Results.ValidationProblem(errors);
+            }
+
+            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, caller, orgId, id, userId, cancellationToken).ConfigureAwait(false);
+            if (denied is not null)
+            {
+                return denied;
+            }
+
+            if (stop!.Status == "cancelled")
+            {
+                return Results.Problem(title: "Order closed", detail: "This order was cancelled.", statusCode: StatusCodes.Status409Conflict);
+            }
+
+            await using var command = dataSource.CreateCommand("""
+                insert into public.delivery_proofs (organization_id, sales_order_id, proof_type, storage_path,
+                    recipient_name, notes, latitude, longitude, captured_at, created_by_user_id)
+                values (@org_id, @id, @type, @path, @recipient, @notes, @lat, @lng, coalesce(@captured_at, now()), @user_id)
+                on conflict (storage_path) do nothing
+                """);
+            command.Parameters.AddWithValue("org_id", orgId);
+            command.Parameters.AddWithValue("id", id);
+            command.Parameters.AddWithValue("type", proofType);
+            command.Parameters.AddWithValue("path", path);
+            command.Parameters.AddTyped("recipient", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.RecipientName));
+            command.Parameters.AddTyped("notes", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Notes));
+            command.Parameters.AddTyped("lat", NpgsqlDbType.Double, request.Latitude);
+            command.Parameters.AddTyped("lng", NpgsqlDbType.Double, request.Longitude);
+            command.Parameters.AddTyped("captured_at", NpgsqlDbType.TimestampTz, request.CapturedAt);
+            command.Parameters.AddWithValue("user_id", userId);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return Results.NoContent();
+        })
+        .WithName("RecordDeliveryProof")
+        .RequirePermission("deliveries:complete")
+        .WithIdempotency();
+
+        group.MapPost("/{id:guid}/deliver", async (
+            Guid id,
+            CompleteDeliveryRequest? request,
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] CallerAccess caller,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            if (caller.UserId is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, caller, orgId, id, userId, cancellationToken).ConfigureAwait(false);
+            if (denied is not null)
+            {
+                return denied;
+            }
+
+            if (stop!.Status == "delivered")
+            {
+                return Results.NoContent();
+            }
+
+            if (stop.Status is not ("packed" or "out_for_delivery"))
+            {
+                return Results.Problem(
+                    title: "Not ready",
+                    detail: stop.Status == "cancelled" ? "This order was cancelled." : "This order has not been packed yet.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            var recipient = EndpointHelpers.TrimOrNull(request?.RecipientName);
+            var notes = string.Join(" ", new[] { recipient is null ? null : $"Received by {recipient}.", EndpointHelpers.TrimOrNull(request?.Notes) }
+                .Where(n => n is not null));
+            var delivered = await OrderEndpoints.DeliverViaDatabaseAsync(
+                dataSource, orgId, userId, id, stop.Status, notes, cancellationToken).ConfigureAwait(false);
+            if (delivered is not Ok)
+            {
+                return delivered;
+            }
+
+            realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, status = "delivered" });
+            return Results.NoContent();
+        })
+        .WithName("CompleteDelivery")
+        .RequirePermission("deliveries:complete")
+        .WithIdempotency();
+
+        return app;
+    }
+
+    /// <summary>Drivers act on their own or unassigned stops; dispatchers on any stop in their facilities.</summary>
+    private static async Task<(StopState? Stop, IResult? Denied)> AuthorizeDriverAsync(
+        HttpContext http,
+        NpgsqlDataSource dataSource,
+        CallerAccess caller,
+        Guid orgId,
+        Guid orderId,
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        var stop = await LoadStopAsync(dataSource, orgId, orderId, cancellationToken).ConfigureAwait(false);
+        if (stop is null || !(await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false)).Allows(stop.FacilityId))
+        {
+            return (null, Results.NotFound());
+        }
+
+        if (stop.DriverUserId is { } driver && driver != userId && !caller.HasAnyPermission(Dispatchers))
+        {
+            return (null, Results.Problem(
+                title: "Forbidden",
+                detail: "This stop is assigned to another driver.",
+                statusCode: StatusCodes.Status403Forbidden));
+        }
+
+        return (stop, null);
+    }
+
+    private static async Task<StopState?> LoadStopAsync(NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("""
+            select facility_id, status::text, order_number, assigned_driver_user_id
+            from public.sales_orders
+            where id = @id and organization_id = @org_id
+            """);
+        command.Parameters.AddWithValue("id", orderId);
+        command.Parameters.AddWithValue("org_id", orgId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+            ? new StopState(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetGuid(3))
+            : null;
+    }
+
+    private static async Task<bool> IsDriverAsync(NpgsqlDataSource dataSource, Guid orgId, Guid userId, CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("""
+            select exists (
+                select 1
+                from public.organization_memberships m
+                join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
+                join public.roles r on r.id = mr.role_id and r.is_active
+                join public.role_permissions rp on rp.role_id = r.id
+                join public.permissions p on p.id = rp.permission_id and p.code = 'deliveries:complete'
+                where m.organization_id = @org_id and m.user_id = @user_id and m.status = 'active')
+            """);
+        command.Parameters.AddWithValue("org_id", orgId);
+        command.Parameters.AddWithValue("user_id", userId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+    }
+
+    private sealed record StopState(Guid FacilityId, string Status, string OrderNumber, Guid? DriverUserId);
+}
+
+public sealed record DeliveryStopResponse(
+    Guid Id,
+    string OrderNumber,
+    string Status,
+    string FulfillmentStatus,
+    Guid FacilityId,
+    DateOnly TargetDeliveryDate,
+    string CustomerName,
+    string RecipientName,
+    string? Phone,
+    string AddressLine1,
+    string? AddressLine2,
+    string City,
+    string? StateProvince,
+    string PostalCode,
+    string Country,
+    string? Instructions,
+    Guid? AssignedDriverUserId,
+    short? StopSequence,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset? DeliveredAt,
+    int LineCount,
+    int Units,
+    int ProofCount);
+
+public sealed record DriverResponse(Guid UserId, string Name);
+
+public sealed record AssignDeliveryRequest(Guid? DriverUserId, int? StopSequence);
+
+public sealed record DeliveryProofRequest(
+    string? ProofType,
+    string? StoragePath,
+    string? RecipientName,
+    string? Notes,
+    double? Latitude,
+    double? Longitude,
+    DateTimeOffset? CapturedAt);
+
+public sealed record CompleteDeliveryRequest(string? RecipientName, string? Notes);

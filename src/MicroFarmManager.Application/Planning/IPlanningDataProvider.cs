@@ -9,8 +9,10 @@ namespace MicroFarmManager.Application.Planning;
 /// </summary>
 public interface IPlanningDataProvider
 {
+    /// <param name="facilityId">Restricts demand and supply to one facility; null plans the whole farm.</param>
     Task<PlanningRequest> BuildRequestAsync(
         FarmId farmId,
+        Guid? facilityId,
         DateOnly planningDate,
         DateOnly horizonEnd,
         CancellationToken cancellationToken = default);

@@ -136,6 +136,7 @@ public sealed class MicroFarmDbContext : DbContext
         {
             entity.ToTable("batches");
             entity.HasKey(record => record.Id);
+            entity.Property(record => record.WasteGrams).HasDefaultValueSql("0.0");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
@@ -157,6 +158,7 @@ public sealed class MicroFarmDbContext : DbContext
         {
             entity.ToTable("seed_lots");
             entity.HasKey(record => record.Id);
+            entity.Property(record => record.ReceivedDate).HasDefaultValueSql("CURRENT_DATE");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 

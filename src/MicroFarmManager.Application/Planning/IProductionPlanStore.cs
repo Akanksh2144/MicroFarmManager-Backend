@@ -1,17 +1,16 @@
-using MicroFarmManager.Domain.Common;
 using MicroFarmManager.Domain.Scheduling;
 
 namespace MicroFarmManager.Application.Planning;
 
 /// <summary>
-/// Persists batches generated from a committed production plan proposal
-/// and marks corresponding demand allocations.
+/// Persists batches generated from a production plan. The store serializes
+/// commits per farm and builds the proposal inside that critical section so
+/// batches committed concurrently are counted as existing supply.
 /// </summary>
 public interface IProductionPlanStore
 {
-    Task<PlanCommitResult> SaveBatchesAndAllocateDemandAsync(
-        FarmId farmId,
-        Guid facilityId,
-        ProductionPlanProposal proposal,
+    Task<PlanCommitOutcome> CommitAsync(
+        PlanCommitCommand command,
+        Func<CancellationToken, Task<ProductionPlanProposal>> buildProposal,
         CancellationToken cancellationToken = default);
 }

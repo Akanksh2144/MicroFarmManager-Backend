@@ -22,28 +22,35 @@ public sealed class PlanningIntegrationTests
         var service = new ProductionPlanningService(fakeDataProvider, fakePlanStore);
 
         // 1. Preview
-        var proposal = await service.PreviewAsync(farmId, planningDate, horizonEnd);
+        var proposal = await service.PreviewAsync(farmId, facilityId, planningDate, horizonEnd);
         Assert.NotNull(proposal);
         Assert.Equal(farmId, proposal.FarmId);
         Assert.Single(proposal.Groups);
         Assert.True(proposal.TotalTrays > 0);
 
-        // 2. Commit
-        var commitResult = await service.CommitPlanAsync(farmId, facilityId, planningDate, horizonEnd);
-        Assert.NotNull(commitResult);
-        Assert.Equal(1, commitResult.BatchesCreated);
-        Assert.Equal(proposal.TotalTrays, commitResult.TotalTraysPlanned);
-        Assert.True(fakePlanStore.SaveBatchesCalled);
+        // 2. Commit builds the proposal for the requested facility inside the store
+        var outcome = await service.CommitPlanAsync(
+            new PlanCommitCommand(farmId, facilityId, planningDate, horizonEnd, Guid.NewGuid(), ApproveWarnings: false));
+        Assert.Equal(PlanCommitStatus.Committed, outcome.Status);
+        Assert.NotNull(outcome.Result);
+        Assert.Equal(1, outcome.Result!.BatchesCreated);
+        Assert.Equal(proposal.TotalTrays, outcome.Result.TotalTraysPlanned);
+        Assert.Equal(facilityId, fakeDataProvider.LastFacilityId);
     }
 
     private sealed class FakePlanningDataProvider(FarmId farmId, DateOnly planningDate, VarietyId varietyId) : IPlanningDataProvider
     {
+        public Guid? LastFacilityId { get; private set; }
+
         public Task<PlanningRequest> BuildRequestAsync(
             FarmId fid,
+            Guid? facilityId,
             DateOnly planDate,
             DateOnly horizonEnd,
             CancellationToken cancellationToken = default)
         {
+            LastFacilityId = facilityId;
+
             var recipe = new CultivationRecipe
             {
                 VarietyId = varietyId,
@@ -82,19 +89,16 @@ public sealed class PlanningIntegrationTests
 
     private sealed class FakeProductionPlanStore : IProductionPlanStore
     {
-        public bool SaveBatchesCalled { get; private set; }
-
-        public Task<PlanCommitResult> SaveBatchesAndAllocateDemandAsync(
-            FarmId farmId,
-            Guid facilityId,
-            ProductionPlanProposal proposal,
+        public async Task<PlanCommitOutcome> CommitAsync(
+            PlanCommitCommand command,
+            Func<CancellationToken, Task<ProductionPlanProposal>> buildProposal,
             CancellationToken cancellationToken = default)
         {
-            SaveBatchesCalled = true;
+            var proposal = await buildProposal(cancellationToken);
 
             var summaries = proposal.Groups.Select(g => new CommittedBatchSummary(
                 Guid.NewGuid(),
-                $"B-{g.SowDate:yyyyMMdd}-0001",
+                $"B-{g.SowDate:yyyyMMdd}-000001",
                 g.VarietyId.Value,
                 "Standard Recipe",
                 g.PhysicalTrays,
@@ -102,11 +106,14 @@ public sealed class PlanningIntegrationTests
                 g.HarvestDate,
                 g.ProjectedOutputGrams)).ToList();
 
-            return Task.FromResult(new PlanCommitResult(
-                summaries.Count,
-                proposal.TotalTrays,
-                proposal.Groups.Sum(g => g.ProjectedOutputGrams),
-                summaries));
+            return new PlanCommitOutcome(
+                PlanCommitStatus.Committed,
+                new PlanCommitResult(
+                    summaries.Count,
+                    proposal.TotalTrays,
+                    proposal.Groups.Sum(g => g.ProjectedOutputGrams),
+                    summaries),
+                proposal);
         }
     }
 }

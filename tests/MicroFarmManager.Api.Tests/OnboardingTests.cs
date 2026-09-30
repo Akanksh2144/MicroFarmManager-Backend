@@ -68,7 +68,7 @@ public sealed class TenantResolutionMiddlewareTests
         });
         var context = AuthenticatedContext("POST", "/api/v1/onboarding/organization");
 
-        await middleware.InvokeAsync(context, new AmbientTenantContext());
+        await middleware.InvokeAsync(context, new AmbientTenantContext(), new CallerAccess(), new FakeMembershipDirectory());
 
         Assert.True(nextCalled);
     }
@@ -87,7 +87,7 @@ public sealed class TenantResolutionMiddlewareTests
         });
         var context = AuthenticatedContext(method, path);
 
-        await middleware.InvokeAsync(context, new AmbientTenantContext());
+        await middleware.InvokeAsync(context, new AmbientTenantContext(), new CallerAccess(), new FakeMembershipDirectory());
 
         Assert.False(nextCalled);
         Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
@@ -101,10 +101,29 @@ public sealed class TenantResolutionMiddlewareTests
         var context = AuthenticatedContext("GET", "/api/v1/facilities", farmId);
         var tenant = new AmbientTenantContext();
 
-        await middleware.InvokeAsync(context, tenant);
+        await middleware.InvokeAsync(context, tenant, new CallerAccess(), new FakeMembershipDirectory(null, farmId));
 
         Assert.True(tenant.HasFarm);
         Assert.Equal(farmId, tenant.FarmId.Value);
+    }
+
+    [Fact]
+    public async Task FarmClaimWithoutActiveMembershipIsRejected()
+    {
+        var nextCalled = false;
+        var middleware = new TenantResolutionMiddleware(_ =>
+        {
+            nextCalled = true;
+            return Task.CompletedTask;
+        });
+        var context = AuthenticatedContext("GET", "/api/v1/facilities", Guid.NewGuid());
+        var tenant = new AmbientTenantContext();
+
+        await middleware.InvokeAsync(context, tenant, new CallerAccess(), new FakeMembershipDirectory());
+
+        Assert.False(nextCalled);
+        Assert.False(tenant.HasFarm);
+        Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
     }
 
     private static DefaultHttpContext AuthenticatedContext(

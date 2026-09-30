@@ -31,6 +31,8 @@ public sealed record PlanGroupResponse
 {
     public required Guid VarietyId { get; init; }
 
+    public string? VarietyName { get; init; }
+
     public required string FulfillmentForm { get; init; }
 
     public required DateOnly HarvestDate { get; init; }

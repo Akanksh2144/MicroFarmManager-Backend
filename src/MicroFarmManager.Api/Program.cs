@@ -1,5 +1,6 @@
 using MicroFarmManager.Api.Contracts;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Api.Json;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Domain.Scheduling;
 using MicroFarmManager.Infrastructure;
@@ -8,56 +9,48 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
+builder.Services.ConfigureHttpJsonOptions(options =>
+    options.SerializerOptions.Converters.Add(new UtcDateTimeOffsetConverter()));
 builder.Services.AddSupabaseAuthentication(builder.Configuration);
-var connectionString = builder.Configuration.GetConnectionString("Postgres")
-    ?? Environment.GetEnvironmentVariable("DATABASE_URL")
-    ?? Environment.GetEnvironmentVariable("POSTGRES_URL")
-    ?? "Host=localhost;Port=5432;Database=microfarm;Username=microfarm;Password=microfarm";
-
-if (connectionString.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) ||
-    connectionString.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
-{
-    var uri = new Uri(connectionString);
-    var userInfo = uri.UserInfo.Split(':', 2);
-    var csb = new Npgsql.NpgsqlConnectionStringBuilder
-    {
-        Host = uri.Host,
-        Port = uri.Port > 0 ? uri.Port : 5432,
-        Database = uri.AbsolutePath.TrimStart('/'),
-        Username = userInfo.Length > 0 ? Uri.UnescapeDataString(userInfo[0]) : "postgres",
-        Password = userInfo.Length > 1 ? Uri.UnescapeDataString(userInfo[1]) : "",
-        SslMode = Npgsql.SslMode.Require,
-        TrustServerCertificate = true,
-    };
-    connectionString = csb.ConnectionString;
-}
-
-builder.Services.AddMicroFarmInfrastructure(connectionString);
+builder.Services.AddMicroFarmInfrastructure(PostgresConnectionString.Resolve(
+    builder.Configuration.GetConnectionString("Postgres"),
+    builder.Environment.IsDevelopment()));
 
 // The browser client is served from a different origin, so CORS is part of the
-// deployment contract. Configure Cors:AllowedOrigins in production.
+// deployment contract. Configure Cors:AllowedOrigins in production; without it
+// only development accepts cross-origin requests.
 var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
 
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 {
-    if (allowedOrigins.Length == 0)
-    {
-        policy.AllowAnyOrigin();
-    }
-    else
+    if (allowedOrigins.Length > 0)
     {
         policy.WithOrigins(allowedOrigins).AllowCredentials();
+    }
+    else if (builder.Environment.IsDevelopment())
+    {
+        policy.AllowAnyOrigin();
     }
 
     policy.AllowAnyHeader().AllowAnyMethod();
 }));
 
+builder.Services.AddMicroFarmRateLimiting();
+
 var app = builder.Build();
+
+EndpointHelpers.Logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MicroFarmManager.Api.Database");
+
+if (allowedOrigins.Length == 0 && !app.Environment.IsDevelopment())
+{
+    app.Logger.LogWarning("Cors:AllowedOrigins is not configured; cross-origin browser requests will be rejected.");
+}
 
 app.UseExceptionHandler();
 
 app.UseCors();
 app.UseAuthentication();
+app.UseRateLimiter();
 app.UseTenantResolution();
 app.UseAuthorization();
 
@@ -65,6 +58,7 @@ app.MapOpenApi().AllowAnonymous();
 
 app.MapGet("/health", async (
     [Microsoft.AspNetCore.Mvc.FromServices] Npgsql.NpgsqlDataSource dataSource,
+    [Microsoft.AspNetCore.Mvc.FromServices] ILogger<Program> logger,
     CancellationToken cancellationToken) =>
 {
     try
@@ -83,11 +77,11 @@ app.MapGet("/health", async (
     }
     catch (Exception ex)
     {
+        logger.LogError(ex, "Health check could not reach the database.");
         return Results.Json(new
         {
             status = "unhealthy",
             database = "disconnected",
-            error = ex.Message,
             timestampUtc = DateTimeOffset.UtcNow,
         }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
@@ -99,6 +93,8 @@ app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
 app.MapCatalogEndpoints();
+app.MapCatalogImportEndpoints();
+app.MapProductEndpoints();
 app.MapCustomerEndpoints();
 app.MapOrderEndpoints();
 app.MapBatchEndpoints();
@@ -110,5 +106,7 @@ app.MapPackagedStockEndpoints();
 app.MapReportEndpoints();
 app.MapNotificationEndpoints();
 app.MapRealtimeEndpoints();
+app.MapDeviceEndpoints();
+app.MapDeliveryEndpoints();
 
 app.Run();

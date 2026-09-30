@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json;
+using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using NpgsqlTypes;
@@ -31,12 +32,142 @@ public static class MeEndpoints
             .ProducesProblem(StatusCodes.Status401Unauthorized)
             .ProducesProblem(StatusCodes.Status403Forbidden);
 
+        app.MapGet("/api/v1/me/invitations", ListInvitationsAsync)
+            .WithName("ListMyInvitations")
+            .RequireAuthorization()
+            .Produces<IReadOnlyList<InvitationSummary>>(StatusCodes.Status200OK);
+
+        app.MapPost("/api/v1/me/invitations/{id:guid}/accept", AcceptInvitationAsync)
+            .WithName("AcceptInvitation")
+            .RequireAuthorization()
+            .Produces<AcceptInvitationResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
+
         return app;
+    }
+
+    // Invitations match on the caller's confirmed email in auth.users, never on
+    // a token claim, and expire after this window since the table has no expiry.
+    private const string PendingInviteForCaller = """
+        m.status = 'pending_invite'
+        and m.invited_at > now() - interval '30 days'
+        and u.id = @user_id
+        and u.email_confirmed_at is not null
+        and lower(u.email) = m.invited_email
+        """;
+
+    private static async Task<IResult> ListInvitationsAsync(
+        ClaimsPrincipal user,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
+        {
+            return Results.Unauthorized();
+        }
+
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            select m.id, m.organization_id, o.name, m.display_name, m.invited_at,
+                   coalesce(array_agg(r.code order by r.code) filter (where r.code is not null), '{"{}"}')
+            from public.organization_memberships m
+            join public.organizations o on o.id = m.organization_id
+            join auth.users u on true
+            left join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
+            left join public.roles r on r.id = mr.role_id and r.is_active
+            where {PendingInviteForCaller}
+            group by m.id, o.name
+            order by m.invited_at desc;
+            """;
+        command.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
+
+        var invitations = new List<InvitationSummary>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            invitations.Add(new InvitationSummary(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetFieldValue<DateTimeOffset>(4),
+                reader.GetFieldValue<string[]>(5)));
+        }
+
+        return Results.Ok(invitations);
+    }
+
+    private static async Task<IResult> AcceptInvitationAsync(
+        Guid id,
+        ClaimsPrincipal user,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] IMembershipDirectory memberships,
+        CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
+        {
+            return Results.Unauthorized();
+        }
+
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+        Guid organizationId;
+        try
+        {
+            await using (var identityCommand = connection.CreateCommand())
+            {
+                identityCommand.Transaction = transaction;
+                identityCommand.CommandText = "select set_config('request.jwt.claim.sub', @user_id, true)";
+                identityCommand.Parameters.AddWithValue("user_id", NpgsqlDbType.Text, userId.ToString());
+                await identityCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = $"""
+                update public.organization_memberships m
+                set user_id = @user_id, status = 'active', accepted_at = now()
+                from auth.users u
+                where m.id = @id and {PendingInviteForCaller}
+                returning m.organization_id;
+                """;
+            command.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
+            command.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
+
+            if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not Guid accepted)
+            {
+                return Results.Problem(
+                    title: "Invitation not found",
+                    detail: "No pending invitation with this id matches your confirmed email address, or it has expired.",
+                    statusCode: StatusCodes.Status404NotFound);
+            }
+
+            organizationId = accepted;
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            return Results.Problem(
+                title: "Already a member",
+                detail: "You already belong to this organization.",
+                statusCode: StatusCodes.Status409Conflict);
+        }
+        catch (PostgresException exception)
+        {
+            return EndpointHelpers.DatabaseProblem(exception);
+        }
+
+        memberships.Invalidate(userId, organizationId);
+        return Results.Ok(new AcceptInvitationResponse(id, organizationId, TokenRefreshRequired: true));
     }
 
     private static async Task<IResult> GetMeAsync(
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] IMembershipDirectory membershipDirectory,
         CancellationToken cancellationToken)
     {
         if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
@@ -64,9 +195,13 @@ public static class MeEndpoints
         // Mirror the token hook: an explicit active selection wins, otherwise
         // fall back to the earliest active membership so pre-selection users
         // still resolve to a working tenant.
-        var activeMembership = memberships.FirstOrDefault(m => m.MembershipId == activeMembershipId)
+        var activeMembership = memberships.FirstOrDefault(m => m.MembershipId == activeMembershipId && m.Status == "active")
             ?? memberships.FirstOrDefault(m => m.Status == "active");
         var effectiveOrganizationId = activeMembership?.OrganizationId ?? activeOrganizationId;
+        var access = activeMembership is null
+            ? null
+            : await membershipDirectory.GetAccessAsync(userId, activeMembership.OrganizationId, cancellationToken)
+                .ConfigureAwait(false);
 
         return Results.Ok(new SessionResponse(
             userId,
@@ -75,6 +210,7 @@ public static class MeEndpoints
             effectiveOrganizationId,
             activeMembership?.MembershipId,
             activeMembership?.Roles ?? [],
+            access?.Permissions.Order(StringComparer.Ordinal).ToList() ?? [],
             RequiresOnboarding: !memberships.Any(m => m.Status == "active"),
             TokenRefreshRequired: effectiveOrganizationId is not null && tokenFarmId != effectiveOrganizationId));
     }
@@ -258,6 +394,7 @@ public sealed record SessionResponse(
     Guid? ActiveOrganizationId,
     Guid? ActiveMembershipId,
     IReadOnlyList<string> AppRoles,
+    IReadOnlyList<string> Permissions,
     bool RequiresOnboarding,
     bool TokenRefreshRequired);
 
@@ -265,6 +402,19 @@ public sealed record SetActiveOrganizationRequest
 {
     public Guid OrganizationId { get; init; }
 }
+
+public sealed record InvitationSummary(
+    Guid MembershipId,
+    Guid OrganizationId,
+    string OrganizationName,
+    string? DisplayName,
+    DateTimeOffset InvitedAt,
+    IReadOnlyList<string> Roles);
+
+public sealed record AcceptInvitationResponse(
+    Guid MembershipId,
+    Guid OrganizationId,
+    bool TokenRefreshRequired);
 
 public sealed record SetActiveOrganizationResponse(
     Guid OrganizationId,

@@ -11,15 +11,13 @@ public interface IProductionPlanningService
     /// <summary>Loads farm data for the horizon and runs the engine.</summary>
     Task<ProductionPlanProposal> PreviewAsync(
         FarmId farmId,
+        Guid? facilityId,
         DateOnly planningDate,
         DateOnly horizonEnd,
         CancellationToken cancellationToken = default);
 
-    /// <summary>Loads farm data, generates the plan, and persists batches to database.</summary>
-    Task<PlanCommitResult> CommitPlanAsync(
-        FarmId farmId,
-        Guid facilityId,
-        DateOnly planningDate,
-        DateOnly horizonEnd,
+    /// <summary>Generates the plan for one facility and persists its batches idempotently.</summary>
+    Task<PlanCommitOutcome> CommitPlanAsync(
+        PlanCommitCommand command,
         CancellationToken cancellationToken = default);
 }
