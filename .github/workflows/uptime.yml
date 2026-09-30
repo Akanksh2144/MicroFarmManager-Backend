@@ -1,4 +1,4 @@
-name: uptime
+name: Uptime check
 
 # A failed scheduled run emails the repository owner, which is the alert.
 on:
