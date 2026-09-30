@@ -552,7 +552,28 @@ public sealed class SeedLotRecord
 
     public decimal CostPerGram { get; set; }
 
+    public DateOnly ReceivedDate { get; set; }
+
+    public DateOnly? ExpiresAt { get; set; }
+
     public string? Notes { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class SupplierRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public bool IsActive { get; set; } = true;
 
     public DateTimeOffset CreatedAt { get; set; }
 

@@ -44,6 +44,8 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<SeedLotRecord> SeedLots => Set<SeedLotRecord>();
 
+    public DbSet<SupplierRecord> Suppliers => Set<SupplierRecord>();
+
     public DbSet<InventoryTransactionRecord> InventoryTransactions => Set<InventoryTransactionRecord>();
 
     public DbSet<SalesOrderAllocationRecord> SalesOrderAllocations => Set<SalesOrderAllocationRecord>();
@@ -183,6 +185,20 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("seed_lots");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_seed_lots_supplier_org, so a new supplier is inserted first.
+            entity.HasOne<SupplierRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.SupplierId, record.OrganizationId })
+                .HasPrincipalKey(supplier => new { supplier.Id, supplier.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<SupplierRecord>(entity =>
+        {
+            entity.ToTable("suppliers");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
         modelBuilder.Entity<InventoryTransactionRecord>(entity =>
@@ -263,6 +279,19 @@ public sealed class MicroFarmDbContext : DbContext
                 .WithMany()
                 .HasForeignKey(record => new { record.LocationId, record.FacilityId, record.OrganizationId })
                 .HasPrincipalKey(location => new { location.Id, location.FacilityId, location.OrganizationId });
+
+            // Mirror fk_inv_balances_consumable_org and fk_inv_balances_seed_lot_org, so an item
+            // created together with its opening stock is inserted before the balance.
+            entity.HasOne<ConsumableItemRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.ConsumableItemId, record.OrganizationId })
+                .HasPrincipalKey(item => new { item.Id, item.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<SeedLotRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.SeedLotId, record.OrganizationId })
+                .HasPrincipalKey(lot => new { lot.Id, lot.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<SystemAlertRecord>(entity =>

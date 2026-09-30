@@ -5,6 +5,7 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 using MicroFarmManager.Api.Security;
 
@@ -200,6 +201,7 @@ public static partial class InventoryEndpoints
             ClaimsPrincipal user,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissionChecker,
             CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(request.Name))
@@ -238,6 +240,23 @@ public static partial class InventoryEndpoints
                 return EndpointHelpers.Invalid(nameof(request.ReorderQuantity), "Reorder quantity must be greater than zero when set.");
             }
 
+            if (request.OpeningQuantity is < 0 or > MaxAdjustmentQuantity)
+            {
+                return EndpointHelpers.Invalid(nameof(request.OpeningQuantity), $"Opening quantity must be between 0 and {MaxAdjustmentQuantity:N0}.");
+            }
+
+            FacilityRecord? facility = null;
+            if (request.OpeningQuantity > 0)
+            {
+                (facility, var facilityProblem) = await InventoryLedger
+                    .ResolveFacilityAsync(db, permissionChecker, request.FacilityId, cancellationToken)
+                    .ConfigureAwait(false);
+                if (facility is null)
+                {
+                    return facilityProblem!;
+                }
+            }
+
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
             var category = PgEnum.ParseOrDefault(request.Category, ConsumableCategory.General);
             var now = DateTimeOffset.UtcNow;
@@ -262,6 +281,17 @@ public static partial class InventoryEndpoints
             };
 
             db.ConsumableItems.Add(item);
+
+            if (facility is not null)
+            {
+                await InventoryLedger.StageAsync(
+                    db,
+                    tenant.FarmId.Value,
+                    facility.Id,
+                    new LedgerEntry(item.Id, null, baseUnit, InventoryTransactionType.PurchaseReceipt, request.OpeningQuantity!.Value,
+                        item.DefaultCostPerUnit, null, "Opening stock", null, CurrentUserId(user)),
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             return await EndpointHelpers.SaveAsync(
                 db,
@@ -474,6 +504,190 @@ public static partial class InventoryEndpoints
         .WithName("ListSeedLots")
         .RequirePermission(ReadAccess.Inventory);
 
+        group.MapPost("/seed-lots", async (
+            CreateSeedLotRequest request,
+            ClaimsPrincipal user,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissionChecker,
+            CancellationToken cancellationToken) =>
+        {
+            var lotNumber = request.LotNumber?.Trim() ?? string.Empty;
+            if (lotNumber.Length is 0 or > 100)
+            {
+                return EndpointHelpers.Invalid(nameof(request.LotNumber), "Lot number is required and must be at most 100 characters.");
+            }
+
+            if (request.QuantityGrams is <= 0 or > MaxAdjustmentQuantity)
+            {
+                return EndpointHelpers.Invalid(nameof(request.QuantityGrams), $"Quantity must be greater than 0 and at most {MaxAdjustmentQuantity:N0} grams.");
+            }
+
+            if (request.CostPerGram is < 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.CostPerGram), "Cost per gram cannot be negative.");
+            }
+
+            if (request.GerminationRatePercent is < 0 or > 100 || request.PurityPercent is < 0 or > 100)
+            {
+                return EndpointHelpers.Invalid(nameof(request.GerminationRatePercent), "Germination and purity must be between 0 and 100 percent.");
+            }
+
+            if (request.SeedsPerGram is <= 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.SeedsPerGram), "Seeds per gram must be greater than zero.");
+            }
+
+            var supplierName = EndpointHelpers.NullIfBlank(request.SupplierName) ?? "Unspecified supplier";
+            if (supplierName.Length > 150 || request.Notes?.Trim().Length > 2000)
+            {
+                return EndpointHelpers.Invalid("Text", "Supplier name or notes are too long.");
+            }
+
+            var varietyExists = await db.CropVarieties
+                .AnyAsync(v => v.Id == request.CropVarietyId, cancellationToken)
+                .ConfigureAwait(false);
+            if (!varietyExists)
+            {
+                return EndpointHelpers.Invalid(nameof(request.CropVarietyId), "Choose a crop variety from your catalog.");
+            }
+
+            var farmTimeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            var receivedDate = request.ReceivedDate ?? FarmClock.TodayInZone(farmTimeZone, DateTimeOffset.UtcNow);
+            if (request.ExpiresAt < receivedDate)
+            {
+                return EndpointHelpers.Invalid(nameof(request.ExpiresAt), "Expiry date cannot be before the received date.");
+            }
+
+            var (facility, facilityProblem) = await InventoryLedger
+                .ResolveFacilityAsync(db, permissionChecker, request.FacilityId, cancellationToken)
+                .ConfigureAwait(false);
+            if (facility is null)
+            {
+                return facilityProblem!;
+            }
+
+            var userId = CurrentUserId(user);
+
+            SupplierRecord? supplier;
+            if (request.SupplierId is { } supplierId)
+            {
+                supplier = await db.Suppliers
+                    .FirstOrDefaultAsync(s => s.Id == supplierId, cancellationToken)
+                    .ConfigureAwait(false);
+                if (supplier is null)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.SupplierId), "Supplier not found.");
+                }
+            }
+            else
+            {
+                // uq_suppliers_org_name is on lower(name) and covers archived suppliers, so the lookup must too.
+                var nameKey = supplierName.ToLowerInvariant();
+                Task<SupplierRecord?> FindByName() => db.Suppliers
+                    .FirstOrDefaultAsync(s => s.Name.ToLower() == nameKey, cancellationToken);
+
+                supplier = await FindByName().ConfigureAwait(false);
+                if (supplier is null)
+                {
+                    supplier = new SupplierRecord
+                    {
+                        Id = Guid.NewGuid(),
+                        OrganizationId = tenant.FarmId.Value,
+                        Name = supplierName,
+                        IsActive = true,
+                        UpdatedByUserId = userId,
+                    };
+                    db.Suppliers.Add(supplier);
+                    try
+                    {
+                        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (DbUpdateException e) when (e.InnerException is PostgresException
+                    {
+                        SqlState: PostgresErrorCodes.UniqueViolation,
+                        ConstraintName: "uq_suppliers_org_name",
+                    })
+                    {
+                        // A concurrent request created the same supplier first.
+                        db.ChangeTracker.Clear();
+                        supplier = await FindByName().ConfigureAwait(false)
+                            ?? throw new InvalidOperationException("Supplier vanished after a duplicate-name conflict.");
+                    }
+                }
+                else if (!supplier.IsActive)
+                {
+                    supplier.IsActive = true;
+                    supplier.UpdatedByUserId = userId;
+                }
+            }
+
+            var lotKey = lotNumber.ToLowerInvariant();
+            var duplicate = await db.SeedLots
+                .AnyAsync(s => s.SupplierId == supplier.Id && s.LotNumber.ToLower() == lotKey, cancellationToken)
+                .ConfigureAwait(false);
+            if (duplicate)
+            {
+                return Results.Problem(
+                    title: "Seed lot already exists",
+                    detail: $"Lot {lotNumber} from {supplier.Name} is already in inventory. Record a stock receipt on it instead.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            var lot = new SeedLotRecord
+            {
+                Id = Guid.NewGuid(),
+                OrganizationId = tenant.FarmId.Value,
+                CropVarietyId = request.CropVarietyId,
+                SupplierId = supplier.Id,
+                LotNumber = lotNumber,
+                Status = SeedLotStatus.Active,
+                GerminationRatePercent = request.GerminationRatePercent,
+                PurityPercent = request.PurityPercent,
+                SeedsPerGram = request.SeedsPerGram,
+                InitialQuantityGrams = request.QuantityGrams,
+                CostPerGram = request.CostPerGram ?? 0m,
+                ReceivedDate = receivedDate,
+                ExpiresAt = request.ExpiresAt,
+                Notes = EndpointHelpers.NullIfBlank(request.Notes),
+                UpdatedByUserId = userId,
+            };
+            db.SeedLots.Add(lot);
+
+            await InventoryLedger.StageAsync(
+                db,
+                tenant.FarmId.Value,
+                facility.Id,
+                new LedgerEntry(null, lot.Id, "gram", InventoryTransactionType.PurchaseReceipt, lot.InitialQuantityGrams,
+                    lot.CostPerGram, lot.LotNumber, "Opening stock", null, userId),
+                cancellationToken).ConfigureAwait(false);
+
+            var varietyName = await db.CropVarieties
+                .Where(v => v.Id == lot.CropVarietyId)
+                .Select(v => v.Name)
+                .FirstAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () => Results.Created($"/api/v1/inventory/seed-lots/{lot.Id}", new SeedLotResponse(
+                    lot.Id,
+                    lot.CropVarietyId,
+                    varietyName,
+                    lot.LotNumber,
+                    PgEnum.Label(lot.Status),
+                    lot.GerminationRatePercent,
+                    lot.PurityPercent,
+                    lot.SeedsPerGram,
+                    lot.InitialQuantityGrams,
+                    lot.CostPerGram,
+                    lot.Notes,
+                    lot.CreatedAt)),
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("CreateSeedLot")
+        .RequirePermission("inventory:adjust");
+
         // -------------------------------------------------------------
         // ADJUSTMENTS & TRANSACTIONS
         // -------------------------------------------------------------
@@ -522,58 +736,14 @@ public static partial class InventoryEndpoints
                 return EndpointHelpers.Invalid("Text", "Reference code, reason or notes are too long.");
             }
 
-            var facility = request.FacilityId is { } requestedFacility
-                ? await db.Facilities.FirstOrDefaultAsync(f => f.Id == requestedFacility && f.IsActive, cancellationToken).ConfigureAwait(false)
-                : await db.Facilities
-                    .Where(f => f.IsActive)
-                    .OrderByDescending(f => f.IsPrimary)
-                    .ThenBy(f => f.CreatedAt)
-                    .FirstOrDefaultAsync(cancellationToken)
-                    .ConfigureAwait(false);
-
+            var (facility, facilityProblem) = await InventoryLedger
+                .ResolveFacilityAsync(db, permissionChecker, request.FacilityId, cancellationToken)
+                .ConfigureAwait(false);
             if (facility is null)
             {
-                return request.FacilityId.HasValue
-                    ? Results.Problem(title: "Facility not found", statusCode: 404)
-                    : Results.Problem(title: "No active facility", detail: "An active facility is required to record inventory.", statusCode: 409);
+                return facilityProblem!;
             }
 
-            if (!await permissionChecker.HasFacilityAccessAsync(facility.Id, cancellationToken).ConfigureAwait(false))
-            {
-                return PermissionAuthorizationExtensions.FacilityAccessDenied();
-            }
-
-            // Find or create default location
-            var location = await db.InventoryLocations
-                .FirstOrDefaultAsync(l => l.FacilityId == facility.Id && l.IsActive, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (location is null)
-            {
-                location = new InventoryLocationRecord
-                {
-                    Id = Guid.NewGuid(),
-                    OrganizationId = tenant.FarmId.Value,
-                    FacilityId = facility.Id,
-                    Name = "Main Storage",
-                    Code = "main-01",
-                    LocationType = InventoryLocationType.Shelf,
-                    IsActive = true,
-                    CreatedAt = DateTimeOffset.UtcNow,
-                    UpdatedAt = DateTimeOffset.UtcNow,
-                };
-                db.InventoryLocations.Add(location);
-            }
-
-            // Find or create inventory balance record
-            var balance = await db.InventoryBalances
-                .FirstOrDefaultAsync(b => b.FacilityId == facility.Id
-                    && b.LocationId == location.Id
-                    && b.ConsumableItemId == request.ConsumableItemId
-                    && b.SeedLotId == request.SeedLotId, cancellationToken)
-                .ConfigureAwait(false);
-
-            var now = DateTimeOffset.UtcNow;
             decimal unitCost = 0m;
             string baseUnit = "units";
 
@@ -600,52 +770,22 @@ public static partial class InventoryEndpoints
                 baseUnit = "g";
             }
 
-            // The inventory_transactions triggers own quantity_on_hand: they reject overdraws and apply the
-            // delta. Writing the balance here as well would apply every adjustment twice.
-            if (balance is null)
-            {
-                balance = new InventoryBalanceRecord
-                {
-                    Id = Guid.NewGuid(),
-                    OrganizationId = tenant.FarmId.Value,
-                    FacilityId = facility.Id,
-                    LocationId = location.Id,
-                    ConsumableItemId = request.ConsumableItemId,
-                    SeedLotId = request.SeedLotId,
-                    BaseUnit = baseUnit,
-                    QuantityOnHand = 0m,
-                    QuantityReserved = 0m,
-                    UnitCost = unitCost,
-                    Currency = "USD",
-                    CreatedAt = now,
-                    UpdatedAt = now,
-                };
-                db.InventoryBalances.Add(balance);
-            }
-
-            Guid.TryParse(user.FindFirstValue("sub"), out var userId);
-
-            var transaction = new InventoryTransactionRecord
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = tenant.FarmId.Value,
-                FacilityId = facility.Id,
-                LocationId = location.Id,
-                BalanceId = balance.Id,
-                ConsumableItemId = request.ConsumableItemId,
-                SeedLotId = request.SeedLotId,
-                TransactionType = txType,
-                QuantityDelta = request.QuantityDelta,
-                UnitCost = unitCost,
-                Currency = balance.Currency ?? "USD",
-                ReferenceCode = request.ReferenceCode?.Trim(),
-                Reason = request.Reason?.Trim(),
-                Notes = request.Notes?.Trim(),
-                TransactedAt = now,
-                PerformedByUserId = userId != Guid.Empty ? userId : null,
-            };
-
-            db.InventoryTransactions.Add(transaction);
+            var (transaction, balance) = await InventoryLedger.StageAsync(
+                db,
+                tenant.FarmId.Value,
+                facility.Id,
+                new LedgerEntry(
+                    request.ConsumableItemId,
+                    request.SeedLotId,
+                    baseUnit,
+                    txType,
+                    request.QuantityDelta,
+                    unitCost,
+                    request.ReferenceCode?.Trim(),
+                    request.Reason?.Trim(),
+                    request.Notes?.Trim(),
+                    CurrentUserId(user)),
+                cancellationToken).ConfigureAwait(false);
 
             var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
             if (saved is not Ok)
@@ -729,6 +869,9 @@ public static partial class InventoryEndpoints
         }
     }
 
+    private static Guid? CurrentUserId(ClaimsPrincipal user) =>
+        Guid.TryParse(user.FindFirstValue("sub"), out var id) && id != Guid.Empty ? id : null;
+
     [GeneratedRegex("^[a-z0-9_-]{2,50}$")]
     private static partial Regex SkuPattern();
 }
@@ -789,6 +932,8 @@ public sealed record CreateConsumableRequest
     public decimal? ReorderPoint { get; init; }
     public decimal? ReorderQuantity { get; init; }
     public string? Description { get; init; }
+    public decimal? OpeningQuantity { get; init; }
+    public Guid? FacilityId { get; init; }
 }
 
 public sealed record UpdateConsumableRequest
@@ -817,6 +962,23 @@ public sealed record SeedLotResponse(
     decimal CostPerGram,
     string? Notes,
     DateTimeOffset CreatedAt);
+
+public sealed record CreateSeedLotRequest
+{
+    public Guid CropVarietyId { get; init; }
+    public string? LotNumber { get; init; }
+    public Guid? SupplierId { get; init; }
+    public string? SupplierName { get; init; }
+    public decimal QuantityGrams { get; init; }
+    public decimal? CostPerGram { get; init; }
+    public decimal? GerminationRatePercent { get; init; }
+    public decimal? PurityPercent { get; init; }
+    public decimal? SeedsPerGram { get; init; }
+    public DateOnly? ReceivedDate { get; init; }
+    public DateOnly? ExpiresAt { get; init; }
+    public string? Notes { get; init; }
+    public Guid? FacilityId { get; init; }
+}
 
 public sealed record AdjustStockRequest
 {
