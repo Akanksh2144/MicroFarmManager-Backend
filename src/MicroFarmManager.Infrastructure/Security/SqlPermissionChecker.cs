@@ -8,8 +8,8 @@ namespace MicroFarmManager.Infrastructure.Security;
 /// SQL implementation of <see cref="IPermissionChecker"/>. Replicates the
 /// has_permission() and has_facility_access() database functions with an
 /// explicit membership instead of auth.uid(): the membership_id claim is used
-/// when present (verified active and belonging to the current tenant inside
-/// the query), otherwise the caller's active membership in the tenant is
+/// when present (verified active, owned by the sub claim's user and belonging
+/// to the current tenant inside the query), otherwise the caller's active membership in the tenant is
 /// resolved from the sub claim. The caller's grants are loaded once per
 /// (scoped) instance — one catalog read per request at most.
 /// </summary>
@@ -93,10 +93,9 @@ public sealed class SqlPermissionChecker(
                 from public.organization_memberships m
                 where m.status = 'active'
                   and m.organization_id = @org_id
-                  and (
-                        (@membership_id is not null and m.id = @membership_id)
-                     or (@user_id is not null and m.user_id = @user_id)
-                  )
+                  -- A membership claim never selects another user's membership.
+                  and (@user_id is null or m.user_id = @user_id)
+                  and (@user_id is not null or m.id = @membership_id)
                 -- Prefer the claimed membership; fall back to the user
                 -- resolution when the claim is stale relative to farm_id.
                 order by (m.id = @membership_id) desc
