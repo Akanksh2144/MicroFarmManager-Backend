@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using MicroFarmManager.Api.Errors;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
@@ -62,6 +63,11 @@ public static class OnboardingEndpoints
         [FromServices] NpgsqlDataSource dataSource,
         CancellationToken cancellationToken)
     {
+        if (IsAnonymousUser(user))
+        {
+            return AnonymousForbidden();
+        }
+
         var validationErrors = OnboardingRequestValidator.Validate(request);
         if (validationErrors.Count != 0)
         {
@@ -213,36 +219,67 @@ public static class OnboardingEndpoints
         }
     }
 
+    /// <summary>Supabase anonymous sign-ins carry <c>is_anonymous: true</c>; they may not create organizations.</summary>
+    public static bool IsAnonymousUser(ClaimsPrincipal user) =>
+        bool.TryParse(user.FindFirstValue("is_anonymous"), out var isAnonymous) && isAnonymous;
+
+    private static IResult AnonymousForbidden() => Results.Problem(
+        title: "Account required",
+        detail: "Guest sessions cannot set up an organization. Sign up with an email address first.",
+        statusCode: StatusCodes.Status403Forbidden);
+
     private static IResult ToProblem(PostgresException exception)
     {
-        var detail = exception.MessageText;
+        var isRaise = exception.SqlState == PostgresErrorCodes.RaiseException;
+        var authored = isRaise ? PostgresProblems.AuthoredMessage(exception.MessageText) : null;
 
-        if (exception.SqlState == PostgresErrorCodes.UniqueViolation
-            || detail.Contains("already taken", StringComparison.OrdinalIgnoreCase)
-            || detail.Contains("Idempotency key", StringComparison.OrdinalIgnoreCase))
+        if (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
+            PostgresProblems.LogRejected(EndpointHelpers.Logger, exception);
+            var constraint = exception.ConstraintName ?? string.Empty;
             return Results.Problem(
                 title: "Onboarding conflict",
-                detail: detail,
+                detail: constraint.Contains("slug", StringComparison.OrdinalIgnoreCase)
+                    ? "Slug is already taken."
+                    : PostgresProblems.DescribeUnique(exception.ConstraintName),
                 statusCode: StatusCodes.Status409Conflict);
         }
 
-        if (detail.Contains("invite", StringComparison.OrdinalIgnoreCase)
-            || detail.Contains("invitation", StringComparison.OrdinalIgnoreCase)
-            || detail.Contains("signups", StringComparison.OrdinalIgnoreCase))
+        if (authored is not null
+            && (authored.Contains("already taken", StringComparison.OrdinalIgnoreCase)
+                || authored.Contains("Idempotency key", StringComparison.OrdinalIgnoreCase)))
+        {
+            return Results.Problem(
+                title: "Onboarding conflict",
+                detail: authored,
+                statusCode: StatusCodes.Status409Conflict);
+        }
+
+        if (authored is not null
+            && (authored.Contains("invite", StringComparison.OrdinalIgnoreCase)
+                || authored.Contains("invitation", StringComparison.OrdinalIgnoreCase)
+                || authored.Contains("signups", StringComparison.OrdinalIgnoreCase)))
         {
             return Results.Problem(
                 title: "Signup not permitted",
-                detail: detail,
+                detail: authored,
                 statusCode: StatusCodes.Status403Forbidden);
         }
 
-        if (exception.SqlState == PostgresErrorCodes.RaiseException
-            || exception.SqlState == PostgresErrorCodes.CheckViolation)
+        if (authored is not null)
         {
             return Results.Problem(
                 title: "Invalid onboarding request",
-                detail: detail,
+                detail: authored,
+                statusCode: StatusCodes.Status400BadRequest);
+        }
+
+        if (exception.SqlState == PostgresErrorCodes.CheckViolation)
+        {
+            PostgresProblems.LogRejected(EndpointHelpers.Logger, exception);
+            return Results.Problem(
+                title: "Invalid onboarding request",
+                detail: PostgresProblems.CheckMessage,
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
@@ -478,6 +515,11 @@ public static class OnboardingEndpoints
         if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
         {
             return Results.Problem("Invalid identity", statusCode: StatusCodes.Status401Unauthorized);
+        }
+
+        if (IsAnonymousUser(user))
+        {
+            return AnonymousForbidden();
         }
 
         var completionErrors = OnboardingCompletionRules.Validate(request);
@@ -797,6 +839,11 @@ public static class OnboardingCompletionRules
             && path.Trim().ToLowerInvariant() is not ("create" or "join"))
         {
             errors[nameof(request.Path)] = ["Path must be create or join."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Farm?.Timezone) && !FarmClock.IsValidZone(request.Farm.Timezone))
+        {
+            errors["Farm.Timezone"] = ["Timezone must be a valid IANA time zone such as Asia/Kolkata."];
         }
 
         if (request.Profile?.FullName is { } fullName && fullName.Trim().Length > ProfileTextMaxLength)

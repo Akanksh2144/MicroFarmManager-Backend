@@ -12,6 +12,8 @@ namespace MicroFarmManager.Api.Endpoints;
 
 public static class PackagedStockEndpoints
 {
+    private const int MaxListRows = 250;
+
     private static readonly string[] ViewPermissions = ["inventory:view", "orders:view", "orders:fulfill", "production:batch_view"];
 
     public static IEndpointRouteBuilder MapPackagedStockEndpoints(this IEndpointRouteBuilder app)
@@ -20,6 +22,7 @@ public static class PackagedStockEndpoints
 
         // 1. List packaged stock items with joined product metadata
         group.MapGet("/", async (
+            HttpContext http,
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ICallerContext caller,
@@ -51,7 +54,7 @@ public static class PackagedStockEndpoints
                 query = query.Where(p => p.Status == parsedStatus);
             }
 
-            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var today = await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
 
             if (expiringWithinDays.HasValue && expiringWithinDays.Value > 0)
             {
@@ -59,12 +62,24 @@ public static class PackagedStockEndpoints
                 query = query.Where(p => p.BestByDate <= threshold && p.UnitsOnHand > 0);
             }
 
+            if (EndpointHelpers.ContainsPattern(search) is { } pattern)
+            {
+                query = query.Where(p =>
+                    EF.Functions.ILike(p.PackageLotNumber, pattern)
+                    || db.Products.Any(product => product.Id == p.ProductId
+                        && (EF.Functions.ILike(product.Name, pattern)
+                            || EF.Functions.ILike(product.Sku, pattern)
+                            || db.CropVarieties.Any(v => v.Id == product.CropVarietyId
+                                && db.Crops.Any(c => c.Id == v.CropId && EF.Functions.ILike(c.Name, pattern))))));
+            }
+
             var items = await query
                 .OrderBy(p => p.BestByDate)
                 .ThenByDescending(p => p.CreatedAt)
-                .Take(250)
+                .Take(MaxListRows + 1)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            items = EndpointPaging.Truncate(http, items, MaxListRows);
 
             if (items.Count == 0)
             {
@@ -148,16 +163,6 @@ public static class PackagedStockEndpoints
                     item.UpdatedAt);
             });
 
-            if (!string.IsNullOrWhiteSpace(search))
-            {
-                var term = search.Trim().ToLowerInvariant();
-                result = result.Where(r =>
-                    r.ProductName.ToLowerInvariant().Contains(term) ||
-                    r.ProductSku.ToLowerInvariant().Contains(term) ||
-                    r.PackageLotNumber.ToLowerInvariant().Contains(term) ||
-                    (r.CropName != null && r.CropName.ToLowerInvariant().Contains(term)));
-            }
-
             return Results.Ok(result.ToList());
         })
         .WithName("ListPackagedStock")
@@ -189,7 +194,7 @@ public static class PackagedStockEndpoints
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var today = await FarmCalendar.TodayAsync(db, null, cancellationToken).ConfigureAwait(false);
             var stockByProduct = stocks
                 .GroupBy(s => s.ProductId)
                 .ToDictionary(g => g.Key, g => SkuCounts.From(g, today));
@@ -246,6 +251,7 @@ public static class PackagedStockEndpoints
         group.MapPost("/", async (
             CreatePackagedStockRequest request,
             ClaimsPrincipal user,
+            [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
@@ -253,7 +259,7 @@ public static class PackagedStockEndpoints
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
-            var today = DateOnly.FromDateTime(DateTime.UtcNow);
+            var today = await FarmCalendar.TodayAsync(db, request.FacilityId, cancellationToken).ConfigureAwait(false);
             var errors = ValidatePackagingRun(request, today);
             if (errors.Count > 0)
             {
@@ -268,7 +274,7 @@ public static class PackagedStockEndpoints
 
             var orgId = tenant.FarmId.Value;
             var lotNumber = string.IsNullOrWhiteSpace(request.PackageLotNumber)
-                ? $"PKG-{DateTime.UtcNow:yyyyMMdd}-{Random.Shared.Next(1000, 9999)}"
+                ? $"PKG-{today:yyyyMMdd}-{Random.Shared.Next(1000, 9999)}"
                 : request.PackageLotNumber.Trim().ToUpperInvariant();
 
             PackagingRunResponse? created = null;
@@ -321,6 +327,18 @@ public static class PackagedStockEndpoints
                     if ((bool)(await mismatch.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!)
                     {
                         return EndpointHelpers.Invalid(nameof(request.HarvestAllocations), "Every harvest packed must be of the product's variety.");
+                    }
+                }
+
+                if (request.PackagingBalanceId is { } balanceId)
+                {
+                    await using var balance = EndpointHelpers.Sql(connection, transaction,
+                        "select facility_id from public.inventory_balances where id = @id and organization_id = @org_id");
+                    balance.Parameters.AddTyped("id", NpgsqlDbType.Uuid, balanceId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    if (await balance.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not Guid balanceFacilityId
+                        || balanceFacilityId != request.FacilityId)
+                    {
+                        return EndpointHelpers.Invalid(nameof(request.PackagingBalanceId), "The packaging stock must be at the facility being packed.");
                     }
                 }
 
@@ -379,6 +397,7 @@ public static class PackagedStockEndpoints
                 realtime.Publish(orgId, "stock.packaged", new
                 {
                     stockId = created.Id,
+                    facilityId = request.FacilityId,
                     lotNumber = created.PackageLotNumber,
                     productId = request.ProductId,
                     units = created.UnitsPackaged,
@@ -425,6 +444,7 @@ public static class PackagedStockEndpoints
             var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
 
             (string LotNumber, int UnitsOnHand, string Status)? stock = null;
+            Guid? stockFacilityId = null;
             var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
             {
                 var current = await LockStockAsync(connection, transaction, orgId, id, cancellationToken).ConfigureAwait(false);
@@ -437,6 +457,8 @@ public static class PackagedStockEndpoints
                 {
                     return EndpointHelpers.FacilityForbidden();
                 }
+
+                stockFacilityId = current.Value.FacilityId;
 
                 var delta = request.UnitsDelta ?? (request.NewUnitsOnHand - current.Value.UnitsOnHand) ?? 0;
                 if (delta != 0)
@@ -485,6 +507,7 @@ public static class PackagedStockEndpoints
                 realtime.Publish(orgId, "stock.adjusted", new
                 {
                     stockId = id,
+                    facilityId = stockFacilityId,
                     lotNumber = done.LotNumber,
                     unitsOnHand = done.UnitsOnHand,
                     status = done.Status,
@@ -519,6 +542,7 @@ public static class PackagedStockEndpoints
             var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
 
             (string LotNumber, int UnitsOnHand, string Status)? stock = null;
+            Guid? stockFacilityId = null;
             var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
             {
                 // Lock the order before the lot, matching fulfill_sales_order's lock order.
@@ -552,6 +576,8 @@ public static class PackagedStockEndpoints
                 {
                     return EndpointHelpers.FacilityForbidden();
                 }
+
+                stockFacilityId = current.Value.FacilityId;
 
                 if (current.Value.Status is not ("available" or "allocated"))
                 {
@@ -597,6 +623,7 @@ public static class PackagedStockEndpoints
                 realtime.Publish(orgId, "stock.dispatched", new
                 {
                     stockId = id,
+                    facilityId = stockFacilityId,
                     lotNumber = done.LotNumber,
                     dispatchedUnits = request.UnitsDispatched,
                     unitsOnHand = done.UnitsOnHand,

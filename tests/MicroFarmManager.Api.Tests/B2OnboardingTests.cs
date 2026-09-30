@@ -63,4 +63,15 @@ public sealed class B2OnboardingTests
         Assert.Contains("Profile.FullName", OnboardingCompletionRules.Validate(Request(fullName: tooLong)).Keys);
         Assert.Empty(OnboardingCompletionRules.Validate(Request(jobTitle: new string('x', 100))));
     }
+
+    [Theory]
+    [InlineData("Asia/Kolkata", true)]
+    [InlineData("", true)]
+    [InlineData("Mars/Olympus_Mons", false)]
+    public void Farm_timezone_must_be_iana_when_given(string timezone, bool valid)
+    {
+        var request = Request() with { Farm = new OnboardingFarmDto("Farm", "farm", timezone, "IN", "metric", "") };
+
+        Assert.Equal(!valid, OnboardingCompletionRules.Validate(request).ContainsKey("Farm.Timezone"));
+    }
 }

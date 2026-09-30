@@ -28,6 +28,12 @@ builder.WebHost.UseSentry(options =>
     options.Environment = sentryEnvironment;
     options.Release ??= Environment.GetEnvironmentVariable("RAILWAY_GIT_COMMIT_SHA");
     options.UseOtlp();
+    options.SetBeforeSend(sentryEvent =>
+    {
+        sentryEvent.Request.Url = TelemetryRedaction.Redact(sentryEvent.Request.Url);
+        sentryEvent.Request.QueryString = TelemetryRedaction.Redact(sentryEvent.Request.QueryString);
+        return sentryEvent;
+    });
 });
 
 if (!string.IsNullOrWhiteSpace(sentryDsn))
@@ -41,7 +47,16 @@ if (!string.IsNullOrWhiteSpace(sentryDsn))
         .WithTracing(tracing => tracing
             .SetSampler(new ParentBasedSampler(new TraceIdRatioBasedSampler(traceSampleRate)))
             .AddAspNetCoreInstrumentation(options =>
-                options.Filter = context => !context.Request.Path.StartsWithSegments("/health"))
+            {
+                options.Filter = context => !context.Request.Path.StartsWithSegments("/health");
+                options.EnrichWithHttpRequest = (activity, request) =>
+                {
+                    if (request.QueryString.HasValue)
+                    {
+                        activity.SetTag("url.query", TelemetryRedaction.Redact(request.QueryString.Value));
+                    }
+                };
+            })
             .AddHttpClientInstrumentation(options =>
                 options.FilterHttpRequestMessage = request =>
                     request.RequestUri?.Host.EndsWith(".sentry.io", StringComparison.OrdinalIgnoreCase) != true)
@@ -54,14 +69,18 @@ builder.WebHost.ConfigureKestrel(options =>
     options.Limits.MaxRequestBodySize = 1024 * 1024;
     options.AddServerHeader = false;
 });
-builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(25));
+builder.Services.Configure<HostOptions>(options =>
+{
+    options.ShutdownTimeout = TimeSpan.FromSeconds(25);
+    options.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.Ignore;
+});
 
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new UtcDateTimeOffsetConverter()));
 builder.Services.AddExceptionHandler<ApiExceptionHandler>();
-builder.Services.AddSupabaseAuthentication(builder.Configuration);
+builder.Services.AddSupabaseAuthentication(builder.Configuration, builder.Environment);
 
 // Railway terminates TLS and appends the client address; only the hop it adds is trusted.
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
@@ -118,12 +137,22 @@ builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
         policy.AllowAnyOrigin();
     }
 
-    policy.AllowAnyHeader().AllowAnyMethod();
+    policy.AllowAnyHeader().AllowAnyMethod().WithExposedHeaders("X-Truncated");
 }));
 
 var app = builder.Build();
 
-EndpointHelpers.Logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MicroFarmManager.Api.Database");
+var databaseLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MicroFarmManager.Api.Database");
+EndpointHelpers.Logger = databaseLogger;
+// The logger dies with this host; a static reference outliving it would make
+// every later database rejection throw while logging (several test hosts share the process).
+app.Lifetime.ApplicationStopping.Register(() =>
+{
+    if (ReferenceEquals(EndpointHelpers.Logger, databaseLogger))
+    {
+        EndpointHelpers.Logger = null;
+    }
+});
 
 app.UseForwardedHeaders();
 app.UseExceptionHandler();
@@ -136,8 +165,12 @@ app.UseRateLimiter();
 app.UseTenantResolution();
 app.UseAuthorization();
 app.UseRequestTimeouts();
+app.UseIdempotencyBuffering();
 
-app.MapOpenApi().AllowAnonymous();
+if (app.Environment.IsDevelopment())
+{
+    app.MapOpenApi().AllowAnonymous();
+}
 
 app.MapGet("/health", async (
     [Microsoft.AspNetCore.Mvc.FromServices] Npgsql.NpgsqlDataSource dataSource,

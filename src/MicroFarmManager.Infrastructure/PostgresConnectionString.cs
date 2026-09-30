@@ -39,14 +39,20 @@ public static class PostgresConnectionString
                 "The Supabase transaction pooler (port 6543) is not supported. Use the session pooler (port 5432) or a direct connection.");
         }
 
-        // Leaves room in the mfm_api role's 40-connection limit for the old instance during a deploy.
+        // Two instances overlap during a deploy; both must fit the session pooler's pool
+        // (~15 on small Supabase plans) and the mfm_api role's 40-connection limit.
         if (builder.MaxPoolSize == defaults.MaxPoolSize)
         {
-            builder.MaxPoolSize = 20;
+            builder.MaxPoolSize = 10;
         }
         if (builder.KeepAlive == defaults.KeepAlive)
         {
             builder.KeepAlive = 30;
+        }
+        // Hands idle connections back to the pooler instead of holding its slots for 5 minutes.
+        if (builder.ConnectionIdleLifetime == defaults.ConnectionIdleLifetime)
+        {
+            builder.ConnectionIdleLifetime = 60;
         }
         if (!isDevelopment && builder.SslMode == defaults.SslMode && !IsLoopback(builder.Host))
         {

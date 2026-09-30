@@ -7,13 +7,19 @@ namespace MicroFarmManager.Api.Security;
 public sealed record RoleGrant(string Code, IReadOnlyCollection<string> Permissions);
 
 /// <summary>Why a team change was refused, as an HTTP status and a message for the user.</summary>
-public sealed record TeamRuleViolation(int StatusCode, string Detail)
+/// <param name="Field">The request field a 400 refers to.</param>
+public sealed record TeamRuleViolation(int StatusCode, string Detail, string? Field = null)
 {
-    public IResult ToResult() => Results.Problem(
-        title: StatusCode == StatusCodes.Status409Conflict ? "Conflict" : "Forbidden",
-        detail: Detail,
-        statusCode: StatusCode);
+    public IResult ToResult() => StatusCode == StatusCodes.Status400BadRequest
+        ? Results.ValidationProblem(new Dictionary<string, string[]> { [Field ?? "request"] = [Detail] })
+        : Results.Problem(
+            title: StatusCode == StatusCodes.Status409Conflict ? "Conflict" : "Forbidden",
+            detail: Detail,
+            statusCode: StatusCode);
 }
+
+/// <summary>The facility access to write for a member, or why it was refused.</summary>
+public sealed record FacilityGrantDecision(bool AllFacilities, Guid[] FacilityIds, TeamRuleViolation? Violation);
 
 /// <summary>
 /// Team-management rules. The schema's guard triggers (guard_membership_roles,
@@ -54,6 +60,92 @@ public static class TeamAuthorization
         }
 
         return permissions;
+    }
+
+    /// <summary>The caller's own facility access, read inside the team-change transaction.</summary>
+    public static async Task<FacilityAccessScope> GetCallerFacilityScopeAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        Guid organizationId,
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            select m.all_facilities_access,
+                   array(
+                       select fa.facility_id from public.facility_access fa
+                       where fa.membership_id = m.id and fa.organization_id = m.organization_id)
+            from public.organization_memberships m
+            where m.organization_id = @org_id and m.user_id = @user_id and m.status = 'active';
+            """;
+        cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, organizationId);
+        cmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return FacilityAccessScope.Nothing;
+        }
+
+        return reader.GetBoolean(0)
+            ? FacilityAccessScope.Everything
+            : new FacilityAccessScope(false, reader.GetFieldValue<Guid[]>(1));
+    }
+
+    /// <summary>
+    /// Facility access a caller may give: all facilities only from a caller who has
+    /// all facilities, otherwise a non-empty set of the organization's active
+    /// facilities that the caller can access. With <paramref name="currentTarget"/>
+    /// (an existing member) a limited caller may only change members whose current
+    /// facilities are all within the caller's own.
+    /// </summary>
+    public static FacilityGrantDecision EvaluateFacilityGrant(
+        FacilityAccessScope caller,
+        bool allFacilities,
+        IReadOnlyCollection<Guid>? facilityIds,
+        IReadOnlySet<Guid> activeFacilityIds,
+        FacilityAccessScope? currentTarget = null)
+    {
+        if (currentTarget is not null
+            && !caller.AllFacilities
+            && (currentTarget.AllFacilities || currentTarget.FacilityIds.Any(id => !caller.Allows(id))))
+        {
+            return Refuse(new(
+                StatusCodes.Status403Forbidden,
+                "You can only change facility access for members whose facilities you can all access yourself."));
+        }
+
+        if (allFacilities)
+        {
+            return caller.AllFacilities
+                ? new(true, [], null)
+                : Refuse(new(StatusCodes.Status403Forbidden, "Only a member with access to every facility can grant access to every facility."));
+        }
+
+        var ids = (facilityIds ?? []).Where(id => id != Guid.Empty).Distinct().ToArray();
+        if (ids.Length == 0)
+        {
+            return Refuse(new(
+                StatusCodes.Status400BadRequest,
+                "Choose at least one facility, or give access to all facilities.",
+                "FacilityIds"));
+        }
+
+        if (ids.Any(id => !activeFacilityIds.Contains(id)))
+        {
+            return Refuse(new(StatusCodes.Status400BadRequest, "Every facility must be an active facility of this organization.", "FacilityIds"));
+        }
+
+        if (ids.Any(id => !caller.Allows(id)))
+        {
+            return Refuse(new(StatusCodes.Status403Forbidden, "You cannot grant access to facilities you cannot access yourself."));
+        }
+
+        return new(false, ids, null);
+
+        static FacilityGrantDecision Refuse(TeamRuleViolation violation) => new(false, [], violation);
     }
 
     /// <summary>Mirrors private.role_exceeds_caller: the permissions of the role the caller does not hold.</summary>

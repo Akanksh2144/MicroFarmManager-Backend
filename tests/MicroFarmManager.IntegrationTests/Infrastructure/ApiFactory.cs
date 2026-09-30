@@ -33,7 +33,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         // Program.cs reads these before the host is built, so they must be
         // host settings rather than app configuration added afterwards.
         builder.UseEnvironment("Testing");
-        builder.UseSetting("ConnectionStrings:Postgres", IntegrationDatabase.ConnectionString);
+        builder.UseSetting("ConnectionStrings:Postgres", IntegrationDatabase.ApiConnectionString);
         builder.UseSetting("Supabase:Url", SupabaseUrl);
         builder.UseSetting("Supabase:JwtSecret", JwtSecret);
         builder.UseSetting("Cors:AllowedOrigins:0", "http://localhost:3000");

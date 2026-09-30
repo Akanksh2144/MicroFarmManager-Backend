@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json;
+using MicroFarmManager.Api.Errors;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
@@ -391,12 +392,17 @@ public static class MeEndpoints
         {
             await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
 
-            var isMembershipMissing =
-                exception.MessageText.Contains("membership", StringComparison.OrdinalIgnoreCase);
+            if (exception.SqlState != PostgresErrorCodes.RaiseException)
+            {
+                return EndpointHelpers.DatabaseProblem(exception);
+            }
+
+            var detail = PostgresProblems.AuthoredMessage(exception.MessageText);
+            var isMembershipMissing = detail.Contains("membership", StringComparison.OrdinalIgnoreCase);
 
             return Results.Problem(
                 title: isMembershipMissing ? "No active membership" : "Could not switch organization",
-                detail: exception.MessageText,
+                detail: detail,
                 statusCode: isMembershipMissing
                     ? StatusCodes.Status403Forbidden
                     : StatusCodes.Status400BadRequest);

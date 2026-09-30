@@ -10,7 +10,8 @@ namespace MicroFarmManager.Infrastructure.Push;
 
 /// <summary>
 /// Turns realtime events into phone notifications: new alerts go to every
-/// active member's devices, task assignments to the assignee's devices.
+/// active member who can access the alert's facility, task assignments to the
+/// assignee's devices.
 /// Each API replica sends its own copy, so the API runs as a single replica.
 /// </summary>
 public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender, ILogger<PushDispatcher> logger)
@@ -61,6 +62,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
             && data.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
                 ? value.GetString()
                 : null;
+        var facilityId = RealtimeEventFacility.Of(@event);
 
         if (@event.EventType == AlertCreatedEvent.EventType)
         {
@@ -76,7 +78,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
                 ["entityType"] = Text("entityType") ?? string.Empty,
                 ["entityId"] = Text("entityId") ?? string.Empty,
             };
-            await SendAsync(@event.OrganizationId, userId: null, Text("title") ?? "New alert", Text("message") ?? string.Empty, payload, cancellationToken)
+            await SendAsync(@event.OrganizationId, userId: null, facilityId, Text("title") ?? "New alert", Text("message") ?? string.Empty, payload, cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
@@ -93,6 +95,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
             await SendAsync(
                 @event.OrganizationId,
                 driver,
+                facilityId,
                 "New delivery stop",
                 $"Order {Text("orderNumber")} was added to your route.",
                 new Dictionary<string, string> { ["type"] = "delivery", ["orderId"] = orderId.ToString() },
@@ -110,6 +113,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
         await SendAsync(
             @event.OrganizationId,
             assignee,
+            facilityId,
             "New task for you",
             title ?? "Open MFM Ops to see it.",
             new Dictionary<string, string> { ["type"] = "task", ["taskId"] = taskId.ToString() },
@@ -128,6 +132,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
     private async Task SendAsync(
         Guid organizationId,
         Guid? userId,
+        Guid? facilityId,
         string title,
         string body,
         IReadOnlyDictionary<string, string> payload,
@@ -140,10 +145,14 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
             join public.organization_memberships m
               on m.organization_id = d.organization_id and m.user_id = d.user_id and m.status = 'active'
             where d.organization_id = @org and (@user::uuid is null or d.user_id = @user::uuid)
+              and (@facility::uuid is null or m.all_facilities_access or exists (
+                  select 1 from public.facility_access fa
+                  where fa.membership_id = m.id and fa.organization_id = m.organization_id and fa.facility_id = @facility::uuid))
             """))
         {
             command.Parameters.AddWithValue("org", organizationId);
             command.Parameters.Add(new NpgsqlParameter("user", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)userId ?? DBNull.Value });
+            command.Parameters.Add(new NpgsqlParameter("facility", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)facilityId ?? DBNull.Value });
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {

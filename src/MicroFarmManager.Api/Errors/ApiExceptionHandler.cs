@@ -33,7 +33,7 @@ internal sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) :
                 title: "Bad request",
                 detail: bad.Message,
                 statusCode: bad.StatusCode),
-            _ when FindPostgres(exception) is { } postgres && PostgresProblems.TryMap(postgres, out var mapped) => mapped,
+            _ when FindPostgres(exception) is { } postgres && PostgresProblems.TryMap(postgres, out var mapped, logger) => mapped,
             _ => null,
         };
 

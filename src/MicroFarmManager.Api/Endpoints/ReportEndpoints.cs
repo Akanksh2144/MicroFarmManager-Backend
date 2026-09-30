@@ -15,6 +15,9 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class ReportEndpoints
 {
+    private const int MaxDetailRows = 500;
+    private const int MaxLossRows = 200;
+
     public static IEndpointRouteBuilder MapReportEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/reports").RequireAuthorization().RequireActiveMember();
@@ -23,6 +26,7 @@ public static class ReportEndpoints
         group.MapGet("/yield", async (
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
             Guid? facilityId,
             [FromQuery(Name = "from")] DateOnly? fromDate,
             [FromQuery(Name = "to")] DateOnly? toDate,
@@ -36,98 +40,90 @@ public static class ReportEndpoints
                 return error!;
             }
 
-            var batchesQuery = db.Batches.AsNoTracking().Where(b => b.ActualHarvestAt != null && b.CropVarietyId != null);
-            if (filter.AllowedFacilities is { } allowed)
-            {
-                batchesQuery = batchesQuery.Where(b => allowed.Contains(b.FacilityId));
-            }
+            var orgId = tenant.FarmId.Value;
+            var allowed = filter.AllowedFacilities;
+            var start = filter.Start;
+            var end = filter.EndExclusive;
 
-            if (filter.Range.Start is { } start)
-            {
-                batchesQuery = batchesQuery.Where(b => b.ActualHarvestAt >= start);
-            }
-
-            if (filter.Range.EndExclusive is { } end)
-            {
-                batchesQuery = batchesQuery.Where(b => b.ActualHarvestAt < end);
-            }
-
-            var batches = await batchesQuery
-                .OrderByDescending(b => b.ActualHarvestAt)
-                .Take(500)
+            // Batches measured by harvest logs, else by a recorded actual yield;
+            // cull and tray-success rates come from harvest-logged batches only.
+            var groups = await db.Database
+                .SqlQuery<YieldGroup>($"""
+                    with hb as (
+                        select h.batch_id,
+                               sum(h.trays_harvested)::int as trays,
+                               sum(coalesce(h.net_yield_grams, h.gross_yield_grams - h.cull_waste_grams)) as grams,
+                               sum(h.gross_yield_grams) as gross,
+                               sum(h.cull_waste_grams) as waste
+                        from public.harvest_logs h
+                        where h.organization_id = {orgId}
+                        group by h.batch_id
+                    ), m as (
+                        select b.facility_id, b.crop_variety_id, b.actual_harvest_at, b.actual_sow_at,
+                               b.expected_yield_per_tray_grams, b.seed_density_grams, b.germination_days, b.light_days,
+                               b.tray_count_started,
+                               hb.batch_id is not null as logged,
+                               hb.trays as harvested_trays, hb.gross, hb.waste,
+                               case when hb.batch_id is not null then hb.trays
+                                    when b.actual_yield_total_grams is not null then coalesce(b.tray_count_started, b.tray_count_planned)
+                                    else 0 end as measured_trays,
+                               case when hb.batch_id is not null then hb.grams
+                                    else coalesce(b.actual_yield_total_grams, 0) end as measured_grams
+                        from public.batches b
+                        left join hb on hb.batch_id = b.id
+                        where b.organization_id = {orgId}
+                          and b.actual_harvest_at is not null and b.crop_variety_id is not null
+                          and ({allowed}::uuid[] is null or b.facility_id = any({allowed}::uuid[]))
+                          and b.actual_harvest_at >= {start} and b.actual_harvest_at < {end}
+                    )
+                    select facility_id as "FacilityId",
+                           crop_variety_id as "VarietyId",
+                           (sum(measured_trays) filter (where measured_trays > 0))::int as "TraysCut",
+                           sum(measured_grams) filter (where measured_trays > 0) as "BiomassGrams",
+                           avg(expected_yield_per_tray_grams) filter (where measured_trays > 0 and expected_yield_per_tray_grams > 0) as "AvgTargetGrams",
+                           avg(seed_density_grams) filter (where measured_trays > 0 and seed_density_grams > 0) as "AvgSeedDensityGrams",
+                           avg(extract(epoch from actual_harvest_at - actual_sow_at)::float8 / 86400)
+                               filter (where measured_trays > 0 and actual_sow_at is not null) as "AvgCycleDays",
+                           avg(germination_days + light_days) filter (where measured_trays > 0) as "AvgPlannedCycleDays",
+                           max(actual_harvest_at) filter (where measured_trays > 0) as "LastHarvestAt",
+                           min(actual_harvest_at) filter (where measured_trays > 0) as "FirstHarvestAt",
+                           coalesce(sum(gross) filter (where logged), 0) as "GrossGrams",
+                           coalesce(sum(waste) filter (where logged), 0) as "WasteGrams",
+                           (coalesce(sum(tray_count_started) filter (where logged and tray_count_started > 0), 0))::int as "TraysStarted",
+                           (coalesce(sum(harvested_trays) filter (where logged and tray_count_started > 0), 0))::int as "TraysHarvestedOfStarted"
+                    from m
+                    group by facility_id, crop_variety_id
+                    having coalesce(sum(measured_trays) filter (where measured_trays > 0), 0) > 0
+                    order by facility_id, crop_variety_id
+                    """)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            var batchIds = batches.Select(b => b.Id).ToList();
-            var harvestByBatch = await db.HarvestLogs
-                .AsNoTracking()
-                .Where(h => batchIds.Contains(h.BatchId))
-                .GroupBy(h => h.BatchId)
-                .Select(g => new
-                {
-                    BatchId = g.Key,
-                    Trays = g.Sum(h => h.TraysHarvested),
-                    Grams = g.Sum(h => h.NetYieldGrams ?? (h.GrossYieldGrams - h.CullWasteGrams)),
-                    Gross = g.Sum(h => h.GrossYieldGrams),
-                    Waste = g.Sum(h => h.CullWasteGrams),
-                })
-                .ToDictionaryAsync(x => x.BatchId, cancellationToken)
-                .ConfigureAwait(false);
-
-            var names = await VarietyNamesAsync(db, batches.Select(b => b.CropVarietyId!.Value), cancellationToken).ConfigureAwait(false);
+            var names = await VarietyNamesAsync(db, groups.Select(g => g.VarietyId), cancellationToken).ConfigureAwait(false);
             var facilityNames = await FacilityNamesAsync(db, cancellationToken).ConfigureAwait(false);
 
             var rows = new List<YieldReportRowDto>();
             var totalTraysCut = 0;
             var totalBiomassGrams = 0m;
 
-            foreach (var g in batches.GroupBy(b => (b.FacilityId, VarietyId: b.CropVarietyId!.Value)).OrderBy(g => g.Key.FacilityId))
+            foreach (var g in groups)
             {
-                if (!names.TryGetValue(g.Key.VarietyId, out var name))
+                if (!names.TryGetValue(g.VarietyId, out var name))
                 {
                     continue;
                 }
 
-                // Only batches with a recorded harvest contribute yield.
-                var measured = g
-                    .Select(b => harvestByBatch.TryGetValue(b.Id, out var h)
-                        ? (Batch: b, Trays: h.Trays, Grams: h.Grams)
-                        : b.ActualYieldTotalGrams is { } actual
-                            ? (Batch: b, Trays: b.TrayCountStarted ?? b.TrayCountPlanned, Grams: actual)
-                            : (Batch: b, Trays: 0, Grams: 0m))
-                    .Where(m => m.Trays > 0)
-                    .ToList();
-
-                if (measured.Count == 0)
-                {
-                    continue;
-                }
-
-                var traysCut = measured.Sum(m => m.Trays);
-                var biomassGrams = measured.Sum(m => m.Grams);
+                var traysCut = g.TraysCut ?? 0;
+                var biomassGrams = g.BiomassGrams ?? 0m;
                 var avgYieldGrams = Math.Round(biomassGrams / traysCut, 1);
-
-                var targets = measured.Where(m => m.Batch.ExpectedYieldPerTrayGrams > 0).Select(m => m.Batch.ExpectedYieldPerTrayGrams).ToList();
-                decimal? avgTarget = targets.Count > 0 ? Math.Round(targets.Average(), 1) : null;
+                decimal? avgTarget = g.AvgTargetGrams is { } target ? Math.Round(target, 1) : null;
                 decimal? variance = avgTarget is > 0 ? Math.Round((avgYieldGrams - avgTarget.Value) / avgTarget.Value * 100m, 1) : null;
-
-                var densities = measured.Where(m => m.Batch.SeedDensityGrams > 0).Select(m => m.Batch.SeedDensityGrams).ToList();
-                decimal? seedConversion = densities.Count > 0 ? Math.Round(avgYieldGrams / densities.Average(), 2) : null;
-
-                var actualCycles = measured
-                    .Where(m => m.Batch.ActualSowAt.HasValue)
-                    .Select(m => (m.Batch.ActualHarvestAt!.Value - m.Batch.ActualSowAt!.Value).TotalDays)
-                    .ToList();
-                int? cycleActual = actualCycles.Count > 0 ? (int)Math.Round(actualCycles.Average()) : null;
-                var cyclePlanned = (int)Math.Round(measured.Average(m => m.Batch.GerminationDays + m.Batch.LightDays));
-
-                var logged = g.Where(b => harvestByBatch.ContainsKey(b.Id)).Select(b => (Batch: b, Harvest: harvestByBatch[b.Id])).ToList();
-                var grossGrams = logged.Sum(l => l.Harvest.Gross);
-                decimal? cullRate = grossGrams > 0 ? Math.Round(logged.Sum(l => l.Harvest.Waste) / grossGrams * 100m, 1) : null;
-                var started = logged.Where(l => l.Batch.TrayCountStarted > 0).ToList();
-                var traysStarted = started.Sum(l => l.Batch.TrayCountStarted!.Value);
-                decimal? traySuccess = traysStarted > 0
-                    ? Math.Min(100m, Math.Round(started.Sum(l => (decimal)l.Harvest.Trays) / traysStarted * 100m, 1))
+                decimal? seedConversion = g.AvgSeedDensityGrams is > 0 ? Math.Round(avgYieldGrams / g.AvgSeedDensityGrams.Value, 2) : null;
+                int? cycleActual = g.AvgCycleDays is { } cycle ? (int)Math.Round(cycle) : null;
+                var cyclePlanned = (int)Math.Round(g.AvgPlannedCycleDays ?? 0m);
+                decimal? cullRate = g.GrossGrams > 0 ? Math.Round(g.WasteGrams / g.GrossGrams * 100m, 1) : null;
+                decimal? traySuccess = g.TraysStarted > 0
+                    ? Math.Min(100m, Math.Round((decimal)g.TraysHarvestedOfStarted / g.TraysStarted * 100m, 1))
                     : null;
 
                 totalTraysCut += traysCut;
@@ -148,23 +144,32 @@ public static class ReportEndpoints
                     cyclePlanned,
                     cullRate,
                     traySuccess,
-                    g.Key.FacilityId,
-                    facilityNames.GetValueOrDefault(g.Key.FacilityId, string.Empty),
-                    filter.LocalDate(measured.Max(m => m.Batch.ActualHarvestAt)),
-                    filter.LocalDate(measured.Min(m => m.Batch.ActualHarvestAt))));
+                    g.FacilityId,
+                    facilityNames.GetValueOrDefault(g.FacilityId, string.Empty),
+                    filter.LocalDate(g.LastHarvestAt),
+                    filter.LocalDate(g.FirstHarvestAt)));
+            }
+
+            var avgVariance = AverageOrNull(rows.Select(r => r.VariancePercent), 1);
+            var avgSeedConversion = AverageOrNull(rows.Select(r => r.SeedConversionRatio), 2);
+            var truncated = rows.Count > MaxDetailRows;
+            if (truncated)
+            {
+                rows = rows.Take(MaxDetailRows).ToList();
             }
 
             return Results.Ok(new
             {
                 rows,
+                truncated,
                 filters = filter.Echo(facilityNames),
                 kpis = new
                 {
                     totalTrays = totalTraysCut,
                     totalBiomassKg = Math.Round(totalBiomassGrams / 1000m, 2),
                     avgYieldGrams = totalTraysCut > 0 ? Math.Round(totalBiomassGrams / totalTraysCut, 1) : (decimal?)null,
-                    avgVariancePercent = AverageOrNull(rows.Select(r => r.VariancePercent), 1),
-                    avgSeedConversionRatio = AverageOrNull(rows.Select(r => r.SeedConversionRatio), 2),
+                    avgVariancePercent = avgVariance,
+                    avgSeedConversionRatio = avgSeedConversion,
                 },
             });
         })
@@ -190,31 +195,29 @@ public static class ReportEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
-            var start = filter.Range.Start;
-            var end = filter.Range.EndExclusive;
+            var start = filter.Start;
+            var end = filter.EndExclusive;
             var allowed = filter.AllowedFacilities;
 
-            var terminatedQuery = db.Batches.AsNoTracking().Where(b => b.Status == BatchStatus.Terminated);
+            var closedInRange = db.Batches.AsNoTracking()
+                .Where(b => (b.CompletedAt >= start && b.CompletedAt < end)
+                    || (b.CompletedAt == null && b.UpdatedAt >= start && b.UpdatedAt < end));
             if (allowed is not null)
             {
-                terminatedQuery = terminatedQuery.Where(b => allowed.Contains(b.FacilityId));
+                closedInRange = closedInRange.Where(b => allowed.Contains(b.FacilityId));
             }
 
-            if (start is { } s)
-            {
-                terminatedQuery = terminatedQuery.Where(b => (b.CompletedAt ?? b.UpdatedAt) >= s);
-            }
-
-            if (end is { } e)
-            {
-                terminatedQuery = terminatedQuery.Where(b => (b.CompletedAt ?? b.UpdatedAt) < e);
-            }
-
+            var terminatedQuery = closedInRange.Where(b => b.Status == BatchStatus.Terminated);
             var terminated = await terminatedQuery
                 .OrderByDescending(b => b.CompletedAt ?? b.UpdatedAt)
-                .Take(200)
+                .Take(MaxLossRows + 1)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            var truncated = terminated.Count > MaxLossRows;
+            if (truncated)
+            {
+                terminated.RemoveAt(MaxLossRows);
+            }
 
             var cullQuery =
                 from h in db.HarvestLogs.AsNoTracking()
@@ -226,21 +229,48 @@ public static class ReportEndpoints
                 cullQuery = cullQuery.Where(c => allowed.Contains(c.FacilityId));
             }
 
-            if (start is { } cs)
-            {
-                cullQuery = cullQuery.Where(c => c.HarvestedAt >= cs);
-            }
-
-            if (end is { } ce)
-            {
-                cullQuery = cullQuery.Where(c => c.HarvestedAt < ce);
-            }
+            cullQuery = cullQuery.Where(c => c.HarvestedAt >= start && c.HarvestedAt < end);
 
             var culls = await cullQuery
                 .OrderByDescending(c => c.HarvestedAt)
-                .Take(200)
+                .Take(MaxLossRows + 1)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            if (culls.Count > MaxLossRows)
+            {
+                culls.RemoveAt(MaxLossRows);
+                truncated = true;
+            }
+
+            var totalCullWasteGrams = await cullQuery
+                .SumAsync(c => (decimal?)c.CullWasteGrams, cancellationToken)
+                .ConfigureAwait(false) ?? 0m;
+            var terminatedTrays = await terminatedQuery
+                .SumAsync(b => (int?)(b.TrayCountStarted ?? b.TrayCountPlanned), cancellationToken)
+                .ConfigureAwait(false) ?? 0;
+            var traysByReason = await terminatedQuery
+                .GroupBy(b => b.TerminationReason)
+                .Select(g => new { Reason = g.Key, Trays = g.Sum(b => b.TrayCountStarted ?? b.TrayCountPlanned) })
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            var lossByCurrency = (await db.Database
+                    .SqlQuery<LossTotals>($"""
+                        select t.currency::text as "Currency", sum(bmc.total_cost) as "Amount"
+                        from public.batch_material_consumptions bmc
+                        join public.inventory_transactions t
+                          on t.id = bmc.inventory_transaction_id and t.organization_id = bmc.organization_id
+                        join public.batches b on b.id = bmc.batch_id and b.organization_id = bmc.organization_id
+                        where bmc.organization_id = {orgId} and b.status = 'terminated'
+                          and ({allowed}::uuid[] is null or b.facility_id = any({allowed}::uuid[]))
+                          and ((b.completed_at >= {start} and b.completed_at < {end})
+                               or (b.completed_at is null and b.updated_at >= {start} and b.updated_at < {end}))
+                        group by t.currency
+                        """)
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false))
+                .Where(l => l.Currency is not null && l.Amount.HasValue)
+                .GroupBy(l => l.Currency!.Trim())
+                .ToDictionary(g => g.Key, g => g.Sum(l => l.Amount!.Value), StringComparer.Ordinal);
 
             var batchIds = terminated.Select(b => b.Id).Concat(culls.Select(c => c.BatchId)).Distinct().ToArray();
             var materialRows = batchIds.Length == 0
@@ -270,19 +300,11 @@ public static class ReportEndpoints
 
             var facilityNames = await FacilityNamesAsync(db, cancellationToken).ConfigureAwait(false);
             var rows = new List<LossReportRowDto>();
-            var terminatedTrays = 0;
-            var lossByCurrency = new Dictionary<string, decimal>(StringComparer.Ordinal);
 
             foreach (var b in terminated)
             {
                 var trays = b.TrayCountStarted ?? b.TrayCountPlanned;
                 materials.TryGetValue(b.Id, out var used);
-                terminatedTrays += trays;
-                foreach (var (currency, cost) in used?.Costs ?? new Dictionary<string, decimal>())
-                {
-                    lossByCurrency[currency] = lossByCurrency.GetValueOrDefault(currency) + cost;
-                }
-
                 var singleCost = used?.Costs.Count == 1 ? used.Costs.Single() : (KeyValuePair<string, decimal>?)null;
                 rows.Add(new LossReportRowDto(
                     $"LSS-{rows.Count + 1:D2}",
@@ -328,28 +350,8 @@ public static class ReportEndpoints
                     .ToList();
             }
 
-            var closedQuery = db.Batches.AsNoTracking()
-                .Where(b => b.Status == BatchStatus.Completed || b.Status == BatchStatus.Terminated);
-            if (allowed is not null)
-            {
-                closedQuery = closedQuery.Where(b => allowed.Contains(b.FacilityId));
-            }
-
-            if (start is { } rs)
-            {
-                closedQuery = closedQuery.Where(b => (b.CompletedAt ?? b.UpdatedAt) >= rs);
-            }
-
-            if (end is { } re)
-            {
-                closedQuery = closedQuery.Where(b => (b.CompletedAt ?? b.UpdatedAt) < re);
-            }
-
-            var closedTrays = await closedQuery
-                .SumAsync(b => (int?)(b.TrayCountStarted ?? b.TrayCountPlanned), cancellationToken)
-                .ConfigureAwait(false) ?? 0;
-            var allTerminatedTrays = await closedQuery
-                .Where(b => b.Status == BatchStatus.Terminated)
+            var closedTrays = await closedInRange
+                .Where(b => b.Status == BatchStatus.Completed || b.Status == BatchStatus.Terminated)
                 .SumAsync(b => (int?)(b.TrayCountStarted ?? b.TrayCountPlanned), cancellationToken)
                 .ConfigureAwait(false) ?? 0;
 
@@ -359,22 +361,22 @@ public static class ReportEndpoints
             return Results.Ok(new
             {
                 rows,
+                truncated,
                 filters = filter.Echo(facilityNames),
                 kpis = new
                 {
                     totalTraysLost = terminatedTrays,
-                    totalCullWasteKg = Math.Round(culls.Sum(c => c.CullWasteGrams) / 1000m, 2),
+                    totalCullWasteKg = Math.Round(totalCullWasteGrams / 1000m, 2),
                     totalFinancialLoss = singleCurrencyLoss,
                     totalFinancialLossUsd = singleCurrencyLoss,
                     financialLossByCurrency = lossByCurrency.ToDictionary(p => p.Key, p => Math.Round(p.Value, 2)),
                     currency = lossByCurrency.Count == 1 ? lossByCurrency.Single().Key : organizationCurrency,
-                    primaryLossCause = rows
-                        .Where(r => r.TraysLost.HasValue)
-                        .GroupBy(r => r.FailureCause)
-                        .OrderByDescending(g => g.Sum(r => r.TraysLost))
+                    primaryLossCause = traysByReason
+                        .GroupBy(r => string.IsNullOrWhiteSpace(r.Reason) ? "Reason not recorded" : r.Reason)
+                        .OrderByDescending(g => g.Sum(r => r.Trays))
                         .Select(g => g.Key)
                         .FirstOrDefault(),
-                    lossRatePercent = closedTrays > 0 ? Math.Round(allTerminatedTrays * 100m / closedTrays, 1) : (decimal?)null,
+                    lossRatePercent = closedTrays > 0 ? Math.Round(terminatedTrays * 100m / closedTrays, 1) : (decimal?)null,
                 },
             });
         })
@@ -537,24 +539,29 @@ public static class ReportEndpoints
                     currency));
             }
 
+            // Orders delivered from allocations record per-line fulfilled quantities,
+            // so revenue is prorated to what shipped; orders delivered through
+            // packaged-stock dispatch record none and count their full line totals.
+            var fromDay = filter.From;
+            var toDay = filter.To;
             var deliveredQuery =
                 from l in db.SalesOrderLines.AsNoTracking()
                 join o in db.SalesOrders.AsNoTracking() on l.SalesOrderId equals o.Id
                 where o.Status == SalesOrderStatus.Delivered
-                select new { o.Currency, o.FacilityId, o.ActualDeliveryDate, o.TargetDeliveryDate, Amount = l.LineTotal ?? l.QuantityFulfilled * l.UnitPrice };
+                    && ((o.ActualDeliveryDate >= fromDay && o.ActualDeliveryDate <= toDay)
+                        || (o.ActualDeliveryDate == null && o.TargetDeliveryDate >= fromDay && o.TargetDeliveryDate <= toDay))
+                let lineFulfilment = db.SalesOrderLines.Any(x => x.SalesOrderId == o.Id && x.QuantityFulfilled > 0)
+                select new
+                {
+                    o.Currency,
+                    o.FacilityId,
+                    Amount = lineFulfilment
+                        ? Math.Round((l.LineTotal ?? 0m) * l.QuantityFulfilled / l.QuantityOrdered, 2)
+                        : l.LineTotal ?? 0m,
+                };
             if (allowed is not null)
             {
                 deliveredQuery = deliveredQuery.Where(d => allowed.Contains(d.FacilityId));
-            }
-
-            if (filter.From is { } fromDay)
-            {
-                deliveredQuery = deliveredQuery.Where(d => (d.ActualDeliveryDate ?? d.TargetDeliveryDate) >= fromDay);
-            }
-
-            if (filter.To is { } toDay)
-            {
-                deliveredQuery = deliveredQuery.Where(d => (d.ActualDeliveryDate ?? d.TargetDeliveryDate) <= toDay);
             }
 
             var revenueByCurrency = (await deliveredQuery
@@ -605,14 +612,25 @@ public static class ReportEndpoints
 
         // Inventory usage from the transaction ledger (quantities in each item's base unit).
         group.MapGet("/inventory-usage", async (
+            HttpContext http,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
+            Guid? facilityId,
             CancellationToken cancellationToken) =>
         {
+            var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+            if (facilityId is { } requested && !scope.Allows(requested))
+            {
+                return FacilityAccess.Denied();
+            }
+
+            Guid[]? allowed = facilityId is { } only ? [only] : scope.AllFacilities ? null : scope.FacilityIds;
             var orgId = tenant.FarmId.Value;
+            var currency = await OrganizationCurrencyAsync(db, cancellationToken).ConfigureAwait(false);
             var rows = await db.Database
                 .SqlQuery<InventoryUsageRow>($"""
                     select coalesce(consumable_item_id, seed_lot_id) as "ItemId",
+                           currency::text as "Currency",
                            coalesce(sum(-quantity_delta) filter (
                                where transaction_type = 'batch_consumption' and quantity_delta < 0
                                  and transacted_at >= now() - interval '28 days'), 0) as "Consumed28Days",
@@ -620,18 +638,28 @@ public static class ReportEndpoints
                                where transaction_type = 'spoilage_waste' and quantity_delta < 0), 0) as "WasteValue30Days"
                     from public.inventory_transactions
                     where organization_id = {orgId}
+                      and ({allowed}::uuid[] is null or facility_id = any({allowed}::uuid[]))
                       and transacted_at >= now() - interval '30 days'
                       and coalesce(consumable_item_id, seed_lot_id) is not null
-                    group by 1
+                    group by 1, 2
                     """)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            return Results.Ok(rows.Select(r => new
+            return Results.Ok(rows.GroupBy(r => r.ItemId).Select(g =>
             {
-                itemId = r.ItemId,
-                weeklyConsumption = Math.Round(r.Consumed28Days / 4m, 2),
-                wasteValue30Days = Math.Round(r.WasteValue30Days, 2),
+                var wasteByCurrency = g
+                    .Where(r => r.WasteValue30Days != 0 && r.Currency is not null)
+                    .GroupBy(r => r.Currency!.Trim())
+                    .ToDictionary(c => c.Key, c => Math.Round(c.Sum(r => r.WasteValue30Days), 2));
+                return new
+                {
+                    itemId = g.Key,
+                    weeklyConsumption = Math.Round(g.Sum(r => r.Consumed28Days) / 4m, 2),
+                    wasteValue30Days = wasteByCurrency.GetValueOrDefault(currency),
+                    currency,
+                    wasteValueByCurrency = wasteByCurrency,
+                };
             }));
         })
         .WithName("GetInventoryUsageReport")
@@ -739,8 +767,7 @@ public static class ReportEndpoints
             var allowed = filter.AllowedFacilities;
             var start = filter.Range.Start;
             var end = filter.Range.EndExclusive;
-            var term = string.IsNullOrWhiteSpace(search) ? null : search.Trim();
-            var pattern = term is null ? null : $"%{term.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_")}%";
+            var pattern = EndpointHelpers.ContainsPattern(search);
 
             var links = await db.Database
                 .SqlQuery<TraceLink>($"""
@@ -859,8 +886,14 @@ public static class ReportEndpoints
             .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
 
+        var (fromDay, toDay, rangeError) = ReportDates.Resolve(from, to, FarmCalendar.Today(timeZone));
+        if (rangeError is not null)
+        {
+            return (null, rangeError);
+        }
+
         Guid[]? allowed = facilityId is { } only ? [only] : scope.AllFacilities ? null : scope.FacilityIds;
-        return (new ReportFilter(facilityId, allowed, timeZone, from, to, ReportWindow.ToUtcRange(from, to, timeZone)), null);
+        return (new ReportFilter(facilityId, allowed, timeZone, fromDay, toDay, ReportWindow.ToUtcRange(fromDay, toDay, timeZone)), null);
     }
 
     private static decimal? AverageOrNull(IEnumerable<decimal?> values, int decimals)
@@ -896,10 +929,14 @@ public static class ReportEndpoints
         Guid? FacilityId,
         Guid[]? AllowedFacilities,
         string? TimeZone,
-        DateOnly? From,
-        DateOnly? To,
+        DateOnly From,
+        DateOnly To,
         ReportRange Range)
     {
+        public DateTimeOffset Start => Range.Start!.Value;
+
+        public DateTimeOffset EndExclusive => Range.EndExclusive!.Value;
+
         public string? LocalDate(DateTimeOffset? instant) =>
             instant is { } value ? ReportWindow.LocalDate(value, TimeZone).ToString("yyyy-MM-dd") : null;
 
@@ -911,6 +948,44 @@ public static class ReportEndpoints
             to = To,
             timeZone = TimeZone,
         };
+    }
+
+    private sealed class YieldGroup
+    {
+        public Guid FacilityId { get; set; }
+
+        public Guid VarietyId { get; set; }
+
+        public int? TraysCut { get; set; }
+
+        public decimal? BiomassGrams { get; set; }
+
+        public decimal? AvgTargetGrams { get; set; }
+
+        public decimal? AvgSeedDensityGrams { get; set; }
+
+        public double? AvgCycleDays { get; set; }
+
+        public decimal? AvgPlannedCycleDays { get; set; }
+
+        public DateTimeOffset? LastHarvestAt { get; set; }
+
+        public DateTimeOffset? FirstHarvestAt { get; set; }
+
+        public decimal GrossGrams { get; set; }
+
+        public decimal WasteGrams { get; set; }
+
+        public int TraysStarted { get; set; }
+
+        public int TraysHarvestedOfStarted { get; set; }
+    }
+
+    private sealed class LossTotals
+    {
+        public string? Currency { get; set; }
+
+        public decimal? Amount { get; set; }
     }
 
     private sealed class BatchMaterials
@@ -927,6 +1002,8 @@ public static class ReportEndpoints
     private sealed class InventoryUsageRow
     {
         public Guid ItemId { get; set; }
+
+        public string? Currency { get; set; }
 
         public decimal Consumed28Days { get; set; }
 
@@ -989,6 +1066,34 @@ public static class ReportEndpoints
 
 public sealed record ReportRange(DateTimeOffset? Start, DateTimeOffset? EndExclusive);
 
+/// <summary>
+/// Report periods are always bounded: a missing end is today, a missing start
+/// is <see cref="DefaultDays"/> days back from the end, and a period may span
+/// at most <see cref="MaxDays"/> days (inclusive).
+/// </summary>
+public static class ReportDates
+{
+    public const int DefaultDays = 90;
+    public const int MaxDays = 366;
+
+    public static (DateOnly From, DateOnly To, IResult? Error) Resolve(DateOnly? from, DateOnly? to, DateOnly today)
+    {
+        var end = to ?? (from is { } f && f > today ? f : today);
+        var start = from ?? end.AddDays(-(DefaultDays - 1));
+        if (start > end)
+        {
+            return (start, end, EndpointHelpers.Invalid("from", "The from date cannot be after the to date."));
+        }
+
+        if (end.DayNumber - start.DayNumber + 1 > MaxDays)
+        {
+            return (start, end, EndpointHelpers.Invalid("from", $"A report period can span at most {MaxDays} days."));
+        }
+
+        return (start, end, null);
+    }
+}
+
 /// <summary>Turns farm-local report dates into UTC instants: [start of from, start of the day after to).</summary>
 public static class ReportWindow
 {
@@ -1009,9 +1114,7 @@ public static class ReportWindow
     private static DateTimeOffset StartOfDay(DateOnly day, DateTimeZone zone) =>
         zone.AtStartOfDay(new LocalDate(day.Year, day.Month, day.Day)).ToDateTimeOffset().ToUniversalTime();
 
-    private static DateTimeZone Zone(string? timeZoneId) =>
-        (string.IsNullOrWhiteSpace(timeZoneId) ? null : DateTimeZoneProviders.Tzdb.GetZoneOrNull(timeZoneId.Trim()))
-        ?? DateTimeZone.Utc;
+    private static DateTimeZone Zone(string? timeZoneId) => FarmClock.ResolveZone(timeZoneId);
 }
 
 public sealed record YieldReportRowDto(

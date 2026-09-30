@@ -5,6 +5,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="NodaTime" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\MicroFarmManager.Domain\MicroFarmManager.Domain.csproj" />
   </ItemGroup>
 

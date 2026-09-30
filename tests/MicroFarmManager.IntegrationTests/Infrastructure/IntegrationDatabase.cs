@@ -6,14 +6,20 @@ namespace MicroFarmManager.IntegrationTests.Infrastructure;
 
 /// <summary>
 /// The database these tests run against: a local Supabase stack rebuilt from
-/// the schema repo's migrations (see the integration job in ci.yml). The tests
-/// connect as the postgres superuser, the same way the deployed API does.
+/// the schema repo's migrations (see the integration job in ci.yml). Fixtures
+/// seed as the postgres superuser; the API under test connects as
+/// <see cref="ApiConnectionString"/> (the mfm_api role in CI, like production)
+/// so missing grants fail here.
 /// </summary>
 public static class IntegrationDatabase
 {
     public const string EnvironmentVariable = "INTEGRATION_DATABASE_URL";
+    public const string ApiEnvironmentVariable = "INTEGRATION_API_DATABASE_URL";
 
     public static string? ConnectionString { get; } = Environment.GetEnvironmentVariable(EnvironmentVariable);
+
+    public static string? ApiConnectionString { get; } =
+        Environment.GetEnvironmentVariable(ApiEnvironmentVariable) is { Length: > 0 } api ? api : ConnectionString;
 
     public static bool IsConfigured => !string.IsNullOrWhiteSpace(ConnectionString);
 

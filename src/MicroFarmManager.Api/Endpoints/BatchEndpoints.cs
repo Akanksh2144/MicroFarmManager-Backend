@@ -15,6 +15,8 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class BatchEndpoints
 {
+    private const int MaxListLimit = 500;
+
     public static IEndpointRouteBuilder MapBatchEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/batches").RequireAuthorization().RequireActiveMember();
@@ -24,6 +26,8 @@ public static class BatchEndpoints
             [FromServices] MicroFarmDbContext db,
             string? status,
             Guid? facilityId,
+            bool? includeClosed,
+            int? limit,
             CancellationToken cancellationToken) =>
         {
             var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
@@ -32,6 +36,12 @@ public static class BatchEndpoints
                 return FacilityAccess.Denied();
             }
 
+            if (limit is <= 0 or > MaxListLimit)
+            {
+                return EndpointHelpers.Invalid(nameof(limit), $"Limit must be between 1 and {MaxListLimit}.");
+            }
+
+            var take = limit ?? MaxListLimit;
             var query = db.Batches.AsNoTracking();
             if (!scope.AllFacilities)
             {
@@ -56,12 +66,28 @@ public static class BatchEndpoints
                 query = query.Where(batch => batch.FacilityId == facility);
             }
 
+            var withClosed = !string.IsNullOrWhiteSpace(status) || includeClosed == true;
             var batches = await query
+                .Where(batch => batch.Status != BatchStatus.Completed && batch.Status != BatchStatus.Terminated)
                 .OrderBy(batch => batch.PlannedHarvestAt)
-                .Take(500)
+                .ThenBy(batch => batch.Id)
+                .Take(take + 1)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
+            if (withClosed && batches.Count <= take)
+            {
+                var closed = await query
+                    .Where(batch => batch.Status == BatchStatus.Completed || batch.Status == BatchStatus.Terminated)
+                    .OrderByDescending(batch => batch.CompletedAt ?? batch.UpdatedAt)
+                    .ThenBy(batch => batch.Id)
+                    .Take(take + 1 - batches.Count)
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                batches.AddRange(closed);
+            }
+
+            batches = EndpointPaging.Truncate(http, batches, take);
             return Results.Ok(batches.Select(BatchResponse.From).ToList());
         })
         .WithName("ListBatches")
@@ -250,6 +276,7 @@ public static class BatchEndpoints
                     {
                         batchId = batch.Id,
                         batchNumber = batch.BatchNumber,
+                        facilityId = batch.FacilityId,
                         status = PgEnum.Label(batch.Status),
                         action = "advanced",
                     });
@@ -334,6 +361,7 @@ public static class BatchEndpoints
             {
                 harvestLogId = created.Id,
                 batchId = created.BatchId,
+                facilityId = harvested.FacilityId,
                 lotNumber = created.HarvestLotNumber,
                 traysHarvested = created.TraysHarvested,
                 grossYieldGrams = created.GrossYieldGrams,
@@ -344,6 +372,7 @@ public static class BatchEndpoints
             {
                 batchId = harvested.Id,
                 batchNumber = harvested.BatchNumber,
+                facilityId = harvested.FacilityId,
                 status = PgEnum.Label(harvested.Status),
                 actualYieldGrams = harvested.ActualYieldTotalGrams,
                 action = "harvested",
@@ -403,6 +432,7 @@ public static class BatchEndpoints
                     {
                         batchId = batch.Id,
                         batchNumber = batch.BatchNumber,
+                        facilityId = batch.FacilityId,
                         status = PgEnum.Label(batch.Status),
                         action = "terminated",
                         reason = batch.TerminationReason,
@@ -540,6 +570,7 @@ public static class BatchEndpoints
                     {
                         batchId = batch.Id,
                         batchNumber = batch.BatchNumber,
+                        facilityId = batch.FacilityId,
                         action = "updated",
                     });
                     return Results.Ok(BatchResponse.From(batch));
@@ -614,6 +645,7 @@ public static class BatchEndpoints
             {
                 batchId = id,
                 batchNumber = batch.BatchNumber,
+                facilityId = batch.FacilityId,
             });
             return Results.NoContent();
         })

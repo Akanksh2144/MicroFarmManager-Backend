@@ -25,8 +25,6 @@ WORKDIR /app
 COPY --from=build /app/publish .
 USER $APP_UID
 
-USER $APP_UID
-
 # Railway injects $PORT at runtime; bind Kestrel to it with 8080 fallback. exec makes
 # dotnet PID 1 so SIGTERM on redeploy reaches it and in-flight requests drain.
 CMD ["sh", "-c", "exec env ASPNETCORE_URLS=http://+:${PORT:-8080} dotnet MicroFarmManager.Api.dll"]

@@ -17,11 +17,14 @@ public static class CustomerEndpoints
 {
     private const string AccountNumberError = "Account number must be 2-50 characters of letters, digits, '-' or '_'.";
 
+    private const int MaxListRows = 500;
+
     public static IEndpointRouteBuilder MapCustomerEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/customers").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
+            HttpContext http,
             [FromServices] MicroFarmDbContext db,
             string? search,
             string? customerType,
@@ -59,9 +62,10 @@ public static class CustomerEndpoints
 
             var customers = await query
                 .OrderBy(c => c.Name)
-                .Take(200)
+                .Take(MaxListRows + 1)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            customers = EndpointPaging.Truncate(http, customers, MaxListRows);
 
             var deliveryDays = await LoadDeliveryDaysAsync(db, customers.Select(c => c.Id).ToArray(), cancellationToken).ConfigureAwait(false);
             return Results.Ok(customers.Select(c => CustomerResponse.From(c, deliveryDays.GetValueOrDefault(c.Id))).ToList());

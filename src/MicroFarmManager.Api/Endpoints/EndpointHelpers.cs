@@ -147,10 +147,19 @@ internal static class EndpointHelpers
 
     public static string? NullIfBlank(string? value) => TrimOrNull(value);
 
+    /// <summary>
+    /// A <c>%term%</c> pattern for ILIKE with <c>\</c>, <c>%</c> and <c>_</c> escaped
+    /// (PostgreSQL's default LIKE escape is backslash); null for a blank term.
+    /// </summary>
+    public static string? ContainsPattern(string? term) =>
+        TrimOrNull(term) is { } t
+            ? $"%{t.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_")}%"
+            : null;
+
     /// <summary>Request-caused errors become 4xx problems; anything else is logged and answered with a generic 500 problem.</summary>
     public static IResult DatabaseProblem(PostgresException postgres)
     {
-        if (PostgresProblems.TryMap(postgres, out var mapped))
+        if (PostgresProblems.TryMap(postgres, out var mapped, Logger))
         {
             return mapped;
         }

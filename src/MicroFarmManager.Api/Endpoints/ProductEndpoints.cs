@@ -45,12 +45,12 @@ public static class ProductEndpoints
                 """
                 (@include_inactive or p.is_active)
                 and (@type::text is null or p.product_type::text = @type)
-                and (@search::text is null or p.name ilike '%' || @search || '%' or p.sku ilike '%' || @search || '%')
+                and (@search::text is null or p.name ilike @search or p.sku ilike @search)
                 """,
                 p => p
                     .AddTyped("include_inactive", NpgsqlDbType.Boolean, includeInactive == true)
                     .AddTyped("type", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(type)?.ToLowerInvariant())
-                    .AddTyped("search", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(search)),
+                    .AddTyped("search", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(search)),
                 cancellationToken).ConfigureAwait(false);
 
             return Results.Ok(products);

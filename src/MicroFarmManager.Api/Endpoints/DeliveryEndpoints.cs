@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
@@ -18,6 +19,8 @@ public static class DeliveryEndpoints
 {
     private static readonly string[] Dispatchers = ["orders:edit", "orders:fulfill"];
 
+    private const int MaxStops = 300;
+
     private static readonly HashSet<string> ProofTypes = ["photo", "signature"];
 
     public static IEndpointRouteBuilder MapDeliveryEndpoints(this IEndpointRouteBuilder app)
@@ -26,6 +29,7 @@ public static class DeliveryEndpoints
 
         group.MapGet("/", async (
             HttpContext http,
+            [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
             [FromServices] ICallerContext caller,
@@ -40,7 +44,12 @@ public static class DeliveryEndpoints
             }
 
             var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
-            var day = date ?? DateOnly.FromDateTime(DateTime.UtcNow);
+            if (facilityId is { } requestedFacility && !scope.Allows(requestedFacility))
+            {
+                return FacilityAccess.Denied();
+            }
+
+            var day = date ?? await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
 
             await using var command = dataSource.CreateCommand("""
                 select o.id, o.order_number, o.status::text, o.fulfillment_status::text, o.facility_id,
@@ -63,8 +72,9 @@ public static class DeliveryEndpoints
                   )
                   and (@see_all or o.assigned_driver_user_id = @user_id or o.assigned_driver_user_id is null)
                 order by o.delivery_stop_sequence nulls last, o.delivery_postal_code, o.order_number
-                limit 300
+                limit @limit
                 """);
+            command.Parameters.AddWithValue("limit", MaxStops + 1);
             command.Parameters.AddWithValue("org_id", tenant.FarmId.Value);
             command.Parameters.AddWithValue("all_facilities", scope.AllFacilities);
             command.Parameters.Add(new NpgsqlParameter("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = scope.FacilityIds });
@@ -104,7 +114,7 @@ public static class DeliveryEndpoints
                     reader.GetInt32(22)));
             }
 
-            return Results.Ok(stops);
+            return Results.Ok(EndpointPaging.Truncate(http, stops, MaxStops));
         })
         .WithName("ListDeliveries")
         .RequirePermission("deliveries:view");
@@ -212,6 +222,7 @@ public static class DeliveryEndpoints
             {
                 orderId = id,
                 orderNumber = stop.OrderNumber,
+                facilityId = stop.FacilityId,
                 assignedDriverUserId = request.DriverUserId,
                 assignedByUserId = userId,
             });
@@ -276,7 +287,7 @@ public static class DeliveryEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
-            realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, status = "out_for_delivery" });
+            realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = "out_for_delivery" });
             return Results.NoContent();
         })
         .WithName("StartDelivery")
@@ -402,7 +413,7 @@ public static class DeliveryEndpoints
                 return delivered;
             }
 
-            realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, status = "delivered" });
+            realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = "delivered" });
             return Results.NoContent();
         })
         .WithName("CompleteDelivery")

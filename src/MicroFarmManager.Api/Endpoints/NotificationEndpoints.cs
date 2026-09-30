@@ -18,6 +18,8 @@ public static class NotificationEndpoints
         and (@all_facilities or a.facility_id is null or a.facility_id = any(@facility_ids))
         """;
 
+    private const string RecentAlerts = "a.created_at >= now() - interval '30 days'";
+
     private const string PerUserRead =
         "exists (select 1 from public.system_alert_reads r where r.alert_id = a.id and r.user_id = @user_id)";
 
@@ -59,6 +61,7 @@ public static class NotificationEndpoints
                         from public.system_alerts a
                         where {ScopedAlerts}
                           and not a.is_dismissed
+                          and {RecentAlerts}
                           and (not @unread_only or not {isRead})
                           and (@severity is null or a.severity = @severity)
                         order by a.created_at desc
@@ -96,6 +99,7 @@ public static class NotificationEndpoints
                         from public.system_alerts a
                         where {ScopedAlerts}
                           and not a.is_dismissed
+                          and {RecentAlerts}
                         """;
                     AddScope(command, tenant.FarmId.Value, scope, perUser ? caller.UserId : null);
 
@@ -243,7 +247,8 @@ public static class NotificationEndpoints
                 () => Results.NoContent(),
                 cancellationToken).ConfigureAwait(false);
         })
-        .WithName("DismissNotification");
+        .WithName("DismissNotification")
+        .RequirePermission("tasks:edit", "tasks:create", "production:batch_edit");
 
         // 5. Trigger on-demand operational audit scan
         group.MapPost("/scan", async (

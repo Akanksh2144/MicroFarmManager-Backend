@@ -18,6 +18,8 @@ namespace MicroFarmManager.Api.Endpoints;
 public static class InventoryEndpoints
 {
     public const string NotTracked = "Not tracked";
+    private const int ListCap = 200;
+    private const int CatalogListCap = 500;
 
     public static IEndpointRouteBuilder MapInventoryEndpoints(this IEndpointRouteBuilder app)
     {
@@ -27,6 +29,7 @@ public static class InventoryEndpoints
         // UNIFIED ITEMS (For frontend shelf / master list)
         // -------------------------------------------------------------
         group.MapGet("/items", async (
+            HttpContext http,
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ICallerContext caller,
@@ -49,8 +52,10 @@ public static class InventoryEndpoints
                 seedLotsQuery = seedLotsQuery.Where(s => s.LotNumber.ToLower().Contains(term));
             }
 
-            var consumables = await consumablesQuery.OrderBy(c => c.Name).Take(200).ToListAsync(cancellationToken).ConfigureAwait(false);
-            var seedLots = await seedLotsQuery.OrderBy(s => s.LotNumber).Take(200).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var consumables = await consumablesQuery.OrderBy(c => c.Name).Take(CatalogListCap + 1).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var seedLots = await seedLotsQuery.OrderBy(s => s.LotNumber).Take(CatalogListCap + 1).ToListAsync(cancellationToken).ConfigureAwait(false);
+            consumables = EndpointPaging.Truncate(http, consumables, CatalogListCap);
+            seedLots = EndpointPaging.Truncate(http, seedLots, CatalogListCap);
 
             var consumableIds = consumables.Select(c => c.Id).ToList();
             var seedLotIds = seedLots.Select(s => s.Id).ToList();
@@ -152,6 +157,7 @@ public static class InventoryEndpoints
         // CONSUMABLES
         // -------------------------------------------------------------
         group.MapGet("/consumables", async (
+            HttpContext http,
             [FromServices] MicroFarmDbContext db,
             string? category,
             string? search,
@@ -176,7 +182,8 @@ public static class InventoryEndpoints
                 query = query.Where(c => c.Name.ToLower().Contains(term) || c.Sku.ToLower().Contains(term));
             }
 
-            var items = await query.OrderBy(c => c.Name).Take(200).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var items = await query.OrderBy(c => c.Name).Take(CatalogListCap + 1).ToListAsync(cancellationToken).ConfigureAwait(false);
+            items = EndpointPaging.Truncate(http, items, CatalogListCap);
             return Results.Ok(items.Select(ConsumableItemResponse.From).ToList());
         })
         .WithName("ListConsumableItems")
@@ -527,6 +534,7 @@ public static class InventoryEndpoints
         // SEED LOTS
         // -------------------------------------------------------------
         group.MapGet("/seed-lots", async (
+            HttpContext http,
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ICallerContext caller,
@@ -554,7 +562,8 @@ public static class InventoryEndpoints
                 query = query.Where(s => s.LotNumber.ToLower().Contains(term));
             }
 
-            var lots = await query.OrderByDescending(s => s.CreatedAt).Take(200).ToListAsync(cancellationToken).ConfigureAwait(false);
+            var lots = await query.OrderByDescending(s => s.CreatedAt).Take(ListCap + 1).ToListAsync(cancellationToken).ConfigureAwait(false);
+            lots = EndpointPaging.Truncate(http, lots, ListCap);
 
             var varietyIds = lots.Select(l => l.CropVarietyId).Distinct().ToList();
             var varieties = await db.CropVarieties
@@ -737,6 +746,7 @@ public static class InventoryEndpoints
         .WithIdempotency();
 
         group.MapGet("/transactions", async (
+            HttpContext http,
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ICallerContext caller,
@@ -768,9 +778,10 @@ public static class InventoryEndpoints
 
             var transactions = await query
                 .OrderByDescending(t => t.TransactedAt)
-                .Take(200)
+                .Take(ListCap + 1)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            transactions = EndpointPaging.Truncate(http, transactions, ListCap);
 
             return Results.Ok(transactions.Select(InventoryTransactionResponse.From).ToList());
         })
@@ -1172,6 +1183,16 @@ public static class InventoryEndpoints
             {
                 case InventoryTransactionType.CycleCountAdjustment:
                 {
+                    await using (var lockBalance = EndpointHelpers.Sql(connection, transaction,
+                        "select quantity_on_hand from public.inventory_balances where id = @id and organization_id = @org_id for update"))
+                    {
+                        lockBalance.Parameters.AddTyped("id", NpgsqlDbType.Uuid, balance.Id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                        if (await lockBalance.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is decimal lockedOnHand)
+                        {
+                            balance = balance with { QuantityOnHand = lockedOnHand };
+                        }
+                    }
+
                     var counted = request.CountedQuantity ?? balance.QuantityOnHand + request.QuantityDelta;
                     if (counted < 0)
                     {
@@ -1218,15 +1239,11 @@ public static class InventoryEndpoints
                         .AddTyped("balance_id", NpgsqlDbType.Uuid, balance.Id)
                         .AddTyped("quantity", NpgsqlDbType.Numeric, magnitude)
                         .AddTyped("notes", NpgsqlDbType.Text, NotesWithReason(request));
-                    await consume.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                    var consumptionId = (Guid)(await consume.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
 
-                    await using var lookup = EndpointHelpers.Sql(connection, transaction, """
-                        select id from public.inventory_transactions
-                        where organization_id = @org_id and balance_id = @balance_id and transaction_type = 'batch_consumption'
-                        order by transacted_at desc
-                        limit 1
-                        """);
-                    lookup.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId).AddTyped("balance_id", NpgsqlDbType.Uuid, balance.Id);
+                    await using var lookup = EndpointHelpers.Sql(connection, transaction,
+                        "select inventory_transaction_id from public.batch_material_consumptions where id = @id and organization_id = @org_id");
+                    lookup.Parameters.AddTyped("id", NpgsqlDbType.Uuid, consumptionId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
                     transactionId = await lookup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as Guid?;
                     break;
                 }

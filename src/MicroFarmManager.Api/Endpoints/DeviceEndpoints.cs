@@ -42,20 +42,26 @@ public static class DeviceEndpoints
                 return Results.Unauthorized();
             }
 
-            await using var command = dataSource.CreateCommand("""
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await using var command = new NpgsqlCommand("""
+                delete from public.device_push_tokens
+                where token = @token and user_id <> @user;
+
                 insert into public.device_push_tokens (token, organization_id, user_id, platform)
                 values (@token, @org, @user, @platform)
                 on conflict (token) do update
                 set organization_id = excluded.organization_id,
-                    user_id = excluded.user_id,
                     platform = excluded.platform,
                     last_seen_at = now()
-                """);
+                where device_push_tokens.user_id = excluded.user_id;
+                """, connection, transaction);
             command.Parameters.AddWithValue("token", request.Token!.Trim());
             command.Parameters.AddWithValue("org", tenant.FarmId.Value);
             command.Parameters.AddWithValue("user", userId);
             command.Parameters.AddWithValue("platform", platform);
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return Results.NoContent();
         })
         .WithName("RegisterDevice");

@@ -1,0 +1,53 @@
+name: uptime
+
+# A failed scheduled run emails the repository owner, which is the alert.
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: API health (/health)
+        env:
+          URL: https://microfarmmanager-backend-production.up.railway.app/health
+        run: |
+          for attempt in 1 2 3; do
+            if curl -fsS --max-time 20 "$URL"; then
+              echo
+              echo "API healthy on attempt $attempt."
+              exit 0
+            fi
+            echo "::warning::Attempt $attempt failed."
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+          done
+          echo "::error::$URL failed 3 times."
+          exit 1
+
+      - name: Web app (microfarmmanager.com)
+        if: always()
+        env:
+          URL: https://microfarmmanager.com
+        run: |
+          for attempt in 1 2 3; do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -L "$URL") || true
+            status=${status:-000}
+            if [ "$status" -ne 0 ] && [ "$status" -lt 500 ]; then
+              echo "Web app returned HTTP $status on attempt $attempt."
+              exit 0
+            fi
+            echo "::warning::Attempt $attempt returned HTTP $status."
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
+          done
+          echo "::error::$URL did not return a status below 500 after 3 attempts."
+          exit 1

@@ -1,5 +1,6 @@
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
@@ -13,16 +14,25 @@ namespace MicroFarmManager.Api.Security;
 /// </summary>
 public static class SupabaseAuthentication
 {
+    public const string RealtimeStreamPath = "/api/v1/realtime/stream";
+
     public static IServiceCollection AddSupabaseAuthentication(
         this IServiceCollection services,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IHostEnvironment environment)
     {
-        var supabaseUrl = configuration["Supabase:Url"]
-            ?? throw new InvalidOperationException(
+        var supabaseUrl = configuration["Supabase:Url"];
+        if (string.IsNullOrWhiteSpace(supabaseUrl))
+        {
+            throw new InvalidOperationException(
                 "Supabase:Url is not configured. Set the Supabase__Url environment variable.");
+        }
 
         var issuer = $"{supabaseUrl.TrimEnd('/')}/auth/v1";
-        var jwtSecret = configuration["Supabase:JwtSecret"];
+        var jwtSecret = JwtSecretPolicy.Resolve(configuration["Supabase:JwtSecret"], environment.IsDevelopment());
+
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton<RealtimeTicketStore>();
 
         services
             .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
@@ -43,26 +53,54 @@ public static class SupabaseAuthentication
                     RoleClaimType = "role",
                 };
 
-                if (!string.IsNullOrWhiteSpace(jwtSecret))
+                if (jwtSecret is not null)
                 {
-                    // Legacy Supabase projects sign access tokens with HS256.
+                    // Local development and tests only; JwtSecretPolicy rejects weak secrets elsewhere.
                     options.TokenValidationParameters.IssuerSigningKey =
                         new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret));
+                    options.TokenValidationParameters.ValidAlgorithms = [SecurityAlgorithms.HmacSha256];
                 }
                 else
                 {
                     // Current Supabase projects publish asymmetric signing keys (JWKS).
                     options.ConfigurationManager = new SupabaseJwksConfigurationManager(
                         $"{issuer}/.well-known/jwks.json", issuer);
+                    options.TokenValidationParameters.ValidAlgorithms =
+                        [SecurityAlgorithms.RsaSha256, SecurityAlgorithms.EcdsaSha256];
                 }
 
                 options.Events = new JwtBearerEvents
                 {
                     OnMessageReceived = context =>
                     {
-                        var accessToken = context.Request.Query["access_token"];
-                        var path = context.HttpContext.Request.Path;
-                        if (!string.IsNullOrEmpty(accessToken) && path.StartsWithSegments("/api/v1/realtime"))
+                        if (!HttpMethods.IsGet(context.Request.Method)
+                            || !context.Request.Path.Equals(RealtimeStreamPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return Task.CompletedTask;
+                        }
+
+                        var ticket = context.Request.Query["ticket"].ToString();
+                        if (!string.IsNullOrEmpty(ticket))
+                        {
+                            var principal = context.HttpContext.RequestServices
+                                .GetRequiredService<RealtimeTicketStore>()
+                                .Redeem(ticket);
+                            if (principal is null)
+                            {
+                                context.Fail("Invalid or expired realtime ticket.");
+                            }
+                            else
+                            {
+                                context.Principal = principal;
+                                context.Success();
+                            }
+
+                            return Task.CompletedTask;
+                        }
+
+                        // The MFM Ops mobile app still passes its access token in the query string.
+                        var accessToken = context.Request.Query["access_token"].ToString();
+                        if (!string.IsNullOrEmpty(accessToken))
                         {
                             context.Token = accessToken;
                         }

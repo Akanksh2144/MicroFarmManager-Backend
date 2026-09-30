@@ -16,11 +16,14 @@ namespace MicroFarmManager.Api.Endpoints;
 /// resolved from the farm_id claim). Reads are open to any member; settings
 /// need organization:manage, and team changes need staff:invite, staff:remove
 /// or staff:manage_roles. Only owners may grant, change or remove the owner
-/// role, and nobody may grant a role carrying permissions they lack.
+/// role, and nobody may grant a role carrying permissions they lack, or
+/// facility access beyond their own.
 /// </summary>
 public static partial class OrganizationEndpoints
 {
     private static readonly string[] MemberStatuses = ["active", "suspended", "deactivated"];
+
+    private static readonly string[] StaffPermissions = ["staff:view", "staff:invite", "staff:manage_roles", "staff:remove"];
 
     public const int MemberTextMaxLength = 100;
 
@@ -155,8 +158,12 @@ public static partial class OrganizationEndpoints
     private static async Task<IResult> GetOrganizationMembersAsync(
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
+        [FromServices] IPermissionChecker permissions,
         CancellationToken cancellationToken)
     {
+        // Task creators only need to pick an assignee, so they do not see contact details or access.
+        var fullView = await permissions.HasAnyPermissionAsync(StaffPermissions, cancellationToken);
+
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
@@ -178,7 +185,12 @@ public static partial class OrganizationEndpoints
                     jsonb_agg(distinct r.name order by r.name)
                         filter (where r.name is not null),
                     '[]'::jsonb
-                ) as role_names
+                ) as role_names,
+                array(
+                    select fa.facility_id from public.facility_access fa
+                    where fa.membership_id = m.id and fa.organization_id = m.organization_id
+                    order by fa.facility_id
+                ) as facility_ids
             from public.organization_memberships m
             left join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
             left join public.roles r on r.id = mr.role_id and r.is_active
@@ -204,10 +216,13 @@ public static partial class OrganizationEndpoints
                 reader.GetBoolean(6),
                 reader.GetDateTime(7),
                 roleCodes,
-                roleNames));
+                roleNames,
+                reader.GetFieldValue<Guid[]>(10)));
         }
 
-        return Results.Ok(members);
+        return fullView
+            ? Results.Ok(members)
+            : Results.Ok(members.Select(OrgMemberSummaryResponse.From).ToList());
     }
 
     private static async Task<IResult> InviteOrganizationMemberAsync(
@@ -261,6 +276,15 @@ public static partial class OrganizationEndpoints
                 return violation.ToResult();
             }
 
+            var allFacilities = request.AllFacilities ?? true;
+            var callerScope = await TeamAuthorization.GetCallerFacilityScopeAsync(conn, transaction, orgId, callerId, cancellationToken);
+            var activeFacilities = allFacilities ? new HashSet<Guid>() : await LoadActiveFacilityIdsAsync(conn, transaction, orgId, cancellationToken);
+            var grant = TeamAuthorization.EvaluateFacilityGrant(callerScope, allFacilities, request.FacilityIds, activeFacilities);
+            if (grant.Violation is { } facilityViolation)
+            {
+                return facilityViolation.ToResult();
+            }
+
             var membershipId = Guid.NewGuid();
             await using (var cmd = conn.CreateCommand())
             {
@@ -270,7 +294,7 @@ public static partial class OrganizationEndpoints
                         id, organization_id, invited_email, status, display_name, job_title, all_facilities_access,
                         invited_at, updated_by_user_id
                     ) values (
-                        @id, @org_id, @email, 'pending_invite'::membership_status, @display_name, @job_title, true,
+                        @id, @org_id, @email, 'pending_invite'::membership_status, @display_name, @job_title, @all_facilities,
                         now(), @inviter_id
                     );
                     """;
@@ -279,11 +303,13 @@ public static partial class OrganizationEndpoints
                 cmd.Parameters.AddWithValue("email", NpgsqlDbType.Varchar, email);
                 cmd.Parameters.AddWithValue("display_name", NpgsqlDbType.Varchar, displayName);
                 cmd.Parameters.AddWithValue("job_title", NpgsqlDbType.Varchar, (object?)jobTitle ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("all_facilities", NpgsqlDbType.Boolean, grant.AllFacilities);
                 cmd.Parameters.AddWithValue("inviter_id", NpgsqlDbType.Uuid, callerId);
                 await cmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
             await InsertMembershipRolesAsync(conn, transaction, orgId, membershipId, [role.Id], cancellationToken);
+            await ReplaceFacilityAccessAsync(conn, transaction, orgId, membershipId, grant.FacilityIds, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
 
             return Results.Created($"/api/v1/organization/members/{membershipId}", new OrgMemberResponse(
@@ -293,10 +319,11 @@ public static partial class OrganizationEndpoints
                 "pending_invite",
                 displayName,
                 jobTitle,
-                true,
+                grant.AllFacilities,
                 DateTimeOffset.UtcNow,
                 [roleCode],
-                [role.Name]));
+                [role.Name],
+                grant.FacilityIds));
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
@@ -357,6 +384,26 @@ public static partial class OrganizationEndpoints
                 return denial;
             }
 
+            FacilityGrantDecision? grant = null;
+            if (request.AllFacilities is not null || request.FacilityIds is not null)
+            {
+                var allFacilities = request.AllFacilities ?? false;
+                var callerScope = await TeamAuthorization.GetCallerFacilityScopeAsync(conn, transaction, orgId, callerId, cancellationToken);
+                var activeFacilities = allFacilities ? new HashSet<Guid>() : await LoadActiveFacilityIdsAsync(conn, transaction, orgId, cancellationToken);
+                grant = TeamAuthorization.EvaluateFacilityGrant(
+                    callerScope,
+                    allFacilities,
+                    request.FacilityIds,
+                    activeFacilities,
+                    new FacilityAccessScope(target!.AllFacilities, target.FacilityIds));
+                if (grant.Violation is { } facilityViolation)
+                {
+                    return facilityViolation.ToResult();
+                }
+
+                await ReplaceFacilityAccessAsync(conn, transaction, orgId, id, grant.FacilityIds, cancellationToken);
+            }
+
             await using (var cmd = conn.CreateCommand())
             {
                 cmd.Transaction = transaction;
@@ -365,9 +412,11 @@ public static partial class OrganizationEndpoints
                     set status = coalesce(@status::membership_status, status),
                         display_name = coalesce(@display_name, display_name),
                         job_title = case when @job_title_set then @job_title else job_title end,
+                        all_facilities_access = coalesce(@all_facilities, all_facilities_access),
                         updated_by_user_id = @caller_id
                     where id = @id and organization_id = @org_id;
                     """;
+                cmd.Parameters.AddWithValue("all_facilities", NpgsqlDbType.Boolean, (object?)grant?.AllFacilities ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
                 cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
                 cmd.Parameters.AddWithValue("caller_id", NpgsqlDbType.Uuid, callerId);
@@ -634,7 +683,11 @@ public static partial class OrganizationEndpoints
                      from public.membership_roles mr
                      join public.roles r on r.id = mr.role_id and r.organization_id = mr.organization_id
                      where mr.membership_id = m.id),
-                    '{}'::text[])
+                    '{}'::text[]),
+                m.all_facilities_access,
+                array(
+                    select fa.facility_id from public.facility_access fa
+                    where fa.membership_id = m.id and fa.organization_id = m.organization_id)
             from public.organization_memberships m
             where m.id = @id and m.organization_id = @org_id
             for update of m;
@@ -651,7 +704,54 @@ public static partial class OrganizationEndpoints
         return new LockedMember(
             reader.IsDBNull(0) ? null : reader.GetGuid(0),
             reader.GetString(1),
-            reader.GetFieldValue<string[]>(2).ToHashSet(StringComparer.Ordinal));
+            reader.GetFieldValue<string[]>(2).ToHashSet(StringComparer.Ordinal),
+            reader.GetBoolean(3),
+            reader.GetFieldValue<Guid[]>(4));
+    }
+
+    private static async Task<HashSet<Guid>> LoadActiveFacilityIdsAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "select id from public.facilities where organization_id = @org_id and is_active;";
+        cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
+
+        var ids = new HashSet<Guid>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            ids.Add(reader.GetGuid(0));
+        }
+
+        return ids;
+    }
+
+    /// <summary>Makes the member's facility_access rows exactly <paramref name="facilityIds"/> (none for all-facilities members).</summary>
+    private static async Task ReplaceFacilityAccessAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid membershipId,
+        Guid[] facilityIds,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            delete from public.facility_access
+            where membership_id = @membership_id and organization_id = @org_id and not (facility_id = any(@facility_ids));
+            insert into public.facility_access (organization_id, membership_id, facility_id)
+            select @org_id, @membership_id, unnest(@facility_ids)
+            on conflict (membership_id, facility_id) do nothing;
+            """;
+        cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
+        cmd.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, membershipId);
+        cmd.Parameters.AddWithValue("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, facilityIds);
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static async Task<Dictionary<string, OrgRole>> LoadRolesAsync(
@@ -707,7 +807,7 @@ public static partial class OrganizationEndpoints
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private sealed record LockedMember(Guid? UserId, string Status, HashSet<string> RoleCodes);
+    private sealed record LockedMember(Guid? UserId, string Status, HashSet<string> RoleCodes, bool AllFacilities, Guid[] FacilityIds);
 
     private sealed record OrgRole(Guid Id, string Name, RoleGrant Grant);
 
@@ -829,18 +929,46 @@ public sealed record OrgMemberResponse(
     bool AllFacilitiesAccess,
     DateTimeOffset CreatedAt,
     string[] Roles,
-    string[] RoleNames);
+    string[] RoleNames,
+    Guid[] FacilityIds);
 
+/// <summary>The member list for callers without staff permissions: enough to pick a task assignee.</summary>
+public sealed record OrgMemberSummaryResponse(
+    Guid Id,
+    Guid? UserId,
+    string Status,
+    string? DisplayName,
+    string? JobTitle,
+    string[] Roles,
+    string[] RoleNames)
+{
+    public static OrgMemberSummaryResponse From(OrgMemberResponse member) => new(
+        member.Id,
+        member.UserId,
+        member.Status,
+        member.DisplayName,
+        member.JobTitle,
+        member.Roles,
+        member.RoleNames);
+}
+
+/// <param name="AllFacilities">Defaults to true when omitted.</param>
+/// <param name="FacilityIds">Required, non-empty, when <paramref name="AllFacilities"/> is false.</param>
 public sealed record InviteMemberRequest(
     string Email,
     string? DisplayName,
     string? Role,
-    string? JobTitle);
+    string? JobTitle,
+    bool? AllFacilities = null,
+    Guid[]? FacilityIds = null);
 
+/// <param name="AllFacilities">Facility access is unchanged when this and <paramref name="FacilityIds"/> are both omitted.</param>
 public sealed record UpdateMemberRequest(
     string? Status,
     string? DisplayName,
-    string? JobTitle);
+    string? JobTitle,
+    bool? AllFacilities = null,
+    Guid[]? FacilityIds = null);
 
 public sealed record ReplaceMemberRolesRequest(string[]? RoleCodes);
 

@@ -16,8 +16,10 @@ public sealed class PostgresConnectionStringTests
         Assert.Equal("mfm_api.ref", resolved.Username);
         Assert.Equal("p@ss", resolved.Password);
         Assert.Equal("mfm-api", resolved.ApplicationName);
-        Assert.Equal(20, resolved.MaxPoolSize);
+        Assert.Equal(10, resolved.MaxPoolSize);
         Assert.Equal(30, resolved.KeepAlive);
+        Assert.Equal(60, resolved.ConnectionIdleLifetime);
+        Assert.Equal(30, resolved.CommandTimeout);
         Assert.Equal(SslMode.Require, resolved.SslMode);
     }
 
@@ -25,10 +27,11 @@ public sealed class PostgresConnectionStringTests
     public void ExplicitSettingsWin()
     {
         var resolved = new NpgsqlConnectionStringBuilder(PostgresConnectionString.Resolve(
-            "Host=db.example.com;Port=5432;Database=postgres;Username=mfm_api;Password=x;Maximum Pool Size=8;SSL Mode=VerifyFull",
+            "Host=db.example.com;Port=5432;Database=postgres;Username=mfm_api;Password=x;Maximum Pool Size=8;Connection Idle Lifetime=120;SSL Mode=VerifyFull",
             isDevelopment: false));
 
         Assert.Equal(8, resolved.MaxPoolSize);
+        Assert.Equal(120, resolved.ConnectionIdleLifetime);
         Assert.Equal(SslMode.VerifyFull, resolved.SslMode);
     }
 

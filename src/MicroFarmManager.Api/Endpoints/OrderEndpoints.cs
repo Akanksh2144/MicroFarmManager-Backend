@@ -19,6 +19,7 @@ public static partial class OrderEndpoints
     private const int MaxOrderLines = 500;
     private const int DefaultListLimit = 200;
     private const int MaxListLimit = 500;
+    private const int MaxOrderNumberAttempts = 5;
 
     private static readonly string[] OrderListSorts = ["-targetDeliveryDate", "targetDeliveryDate", "-createdAt", "createdAt"];
 
@@ -139,9 +140,10 @@ public static partial class OrderEndpoints
             };
 
             var orders = await sorted
-                .Take(take)
+                .Take(take + 1)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            orders = EndpointPaging.Truncate(http, orders, take);
 
             var customerIds = orders.Select(o => o.CustomerId).Distinct().ToList();
             var customerNames = await db.Customers
@@ -236,6 +238,11 @@ public static partial class OrderEndpoints
                 return EndpointHelpers.Invalid(nameof(request.CustomerId), "Customer not found.");
             }
 
+            if (!customer.IsActive)
+            {
+                return EndpointHelpers.Invalid(nameof(request.CustomerId), $"Customer '{customer.Name}' is archived. Reactivate it before creating orders.");
+            }
+
             if (request.Lines.Count == 0)
             {
                 return EndpointHelpers.Invalid(nameof(request.Lines), "An order needs at least one line.");
@@ -246,13 +253,15 @@ public static partial class OrderEndpoints
                 return EndpointHelpers.Invalid(nameof(request.Lines), $"An order can have at most {MaxOrderLines} lines.");
             }
 
+            var today = await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
             var targetDeliveryDate = request.TargetDeliveryDate == default
-                ? DateOnly.FromDateTime(DateTime.UtcNow.AddDays(7))
+                ? today.AddDays(7)
                 : request.TargetDeliveryDate;
 
-            var orderNumber = string.IsNullOrWhiteSpace(request.OrderNumber)
-                ? $"so-{targetDeliveryDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..4]}"
-                : request.OrderNumber.Trim().ToLowerInvariant();
+            var generatedNumber = string.IsNullOrWhiteSpace(request.OrderNumber);
+            var orderNumber = generatedNumber
+                ? NewOrderNumber(targetDeliveryDate)
+                : request.OrderNumber!.Trim().ToLowerInvariant();
 
             var currency = string.IsNullOrWhiteSpace(request.Currency) ? customer.Currency.Trim() : request.Currency.Trim().ToUpperInvariant();
             if (!CurrencyPattern().IsMatch(currency))
@@ -309,9 +318,7 @@ public static partial class OrderEndpoints
 
             var orderId = Guid.NewGuid();
             var lineRecords = new List<SalesOrderLineRecord>();
-            decimal subtotalSum = 0m;
-            decimal discountSum = 0m;
-            decimal taxSum = 0m;
+            var lineAmounts = new List<OrderLineAmounts>();
 
             for (short i = 0; i < request.Lines.Count; i++)
             {
@@ -337,19 +344,8 @@ public static partial class OrderEndpoints
                     return EndpointHelpers.Invalid($"Lines[{i}].ProductId", pricing.Error!);
                 }
 
-                var lineBase = Math.Round(lineReq.QuantityOrdered * priced.UnitPrice, 2, MidpointRounding.AwayFromZero);
-                var lineDiscount = lineReq.DiscountPercent > 0
-                    ? Math.Round(lineBase * (lineReq.DiscountPercent / 100m), 2, MidpointRounding.AwayFromZero)
-                    : 0m;
-                var lineSubtotal = lineBase - lineDiscount;
-                var lineTax = priced.TaxRatePercent > 0
-                    ? Math.Round(lineSubtotal * (priced.TaxRatePercent / 100m), 2, MidpointRounding.AwayFromZero)
-                    : 0m;
-                var lineTotal = lineSubtotal + lineTax;
-
-                subtotalSum += lineBase;
-                discountSum += lineDiscount;
-                taxSum += lineTax;
+                var amounts = OrderAmounts.Line(lineReq.QuantityOrdered, priced.UnitPrice, priced.TaxRatePercent, lineReq.DiscountPercent);
+                lineAmounts.Add(amounts);
 
                 lineRecords.Add(new SalesOrderLineRecord
                 {
@@ -363,17 +359,18 @@ public static partial class OrderEndpoints
                     QuantityOrdered = lineReq.QuantityOrdered,
                     QuantityAllocated = 0,
                     QuantityFulfilled = 0,
-                    UnitPrice = priced.UnitPrice,
-                    TaxRatePercent = priced.TaxRatePercent,
-                    DiscountPercent = lineReq.DiscountPercent,
-                    LineSubtotal = lineSubtotal,
-                    LineTax = lineTax,
-                    LineTotal = lineTotal,
+                    UnitPrice = amounts.UnitPrice,
+                    TaxRatePercent = amounts.TaxRatePercent,
+                    DiscountPercent = amounts.DiscountPercent,
+                    LineSubtotal = amounts.Subtotal,
+                    LineTax = amounts.Tax,
+                    LineTotal = amounts.Total,
                     Notes = lineReq.Notes?.Trim(),
                     UpdatedByUserId = userId != Guid.Empty ? userId : null,
                 });
             }
 
+            var header = OrderAmounts.Header(lineAmounts);
             var order = new SalesOrderRecord
             {
                 Id = orderId,
@@ -384,14 +381,14 @@ public static partial class OrderEndpoints
                 Status = initialStatus,
                 FulfillmentStatus = OrderFulfillmentStatus.Unfulfilled,
                 PaymentStatus = OrderPaymentStatus.Pending,
-                OrderDate = DateOnly.FromDateTime(DateTime.UtcNow),
+                OrderDate = today,
                 TargetDeliveryDate = targetDeliveryDate,
                 DeliveryRouteCode = request.DeliveryRouteCode ?? customer.DeliveryRouteCode,
                 Currency = currency,
-                SubtotalAmount = subtotalSum,
-                DiscountAmount = discountSum,
-                TaxAmount = taxSum,
-                TotalAmount = subtotalSum - discountSum + taxSum,
+                SubtotalAmount = header.Subtotal,
+                DiscountAmount = header.Discount,
+                TaxAmount = header.Tax,
+                TotalAmount = header.Total,
                 DeliveryRecipientName = recipientName,
                 DeliveryPhone = request.DeliveryPhone ?? customer.Phone,
                 DeliveryEmail = request.DeliveryEmail ?? customer.Email,
@@ -410,10 +407,26 @@ public static partial class OrderEndpoints
             db.SalesOrders.Add(order);
             db.SalesOrderLines.AddRange(lineRecords);
 
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () => Results.Created($"/api/v1/orders/{order.Id}", OrderDetailResponse.From(order, customer.Name, lineRecords)),
-                cancellationToken).ConfigureAwait(false);
+            IResult CreatedResult() => Results.Created($"/api/v1/orders/{order.Id}", OrderDetailResponse.From(order, customer.Name, lineRecords));
+
+            for (var attempt = 1; generatedNumber && attempt < MaxOrderNumberAttempts; attempt++)
+            {
+                try
+                {
+                    await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                    return CreatedResult();
+                }
+                catch (DbUpdateException exception) when (IsOrderNumberCollision(exception))
+                {
+                    order.OrderNumber = NewOrderNumber(targetDeliveryDate);
+                }
+                catch (DbUpdateException exception) when (exception.InnerException is PostgresException postgres)
+                {
+                    return EndpointHelpers.DatabaseProblem(postgres);
+                }
+            }
+
+            return await EndpointHelpers.SaveAsync(db, CreatedResult, cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateOrder")
         .RequirePermission("orders:create");
@@ -533,7 +546,7 @@ public static partial class OrderEndpoints
                 return EndpointHelpers.DatabaseProblem(postgres);
             }
 
-            realtime.Publish(orgId, "order.deleted", new { orderId = id, orderNumber = order.OrderNumber });
+            realtime.Publish(orgId, "order.deleted", new { orderId = id, orderNumber = order.OrderNumber, facilityId = order.FacilityId });
             return Results.NoContent();
         })
         .WithName("DeleteOrder")
@@ -749,10 +762,18 @@ public static partial class OrderEndpoints
                 ? "select public.fulfill_sales_order(@org_id, @id, @notes)"
                 : hasDispatches
                     ? """
-                      update public.sales_orders
-                      set status = 'delivered', fulfillment_status = 'fulfilled', actual_delivery_date = current_date,
+                      update public.sales_orders so
+                      set status = 'delivered', fulfillment_status = 'fulfilled',
+                          actual_delivery_date = greatest((now() at time zone coalesce((
+                              select z.name from pg_catalog.pg_timezone_names z
+                              where z.name = (
+                                  select coalesce(nullif(btrim(f.timezone), ''), nullif(btrim(o.timezone), ''))
+                                  from public.organizations o
+                                  left join public.facilities f on f.id = so.facility_id and f.organization_id = o.id
+                                  where o.id = so.organization_id)
+                              limit 1), 'UTC'))::date, so.order_date),
                           updated_by_user_id = @user_id, updated_at = now()
-                      where id = @id and organization_id = @org_id
+                      where so.id = @id and so.organization_id = @org_id
                       """
                     : null;
 
@@ -812,6 +833,16 @@ public static partial class OrderEndpoints
 
     [GeneratedRegex("^[A-Z]{3}$")]
     private static partial Regex CurrencyPattern();
+
+    public static string NewOrderNumber(DateOnly deliveryDate) =>
+        $"so-{deliveryDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8]}";
+
+    private static bool IsOrderNumberCollision(DbUpdateException exception) =>
+        exception.InnerException is PostgresException
+        {
+            SqlState: PostgresErrorCodes.UniqueViolation,
+            ConstraintName: "uq_sales_orders_org_number",
+        };
 
     private static IResult? ValidateOrderUpdate(UpdateOrderRequest request, DateOnly orderDate)
     {
@@ -953,6 +984,58 @@ public static class OrderLinePricing
         }
 
         return new(new PricedOrderLine(product.Name.Trim(), product.Sku.Trim(), unitPrice, taxRate), null);
+    }
+}
+
+public sealed record OrderLineAmounts(
+    decimal UnitPrice,
+    decimal TaxRatePercent,
+    decimal DiscountPercent,
+    decimal Gross,
+    decimal Subtotal,
+    decimal Tax,
+    decimal Total);
+
+public sealed record OrderHeaderAmounts(decimal Subtotal, decimal Discount, decimal Tax, decimal Total);
+
+/// <summary>
+/// Mirrors the generated columns on sales_order_lines (numeric inputs rounded
+/// to their column scale, each amount rounded once from the exact product) so
+/// the order header always equals the sum of its stored lines:
+/// total = SUM(line_total), tax = SUM(line_tax), subtotal - discount = SUM(line_subtotal).
+/// </summary>
+public static class OrderAmounts
+{
+    public static decimal Money(decimal value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
+
+    public static OrderLineAmounts Line(int quantity, decimal unitPrice, decimal taxRatePercent, decimal discountPercent)
+    {
+        var price = Money(unitPrice);
+        var tax = Money(taxRatePercent);
+        var discount = Money(discountPercent);
+        var discounted = quantity * price * (1 - discount / 100m);
+        return new(
+            price,
+            tax,
+            discount,
+            Money(quantity * price),
+            Money(discounted),
+            Money(discounted * (tax / 100m)),
+            Money(discounted * (1 + tax / 100m)));
+    }
+
+    public static OrderHeaderAmounts Header(IEnumerable<OrderLineAmounts> lines)
+    {
+        decimal gross = 0m, subtotal = 0m, tax = 0m, total = 0m;
+        foreach (var line in lines)
+        {
+            gross += line.Gross;
+            subtotal += line.Subtotal;
+            tax += line.Tax;
+            total += line.Total;
+        }
+
+        return new(gross, gross - subtotal, tax, total);
     }
 }
 

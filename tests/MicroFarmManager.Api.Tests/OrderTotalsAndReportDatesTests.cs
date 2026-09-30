@@ -1,0 +1,112 @@
+using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Endpoints;
+using Microsoft.AspNetCore.Http;
+using Xunit;
+
+namespace MicroFarmManager.Api.Tests;
+
+public sealed class OrderTotalsAndReportDatesTests
+{
+    [Theory]
+    [InlineData(5, 3.11, 0.16, 3.26)]
+    [InlineData(12, 3.11, 0.37, 3.48)]
+    [InlineData(18, 3.11, 0.56, 3.66)]
+    public void Line_amounts_match_the_generated_columns(double taxRate, double subtotal, double tax, double total)
+    {
+        var line = OrderAmounts.Line(3, 1.15m, (decimal)taxRate, 10m);
+
+        Assert.Equal(3.45m, line.Gross);
+        Assert.Equal((decimal)subtotal, line.Subtotal);
+        Assert.Equal((decimal)tax, line.Tax);
+        Assert.Equal((decimal)total, line.Total);
+    }
+
+    [Fact]
+    public void Header_equals_the_sum_of_its_lines()
+    {
+        var lines = new[] { 5m, 12m, 18m }.Select(rate => OrderAmounts.Line(3, 1.15m, rate, 10m)).ToList();
+
+        var header = OrderAmounts.Header(lines);
+
+        Assert.Equal(10.35m, header.Subtotal);
+        Assert.Equal(1.02m, header.Discount);
+        Assert.Equal(lines.Sum(l => l.Subtotal), header.Subtotal - header.Discount);
+        Assert.Equal(lines.Sum(l => l.Tax), header.Tax);
+        Assert.Equal(lines.Sum(l => l.Total), header.Total);
+        Assert.Equal(10.40m, header.Total);
+    }
+
+    [Fact]
+    public void Inputs_are_rounded_to_their_column_scale_first()
+    {
+        var line = OrderAmounts.Line(2, 1.005m, 7.125m, 0.005m);
+
+        Assert.Equal(1.01m, line.UnitPrice);
+        Assert.Equal(7.13m, line.TaxRatePercent);
+        Assert.Equal(0.01m, line.DiscountPercent);
+        Assert.Equal(2.02m, line.Gross);
+        Assert.Equal(2.02m, line.Subtotal);
+        Assert.Equal(0.14m, line.Tax);
+        Assert.Equal(2.16m, line.Total);
+    }
+
+    [Fact]
+    public void Generated_order_numbers_fit_the_code_format()
+    {
+        var number = OrderEndpoints.NewOrderNumber(new DateOnly(2026, 9, 30));
+
+        Assert.Matches(new Regex("^so-20260930-[0-9a-f]{8}$"), number);
+        Assert.True(EndpointHelpers.IsValidCode(number));
+    }
+
+    [Fact]
+    public void Report_period_defaults_to_the_last_90_days()
+    {
+        var today = new DateOnly(2026, 9, 30);
+
+        var (from, to, error) = ReportDates.Resolve(null, null, today);
+
+        Assert.Null(error);
+        Assert.Equal(today, to);
+        Assert.Equal(90, to.DayNumber - from.DayNumber + 1);
+    }
+
+    [Fact]
+    public void Report_period_with_only_a_start_ends_today()
+    {
+        var (from, to, error) = ReportDates.Resolve(new DateOnly(2026, 1, 1), null, new DateOnly(2026, 9, 30));
+
+        Assert.Null(error);
+        Assert.Equal(new DateOnly(2026, 1, 1), from);
+        Assert.Equal(new DateOnly(2026, 9, 30), to);
+    }
+
+    [Fact]
+    public void Report_period_of_a_leap_year_is_allowed_but_longer_is_rejected()
+    {
+        Assert.Null(ReportDates.Resolve(new DateOnly(2028, 1, 1), new DateOnly(2028, 12, 31), default).Error);
+        Assert.Null(ReportDates.Resolve(new DateOnly(2027, 1, 1), new DateOnly(2028, 1, 1), default).Error);
+        Assert.NotNull(ReportDates.Resolve(new DateOnly(2027, 1, 1), new DateOnly(2028, 1, 2), default).Error);
+        Assert.NotNull(ReportDates.Resolve(new DateOnly(2026, 2, 1), new DateOnly(2026, 1, 1), default).Error);
+    }
+
+    [Fact]
+    public void Truncate_drops_the_probe_row_and_flags_the_response()
+    {
+        var http = new DefaultHttpContext();
+
+        var rows = EndpointPaging.Truncate(http, [1, 2, 3], 2);
+
+        Assert.Equal([1, 2], rows);
+        Assert.Equal("true", http.Response.Headers[EndpointPaging.TruncatedHeader].ToString());
+    }
+
+    [Fact]
+    public void Truncate_leaves_short_lists_alone()
+    {
+        var http = new DefaultHttpContext();
+
+        Assert.Equal([1, 2], EndpointPaging.Truncate(http, [1, 2], 2));
+        Assert.False(http.Response.Headers.ContainsKey(EndpointPaging.TruncatedHeader));
+    }
+}

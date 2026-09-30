@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Text.Json;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Realtime;
 using Microsoft.AspNetCore.Http.Timeouts;
 using Microsoft.AspNetCore.Mvc;
 
@@ -18,6 +19,28 @@ public static class RealtimeEndpoints
     public static IEndpointRouteBuilder MapRealtimeEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/realtime").RequireAuthorization().RequireActiveMember();
+
+        group.MapPost("/ticket", (
+            ClaimsPrincipal user,
+            [FromServices] ITenantContext tenant,
+            [FromServices] RealtimeTicketStore tickets) =>
+        {
+            if (TokenExpiry(user) is { } tokenExpiresAt && tokenExpiresAt <= DateTimeOffset.UtcNow)
+            {
+                return Results.Unauthorized();
+            }
+
+            if (tickets.Issue(user, tenant.FarmId.Value) is not { } issued)
+            {
+                return Results.Problem(
+                    title: "Busy, please retry",
+                    detail: "Too many realtime connections are being opened. Try again shortly.",
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
+
+            return Results.Ok(new RealtimeTicketResponse(issued.Ticket, issued.ExpiresAt));
+        })
+        .WithName("CreateRealtimeTicket");
 
         group.MapGet("/stream", async (
             HttpContext context,
@@ -52,6 +75,7 @@ public static class RealtimeEndpoints
             response.Headers.CacheControl = "no-cache, no-transform";
             response.Headers["X-Accel-Buffering"] = "no";
 
+            var facilityScope = await FacilityAccess.GetScopeAsync(permissions, token).ConfigureAwait(false);
             var events = realtime.SubscribeAsync(farmId, token).GetAsyncEnumerator(token);
             using var pingTimer = new PeriodicTimer(KeepAliveInterval);
             Task<bool>? nextEvent = null;
@@ -84,6 +108,8 @@ public static class RealtimeEndpoints
                                 closingEvent = "revoked";
                                 break;
                             }
+
+                            facilityScope = await FacilityAccess.GetScopeAsync(permissions, token).ConfigureAwait(false);
                         }
 
                         await WriteAsync(response, ": keepalive\n\n", token).ConfigureAwait(false);
@@ -97,8 +123,12 @@ public static class RealtimeEndpoints
                         }
 
                         var current = events.Current;
-                        var payloadJson = JsonSerializer.Serialize(current.Data, JsonOptions);
-                        await WriteAsync(response, $"event: {current.EventType}\ndata: {payloadJson}\n\n", token).ConfigureAwait(false);
+                        if (facilityScope.AllowsOptional(RealtimeEventFacility.Of(current)))
+                        {
+                            var payloadJson = JsonSerializer.Serialize(current.Data, JsonOptions);
+                            await WriteAsync(response, $"event: {current.EventType}\ndata: {payloadJson}\n\n", token).ConfigureAwait(false);
+                        }
+
                         nextEvent = events.MoveNextAsync().AsTask();
                     }
                 }
@@ -157,3 +187,5 @@ public static class RealtimeEndpoints
             ? DateTimeOffset.FromUnixTimeSeconds(seconds)
             : null;
 }
+
+public sealed record RealtimeTicketResponse(string Ticket, DateTimeOffset ExpiresAt);

@@ -41,10 +41,12 @@ public static class HarvestAllocationEndpoints
             var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
 
             HarvestLogResponse? created = null;
+            Guid? facilityId = null;
             var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
             {
                 var outcome = await RecordHarvestAsync(connection, transaction, orgId, userId, scope, request, cancellationToken).ConfigureAwait(false);
                 created = outcome.Response;
+                facilityId = outcome.FacilityId;
                 return outcome.Result;
             }, cancellationToken).ConfigureAwait(false);
 
@@ -54,6 +56,7 @@ public static class HarvestAllocationEndpoints
                 {
                     harvestLogId = created.Id,
                     batchId = created.BatchId,
+                    facilityId,
                     lotNumber = created.HarvestLotNumber,
                     traysHarvested = created.TraysHarvested,
                     grossYieldGrams = created.GrossYieldGrams,
@@ -69,6 +72,7 @@ public static class HarvestAllocationEndpoints
         .WithIdempotency();
 
         group.MapGet("/logs", async (
+            HttpContext http,
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ICallerContext caller,
@@ -88,9 +92,10 @@ public static class HarvestAllocationEndpoints
 
             var logs = await query
                 .OrderByDescending(l => l.HarvestedAt)
-                .Take(200)
+                .Take(MaxListRows + 1)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            logs = EndpointPaging.Truncate(http, logs, MaxListRows);
 
             var batchIds = logs.Select(l => l.BatchId).Distinct().ToList();
             var batches = await db.Batches
@@ -130,6 +135,7 @@ public static class HarvestAllocationEndpoints
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
@@ -170,6 +176,12 @@ public static class HarvestAllocationEndpoints
                 .FirstAsync(cancellationToken)
                 .ConfigureAwait(false);
 
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
+            if (!scope.Allows(order.FacilityId))
+            {
+                return EndpointHelpers.FacilityForbidden();
+            }
+
             if (order.Status is not (SalesOrderStatus.Confirmed or SalesOrderStatus.InPreparation or SalesOrderStatus.Packed))
             {
                 return Results.Problem(
@@ -190,6 +202,11 @@ public static class HarvestAllocationEndpoints
             if (stock is null)
             {
                 return EndpointHelpers.NotFound("Packaged stock not found.");
+            }
+
+            if (!scope.Allows(stock.FacilityId))
+            {
+                return EndpointHelpers.FacilityForbidden();
             }
 
             if (stock.ProductId != line.ProductId)
@@ -241,6 +258,7 @@ public static class HarvestAllocationEndpoints
             realtime.Publish(tenant.FarmId.Value, "harvest.allocated", new
             {
                 allocationId = allocation.Id,
+                facilityId = order.FacilityId,
                 orderId = line.SalesOrderId,
                 orderNumber,
                 lineId = line.Id,
@@ -267,13 +285,18 @@ public static class HarvestAllocationEndpoints
         .WithIdempotency();
 
         group.MapGet("/allocations", async (
+            HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] IPermissionChecker permissions,
             Guid? salesOrderId,
             Guid? salesOrderLineId,
             Guid? packagedStockId,
             CancellationToken cancellationToken) =>
         {
-            var query = db.SalesOrderAllocations.AsNoTracking();
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
+            var allFacilities = scope.AllFacilities;
+            var allowed = scope.FacilityIds;
+            var query = db.SalesOrderAllocations.AsNoTracking().Where(a => allFacilities || allowed.Contains(a.FacilityId));
 
             if (salesOrderId.HasValue)
             {
@@ -292,9 +315,10 @@ public static class HarvestAllocationEndpoints
 
             var allocations = await query
                 .OrderByDescending(a => a.AllocatedAt)
-                .Take(200)
+                .Take(MaxListRows + 1)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            allocations = EndpointPaging.Truncate(http, allocations, MaxListRows);
 
             var orderIds = allocations.Select(a => a.SalesOrderId).Distinct().ToList();
             var orders = await db.SalesOrders
@@ -343,6 +367,8 @@ public static class HarvestAllocationEndpoints
 
         return app;
     }
+
+    private const int MaxListRows = 500;
 
     public static Dictionary<string, string[]> ValidateHarvest(LogHarvestRequest request)
     {
@@ -425,7 +451,7 @@ public static class HarvestAllocationEndpoints
     /// harvested and <see cref="LogHarvestRequest.TraysHarvested"/> is ignored,
     /// so the batch always closes.
     /// </summary>
-    internal static async Task<(IResult Result, HarvestLogResponse? Response)> RecordHarvestAsync(
+    internal static async Task<(IResult Result, HarvestLogResponse? Response, Guid? FacilityId)> RecordHarvestAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid orgId,
@@ -451,7 +477,7 @@ public static class HarvestAllocationEndpoints
             await using var reader = await lockBatch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                return (EndpointHelpers.NotFound("Batch not found."), null);
+                return (EndpointHelpers.NotFound("Batch not found."), null, null);
             }
 
             (facilityId, batchNumber, status, traysInBatch) = (reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3));
@@ -459,7 +485,7 @@ public static class HarvestAllocationEndpoints
 
         if (!scope.Allows(facilityId))
         {
-            return (EndpointHelpers.FacilityForbidden(), null);
+            return (EndpointHelpers.FacilityForbidden(), null, null);
         }
 
         if (status is not ("growing" or "harvesting"))
@@ -467,7 +493,7 @@ public static class HarvestAllocationEndpoints
             return (Results.Problem(
                 title: "Batch not ready for harvest",
                 detail: $"Only growing or harvesting batches can be harvested; this batch is '{status}'.",
-                statusCode: StatusCodes.Status409Conflict), null);
+                statusCode: StatusCodes.Status409Conflict), null, null);
         }
 
         await EnsureTraysAsync(connection, transaction, orgId, request.BatchId, batchNumber, traysInBatch, cancellationToken).ConfigureAwait(false);
@@ -502,7 +528,7 @@ public static class HarvestAllocationEndpoints
             {
                 return (EndpointHelpers.Invalid(
                     nameof(request.TraysHarvested),
-                    $"Only {picked.Count} of {traysInBatch} trays remain to harvest."), null);
+                    $"Only {picked.Count} of {traysInBatch} trays remain to harvest."), null, null);
             }
 
             trayIds = [.. picked];
@@ -601,7 +627,7 @@ public static class HarvestAllocationEndpoints
             EndpointHelpers.TrimOrNull(request.Notes),
             batchStatus);
 
-        return (Results.Created($"/api/v1/harvest/logs/{harvestLogId}", response), response);
+        return (Results.Created($"/api/v1/harvest/logs/{harvestLogId}", response), response, facilityId);
     }
 
     /// <summary>

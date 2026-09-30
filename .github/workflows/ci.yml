@@ -26,6 +26,15 @@ jobs:
           set -o pipefail
           dotnet restore MicroFarmManager.sln 2>&1 | tee -a build.log
 
+      - name: Check for vulnerable packages
+        run: |
+          set -o pipefail
+          dotnet list MicroFarmManager.sln package --vulnerable --include-transitive 2>&1 | tee vulnerable.log | tee -a build.log
+          if grep -q "has the following vulnerable packages" vulnerable.log; then
+            echo "::error::Vulnerable NuGet packages found; see the list above."
+            exit 1
+          fi
+
       - name: Build
         run: |
           set -o pipefail
@@ -93,6 +102,13 @@ jobs:
         working-directory: schema
         run: supabase start --exclude studio,imgproxy,vector,logflare,edge-runtime
 
+      # The API runs as mfm_api (created by the schema migrations) like production,
+      # so a missing grant fails here; fixtures keep seeding as postgres.
+      - name: Enable the mfm_api login
+        env:
+          PGPASSWORD: postgres
+        run: psql "host=127.0.0.1 port=54322 dbname=postgres user=postgres" -v ON_ERROR_STOP=1 -c "alter role mfm_api with login password 'mfm_api_ci'"
+
       - name: Build
         run: |
           set -o pipefail
@@ -101,6 +117,7 @@ jobs:
       - name: Integration tests
         env:
           INTEGRATION_DATABASE_URL: Host=127.0.0.1;Port=54322;Database=postgres;Username=postgres;Password=postgres
+          INTEGRATION_API_DATABASE_URL: Host=127.0.0.1;Port=54322;Database=postgres;Username=mfm_api;Password=mfm_api_ci
         run: |
           set -o pipefail
           dotnet test tests/MicroFarmManager.IntegrationTests --configuration Release --no-build --verbosity normal 2>&1 | tee -a build.log

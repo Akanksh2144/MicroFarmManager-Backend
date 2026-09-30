@@ -7,8 +7,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <summary>Farm-local "today" for endpoints, resolved at the facility or the organization.</summary>
 public static class FarmCalendar
 {
-    public static bool IsKnownTimeZone(string? id) =>
-        !string.IsNullOrWhiteSpace(id) && TimeZoneInfo.TryFindSystemTimeZoneById(id.Trim(), out _);
+    public static bool IsKnownTimeZone(string? id) => FarmClock.IsValidZone(id);
 
     public static DateOnly Today(string? timeZoneId, DateTimeOffset? now = null) =>
         FarmClock.TodayInZone(timeZoneId, now ?? DateTimeOffset.UtcNow);

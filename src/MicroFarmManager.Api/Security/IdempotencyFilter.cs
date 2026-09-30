@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Http.Json;
@@ -51,8 +52,9 @@ public static class IdempotencyFilter
             var method = http.Request.Method.ToUpperInvariant();
             var path = http.Request.Path.Value ?? string.Empty;
             var cancellationToken = http.RequestAborted;
+            var requestHash = await HashBodyAsync(http.Request, cancellationToken).ConfigureAwait(false);
 
-            var claim = await ClaimAsync(dataSource, organizationId, userId, key, method, path, cancellationToken).ConfigureAwait(false);
+            var claim = await ClaimAsync(dataSource, organizationId, userId, key, method, path, requestHash, cancellationToken).ConfigureAwait(false);
             switch (claim)
             {
                 case Claim.Replay replay:
@@ -64,6 +66,11 @@ public static class IdempotencyFilter
                     return Results.Problem(
                         title: "Idempotency key reused",
                         detail: "This Idempotency-Key was already used for a different request.",
+                        statusCode: StatusCodes.Status422UnprocessableEntity);
+                case Claim.BodyMismatch:
+                    return Results.Problem(
+                        title: "Idempotency key reused",
+                        detail: "Idempotency-Key reused with a different request body.",
                         statusCode: StatusCodes.Status422UnprocessableEntity);
                 case Claim.InFlight:
                     http.Response.Headers.RetryAfter = "2";
@@ -109,7 +116,47 @@ public static class IdempotencyFilter
 
         public sealed record Mismatch : Claim;
 
+        public sealed record BodyMismatch : Claim;
+
         public sealed record InFlight : Claim;
+    }
+
+    /// <summary>
+    /// Enables rewinding the body of keyed writes so the filter can hash it after
+    /// model binding has read it. Must run before endpoints execute.
+    /// </summary>
+    public static IApplicationBuilder UseIdempotencyBuffering(this IApplicationBuilder app) =>
+        app.Use((context, next) =>
+        {
+            if (!HttpMethods.IsGet(context.Request.Method)
+                && !HttpMethods.IsHead(context.Request.Method)
+                && context.Request.Headers.ContainsKey(HeaderName))
+            {
+                context.Request.EnableBuffering();
+            }
+
+            return next(context);
+        });
+
+    /// <summary>Lower-case hex SHA-256 of the raw body; null when the body cannot be re-read.</summary>
+    internal static async Task<string?> HashBodyAsync(HttpRequest request, CancellationToken cancellationToken)
+    {
+        if (!request.Body.CanSeek)
+        {
+            return null;
+        }
+
+        var position = request.Body.Position;
+        request.Body.Position = 0;
+        try
+        {
+            var hash = await SHA256.HashDataAsync(request.Body, cancellationToken).ConfigureAwait(false);
+            return Convert.ToHexStringLower(hash);
+        }
+        finally
+        {
+            request.Body.Position = position;
+        }
     }
 
     private static async Task<Claim> ClaimAsync(
@@ -119,6 +166,7 @@ public static class IdempotencyFilter
         Guid key,
         string method,
         string path,
+        string? requestHash,
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -126,19 +174,23 @@ public static class IdempotencyFilter
         await using (var insert = connection.CreateCommand())
         {
             insert.CommandText = """
-                insert into public.api_idempotency_keys (organization_id, user_id, idempotency_key, method, path)
-                values (@org_id, @user_id, @key, @method, @path)
+                insert into public.api_idempotency_keys (organization_id, user_id, idempotency_key, method, path, request_hash)
+                values (@org_id, @user_id, @key, @method, @path, @request_hash)
                 on conflict (organization_id, user_id, idempotency_key) do update
                     set created_at = now()
                     where api_idempotency_keys.completed_at is null
                       and api_idempotency_keys.created_at < now() - @abandoned
                       and api_idempotency_keys.method = excluded.method
                       and api_idempotency_keys.path = excluded.path
+                      and (api_idempotency_keys.request_hash is null
+                           or excluded.request_hash is null
+                           or api_idempotency_keys.request_hash = excluded.request_hash)
                 returning 1;
                 """;
             AddKey(insert, organizationId, userId, key);
             insert.Parameters.AddWithValue("method", NpgsqlDbType.Text, method);
             insert.Parameters.AddWithValue("path", NpgsqlDbType.Text, path);
+            insert.Parameters.AddWithValue("request_hash", NpgsqlDbType.Text, (object?)requestHash ?? DBNull.Value);
             insert.Parameters.AddWithValue("abandoned", NpgsqlDbType.Interval, AbandonedAfter);
             if (await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
             {
@@ -153,7 +205,7 @@ public static class IdempotencyFilter
 
         await using var select = connection.CreateCommand();
         select.CommandText = """
-            select method, path, status_code, response::text, completed_at is not null
+            select method, path, status_code, response::text, completed_at is not null, request_hash
             from public.api_idempotency_keys
             where organization_id = @org_id and user_id = @user_id and idempotency_key = @key;
             """;
@@ -167,6 +219,11 @@ public static class IdempotencyFilter
         if (reader.GetString(0) != method || reader.GetString(1) != path)
         {
             return new Claim.Mismatch();
+        }
+
+        if (requestHash is not null && !reader.IsDBNull(5) && reader.GetString(5) != requestHash)
+        {
+            return new Claim.BodyMismatch();
         }
 
         if (!reader.GetBoolean(4))
