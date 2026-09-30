@@ -742,14 +742,9 @@ public static class OnboardingEndpoints
             await using (var updateMetaCmd = connection.CreateCommand())
             {
                 updateMetaCmd.Transaction = transaction;
-                updateMetaCmd.CommandText = """
-                    UPDATE auth.users 
-                    SET raw_user_meta_data = coalesce(raw_user_meta_data, '{}'::jsonb) || @meta::jsonb,
-                        phone = coalesce(nullif(@phone, ''), phone)
-                    WHERE id = @user_id;
-                    """;
+                // mfm_api has no UPDATE on auth.users; the phone stays in the metadata above.
+                updateMetaCmd.CommandText = "select private.merge_user_metadata(@user_id, @meta::jsonb)";
                 updateMetaCmd.Parameters.AddWithValue("meta", userMetaJson);
-                updateMetaCmd.Parameters.AddWithValue("phone", request.Profile.Phone ?? "");
                 updateMetaCmd.Parameters.AddWithValue("user_id", userId);
                 await updateMetaCmd.ExecuteNonQueryAsync(cancellationToken);
             }
