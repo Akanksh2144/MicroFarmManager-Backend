@@ -1,4 +1,6 @@
 using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Errors;
+using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
@@ -14,7 +16,8 @@ internal static class EndpointHelpers
     /// The schema carries real constraints (unique batch numbers, production
     /// type integrity, timeline ordering). Translating them into HTTP responses
     /// makes the database the single validation authority instead of duplicating
-    /// every rule in C#.
+    /// every rule in C#. A concurrent write to a row-versioned record becomes a
+    /// 409; server faults become a generic 500 problem.
     /// </summary>
     public static async Task<IResult> SaveAsync(
         DbContext db,
@@ -26,9 +29,35 @@ internal static class EndpointHelpers
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             return onSuccess();
         }
+        catch (DbUpdateConcurrencyException)
+        {
+            return PostgresProblems.Concurrency();
+        }
         catch (DbUpdateException exception) when (exception.InnerException is PostgresException postgres)
         {
             return DatabaseProblem(postgres);
+        }
+    }
+
+    /// <summary>
+    /// Saves pending deletes. Returns false when the rows are still referenced
+    /// (a restricting foreign key, or a trigger such as the blend-total check),
+    /// leaving the context empty so the caller can archive instead.
+    /// </summary>
+    public static async Task<bool> TryDeleteAsync(DbContext db, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (DbUpdateException exception) when (exception.InnerException is PostgresException
+        {
+            SqlState: PostgresErrorCodes.ForeignKeyViolation or PostgresErrorCodes.RaiseException,
+        })
+        {
+            db.ChangeTracker.Clear();
+            return false;
         }
     }
 
@@ -116,63 +145,31 @@ internal static class EndpointHelpers
     public static string? TrimOrNull(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
-    public static IResult DatabaseProblem(PostgresException postgres) =>
-            postgres.SqlState switch
-            {
-                PostgresErrorCodes.RaiseException when postgres.MessageText.StartsWith("Unauthorized", StringComparison.Ordinal) => Results.Problem(
-                    title: "Forbidden",
-                    detail: "You do not have permission to perform this action.",
-                    statusCode: StatusCodes.Status403Forbidden),
-                PostgresErrorCodes.RaiseException => Results.Problem(
-                    title: "Rejected",
-                    detail: postgres.MessageText,
-                    statusCode: StatusCodes.Status409Conflict),
-                PostgresErrorCodes.UniqueViolation => Results.Problem(
-                    title: "Duplicate value",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status409Conflict),
-                PostgresErrorCodes.ForeignKeyViolation => Results.Problem(
-                    title: "Related record not found",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status400BadRequest),
-                PostgresErrorCodes.CheckViolation => Results.Problem(
-                    title: "Constraint violated",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status400BadRequest),
-                PostgresErrorCodes.NotNullViolation => Results.Problem(
-                    title: "Missing required value",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status400BadRequest),
-                PostgresErrorCodes.StringDataRightTruncation => Results.Problem(
-                    title: "Value too long",
-                    detail: "One of the supplied values exceeds its maximum length.",
-                    statusCode: StatusCodes.Status400BadRequest),
-                PostgresErrorCodes.NumericValueOutOfRange => Results.Problem(
-                    title: "Value out of range",
-                    detail: "One of the supplied numbers is outside the allowed range.",
-                    statusCode: StatusCodes.Status400BadRequest),
-                PostgresErrorCodes.InvalidTextRepresentation
-                    or PostgresErrorCodes.InvalidDatetimeFormat
-                    or PostgresErrorCodes.DatetimeFieldOverflow => Results.Problem(
-                    title: "Invalid value",
-                    detail: "One of the supplied values has an invalid format.",
-                    statusCode: StatusCodes.Status400BadRequest),
-                PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected => Results.Problem(
-                    title: "Concurrent update",
-                    detail: "The record was changed by another request. Retry the operation.",
-                    statusCode: StatusCodes.Status409Conflict),
-                PostgresErrorCodes.InsufficientPrivilege => ServerFault(postgres, "The server is not permitted to perform this operation. The problem has been logged."),
-                _ => ServerFault(postgres, $"The database rejected the request (SQLSTATE {postgres.SqlState})."),
-            };
+    public static string? NullIfBlank(string? value) => TrimOrNull(value);
 
-    private static IResult ServerFault(PostgresException postgres, string detail)
+    /// <summary>Request-caused errors become 4xx problems; anything else is logged and answered with a generic 500 problem.</summary>
+    public static IResult DatabaseProblem(PostgresException postgres)
     {
+        if (PostgresProblems.TryMap(postgres, out var mapped))
+        {
+            return mapped;
+        }
+
         Logger?.LogError(postgres, "Database error {SqlState}: {Message}", postgres.SqlState, postgres.MessageText);
         return Results.Problem(
             title: "Database error",
-            detail: detail,
+            detail: postgres.SqlState == PostgresErrorCodes.InsufficientPrivilege
+                ? "The server is not permitted to perform this operation. The problem has been logged."
+                : $"The database rejected the request (SQLSTATE {postgres.SqlState}).",
             statusCode: StatusCodes.Status500InternalServerError);
     }
+
+    /// <summary>The organization's IANA time zone; null or unknown zones read as UTC in FarmClock.</summary>
+    public static Task<string?> FarmTimeZoneAsync(MicroFarmDbContext db, CancellationToken cancellationToken) =>
+        db.Organizations
+            .AsNoTracking()
+            .Select(o => (string?)o.Timezone)
+            .FirstOrDefaultAsync(cancellationToken);
 
     /// <summary>
     /// Shapes a value to the schema's code format (<c>^[a-z0-9_-]{2,50}$</c>,
@@ -191,6 +188,11 @@ internal static class EndpointHelpers
     public static string Tail(string value, int length) =>
         value.Length <= length ? value : value[^length..];
 
+    public static IResult InUse(string detail) => Results.Problem(
+        title: "Record in use",
+        detail: detail,
+        statusCode: StatusCodes.Status409Conflict);
+
     public static IResult Invalid(string field, string message) =>
         Results.ValidationProblem(new Dictionary<string, string[]>
         {
@@ -206,9 +208,4 @@ internal static class EndpointHelpers
         title: "Forbidden",
         detail: "You do not have access to this facility.",
         statusCode: StatusCodes.Status403Forbidden);
-
-    private static string Describe(PostgresException postgres) =>
-        string.IsNullOrWhiteSpace(postgres.ConstraintName)
-            ? postgres.MessageText
-            : $"{postgres.MessageText} (constraint: {postgres.ConstraintName})";
 }

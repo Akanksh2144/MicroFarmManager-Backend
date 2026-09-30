@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
@@ -15,7 +16,7 @@ public static class DeviceEndpoints
 
     public static IEndpointRouteBuilder MapDeviceEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/devices").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/devices").RequireAuthorization().RequireActiveMember();
 
         group.MapPost("/", async (
             RegisterDeviceRequest request,

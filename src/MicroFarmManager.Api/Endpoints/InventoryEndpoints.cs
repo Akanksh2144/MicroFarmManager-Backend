@@ -3,7 +3,6 @@ using System.Text.Json;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -22,7 +21,7 @@ public static class InventoryEndpoints
 
     public static IEndpointRouteBuilder MapInventoryEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/inventory").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/inventory").RequireAuthorization().RequireActiveMember();
 
         // -------------------------------------------------------------
         // UNIFIED ITEMS (For frontend shelf / master list)
@@ -30,14 +29,15 @@ public static class InventoryEndpoints
         group.MapGet("/items", async (
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             string? search,
             bool? lowStockOnly,
             CancellationToken cancellationToken) =>
         {
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             var allFacilities = scope.AllFacilities;
-            var allowed = scope.Ids;
+            var allowed = scope.FacilityIds;
 
             var consumablesQuery = db.ConsumableItems.AsNoTracking().Where(c => c.IsActive);
             var seedLotsQuery = db.SeedLots.AsNoTracking().Where(s => s.Status == SeedLotStatus.Active);
@@ -186,7 +186,8 @@ public static class InventoryEndpoints
             Guid id,
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             CancellationToken cancellationToken) =>
         {
             var item = await db.ConsumableItems
@@ -199,9 +200,9 @@ public static class InventoryEndpoints
                 return EndpointHelpers.NotFound("Consumable item not found.");
             }
 
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             var allFacilities = scope.AllFacilities;
-            var allowed = scope.Ids;
+            var allowed = scope.FacilityIds;
 
             var transactions = await db.InventoryTransactions
                 .AsNoTracking()
@@ -229,7 +230,8 @@ public static class InventoryEndpoints
             CreateConsumableRequest request,
             ClaimsPrincipal user,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             CancellationToken cancellationToken) =>
         {
@@ -283,7 +285,7 @@ public static class InventoryEndpoints
             }
 
             var hasOpeningStock = request.OpeningQuantity is > 0;
-            if (hasOpeningStock && !caller.HasAnyPermission(["inventory:receive"]))
+            if (hasOpeningStock && !await permissions.HasAnyPermissionAsync(["inventory:receive"], cancellationToken))
             {
                 return Results.Problem(
                     title: "Forbidden",
@@ -294,8 +296,8 @@ public static class InventoryEndpoints
             var orgId = tenant.FarmId.Value;
             var category = PgEnum.ParseOrDefault(request.Category, ConsumableCategory.General);
             var scope = hasOpeningStock
-                ? await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false)
-                : FacilityScope.None;
+                ? await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false)
+                : FacilityAccessScope.Nothing;
 
             return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
             {
@@ -527,7 +529,8 @@ public static class InventoryEndpoints
         group.MapGet("/seed-lots", async (
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             Guid? cropVarietyId,
             string? status,
             string? search,
@@ -560,9 +563,9 @@ public static class InventoryEndpoints
                 .ToDictionaryAsync(v => v.Id, v => v.Name, cancellationToken)
                 .ConfigureAwait(false);
 
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             var allFacilities = scope.AllFacilities;
-            var allowed = scope.Ids;
+            var allowed = scope.FacilityIds;
             var lotIds = lots.Select(l => l.Id).ToList();
             var onHand = await db.InventoryBalances
                 .AsNoTracking()
@@ -599,7 +602,8 @@ public static class InventoryEndpoints
             CreateSeedLotRequest request,
             ClaimsPrincipal user,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             CancellationToken cancellationToken) =>
         {
@@ -610,10 +614,20 @@ public static class InventoryEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
 
             return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
             {
+                await using (var variety = EndpointHelpers.Sql(connection, transaction,
+                    "select 1 from public.crop_varieties where id = @id and organization_id = @org_id and is_active"))
+                {
+                    variety.Parameters.AddTyped("id", NpgsqlDbType.Uuid, request.CropVarietyId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    if (await variety.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+                    {
+                        return EndpointHelpers.Invalid(nameof(request.CropVarietyId), "Crop variety not found or inactive.");
+                    }
+                }
+
                 var (supplierId, supplierError) = await ResolveSupplierAsync(connection, transaction, orgId, request, cancellationToken).ConfigureAwait(false);
                 if (supplierError is not null) return supplierError;
 
@@ -692,7 +706,8 @@ public static class InventoryEndpoints
             AdjustStockRequest request,
             ClaimsPrincipal user,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             CancellationToken cancellationToken) =>
         {
@@ -703,7 +718,7 @@ public static class InventoryEndpoints
             }
 
             var permission = AdjustmentPermission(type);
-            if (!caller.HasAnyPermission(permission))
+            if (!await permissions.HasAnyPermissionAsync(permission, cancellationToken))
             {
                 return Results.Problem(
                     title: "Forbidden",
@@ -712,7 +727,7 @@ public static class InventoryEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
 
             return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), (connection, transaction) =>
                 AdjustAsync(connection, transaction, orgId, scope, request, type, cancellationToken), cancellationToken).ConfigureAwait(false);
@@ -724,15 +739,16 @@ public static class InventoryEndpoints
         group.MapGet("/transactions", async (
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             Guid? consumableItemId,
             Guid? seedLotId,
             string? transactionType,
             CancellationToken cancellationToken) =>
         {
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             var allFacilities = scope.AllFacilities;
-            var allowed = scope.Ids;
+            var allowed = scope.FacilityIds;
             var query = db.InventoryTransactions.AsNoTracking().Where(t => allFacilities || allowed.Contains(t.FacilityId));
 
             if (consumableItemId.HasValue)
@@ -978,7 +994,7 @@ public static class InventoryEndpoints
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid orgId,
-        FacilityScope scope,
+        FacilityAccessScope scope,
         AdjustStockRequest request,
         InventoryTransactionType type,
         CancellationToken cancellationToken)
@@ -1372,6 +1388,7 @@ public sealed record CreatedConsumableResponse(
     Guid? OpeningTransactionId)
 {
     public Guid Id => Item.Id;
+    public string BaseUnit => Item.BaseUnit;
 }
 
 public sealed record ConsumableDetailResponse(

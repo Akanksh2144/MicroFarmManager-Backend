@@ -1,5 +1,5 @@
-using MicroFarmManager.Api.Security;
 using MicroFarmManager.Api.Contracts;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Application.Planning;
 using MicroFarmManager.Domain.Scheduling;
@@ -17,7 +17,7 @@ public static class PlanningEndpoints
 {
     public static IEndpointRouteBuilder MapPlanningEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/planning").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/planning").RequireAuthorization().RequireActiveMember();
 
         // Stateless what-if planning
         group.MapPost("/preview", (PlanPreviewRequest request) =>
@@ -59,7 +59,7 @@ public static class PlanningEndpoints
                 facilityId = defaultFacility;
             }
 
-            var planDate = planningDate ?? await FarmClock.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
+            var planDate = planningDate ?? await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
             var horizon = horizonEnd ?? planDate.AddDays(14);
 
             if (horizon < planDate || horizon > planDate.AddDays(MaxHorizonDays))
@@ -110,7 +110,7 @@ public static class PlanningEndpoints
                 return FacilityAccess.Denied();
             }
 
-            var planDate = request.PlanningDate ?? await FarmClock.TodayAsync(db, request.FacilityId, cancellationToken).ConfigureAwait(false);
+            var planDate = request.PlanningDate ?? await FarmCalendar.TodayAsync(db, request.FacilityId, cancellationToken).ConfigureAwait(false);
             var horizon = request.HorizonEnd ?? planDate.AddDays(14);
 
             if (horizon < planDate || horizon > planDate.AddDays(MaxHorizonDays))

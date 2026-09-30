@@ -1,4 +1,3 @@
-using MicroFarmManager.Infrastructure.Tenancy;
 using System.Security.Claims;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -27,7 +26,7 @@ public static partial class OrganizationEndpoints
 
     public static IEndpointRouteBuilder MapOrganizationEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/organization").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/organization").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", GetOrganizationAsync)
             .WithName("GetOrganization")
@@ -318,7 +317,6 @@ public static partial class OrganizationEndpoints
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
-        [FromServices] IMembershipDirectory memberships,
         CancellationToken cancellationToken)
     {
         var status = request.Status?.Trim().ToLowerInvariant();
@@ -383,7 +381,6 @@ public static partial class OrganizationEndpoints
             await transaction.CommitAsync(cancellationToken);
             if (target!.UserId is { } changedUserId)
             {
-                memberships.Invalidate(changedUserId, orgId);
             }
 
             return Results.Ok(new { message = "Member updated successfully." });
@@ -406,7 +403,6 @@ public static partial class OrganizationEndpoints
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
-        [FromServices] IMembershipDirectory memberships,
         CancellationToken cancellationToken)
     {
         var requested = (request.RoleCodes ?? [])
@@ -491,7 +487,6 @@ public static partial class OrganizationEndpoints
             await transaction.CommitAsync(cancellationToken);
             if (target.UserId is { } changedUserId)
             {
-                memberships.Invalidate(changedUserId, orgId);
             }
 
             var ordered = requested.Order(StringComparer.Ordinal).ToArray();
@@ -508,7 +503,6 @@ public static partial class OrganizationEndpoints
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
-        [FromServices] IMembershipDirectory memberships,
         CancellationToken cancellationToken)
     {
         if (OrganizationAuthorization.CallerId(user) is not { } callerId)
@@ -542,7 +536,6 @@ public static partial class OrganizationEndpoints
             await transaction.CommitAsync(cancellationToken);
             if (target!.UserId is { } removedUserId)
             {
-                memberships.Invalidate(removedUserId, orgId);
             }
 
             return Results.NoContent();
@@ -784,7 +777,7 @@ public static class OrganizationSettingsValidator
         return errors;
     }
 
-    private static bool IsKnownTimeZone(string timezone) => FarmClock.IsKnownTimeZone(timezone);
+    private static bool IsKnownTimeZone(string timezone) => FarmCalendar.IsKnownTimeZone(timezone);
 }
 
 public sealed record UpdateOrganizationRequest

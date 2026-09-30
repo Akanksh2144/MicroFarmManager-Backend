@@ -1,5 +1,5 @@
 using System.Data.Common;
-using MicroFarmManager.Infrastructure.Tenancy;
+using MicroFarmManager.Application.Abstractions;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace MicroFarmManager.Infrastructure.Persistence;
@@ -10,7 +10,7 @@ namespace MicroFarmManager.Infrastructure.Persistence;
 /// record the caller instead of NULL. Runs on every open, so a pooled
 /// connection never carries a previous request's user.
 /// </summary>
-public sealed class CallerClaimInterceptor(CallerAccess caller) : DbConnectionInterceptor
+public sealed class CallerClaimInterceptor(ICallerContext caller) : DbConnectionInterceptor
 {
     public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
     {

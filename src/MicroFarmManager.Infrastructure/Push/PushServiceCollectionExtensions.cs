@@ -9,7 +9,7 @@ public static class PushServiceCollectionExtensions
     /// <summary>
     /// Enables FCM pushes when <c>Push:FirebaseServiceAccountJson</c> or
     /// <c>Push:FirebaseServiceAccountPath</c> is configured; otherwise does nothing.
-    /// Call from the worker only.
+    /// Every replica that registers this pushes each event, so run the API as a single replica.
     /// </summary>
     public static IServiceCollection AddMicroFarmPush(this IServiceCollection services, IConfiguration configuration)
     {

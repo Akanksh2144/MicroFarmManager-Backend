@@ -1,25 +1,111 @@
+using System.IO.Compression;
 using MicroFarmManager.Api.Contracts;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Api.Errors;
+using MicroFarmManager.Api.Hosting;
 using MicroFarmManager.Api.Json;
 using MicroFarmManager.Api.Security;
+using Microsoft.AspNetCore.Http.Timeouts;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.ResponseCompression;
 using MicroFarmManager.Domain.Scheduling;
 using MicroFarmManager.Infrastructure;
+using MicroFarmManager.Infrastructure.Operations;
+using MicroFarmManager.Infrastructure.Push;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Sentry reads its settings from the "Sentry" section (Sentry__Dsn etc.) and stays
+// disabled when no DSN is configured, so local runs and tests send nothing.
+var sentryDsn = builder.Configuration["Sentry:Dsn"];
+var sentryEnvironment = builder.Configuration["Sentry:Environment"]
+    ?? builder.Environment.EnvironmentName.ToLowerInvariant();
+
+builder.WebHost.UseSentry(options =>
+{
+    options.Environment = sentryEnvironment;
+    options.Release ??= Environment.GetEnvironmentVariable("RAILWAY_GIT_COMMIT_SHA");
+    options.UseOtlp();
+});
+
+if (!string.IsNullOrWhiteSpace(sentryDsn))
+{
+    var traceSampleRate = builder.Configuration.GetValue<double?>("Sentry:TracesSampleRate") ?? 0;
+
+    builder.Services.AddOpenTelemetry()
+        .ConfigureResource(resource => resource
+            .AddService("microfarmmanager-backend")
+            .AddAttributes([new KeyValuePair<string, object>("deployment.environment.name", sentryEnvironment)]))
+        .WithTracing(tracing => tracing
+            .SetSampler(new ParentBasedSampler(new TraceIdRatioBasedSampler(traceSampleRate)))
+            .AddAspNetCoreInstrumentation(options =>
+                options.Filter = context => !context.Request.Path.StartsWithSegments("/health"))
+            .AddHttpClientInstrumentation(options =>
+                options.FilterHttpRequestMessage = request =>
+                    request.RequestUri?.Host.EndsWith(".sentry.io", StringComparison.OrdinalIgnoreCase) != true)
+            .AddSource("Npgsql")
+            .AddSentryOtlpExporter(sentryDsn));
+}
+
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestBodySize = 1024 * 1024;
+    options.AddServerHeader = false;
+});
+builder.Services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(25));
 
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new UtcDateTimeOffsetConverter()));
+builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 builder.Services.AddSupabaseAuthentication(builder.Configuration);
+
+// Railway terminates TLS and appends the client address; only the hop it adds is trusted.
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardLimit = 1;
+    options.KnownNetworks.Clear();
+    options.KnownProxies.Clear();
+});
+
+builder.Services.AddApiRateLimiting(builder.Configuration);
+builder.Services.AddRequestTimeouts(options =>
+    options.DefaultPolicy = new RequestTimeoutPolicy
+    {
+        Timeout = TimeSpan.FromSeconds(30),
+        TimeoutStatusCode = StatusCodes.Status504GatewayTimeout,
+    });
+builder.Services.AddResponseCompression(options =>
+{
+    options.EnableForHttps = true;
+    options.Providers.Add<BrotliCompressionProvider>();
+    options.Providers.Add<GzipCompressionProvider>();
+});
+builder.Services.Configure<BrotliCompressionProviderOptions>(options => options.Level = CompressionLevel.Fastest);
+builder.Services.Configure<GzipCompressionProviderOptions>(options => options.Level = CompressionLevel.Fastest);
+
 builder.Services.AddMicroFarmInfrastructure(PostgresConnectionString.Resolve(
     builder.Configuration.GetConnectionString("Postgres"),
     builder.Environment.IsDevelopment()));
+builder.Services.AddHostedService<OperationalAlertsWorker>();
+builder.Services.AddMicroFarmPush(builder.Configuration);
 
 // The browser client is served from a different origin, so CORS is part of the
-// deployment contract. Configure Cors:AllowedOrigins in production; without it
-// only development accepts cross-origin requests.
-var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+// deployment contract. Outside Development the API refuses to start without an
+// explicit origin list rather than silently accepting every origin.
+var allowedOrigins = CorsOrigins.Normalize(
+    builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>());
+
+if (allowedOrigins.Length == 0 && !builder.Environment.IsDevelopment())
+{
+    throw new InvalidOperationException(
+        "Cors:AllowedOrigins is empty. Set Cors__AllowedOrigins__0 (and __1, ...) to the web app origins, " +
+        "e.g. https://app.microfarmmanager.com.");
+}
 
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 {
@@ -35,38 +121,38 @@ builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
     policy.AllowAnyHeader().AllowAnyMethod();
 }));
 
-builder.Services.AddMicroFarmRateLimiting();
-
 var app = builder.Build();
 
 EndpointHelpers.Logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MicroFarmManager.Api.Database");
 
-if (allowedOrigins.Length == 0 && !app.Environment.IsDevelopment())
-{
-    app.Logger.LogWarning("Cors:AllowedOrigins is not configured; cross-origin browser requests will be rejected.");
-}
-
+app.UseForwardedHeaders();
 app.UseExceptionHandler();
+app.UseSecurityHeaders(app.Environment);
+app.UseResponseCompression();
 
 app.UseCors();
 app.UseAuthentication();
 app.UseRateLimiter();
 app.UseTenantResolution();
 app.UseAuthorization();
+app.UseRequestTimeouts();
 
 app.MapOpenApi().AllowAnonymous();
 
 app.MapGet("/health", async (
     [Microsoft.AspNetCore.Mvc.FromServices] Npgsql.NpgsqlDataSource dataSource,
-    [Microsoft.AspNetCore.Mvc.FromServices] ILogger<Program> logger,
+    [Microsoft.AspNetCore.Mvc.FromServices] ILoggerFactory loggerFactory,
     CancellationToken cancellationToken) =>
 {
+    using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+    probeTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+
     try
     {
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var connection = await dataSource.OpenConnectionAsync(probeTimeout.Token);
         await using var command = connection.CreateCommand();
         command.CommandText = "SELECT 1";
-        await command.ExecuteScalarAsync(cancellationToken);
+        await command.ExecuteScalarAsync(probeTimeout.Token);
 
         return Results.Ok(new
         {
@@ -75,9 +161,12 @@ app.MapGet("/health", async (
             timestampUtc = DateTimeOffset.UtcNow,
         });
     }
-    catch (Exception ex)
+    catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
     {
-        logger.LogError(ex, "Health check could not reach the database.");
+        // The endpoint is anonymous; connection errors name hosts and users, so
+        // they go to the logs only.
+        loggerFactory.CreateLogger("Health").LogError(ex, "Health check could not reach the database.");
+
         return Results.Json(new
         {
             status = "unhealthy",
@@ -93,8 +182,8 @@ app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
 app.MapCatalogEndpoints();
-app.MapCatalogImportEndpoints();
 app.MapProductEndpoints();
+app.MapStarterCatalogEndpoints();
 app.MapCustomerEndpoints();
 app.MapOrderEndpoints();
 app.MapBatchEndpoints();
@@ -110,3 +199,5 @@ app.MapDeviceEndpoints();
 app.MapDeliveryEndpoints();
 
 app.Run();
+
+public partial class Program;

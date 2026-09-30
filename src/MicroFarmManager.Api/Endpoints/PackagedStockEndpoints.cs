@@ -3,7 +3,6 @@ using System.Text.Json;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -17,13 +16,14 @@ public static class PackagedStockEndpoints
 
     public static IEndpointRouteBuilder MapPackagedStockEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/packaged-stock").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/packaged-stock").RequireAuthorization().RequireActiveMember();
 
         // 1. List packaged stock items with joined product metadata
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             string? search,
             string? status,
             Guid? productId,
@@ -31,9 +31,9 @@ public static class PackagedStockEndpoints
             int? expiringWithinDays,
             CancellationToken cancellationToken) =>
         {
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             var allFacilities = scope.AllFacilities;
-            var allowed = scope.Ids;
+            var allowed = scope.FacilityIds;
             var query = db.PackagedStock.AsNoTracking().Where(p => allFacilities || allowed.Contains(p.FacilityId));
 
             if (productId.HasValue && productId.Value != Guid.Empty)
@@ -167,12 +167,13 @@ public static class PackagedStockEndpoints
         group.MapGet("/skus", async (
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             CancellationToken cancellationToken) =>
         {
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             var allFacilities = scope.AllFacilities;
-            var allowed = scope.Ids;
+            var allowed = scope.FacilityIds;
 
             var products = await db.Products
                 .AsNoTracking()
@@ -246,7 +247,8 @@ public static class PackagedStockEndpoints
             CreatePackagedStockRequest request,
             ClaimsPrincipal user,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
@@ -258,7 +260,7 @@ public static class PackagedStockEndpoints
                 return Results.ValidationProblem(errors);
             }
 
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             if (!scope.Allows(request.FacilityId))
             {
                 return EndpointHelpers.FacilityForbidden();
@@ -273,8 +275,9 @@ public static class PackagedStockEndpoints
             var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
             {
                 decimal? targetNetWeight;
+                Guid? productVarietyId;
                 await using (var product = EndpointHelpers.Sql(connection, transaction,
-                    "select target_net_weight_grams from public.products where id = @id and organization_id = @org_id"))
+                    "select target_net_weight_grams, crop_variety_id from public.products where id = @id and organization_id = @org_id"))
                 {
                     product.Parameters.AddTyped("id", NpgsqlDbType.Uuid, request.ProductId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
                     await using var reader = await product.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -284,6 +287,7 @@ public static class PackagedStockEndpoints
                     }
 
                     targetNetWeight = reader.IsDBNull(0) ? null : reader.GetDecimal(0);
+                    productVarietyId = reader.IsDBNull(1) ? null : reader.GetGuid(1);
                 }
 
                 var allocations = request.HarvestAllocations is { Count: > 0 }
@@ -300,6 +304,24 @@ public static class PackagedStockEndpoints
                     }
 
                     allocations = [new PackagingHarvestAllocation(request.PrimaryHarvestLogId!.Value, gramsPerUnit.Value * request.UnitsPackaged)];
+                }
+
+                if (productVarietyId is { } varietyId)
+                {
+                    await using var mismatch = EndpointHelpers.Sql(connection, transaction, """
+                        select exists (
+                            select 1 from public.harvest_logs h
+                            join public.batches b on b.id = h.batch_id and b.organization_id = h.organization_id
+                            where h.organization_id = @org_id and h.id = any(@ids) and b.crop_variety_id is distinct from @variety_id)
+                        """);
+                    mismatch.Parameters
+                        .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                        .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, allocations.Select(a => a.HarvestLogId).ToArray())
+                        .AddTyped("variety_id", NpgsqlDbType.Uuid, varietyId);
+                    if ((bool)(await mismatch.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!)
+                    {
+                        return EndpointHelpers.Invalid(nameof(request.HarvestAllocations), "Every harvest packed must be of the product's variety.");
+                    }
                 }
 
                 var payload = JsonSerializer.Serialize(allocations.Select(a => new Dictionary<string, object>
@@ -375,7 +397,8 @@ public static class PackagedStockEndpoints
             AdjustPackagedStockRequest request,
             ClaimsPrincipal user,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
@@ -399,7 +422,7 @@ public static class PackagedStockEndpoints
 
             var orgId = tenant.FarmId.Value;
             var userId = OrganizationAuthorization.CallerId(user);
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
 
             (string LotNumber, int UnitsOnHand, string Status)? stock = null;
             var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
@@ -480,7 +503,8 @@ public static class PackagedStockEndpoints
             DispatchPackagedStockRequest request,
             ClaimsPrincipal user,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
@@ -492,7 +516,7 @@ public static class PackagedStockEndpoints
 
             var orgId = tenant.FarmId.Value;
             var userId = OrganizationAuthorization.CallerId(user);
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
 
             (string LotNumber, int UnitsOnHand, string Status)? stock = null;
             var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>

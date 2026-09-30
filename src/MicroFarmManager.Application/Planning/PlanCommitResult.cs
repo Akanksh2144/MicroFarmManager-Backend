@@ -28,7 +28,9 @@ public sealed record PlanCommitResult(
     int BatchesCreated,
     int TotalTraysPlanned,
     decimal TotalExpectedYieldGrams,
-    IReadOnlyList<CommittedBatchSummary> Batches);
+    IReadOnlyList<CommittedBatchSummary> Batches,
+    Guid? PlanVersionId = null,
+    bool WasReplayed = false);
 
 public sealed record CommittedBatchSummary(
     Guid BatchId,

@@ -1,11 +1,11 @@
-using MicroFarmManager.Api.Security;
 using System.Security.Claims;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace MicroFarmManager.Api.Endpoints;
 
@@ -17,12 +17,13 @@ public static class TaskEndpoints
 {
     public static IEndpointRouteBuilder MapTaskEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/tasks").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/tasks").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             DateOnly? date,
             string? status,
             string? category,
@@ -36,13 +37,13 @@ public static class TaskEndpoints
                 return FacilityAccess.Denied();
             }
 
-            var canViewAll = caller.HasAnyPermission(ViewPermissions);
+            var canViewAll = await permissions.HasAnyPermissionAsync(ViewPermissions, cancellationToken);
             if (!canViewAll && caller.UserId is null)
             {
                 return Results.Problem(title: "Forbidden", detail: "Viewing tasks requires the tasks:view permission.", statusCode: StatusCodes.Status403Forbidden);
             }
 
-            var today = await FarmClock.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
+            var today = await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
             var targetDate = date ?? today;
             var horizon = TaskDateWindow.Horizon(targetDate);
 
@@ -395,8 +396,8 @@ public static class TaskEndpoints
             ClaimsPrincipal user,
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] IMembershipDirectory memberships,
             CancellationToken cancellationToken) =>
         {
             if (string.IsNullOrWhiteSpace(request.Title))
@@ -436,7 +437,7 @@ public static class TaskEndpoints
             }
 
             if (request.AssignedToUserId is { } assigneeId
-                && await memberships.GetAccessAsync(assigneeId, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false) is null)
+                && !await FacilityAccess.IsActiveMemberAsync(dataSource, assigneeId, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
             {
                 return EndpointHelpers.Invalid(nameof(request.AssignedToUserId), "The assignee is not an active member of this farm.");
             }
@@ -454,11 +455,11 @@ public static class TaskEndpoints
             }
             else if (dueAt is { } at)
             {
-                dueDate = FarmClock.Today(await FacilityTimeZoneAsync(db, facilityId, cancellationToken).ConfigureAwait(false), at);
+                dueDate = FarmCalendar.Today(await FacilityTimeZoneAsync(db, facilityId, cancellationToken).ConfigureAwait(false), at);
             }
             else
             {
-                dueDate = await FarmClock.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
+                dueDate = await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
             }
 
             var scheduledStart = dueAt ?? new DateTimeOffset(dueDate.ToDateTime(new TimeOnly(8, 0)), TimeSpan.Zero);
@@ -488,7 +489,7 @@ public static class TaskEndpoints
 
             db.Tasks.Add(task);
 
-            var today = await FarmClock.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
+            var today = await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
             return await EndpointHelpers.SaveAsync(
                 db,
                 () => Results.Created($"/api/v1/tasks/{task.Id}", TaskResponse.From(task, TaskDateWindow.Classify(dueDate, today), cropName: string.Empty)),
@@ -503,8 +504,10 @@ public static class TaskEndpoints
             CompleteTaskRequest? request,
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
@@ -524,7 +527,7 @@ public static class TaskEndpoints
                 return Results.NotFound();
             }
 
-            var mayComplete = caller.HasAnyPermission(CompletePermissions)
+            var mayComplete = await permissions.HasAnyPermissionAsync(CompletePermissions, cancellationToken)
                 || (task is not null && caller.UserId.HasValue && task.AssignedToUserId == caller.UserId);
             if (!mayComplete)
             {
@@ -741,8 +744,10 @@ public static class TaskEndpoints
             Guid id,
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
@@ -767,7 +772,7 @@ public static class TaskEndpoints
                 return Results.NotFound();
             }
 
-            var mayReopen = caller.HasAnyPermission(["tasks:edit"])
+            var mayReopen = await permissions.HasAnyPermissionAsync(["tasks:edit"], cancellationToken)
                 || (caller.UserId.HasValue && task.AssignedToUserId == caller.UserId);
             if (!mayReopen)
             {
@@ -802,7 +807,7 @@ public static class TaskEndpoints
 
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-            var today = await FarmClock.TodayAsync(db, task.FacilityId, cancellationToken).ConfigureAwait(false);
+            var today = await FarmCalendar.TodayAsync(db, task.FacilityId, cancellationToken).ConfigureAwait(false);
             realtime.Publish(organizationId, "task.updated", new
             {
                 taskId = id,
@@ -819,15 +824,16 @@ public static class TaskEndpoints
             AssignTaskRequest request,
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
-            [FromServices] IMembershipDirectory memberships,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             var organizationId = tenant.FarmId.Value;
             if (request.AssignedToUserId is { } assigneeId
-                && await memberships.GetAccessAsync(assigneeId, organizationId, cancellationToken).ConfigureAwait(false) is null)
+                && !await FacilityAccess.IsActiveMemberAsync(dataSource, assigneeId, organizationId, cancellationToken).ConfigureAwait(false))
             {
                 return EndpointHelpers.Invalid(nameof(request.AssignedToUserId), "The assignee is not an active member of this farm.");
             }
@@ -894,7 +900,7 @@ public static class TaskEndpoints
 
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-            var today = await FarmClock.TodayAsync(db, task.FacilityId, cancellationToken).ConfigureAwait(false);
+            var today = await FarmCalendar.TodayAsync(db, task.FacilityId, cancellationToken).ConfigureAwait(false);
             realtime.Publish(organizationId, "task.updated", new
             {
                 taskId = task.Id,

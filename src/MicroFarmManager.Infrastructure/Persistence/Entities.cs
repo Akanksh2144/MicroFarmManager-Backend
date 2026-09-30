@@ -583,6 +583,23 @@ public sealed class SeedLotRecord
     public Guid? UpdatedByUserId { get; set; }
 }
 
+public sealed class SupplierRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public bool IsActive { get; set; } = true;
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
 public sealed class InventoryTransactionRecord
 {
     public Guid Id { get; set; }
@@ -648,8 +665,11 @@ public sealed class ProductRecord
 
     public Guid? CropVarietyId { get; set; }
 
+    public ProductType ProductType { get; set; } = ProductType.SingleVarietyCut;
+
     public decimal? TargetNetWeightGrams { get; set; }
 
+    /// <summary>Matches the schema default (expected_shelf_life_days smallint default 10).</summary>
     public short ExpectedShelfLifeDays { get; set; } = 10;
 
     public decimal UnitPrice { get; set; }
@@ -830,6 +850,54 @@ public sealed class SystemAlertRecord
     public bool IsRead { get; set; }
 
     public bool IsDismissed { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
+public sealed class ProductRecipeItemRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid ProductId { get; set; }
+
+    public Guid CropVarietyId { get; set; }
+
+    public decimal Percentage { get; set; }
+
+    public string? Notes { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
+public sealed class ProductionPlanVersionRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public Guid IdempotencyKey { get; set; }
+
+    public DateOnly PlanningDate { get; set; }
+
+    public DateOnly HorizonEnd { get; set; }
+
+    public string ProposalHash { get; set; } = string.Empty;
+
+    public int BatchesCreated { get; set; }
+
+    public int TraysPlanned { get; set; }
+
+    public decimal ExpectedYieldGrams { get; set; }
+
+    public string? Summary { get; set; }
 
     public DateTimeOffset CreatedAt { get; set; }
 

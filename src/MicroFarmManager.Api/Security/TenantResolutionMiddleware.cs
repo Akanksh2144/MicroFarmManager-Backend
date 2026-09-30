@@ -1,3 +1,4 @@
+using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Domain.Common;
 using MicroFarmManager.Infrastructure.Tenancy;
 
@@ -17,31 +18,33 @@ public sealed class TenantResolutionMiddleware
     public async Task InvokeAsync(
         HttpContext context,
         AmbientTenantContext tenantContext,
-        CallerAccess callerAccess,
-        IMembershipDirectory memberships)
+        AmbientCallerContext callerContext,
+        ITenantMembershipLookup membershipLookup)
     {
-        if (context.User.Identity?.IsAuthenticated == true
-            && Guid.TryParse(context.User.FindFirst("sub")?.Value, out var userId)
-            && userId != Guid.Empty)
+        if (context.User.Identity?.IsAuthenticated == true)
         {
-            callerAccess.UserId = userId;
-            Guid? organizationId = Guid.TryParse(context.User.FindFirst("farm_id")?.Value, out var farmId) && farmId != Guid.Empty
-                ? farmId
-                : await memberships.FindActiveOrganizationAsync(userId, context.RequestAborted);
+            Guid? callerUserId = Guid.TryParse(context.User.FindFirst("sub")?.Value, out var subId) && subId != Guid.Empty
+                ? subId
+                : null;
+            Guid? callerMembershipId = Guid.TryParse(context.User.FindFirst("membership_id")?.Value, out var membershipId) && membershipId != Guid.Empty
+                ? membershipId
+                : null;
+            callerContext.Set(callerUserId, callerMembershipId);
 
-            // The claim is minted at token issue; a membership removed or
-            // suspended since then must stop working immediately.
-            var membershipRevoked = false;
-            if (organizationId is { } orgId)
+            var farmClaim = context.User.FindFirst("farm_id")?.Value;
+
+            if (Guid.TryParse(farmClaim, out var farmId) && farmId != Guid.Empty)
             {
-                callerAccess.Membership = await memberships.GetAccessAsync(userId, orgId, context.RequestAborted);
-                if (callerAccess.Membership is not null)
+                tenantContext.SetFarm(FarmId.From(farmId));
+            }
+            else if (callerUserId is { } userId)
+            {
+                // A database outage must surface as a 5xx, not as a misleading
+                // "no farm" 403 that sends the user back to onboarding.
+                var activeOrgId = await membershipLookup.FindActiveOrganizationIdAsync(userId, context.RequestAborted);
+                if (activeOrgId is { } orgId && orgId != Guid.Empty)
                 {
                     tenantContext.SetFarm(FarmId.From(orgId));
-                }
-                else
-                {
-                    membershipRevoked = true;
                 }
             }
 
@@ -50,26 +53,13 @@ public sealed class TenantResolutionMiddleware
                 && !IsPreTenantRequest(context.Request))
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
-                await context.Response.WriteAsJsonAsync(membershipRevoked
-                    ? new
-                    {
-                        error = "membership_inactive",
-                        message = "Your membership in this farm is no longer active. Switch farms or ask an owner to restore access.",
-                    }
-                    : new
-                    {
-                        error = "tenant_missing",
-                        message = "The access token has no farm_id claim. Complete organization onboarding or refresh the token after joining a farm.",
-                    });
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    error = "tenant_missing",
+                    message = "The access token has no farm_id claim. Complete organization onboarding or refresh the token after joining a farm.",
+                });
                 return;
             }
-        }
-        else if (context.User.Identity?.IsAuthenticated == true
-            && context.Request.Path.StartsWithSegments("/api")
-            && !IsPreTenantRequest(context.Request))
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            return;
         }
 
         await _next(context);
@@ -77,10 +67,10 @@ public sealed class TenantResolutionMiddleware
 
     /// <summary>
     /// The small set of API operations that legitimately run before the caller
-    /// has a farm_id claim: creating the first organization, reading the
-    /// session bootstrap, and choosing the active organization. The database
-    /// RPCs and queries behind these routes scope everything to the verified
-    /// sub claim instead of a tenant.
+    /// has a farm_id claim: the onboarding wizard (read, create the first
+    /// organization, complete), reading the session bootstrap, choosing the
+    /// active organization, and listing or accepting invitations. The database RPCs and queries behind these routes
+    /// scope everything to the verified sub claim instead of a tenant.
     /// </summary>
     public static bool IsPreTenantRequest(HttpRequest request) =>
         IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request);

@@ -39,7 +39,7 @@ public static class PostgresConnectionString
                 "The Supabase transaction pooler (port 6543) is not supported. Use the session pooler (port 5432) or a direct connection.");
         }
 
-        // Two processes (API + worker) share the mfm_api role's 40-connection limit.
+        // Leaves room in the mfm_api role's 40-connection limit for the old instance during a deploy.
         if (builder.MaxPoolSize == defaults.MaxPoolSize)
         {
             builder.MaxPoolSize = 20;
@@ -48,13 +48,16 @@ public static class PostgresConnectionString
         {
             builder.KeepAlive = 30;
         }
-        if (!isDevelopment && builder.SslMode == defaults.SslMode)
+        if (!isDevelopment && builder.SslMode == defaults.SslMode && !IsLoopback(builder.Host))
         {
             builder.SslMode = SslMode.Require;
         }
 
         return builder.ConnectionString;
     }
+
+    private static bool IsLoopback(string? host) =>
+        host is "localhost" or "127.0.0.1" or "::1";
 
     private static bool IsUri(string value) =>
         value.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) ||

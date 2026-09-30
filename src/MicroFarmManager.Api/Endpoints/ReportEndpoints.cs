@@ -17,7 +17,7 @@ public static class ReportEndpoints
 {
     public static IEndpointRouteBuilder MapReportEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/reports").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/reports").RequireAuthorization().RequireActiveMember();
 
         // 1. Agronomic Yield Report
         group.MapGet("/yield", async (

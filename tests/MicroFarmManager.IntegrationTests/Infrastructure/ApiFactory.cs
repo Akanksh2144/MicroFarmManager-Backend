@@ -1,0 +1,107 @@
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Infrastructure.Operations;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Xunit;
+
+namespace MicroFarmManager.IntegrationTests.Infrastructure;
+
+/// <summary>
+/// Hosts the real API in memory against the integration database. Tokens are
+/// signed with a test HS256 secret, which the API accepts the same way it
+/// accepts legacy Supabase tokens.
+/// </summary>
+public sealed class ApiFactory : WebApplicationFactory<Program>
+{
+    public const string SupabaseUrl = "http://supabase.integration.test";
+    public const string JwtSecret = "integration-tests-signing-secret-0123456789abcdef";
+
+    private readonly Lazy<Task<TestFarm>> _sharedFarm;
+
+    public ApiFactory() => _sharedFarm = new(() => CreateFarmAsync("shared"));
+
+    /// <summary>One farm reused by read-only tests that do not care about isolation.</summary>
+    public Task<TestFarm> SharedFarm => _sharedFarm.Value;
+
+    protected override void ConfigureWebHost(IWebHostBuilder builder)
+    {
+        // Program.cs reads these before the host is built, so they must be
+        // host settings rather than app configuration added afterwards.
+        builder.UseEnvironment("Testing");
+        builder.UseSetting("ConnectionStrings:Postgres", IntegrationDatabase.ConnectionString);
+        builder.UseSetting("Supabase:Url", SupabaseUrl);
+        builder.UseSetting("Supabase:JwtSecret", JwtSecret);
+        builder.UseSetting("Cors:AllowedOrigins:0", "http://localhost:3000");
+
+        builder.ConfigureTestServices(services =>
+        {
+            // The alerts scan writes notifications on a timer, which would
+            // race with assertions on notification endpoints.
+            var alertsWorker = services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(OperationalAlertsWorker));
+            services.Remove(alertsWorker);
+        });
+    }
+
+    public HttpClient CreateClient(string accessToken)
+    {
+        var client = CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        return client;
+    }
+
+    /// <summary>
+    /// Signs up a new user and onboards them as the owner of a new farm through
+    /// the real onboarding endpoint, then returns a client whose token carries
+    /// the claims the custom access token hook adds on refresh.
+    /// </summary>
+    public async Task<TestFarm> CreateFarmAsync(string label = "farm")
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..12];
+        var email = $"{label}-{suffix}@integration.test";
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+
+        using var preTenantClient = CreateClient(TestTokens.Issue(userId, email));
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/onboarding/organization")
+        {
+            Content = JsonContent.Create(new
+            {
+                name = $"Integration {label} {suffix}",
+                slug = $"{label}-{suffix}",
+                timezone = "Asia/Kolkata",
+                currency = "INR",
+                measurementSystem = "metric",
+                country = "IN",
+            }),
+        };
+        request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+
+        using var response = await preTenantClient.SendAsync(request);
+        await response.AssertStatusAsync(System.Net.HttpStatusCode.Created);
+        var created = await response.Content.ReadFromJsonAsync<CreateOrganizationResponse>()
+            ?? throw new InvalidOperationException("Onboarding returned an empty body.");
+
+        var client = CreateClient(TestTokens.Issue(userId, email, created.OrganizationId, created.MembershipId));
+        return new TestFarm(userId, email, created.OrganizationId, created.MembershipId, created.FacilityId, client);
+    }
+}
+
+public sealed record TestFarm(
+    Guid UserId,
+    string Email,
+    Guid OrganizationId,
+    Guid MembershipId,
+    Guid? FacilityId,
+    HttpClient Client);
+
+[CollectionDefinition(Name)]
+public sealed class ApiCollection : ICollectionFixture<ApiFactory>
+{
+    public const string Name = "api";
+}

@@ -37,7 +37,6 @@ public static class OnboardingEndpoints
     {
         app.MapPost("/api/v1/onboarding/organization", CreateOrganizationAsync)
             .WithName("CreateOrganization")
-            .RequireRateLimiting(RateLimiting.Onboarding)
             .RequireAuthorization()
             .Produces<CreateOrganizationResponse>(StatusCodes.Status201Created)
             .ProducesValidationProblem()
@@ -51,7 +50,6 @@ public static class OnboardingEndpoints
 
         app.MapPost("/api/v1/onboarding/complete", CompleteOnboardingAsync)
             .WithName("CompleteOnboarding")
-            .RequireRateLimiting(RateLimiting.Onboarding)
             .RequireAuthorization();
 
         return app;
@@ -533,7 +531,7 @@ public static class OnboardingEndpoints
             var farmSlug = string.IsNullOrWhiteSpace(request.Farm.Handle) 
                 ? "my-farm-" + Guid.NewGuid().ToString("N")[..6] 
                 : request.Farm.Handle.Trim().ToLowerInvariant();
-            var timezone = FarmClock.IsKnownTimeZone(request.Farm.Timezone) ? request.Farm.Timezone!.Trim() : "UTC";
+            var timezone = FarmCalendar.IsKnownTimeZone(request.Farm.Timezone) ? request.Farm.Timezone!.Trim() : "UTC";
             var units = request.Farm.Units?.Trim().ToLowerInvariant() == "imperial" ? "imperial" : "metric";
             var country = string.IsNullOrWhiteSpace(request.Farm.CountryCode) ? "IN" : request.Farm.CountryCode.Trim().ToUpperInvariant();
             if (country.Length > 2) country = country[..2];
@@ -744,7 +742,7 @@ public static class OnboardingRequestValidator
                 ["Use lowercase letters, numbers, and single hyphens."];
         }
 
-        if (!FarmClock.IsKnownTimeZone(request.Timezone))
+        if (!FarmCalendar.IsKnownTimeZone(request.Timezone))
         {
             errors[nameof(request.Timezone)] = ["A valid IANA timezone such as Asia/Kolkata is required."];
         }

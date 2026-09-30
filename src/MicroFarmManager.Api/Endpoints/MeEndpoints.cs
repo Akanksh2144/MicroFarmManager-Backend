@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Text.Json;
-using MicroFarmManager.Infrastructure.Tenancy;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using NpgsqlTypes;
@@ -103,7 +104,6 @@ public static class MeEndpoints
         Guid id,
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
-        [FromServices] IMembershipDirectory memberships,
         CancellationToken cancellationToken)
     {
         if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
@@ -159,15 +159,12 @@ public static class MeEndpoints
         {
             return EndpointHelpers.DatabaseProblem(exception);
         }
-
-        memberships.Invalidate(userId, organizationId);
         return Results.Ok(new AcceptInvitationResponse(id, organizationId, TokenRefreshRequired: true));
     }
 
     private static async Task<IResult> GetMeAsync(
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
-        [FromServices] IMembershipDirectory membershipDirectory,
         CancellationToken cancellationToken)
     {
         if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
@@ -198,9 +195,9 @@ public static class MeEndpoints
         var activeMembership = memberships.FirstOrDefault(m => m.MembershipId == activeMembershipId && m.Status == "active")
             ?? memberships.FirstOrDefault(m => m.Status == "active");
         var effectiveOrganizationId = activeMembership?.OrganizationId ?? activeOrganizationId;
-        var access = activeMembership is null
-            ? null
-            : await membershipDirectory.GetAccessAsync(userId, activeMembership.OrganizationId, cancellationToken)
+        var permissions = activeMembership is null
+            ? []
+            : await ReadPermissionsAsync(connection, activeMembership.MembershipId, cancellationToken)
                 .ConfigureAwait(false);
 
         return Results.Ok(new SessionResponse(
@@ -210,9 +207,40 @@ public static class MeEndpoints
             effectiveOrganizationId,
             activeMembership?.MembershipId,
             activeMembership?.Roles ?? [],
-            access?.Permissions.Order(StringComparer.Ordinal).ToList() ?? [],
+            permissions,
             RequiresOnboarding: !memberships.Any(m => m.Status == "active"),
             TokenRefreshRequired: effectiveOrganizationId is not null && tokenFarmId != effectiveOrganizationId));
+    }
+
+    private static async Task<List<string>> ReadPermissionsAsync(
+        NpgsqlConnection connection,
+        Guid membershipId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            select distinct p.code
+            from public.organization_memberships m
+            join public.membership_roles mr
+              on mr.membership_id = m.id and mr.organization_id = m.organization_id
+            join public.roles r
+              on r.id = mr.role_id and r.organization_id = m.organization_id and r.is_active
+            join public.role_permissions rp
+              on rp.role_id = r.id and rp.organization_id = m.organization_id
+            join public.permissions p on p.id = rp.permission_id
+            where m.id = @membership_id and m.status = 'active'
+            order by p.code;
+            """;
+        command.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, membershipId);
+
+        var codes = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            codes.Add(reader.GetString(0));
+        }
+
+        return codes;
     }
 
     private static async Task<List<MembershipSummary>> ReadMembershipsAsync(

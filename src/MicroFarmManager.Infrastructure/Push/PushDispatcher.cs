@@ -11,7 +11,7 @@ namespace MicroFarmManager.Infrastructure.Push;
 /// <summary>
 /// Turns realtime events into phone notifications: new alerts go to every
 /// active member's devices, task assignments to the assignee's devices.
-/// Registered in the worker only, so each event is pushed once.
+/// Each API replica sends its own copy, so the API runs as a single replica.
 /// </summary>
 public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender, ILogger<PushDispatcher> logger)
     : BackgroundService, IRealtimeEventObserver

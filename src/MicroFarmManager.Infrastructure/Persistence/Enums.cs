@@ -5,13 +5,6 @@ using NpgsqlTypes;
 
 namespace MicroFarmManager.Infrastructure.Persistence;
 
-public enum UomDimension
-{
-    [PgName("count")] Count,
-    [PgName("mass")] Mass,
-    [PgName("volume")] Volume,
-}
-
 public enum CropCategory
 {
     [PgName("microgreens")] Microgreens,
@@ -115,6 +108,15 @@ public enum RecipeType
     [PgName("pre_harvest_blend")] PreHarvestBlend,
 }
 
+public enum ProductType
+{
+    [PgName("single_variety_cut")] SingleVarietyCut,
+    [PgName("blend_mix_cut")] BlendMixCut,
+    [PgName("live_tray")] LiveTray,
+    [PgName("bulk_cut")] BulkCut,
+    [PgName("other")] Other,
+}
+
 public enum TaskCategory
 {
     [PgName("seeding")] Seeding,
@@ -147,6 +149,13 @@ public enum OperationalTaskStatus
     [PgName("completed")] Completed,
     [PgName("blocked")] Blocked,
     [PgName("cancelled")] Cancelled,
+}
+
+public enum UomDimension
+{
+    [PgName("count")] Count,
+    [PgName("mass")] Mass,
+    [PgName("volume")] Volume,
 }
 
 public enum ConsumableCategory

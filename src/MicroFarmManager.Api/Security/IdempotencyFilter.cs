@@ -1,6 +1,5 @@
 using System.Text.Json;
 using MicroFarmManager.Application.Abstractions;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -41,7 +40,7 @@ public static class IdempotencyFilter
             }
 
             var tenant = http.RequestServices.GetRequiredService<ITenantContext>();
-            var caller = http.RequestServices.GetRequiredService<CallerAccess>();
+            var caller = http.RequestServices.GetRequiredService<ICallerContext>();
             if (!tenant.HasFarm || caller.UserId is not { } userId)
             {
                 return await next(context).ConfigureAwait(false);

@@ -1,7 +1,7 @@
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Operations;
 using MicroFarmManager.Infrastructure.Persistence;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -27,14 +27,14 @@ public static class NotificationEndpoints
 
     public static IEndpointRouteBuilder MapNotificationEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/notifications").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/notifications").RequireAuthorization().RequireActiveMember();
 
         // 1. List active alerts for current organization
         group.MapGet("/", async (
             HttpContext http,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
             bool? unreadOnly,
             string? severity,
             int? limit,
@@ -125,7 +125,7 @@ public static class NotificationEndpoints
             HttpContext http,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
             CancellationToken cancellationToken) =>
         {
             var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
@@ -179,7 +179,7 @@ public static class NotificationEndpoints
             HttpContext http,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
             CancellationToken cancellationToken) =>
         {
             var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
@@ -252,110 +252,23 @@ public static class NotificationEndpoints
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
-            var now = DateTimeOffset.UtcNow;
-            var today = DateOnly.FromDateTime(now.UtcDateTime);
-            var newAlerts = new List<SystemAlertRecord>();
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await OperationalAlertScanner.LockAsync(db, cancellationToken).ConfigureAwait(false);
 
-            // Each (entity, alert type) pair is alerted once, so dismissed alerts stay dismissed.
-            var orgId = tenant.FarmId.Value;
-            SystemAlertRecord NewAlert(Guid? facilityId, string type, string severity, string title, string message, string entityType, Guid entityId) => new()
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = orgId,
-                FacilityId = facilityId,
-                AlertType = type,
-                Severity = severity,
-                Title = title,
-                Message = message,
-                EntityType = entityType,
-                EntityId = entityId,
-                IsRead = false,
-                IsDismissed = false,
-                CreatedAt = now,
-                UpdatedAt = now,
-            };
-
-            var overdueBatches = await db.Batches
-                .Where(b => (b.Status == BatchStatus.Growing || b.Status == BatchStatus.Harvesting)
-                         && b.PlannedHarvestAt < now.AddHours(-4)
-                         && !db.SystemAlerts.Any(a => a.EntityId == b.Id && a.AlertType == "harvest_overdue"))
-                .OrderBy(b => b.PlannedHarvestAt)
-                .Take(ScanLimit)
-                .ToListAsync(cancellationToken)
+            var newAlerts = await OperationalAlertScanner.ScanAsync(db, tenant.FarmId.Value, DateTimeOffset.UtcNow, cancellationToken)
                 .ConfigureAwait(false);
-
-            newAlerts.AddRange(overdueBatches.Select(b => NewAlert(
-                b.FacilityId,
-                "harvest_overdue",
-                "critical",
-                $"Harvest Overdue: {b.BatchNumber}",
-                $"Batch {b.BatchNumber} ({b.RecipeName}) was scheduled for harvest at {b.PlannedHarvestAt:u} and requires immediate cutting.",
-                "batch",
-                b.Id)));
-
-            var imminentOrders = await db.SalesOrders
-                .Where(o => o.TargetDeliveryDate <= today.AddDays(1)
-                         && o.Status != SalesOrderStatus.Draft
-                         && o.Status != SalesOrderStatus.Delivered
-                         && o.Status != SalesOrderStatus.Cancelled
-                         && o.FulfillmentStatus != OrderFulfillmentStatus.Fulfilled
-                         && !db.SystemAlerts.Any(a => a.EntityId == o.Id && a.AlertType == "order_cutoff"))
-                .OrderBy(o => o.TargetDeliveryDate)
-                .Take(ScanLimit)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            newAlerts.AddRange(imminentOrders.Select(o => NewAlert(
-                o.FacilityId,
-                "order_cutoff",
-                "warning",
-                $"Delivery Pending: {o.OrderNumber}",
-                $"Order {o.OrderNumber} delivery cutoff is on {o.TargetDeliveryDate:yyyy-MM-dd}. Complete packing and allocation.",
-                "order",
-                o.Id)));
-
-            var expiringStock = await db.PackagedStock
-                .Where(s => s.BestByDate <= today.AddDays(2)
-                         && s.UnitsOnHand > 0
-                         && s.Status == PackagedStockStatus.Available
-                         && !db.SystemAlerts.Any(a => a.EntityId == s.Id
-                             && a.AlertType == (s.BestByDate < today ? "stock_expired" : "stock_expiry")))
-                .OrderBy(s => s.BestByDate)
-                .Take(ScanLimit)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            newAlerts.AddRange(expiringStock.Select(s => NewAlert(
-                s.FacilityId,
-                s.BestByDate < today ? "stock_expired" : "stock_expiry",
-                s.BestByDate < today ? "critical" : "warning",
-                $"Stock {(s.BestByDate < today ? "Expired" : "Expiring Soon")}: Lot {s.PackageLotNumber}",
-                $"Packaged stock lot {s.PackageLotNumber} has {s.UnitsOnHand} packs expiring on {s.BestByDate:yyyy-MM-dd}.",
-                "packaged_stock",
-                s.Id)));
 
             if (newAlerts.Count > 0)
             {
-                db.SystemAlerts.AddRange(newAlerts);
-                var saveError = await EndpointHelpers.SaveAsync(db, () => Results.Empty, cancellationToken).ConfigureAwait(false);
-                if (!ReferenceEquals(saveError, Results.Empty))
-                {
-                    return saveError;
-                }
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            }
 
-                foreach (var a in newAlerts)
-                {
-                    realtime.Publish(orgId, AlertCreatedEvent.EventType, AlertCreatedEvent.Create(
-                        a.Id,
-                        a.FacilityId,
-                        a.AlertType,
-                        a.Severity,
-                        a.Title,
-                        a.Message,
-                        a.EntityType,
-                        a.EntityId,
-                        a.CreatedAt));
-                }
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+            foreach (var a in newAlerts)
+            {
+                realtime.Publish(tenant.FarmId.Value, AlertCreatedEvent.EventType, AlertCreatedEvent.Create(
+                    a.Id, a.FacilityId, a.AlertType, a.Severity, a.Title, a.Message, a.EntityType, a.EntityId, a.CreatedAt));
             }
 
             return Results.Ok(new
@@ -376,7 +289,6 @@ public static class NotificationEndpoints
             });
         })
         .WithName("TriggerOperationalAuditScan")
-        .RequireRateLimiting(RateLimiting.Scan)
         .RequirePermission("tasks:create", "production:batch_edit");
 
         return app;
@@ -394,7 +306,7 @@ public static class NotificationEndpoints
     }
 
     // Read state stays on the shared system_alerts.is_read flag until pending_alert_read_receipts.sql is applied.
-    private static async Task<bool> UsePerUserReadsAsync(NpgsqlConnection connection, CallerAccess caller, CancellationToken cancellationToken)
+    private static async Task<bool> UsePerUserReadsAsync(NpgsqlConnection connection, ICallerContext caller, CancellationToken cancellationToken)
     {
         if (caller.UserId is null)
         {

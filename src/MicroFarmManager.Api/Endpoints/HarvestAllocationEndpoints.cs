@@ -2,7 +2,6 @@ using System.Security.Claims;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -19,13 +18,14 @@ public static class HarvestAllocationEndpoints
 {
     public static IEndpointRouteBuilder MapHarvestAllocationEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/harvest").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/harvest").RequireAuthorization().RequireActiveMember();
 
         group.MapPost("/log", async (
             LogHarvestRequest request,
             ClaimsPrincipal user,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
@@ -38,7 +38,7 @@ public static class HarvestAllocationEndpoints
 
             var orgId = tenant.FarmId.Value;
             var userId = OrganizationAuthorization.CallerId(user);
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
 
             HarvestLogResponse? created = null;
             var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
@@ -71,13 +71,14 @@ public static class HarvestAllocationEndpoints
         group.MapGet("/logs", async (
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             Guid? batchId,
             CancellationToken cancellationToken) =>
         {
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             var allFacilities = scope.AllFacilities;
-            var allowed = scope.Ids;
+            var allowed = scope.FacilityIds;
             var query = db.HarvestLogs.AsNoTracking().Where(l => allFacilities || allowed.Contains(l.FacilityId));
 
             if (batchId.HasValue)
@@ -162,9 +163,43 @@ public static class HarvestAllocationEndpoints
                 return EndpointHelpers.NotFound("Sales order line not found.");
             }
 
-            if (!await db.PackagedStock.AnyAsync(p => p.Id == packagedStockId, cancellationToken).ConfigureAwait(false))
+            var order = await db.SalesOrders
+                .AsNoTracking()
+                .Where(o => o.Id == line.SalesOrderId)
+                .Select(o => new { o.Status, o.FacilityId })
+                .FirstAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (order.Status is not (SalesOrderStatus.Confirmed or SalesOrderStatus.InPreparation or SalesOrderStatus.Packed))
+            {
+                return Results.Problem(
+                    title: order.Status is SalesOrderStatus.Draft ? "Order not confirmed" : "Order closed",
+                    detail: order.Status is SalesOrderStatus.Draft
+                        ? "Confirm the order before allocating stock to it."
+                        : $"Cannot allocate to an order that is '{PgEnum.Label(order.Status)}'.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            var stock = await db.PackagedStock
+                .AsNoTracking()
+                .Where(p => p.Id == packagedStockId)
+                .Select(p => new { p.ProductId, p.FacilityId })
+                .FirstOrDefaultAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (stock is null)
             {
                 return EndpointHelpers.NotFound("Packaged stock not found.");
+            }
+
+            if (stock.ProductId != line.ProductId)
+            {
+                return EndpointHelpers.Invalid(nameof(request.PackagedStockId), "This lot is a different product from the order line.");
+            }
+
+            if (stock.FacilityId != order.FacilityId)
+            {
+                return EndpointHelpers.Invalid(nameof(request.PackagedStockId), "This lot is at a different facility from the order.");
             }
 
             // allocate_sales_order_line locks the line and the stock, rejects
@@ -385,14 +420,20 @@ public static class HarvestAllocationEndpoints
         return errors;
     }
 
-    private static async Task<(IResult Result, HarvestLogResponse? Response)> RecordHarvestAsync(
+    /// <summary>
+    /// With <paramref name="allRemainingTrays"/> the log covers every tray not yet
+    /// harvested and <see cref="LogHarvestRequest.TraysHarvested"/> is ignored,
+    /// so the batch always closes.
+    /// </summary>
+    internal static async Task<(IResult Result, HarvestLogResponse? Response)> RecordHarvestAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid orgId,
         Guid? userId,
-        FacilityScope scope,
+        FacilityAccessScope scope,
         LogHarvestRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allRemainingTrays = false)
     {
         Guid facilityId;
         string batchNumber;
@@ -447,7 +488,7 @@ public static class HarvestAllocationEndpoints
             pick.Parameters
                 .AddTyped("batch_id", NpgsqlDbType.Uuid, request.BatchId)
                 .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                .AddTyped("count", NpgsqlDbType.Integer, request.TraysHarvested);
+                .AddTyped("count", NpgsqlDbType.Integer, allRemainingTrays ? null : request.TraysHarvested);
             var picked = new List<Guid>();
             await using (var reader = await pick.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -457,7 +498,7 @@ public static class HarvestAllocationEndpoints
                 }
             }
 
-            if (picked.Count < request.TraysHarvested)
+            if (allRemainingTrays ? picked.Count == 0 : picked.Count < request.TraysHarvested)
             {
                 return (EndpointHelpers.Invalid(
                     nameof(request.TraysHarvested),

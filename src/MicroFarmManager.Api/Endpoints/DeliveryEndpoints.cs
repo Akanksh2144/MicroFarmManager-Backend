@@ -1,7 +1,6 @@
 using System.Security.Claims;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
@@ -23,13 +22,14 @@ public static class DeliveryEndpoints
 
     public static IEndpointRouteBuilder MapDeliveryEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/deliveries").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/deliveries").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             HttpContext http,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             DateOnly? date,
             Guid? facilityId,
             CancellationToken cancellationToken) =>
@@ -70,7 +70,7 @@ public static class DeliveryEndpoints
             command.Parameters.Add(new NpgsqlParameter("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = scope.FacilityIds });
             command.Parameters.AddTyped("facility_id", NpgsqlDbType.Uuid, facilityId);
             command.Parameters.AddWithValue("day", day);
-            command.Parameters.AddWithValue("see_all", caller.HasAnyPermission(Dispatchers));
+            command.Parameters.AddWithValue("see_all", await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken));
             command.Parameters.AddWithValue("user_id", userId);
 
             var stops = new List<DeliveryStopResponse>();
@@ -145,7 +145,8 @@ public static class DeliveryEndpoints
             HttpContext http,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
@@ -166,7 +167,7 @@ public static class DeliveryEndpoints
                 return Results.NotFound();
             }
 
-            var dispatcher = caller.HasAnyPermission(Dispatchers);
+            var dispatcher = await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken);
             var selfService = request.DriverUserId == userId
                 ? stop.DriverUserId is null || stop.DriverUserId == userId
                 : request.DriverUserId is null && stop.DriverUserId == userId;
@@ -225,7 +226,8 @@ public static class DeliveryEndpoints
             HttpContext http,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
@@ -235,7 +237,7 @@ public static class DeliveryEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
-            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, caller, orgId, id, userId, cancellationToken).ConfigureAwait(false);
+            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, permissions, orgId, id, userId, cancellationToken).ConfigureAwait(false);
             if (denied is not null)
             {
                 return denied;
@@ -287,7 +289,8 @@ public static class DeliveryEndpoints
             HttpContext http,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             CancellationToken cancellationToken) =>
         {
             if (caller.UserId is not { } userId)
@@ -319,7 +322,7 @@ public static class DeliveryEndpoints
                 return Results.ValidationProblem(errors);
             }
 
-            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, caller, orgId, id, userId, cancellationToken).ConfigureAwait(false);
+            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, permissions, orgId, id, userId, cancellationToken).ConfigureAwait(false);
             if (denied is not null)
             {
                 return denied;
@@ -359,7 +362,8 @@ public static class DeliveryEndpoints
             HttpContext http,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
@@ -369,7 +373,7 @@ public static class DeliveryEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
-            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, caller, orgId, id, userId, cancellationToken).ConfigureAwait(false);
+            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, permissions, orgId, id, userId, cancellationToken).ConfigureAwait(false);
             if (denied is not null)
             {
                 return denied;
@@ -412,7 +416,7 @@ public static class DeliveryEndpoints
     private static async Task<(StopState? Stop, IResult? Denied)> AuthorizeDriverAsync(
         HttpContext http,
         NpgsqlDataSource dataSource,
-        CallerAccess caller,
+        IPermissionChecker permissions,
         Guid orgId,
         Guid orderId,
         Guid userId,
@@ -424,7 +428,7 @@ public static class DeliveryEndpoints
             return (null, Results.NotFound());
         }
 
-        if (stop.DriverUserId is { } driver && driver != userId && !caller.HasAnyPermission(Dispatchers))
+        if (stop.DriverUserId is { } driver && driver != userId && !await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken))
         {
             return (null, Results.Problem(
                 title: "Forbidden",

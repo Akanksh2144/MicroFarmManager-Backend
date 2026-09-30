@@ -1,5 +1,6 @@
 using System.Text;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Protocols;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
@@ -67,6 +68,22 @@ public static class SupabaseAuthentication
                         }
 
                         return Task.CompletedTask;
+                    },
+                    OnAuthenticationFailed = context =>
+                    {
+                        // Never log the token itself.
+                        var logger = context.HttpContext.RequestServices
+                            .GetRequiredService<ILoggerFactory>()
+                            .CreateLogger(typeof(SupabaseAuthentication));
+                        logger.LogWarning(
+                            "Rejected access token on {Method} {Path}: {FailureType} {FailureMessage}. Token issuer {TokenIssuer}, expected {ExpectedIssuer}.",
+                            context.Request.Method,
+                            context.Request.Path.Value,
+                            context.Exception.GetType().Name,
+                            context.Exception.Message,
+                            ReadUnverifiedIssuer(context.Request.Headers.Authorization.ToString()),
+                            issuer);
+                        return Task.CompletedTask;
                     }
                 };
             });
@@ -74,6 +91,28 @@ public static class SupabaseAuthentication
         services.AddAuthorization();
 
         return services;
+    }
+
+    /// <summary>
+    /// Reads the <c>iss</c> claim of a rejected token for diagnostics only. IdentityModel
+    /// redacts claim values in its exception messages, which hides issuer mismatches.
+    /// </summary>
+    private static string ReadUnverifiedIssuer(string authorizationHeader)
+    {
+        const string prefix = "Bearer ";
+        if (!authorizationHeader.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return "(none)";
+        }
+
+        try
+        {
+            return new JsonWebToken(authorizationHeader[prefix.Length..].Trim()).Issuer ?? "(none)";
+        }
+        catch (ArgumentException)
+        {
+            return "(unreadable)";
+        }
     }
 
     /// <summary>

@@ -3,7 +3,6 @@ using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -25,7 +24,7 @@ public static partial class OrderEndpoints
 
     public static IEndpointRouteBuilder MapOrderEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/orders").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/orders").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             HttpContext http,
@@ -209,7 +208,8 @@ public static partial class OrderEndpoints
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             CancellationToken cancellationToken) =>
         {
             if (request.CustomerId == Guid.Empty)
@@ -305,7 +305,7 @@ public static partial class OrderEndpoints
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false))
                 .ToDictionary(p => p.Id, p => p.ToPricing());
-            var canOverridePrice = caller.HasAnyPermission(["orders:edit"]);
+            var canOverridePrice = await permissions.HasAnyPermissionAsync(["orders:edit"], cancellationToken);
 
             var orderId = Guid.NewGuid();
             var lineRecords = new List<SalesOrderLineRecord>();
@@ -547,6 +547,7 @@ public static partial class OrderEndpoints
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissions,
             CancellationToken cancellationToken) =>
         {
             if (OrganizationAuthorization.CallerId(user) is not { } userId)
@@ -569,6 +570,12 @@ public static partial class OrderEndpoints
                 return EndpointHelpers.Invalid(
                     nameof(request.Status),
                     $"Unknown status. Expected one of: {string.Join(", ", PgEnum.Labels<SalesOrderStatus>())}.");
+            }
+
+            var requiredPermission = RequiredPermissionForStatus(targetStatus);
+            if (!await permissions.HasPermissionAsync(requiredPermission, cancellationToken).ConfigureAwait(false))
+            {
+                return PermissionAuthorizationExtensions.PermissionDenied(requiredPermission);
             }
 
             if (!IsAllowedOrderTransition(order.Status, targetStatus))
@@ -643,7 +650,7 @@ public static partial class OrderEndpoints
             return await CancelViaDatabaseAsync(db, dataSource, tenant.FarmId.Value, userId, id, request?.Reason, cancellationToken).ConfigureAwait(false);
         })
         .WithName("CancelOrder")
-        .RequirePermission("orders:edit", "orders:fulfill");
+        .RequirePermission("orders:edit");
 
         return app;
     }
@@ -855,6 +862,19 @@ public static partial class OrderEndpoints
 
         return null;
     }
+
+    /// <summary>
+    /// Floor staff move orders through packing and delivery; commercial changes
+    /// (confirming or cancelling) stay with whoever edits orders.
+    /// </summary>
+    public static string RequiredPermissionForStatus(SalesOrderStatus target) => target switch
+    {
+        SalesOrderStatus.InPreparation
+            or SalesOrderStatus.Packed
+            or SalesOrderStatus.OutForDelivery
+            or SalesOrderStatus.Delivered => "orders:fulfill",
+        _ => "orders:edit",
+    };
 
     private static bool IsAllowedOrderTransition(SalesOrderStatus current, SalesOrderStatus target) => (current, target) switch
     {

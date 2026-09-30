@@ -1,8 +1,8 @@
-using MicroFarmManager.Api.Security;
 using System.Security.Claims;
+using System.Text.Json;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -45,17 +45,18 @@ public static class CatalogEndpoints
 
     private static void MapFacilities(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/facilities").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/facilities").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             CancellationToken cancellationToken) =>
         {
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             var allFacilities = scope.AllFacilities;
-            var allowed = scope.Ids;
+            var allowed = scope.FacilityIds;
             var facilities = await db.Facilities
                 .AsNoTracking()
                 .Where(facility => allFacilities || allowed.Contains(facility.Id))
@@ -92,7 +93,7 @@ public static class CatalogEndpoints
             }
 
             var timezone = string.IsNullOrWhiteSpace(request.Timezone) ? "UTC" : request.Timezone.Trim();
-            if (!FarmClock.IsKnownTimeZone(timezone))
+            if (!FarmCalendar.IsKnownTimeZone(timezone))
             {
                 return EndpointHelpers.Invalid(nameof(request.Timezone), "Timezone must be a valid IANA timezone.");
             }
@@ -140,7 +141,8 @@ public static class CatalogEndpoints
             UpdateFacilityRequest request,
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             CancellationToken cancellationToken) =>
         {
             var facility = await db.Facilities
@@ -152,7 +154,7 @@ public static class CatalogEndpoints
                 return EndpointHelpers.NotFound("Facility not found.");
             }
 
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             if (!scope.Allows(facility.Id))
             {
                 return EndpointHelpers.FacilityForbidden();
@@ -163,7 +165,7 @@ public static class CatalogEndpoints
             if (request.Country is not null && request.Country.Length == 2) facility.Country = request.Country.ToUpperInvariant();
             if (request.Timezone is not null)
             {
-                if (!FarmClock.IsKnownTimeZone(request.Timezone.Trim()))
+                if (!FarmCalendar.IsKnownTimeZone(request.Timezone.Trim()))
                 {
                     return EndpointHelpers.Invalid(nameof(request.Timezone), "Timezone must be a valid IANA timezone.");
                 }
@@ -212,7 +214,8 @@ public static class CatalogEndpoints
             Guid id,
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             CancellationToken cancellationToken) =>
         {
             var facility = await db.Facilities
@@ -224,7 +227,7 @@ public static class CatalogEndpoints
                 return EndpointHelpers.NotFound("Facility not found.");
             }
 
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             if (!scope.Allows(facility.Id))
             {
                 return EndpointHelpers.FacilityForbidden();
@@ -251,11 +254,12 @@ public static class CatalogEndpoints
         group.MapGet("/zones", async (
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             Guid? facilityId,
             CancellationToken cancellationToken) =>
         {
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = """
@@ -285,7 +289,7 @@ public static class CatalogEndpoints
             cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
             cmd.Parameters.AddWithValue("facility_id", NpgsqlDbType.Uuid, (object?)facilityId ?? DBNull.Value);
             cmd.Parameters.AddTyped("all_facilities", NpgsqlDbType.Boolean, scope.AllFacilities)
-                .AddTyped("allowed", NpgsqlDbType.Array | NpgsqlDbType.Uuid, scope.Ids);
+                .AddTyped("allowed", NpgsqlDbType.Array | NpgsqlDbType.Uuid, scope.FacilityIds);
 
             var zones = new List<ZoneResponse>();
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
@@ -316,7 +320,8 @@ public static class CatalogEndpoints
         group.MapPost("/zones", async (
             CreateZoneRequest request,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             ClaimsPrincipal user,
             CancellationToken cancellationToken) =>
@@ -360,7 +365,7 @@ public static class CatalogEndpoints
                 return EndpointHelpers.Invalid(nameof(request.TotalTraySlots), "Each rack needs at least one tray slot.");
             }
 
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             if (!scope.Allows(request.FacilityId))
             {
                 return EndpointHelpers.FacilityForbidden();
@@ -454,16 +459,45 @@ public static class CatalogEndpoints
 
         group.MapPatch("/zones/{id:guid}", async (
             Guid id,
-            UpdateZoneRequest request,
+            [FromBody] JsonElement body,
             ClaimsPrincipal user,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             CancellationToken cancellationToken) =>
         {
+            if (body.ValueKind != JsonValueKind.Object)
+            {
+                return EndpointHelpers.Invalid("body", "Expected a JSON object.");
+            }
+
+            UpdateZoneRequest request;
+            try
+            {
+                request = body.Deserialize<UpdateZoneRequest>(JsonSerializerOptions.Web)!;
+            }
+            catch (JsonException)
+            {
+                return EndpointHelpers.Invalid("body", "One or more fields have the wrong type.");
+            }
+
+            // An explicit null clears an environment target; an omitted field keeps it.
+            bool Sent(string field) => body.TryGetProperty(field, out _);
+
             if (request.Name is not null && string.IsNullOrWhiteSpace(request.Name))
             {
                 return EndpointHelpers.Invalid(nameof(request.Name), "Zone name cannot be blank.");
+            }
+
+            if (request.RacksCount is < 1 or > 100)
+            {
+                return EndpointHelpers.Invalid(nameof(request.RacksCount), "Racks must be between 1 and 100.");
+            }
+
+            if (request.TotalTraySlots is < 1)
+            {
+                return EndpointHelpers.Invalid(nameof(request.TotalTraySlots), "Tray slots must be greater than zero.");
             }
 
             string? code = null;
@@ -489,7 +523,7 @@ public static class CatalogEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (conn, transaction) =>
             {
                 Guid facilityId;
@@ -527,25 +561,38 @@ public static class CatalogEndpoints
                         target_dli = case when @set_dli then @dli else target_dli end,
                         is_active = coalesce(@is_active, is_active)
                     where id = @id and organization_id = @org_id
-                    returning name
+                    returning name, code
                     """);
                 update.Parameters
                     .AddTyped("name", NpgsqlDbType.Varchar, EndpointHelpers.TrimOrNull(request.Name))
                     .AddTyped("code", NpgsqlDbType.Varchar, code)
                     .AddTyped("zone_type", NpgsqlDbType.Text, zoneType)
                     .AddTyped("env_type", NpgsqlDbType.Text, envType)
-                    .AddTyped("set_temp", NpgsqlDbType.Boolean, request.TargetTempCelsius.HasValue)
+                    .AddTyped("set_temp", NpgsqlDbType.Boolean, Sent("targetTempCelsius"))
                     .AddTyped("target_temp", NpgsqlDbType.Numeric, request.TargetTempCelsius)
-                    .AddTyped("set_rh", NpgsqlDbType.Boolean, request.TargetHumidityPercent.HasValue)
+                    .AddTyped("set_rh", NpgsqlDbType.Boolean, Sent("targetHumidityPercent"))
                     .AddTyped("target_rh", NpgsqlDbType.Numeric, request.TargetHumidityPercent)
-                    .AddTyped("set_co2", NpgsqlDbType.Boolean, request.TargetCo2Ppm.HasValue)
+                    .AddTyped("set_co2", NpgsqlDbType.Boolean, Sent("targetCo2Ppm"))
                     .AddTyped("co2", NpgsqlDbType.Integer, request.TargetCo2Ppm)
-                    .AddTyped("set_dli", NpgsqlDbType.Boolean, request.TargetDli.HasValue)
+                    .AddTyped("set_dli", NpgsqlDbType.Boolean, Sent("targetDli"))
                     .AddTyped("dli", NpgsqlDbType.Numeric, request.TargetDli)
                     .AddTyped("is_active", NpgsqlDbType.Boolean, request.IsActive)
                     .AddTyped("id", NpgsqlDbType.Uuid, id)
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-                var name = (string)(await update.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+                string name, zoneCode;
+                await using (var reader = await update.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    name = reader.GetString(0);
+                    zoneCode = reader.GetString(1);
+                }
+
+                if (request.RacksCount is not null || request.TotalTraySlots is not null)
+                {
+                    await ZoneRacks.SyncAsync(
+                        conn, transaction, orgId, facilityId, id, zoneCode,
+                        request.RacksCount, request.TotalTraySlots, cancellationToken).ConfigureAwait(false);
+                }
 
                 return Results.Ok(new { id, name });
             }, cancellationToken).ConfigureAwait(false);
@@ -557,12 +604,13 @@ public static class CatalogEndpoints
             Guid id,
             ClaimsPrincipal user,
             [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] CallerAccess caller,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] ITenantContext tenant,
             CancellationToken cancellationToken) =>
         {
             var orgId = tenant.FarmId.Value;
-            var scope = await FacilityScope.LoadAsync(dataSource, caller, cancellationToken).ConfigureAwait(false);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
             return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (conn, transaction) =>
             {
                 await using (var lookup = EndpointHelpers.Sql(conn, transaction,
@@ -629,7 +677,7 @@ public static class CatalogEndpoints
 
     private static void MapCrops(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/crops").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/crops").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -766,13 +814,27 @@ public static class CatalogEndpoints
                 return EndpointHelpers.NotFound("Crop not found.");
             }
 
-            var hasVarieties = await db.CropVarieties
-                .AnyAsync(variety => variety.CropId == id, cancellationToken)
+            var varieties = await db.CropVarieties
+                .Where(variety => variety.CropId == id)
+                .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            if (hasVarieties)
+            if (varieties.Count > 0)
             {
                 crop.IsActive = false;
+                varieties.ForEach(variety => variety.IsActive = false);
+
+                var varietyIds = varieties.Select(variety => (Guid?)variety.Id).ToList();
+                var recipes = await db.GrowingRecipes
+                    .Where(recipe => varietyIds.Contains(recipe.CropVarietyId))
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                recipes.ForEach(recipe =>
+                {
+                    recipe.IsActive = false;
+                    recipe.IsDefault = false;
+                });
+
                 return await EndpointHelpers.SaveAsync(
                     db,
                     () => Results.Ok(new CatalogDeleteResponse(id, "deactivated")),
@@ -791,7 +853,7 @@ public static class CatalogEndpoints
 
     private static void MapVarieties(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/varieties").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/varieties").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -910,7 +972,7 @@ public static class CatalogEndpoints
 
     private static void MapRecipes(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/recipes").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/recipes").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -1149,7 +1211,9 @@ public static class CatalogEndpoints
                     await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                     return Results.Ok(new CatalogDeleteResponse(id, "deleted"));
                 }
-                catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.ForeignKeyViolation)
+                // The composite batch key is ON DELETE SET NULL, which nulls the
+                // not-null organization_id too, so a used recipe raises 23502.
+                catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.ForeignKeyViolation or PostgresErrorCodes.NotNullViolation)
                 {
                     await transaction.RollbackAsync("delete_recipe", cancellationToken).ConfigureAwait(false);
                 }
@@ -1339,6 +1403,8 @@ public sealed record UpdateZoneRequest
     public int? TargetCo2Ppm { get; init; }
     public decimal? TargetDli { get; init; }
     public bool? IsActive { get; init; }
+    public int? RacksCount { get; init; }
+    public int? TotalTraySlots { get; init; }
 }
 
 public sealed record UpdateCropRequest

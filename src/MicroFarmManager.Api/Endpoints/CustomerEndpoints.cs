@@ -1,6 +1,6 @@
-using MicroFarmManager.Api.Security;
 using System.Security.Claims;
 using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -19,7 +19,7 @@ public static class CustomerEndpoints
 
     public static IEndpointRouteBuilder MapCustomerEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/customers").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/customers").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -67,7 +67,7 @@ public static class CustomerEndpoints
             return Results.Ok(customers.Select(c => CustomerResponse.From(c, deliveryDays.GetValueOrDefault(c.Id))).ToList());
         })
         .WithName("ListCustomers")
-        .RequirePermission("customers:view", "customers:manage");
+        .RequirePermission(ReadAccess.Customers);
 
         group.MapGet("/{id:guid}", async (
             Guid id,
@@ -88,7 +88,7 @@ public static class CustomerEndpoints
             return Results.Ok(CustomerResponse.From(customer, deliveryDays.GetValueOrDefault(id)));
         })
         .WithName("GetCustomer")
-        .RequirePermission("customers:view", "customers:manage");
+        .RequirePermission(ReadAccess.Customers);
 
         group.MapPost("/", async (
             CreateCustomerRequest request,

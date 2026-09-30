@@ -1,5 +1,4 @@
 using MicroFarmManager.Application.Abstractions;
-using MicroFarmManager.Infrastructure.Tenancy;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -19,70 +18,40 @@ public sealed record FacilityAccessScope(bool AllFacilities, Guid[] FacilityIds)
 }
 
 /// <summary>
-/// Mirrors public.has_facility_access: an active membership reaches every
-/// facility when all_facilities_access is set, otherwise only the facilities
-/// listed in facility_access. The API connects as a role that bypasses RLS,
-/// so facility-bound reads and writes apply this scope themselves.
+/// Mirrors public.has_facility_access for facility-bound reads and writes: the
+/// API connects as a role that bypasses RLS, so it applies the caller's scope
+/// itself. The grants come from <see cref="IPermissionChecker"/>, which loads
+/// them once per request.
 /// </summary>
 public static class FacilityAccess
 {
-    private static readonly object CacheKey = new();
+    public static Task<FacilityAccessScope> GetScopeAsync(HttpContext http, CancellationToken cancellationToken) =>
+        GetScopeAsync(http.RequestServices.GetRequiredService<IPermissionChecker>(), cancellationToken);
 
-    public static async Task<FacilityAccessScope> GetScopeAsync(HttpContext http, CancellationToken cancellationToken)
+    public static async Task<FacilityAccessScope> GetScopeAsync(IPermissionChecker permissions, CancellationToken cancellationToken)
     {
-        if (http.Items.TryGetValue(CacheKey, out var cached) && cached is FacilityAccessScope cachedScope)
-        {
-            return cachedScope;
-        }
-
-        var caller = http.RequestServices.GetRequiredService<CallerAccess>();
-        var tenant = http.RequestServices.GetRequiredService<ITenantContext>();
-        var scope = caller.Membership is { } membership && tenant.HasFarm
-            ? await LoadAsync(
-                    http.RequestServices.GetRequiredService<NpgsqlDataSource>(),
-                    tenant.FarmId.Value,
-                    membership.MembershipId,
-                    cancellationToken)
-                .ConfigureAwait(false)
-            : FacilityAccessScope.Nothing;
-
-        http.Items[CacheKey] = scope;
-        return scope;
+        var grant = await permissions.GetFacilityGrantAsync(cancellationToken).ConfigureAwait(false);
+        return grant.AllFacilities
+            ? FacilityAccessScope.Everything
+            : new FacilityAccessScope(false, grant.FacilityIds.ToArray());
     }
 
-    public static async Task<FacilityAccessScope> LoadAsync(
+    /// <summary>True when the user holds an active membership in the organization (task assignees, drivers).</summary>
+    public static async Task<bool> IsActiveMemberAsync(
         NpgsqlDataSource dataSource,
+        Guid userId,
         Guid organizationId,
-        Guid membershipId,
         CancellationToken cancellationToken)
     {
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            select m.all_facilities_access,
-                   coalesce(array_agg(fa.facility_id) filter (where fa.facility_id is not null), '{}')::uuid[]
-            from public.organization_memberships m
-            left join public.facility_access fa
-              on fa.membership_id = m.id and fa.organization_id = m.organization_id
-            where m.id = @membership_id and m.organization_id = @org_id and m.status = 'active'
-            group by m.id;
-            """;
-        command.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, membershipId);
+        await using var command = dataSource.CreateCommand("""
+            select exists (
+                select 1 from public.organization_memberships
+                where organization_id = @org_id and user_id = @user_id and status = 'active');
+            """);
         command.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, organizationId);
-
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return FacilityAccessScope.Nothing;
-        }
-
-        return reader.GetBoolean(0)
-            ? FacilityAccessScope.Everything
-            : new FacilityAccessScope(false, reader.GetFieldValue<Guid[]>(1));
+        command.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
 
-    public static IResult Denied() => Results.Problem(
-        title: "Forbidden",
-        detail: "You do not have access to this facility.",
-        statusCode: StatusCodes.Status403Forbidden);
+    public static IResult Denied() => PermissionAuthorizationExtensions.FacilityAccessDenied();
 }

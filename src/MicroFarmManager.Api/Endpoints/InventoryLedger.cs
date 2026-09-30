@@ -1,3 +1,5 @@
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -16,7 +18,7 @@ internal static class InventoryLedger
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid orgId,
-        FacilityScope scope,
+        FacilityAccessScope scope,
         Guid? requested,
         CancellationToken cancellationToken)
     {
@@ -50,7 +52,7 @@ internal static class InventoryLedger
         command.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
             .AddTyped("all", NpgsqlDbType.Boolean, scope.AllFacilities)
-            .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, scope.Ids);
+            .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, scope.FacilityIds);
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is Guid id
             ? (id, null)
             : (Guid.Empty, Results.Problem(

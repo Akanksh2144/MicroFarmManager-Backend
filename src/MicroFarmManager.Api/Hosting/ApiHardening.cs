@@ -1,0 +1,107 @@
+using System.Globalization;
+using System.Security.Claims;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.RateLimiting;
+
+namespace MicroFarmManager.Api.Hosting;
+
+internal static class ApiHardening
+{
+    private static readonly PathString HealthPath = new("/health");
+    private static readonly PathString StreamPath = new("/api/v1/realtime/stream");
+
+    /// <summary>
+    /// Per-caller token buckets: signed-in users by subject, anonymous traffic by
+    /// client address. Reads and writes get separate budgets so a burst of saves
+    /// never blocks the dashboard from loading. Realtime streams are capped by how
+    /// many a caller holds open rather than by rate.
+    /// </summary>
+    public static IServiceCollection AddApiRateLimiting(this IServiceCollection services, IConfiguration configuration)
+    {
+        var section = configuration.GetSection("RateLimiting");
+        var enabled = section.GetValue("Enabled", true);
+        var readsPerMinute = Math.Max(1, section.GetValue("ReadsPerMinute", 600));
+        var writesPerMinute = Math.Max(1, section.GetValue("WritesPerMinute", 120));
+        var anonymousPerMinute = Math.Max(1, section.GetValue("AnonymousPerMinute", 60));
+        var streamsPerUser = Math.Max(1, section.GetValue("StreamsPerUser", 10));
+
+        return services.AddRateLimiter(options =>
+        {
+            options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            options.OnRejected = async (context, cancellationToken) =>
+            {
+                var retryAfter = context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var wait)
+                    ? Math.Max(1, (int)Math.Ceiling(wait.TotalSeconds))
+                    : 10;
+                context.HttpContext.Response.Headers.RetryAfter = retryAfter.ToString(CultureInfo.InvariantCulture);
+
+                await Results.Problem(
+                        title: "Too many requests",
+                        detail: $"Slow down and try again in {retryAfter} seconds.",
+                        statusCode: StatusCodes.Status429TooManyRequests)
+                    .ExecuteAsync(context.HttpContext)
+                    .ConfigureAwait(false);
+            };
+
+            options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
+            {
+                if (!enabled || context.Request.Path.StartsWithSegments(HealthPath) || HttpMethods.IsOptions(context.Request.Method))
+                {
+                    return RateLimitPartition.GetNoLimiter(string.Empty);
+                }
+
+                var subject = context.User.FindFirstValue("sub") ?? context.User.FindFirstValue(ClaimTypes.NameIdentifier);
+                var caller = subject is not null
+                    ? $"user:{subject}"
+                    : $"ip:{context.Connection.RemoteIpAddress}";
+
+                if (context.Request.Path.StartsWithSegments(StreamPath))
+                {
+                    return RateLimitPartition.GetConcurrencyLimiter($"stream:{caller}", _ => new ConcurrencyLimiterOptions
+                    {
+                        PermitLimit = streamsPerUser,
+                        QueueLimit = 0,
+                    });
+                }
+
+                var isRead = HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method);
+                var perMinute = subject is null ? anonymousPerMinute : isRead ? readsPerMinute : writesPerMinute;
+
+                return RateLimitPartition.GetTokenBucketLimiter($"{caller}:{(isRead ? "r" : "w")}", _ => new TokenBucketRateLimiterOptions
+                {
+                    TokenLimit = perMinute,
+                    TokensPerPeriod = Math.Max(1, perMinute / 6),
+                    ReplenishmentPeriod = TimeSpan.FromSeconds(10),
+                    AutoReplenishment = true,
+                    QueueLimit = 0,
+                });
+            });
+        });
+    }
+
+    public static IApplicationBuilder UseSecurityHeaders(this IApplicationBuilder app, IWebHostEnvironment environment)
+    {
+        var sendHsts = !environment.IsDevelopment();
+
+        return app.Use((context, next) =>
+        {
+            context.Response.OnStarting(() =>
+            {
+                var headers = context.Response.Headers;
+                headers.XContentTypeOptions = "nosniff";
+                headers.XFrameOptions = "DENY";
+                headers["Referrer-Policy"] = "no-referrer";
+                headers.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'none'";
+
+                if (sendHsts && context.Request.IsHttps)
+                {
+                    headers.StrictTransportSecurity = "max-age=31536000; includeSubDomains";
+                }
+
+                return Task.CompletedTask;
+            });
+
+            return next(context);
+        });
+    }
+}

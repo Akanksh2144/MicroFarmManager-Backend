@@ -44,6 +44,8 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<SeedLotRecord> SeedLots => Set<SeedLotRecord>();
 
+    public DbSet<SupplierRecord> Suppliers => Set<SupplierRecord>();
+
     public DbSet<InventoryTransactionRecord> InventoryTransactions => Set<InventoryTransactionRecord>();
 
     public DbSet<SalesOrderAllocationRecord> SalesOrderAllocations => Set<SalesOrderAllocationRecord>();
@@ -59,6 +61,10 @@ public sealed class MicroFarmDbContext : DbContext
     public DbSet<InventoryBalanceRecord> InventoryBalances => Set<InventoryBalanceRecord>();
 
     public DbSet<SystemAlertRecord> SystemAlerts => Set<SystemAlertRecord>();
+
+    public DbSet<ProductRecipeItemRecord> ProductRecipeItems => Set<ProductRecipeItemRecord>();
+
+    public DbSet<ProductionPlanVersionRecord> ProductionPlanVersions => Set<ProductionPlanVersionRecord>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -92,6 +98,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("crop_varieties");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_crop_varieties_crop_org, so a new crop is inserted first.
+            entity.HasOne<CropRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.CropId, record.OrganizationId })
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId });
         });
 
         modelBuilder.Entity<GrowingRecipeRecord>(entity =>
@@ -99,6 +111,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("growing_recipes");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_growing_recipes_variety_org, so a new variety is inserted first.
+            entity.HasOne<CropVarietyRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.CropVarietyId, record.OrganizationId })
+                .HasPrincipalKey(variety => new { variety.Id, variety.OrganizationId });
         });
 
         modelBuilder.Entity<CustomerRecord>(entity =>
@@ -125,16 +143,25 @@ public sealed class MicroFarmDbContext : DbContext
         modelBuilder.Entity<SalesOrderLineRecord>(entity =>
         {
             entity.ToTable("sales_order_lines");
+            entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
             entity.Property(record => record.LineSubtotal).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.LineTax).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.LineTotal).ValueGeneratedOnAddOrUpdate();
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_sales_order_lines_order_org. Declaring it is what makes
+            // EF insert the order before its lines in a single SaveChanges.
+            entity.HasOne<SalesOrderRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.SalesOrderId, record.OrganizationId })
+                .HasPrincipalKey(order => new { order.Id, order.OrganizationId });
         });
 
         modelBuilder.Entity<BatchRecord>(entity =>
         {
             entity.ToTable("batches");
+            entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
             entity.Property(record => record.WasteGrams).HasDefaultValueSql("0.0");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
@@ -160,6 +187,20 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.ReceivedDate).HasDefaultValueSql("CURRENT_DATE");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_seed_lots_supplier_org, so a new supplier is inserted first.
+            entity.HasOne<SupplierRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.SupplierId, record.OrganizationId })
+                .HasPrincipalKey(supplier => new { supplier.Id, supplier.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
+        });
+
+        modelBuilder.Entity<SupplierRecord>(entity =>
+        {
+            entity.ToTable("suppliers");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
         modelBuilder.Entity<InventoryTransactionRecord>(entity =>
@@ -168,6 +209,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_inv_tx_balance_org, so a new balance is inserted first.
+            entity.HasOne<InventoryBalanceRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.BalanceId, record.OrganizationId })
+                .HasPrincipalKey(balance => new { balance.Id, balance.OrganizationId });
         });
 
         modelBuilder.Entity<SalesOrderAllocationRecord>(entity =>
@@ -175,6 +222,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("sales_order_allocations");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_order_alloc_stock_org.
+            entity.HasOne<PackagedStockRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.PackagedStockId, record.OrganizationId })
+                .HasPrincipalKey(stock => new { stock.Id, stock.OrganizationId });
         });
 
         modelBuilder.Entity<ProductRecord>(entity =>
@@ -183,6 +236,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_products_variety_org, so a new variety is inserted first.
+            entity.HasOne<CropVarietyRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.CropVarietyId, record.OrganizationId })
+                .HasPrincipalKey(variety => new { variety.Id, variety.OrganizationId });
         });
 
         modelBuilder.Entity<HarvestLogRecord>(entity =>
@@ -196,6 +255,7 @@ public sealed class MicroFarmDbContext : DbContext
         modelBuilder.Entity<PackagedStockRecord>(entity =>
         {
             entity.ToTable("packaged_stock");
+            entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
             entity.Property(record => record.UnitsAvailable).ValueGeneratedOnAddOrUpdate();
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
@@ -215,6 +275,25 @@ public sealed class MicroFarmDbContext : DbContext
             entity.Property(record => record.QuantityAvailable).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_inv_balances_location_org, so a new location is inserted first.
+            entity.HasOne<InventoryLocationRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.LocationId, record.FacilityId, record.OrganizationId })
+                .HasPrincipalKey(location => new { location.Id, location.FacilityId, location.OrganizationId });
+
+            // Mirror fk_inv_balances_consumable_org and fk_inv_balances_seed_lot_org, so an item
+            // created together with its opening stock is inserted before the balance.
+            entity.HasOne<ConsumableItemRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.ConsumableItemId, record.OrganizationId })
+                .HasPrincipalKey(item => new { item.Id, item.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasOne<SeedLotRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.SeedLotId, record.OrganizationId })
+                .HasPrincipalKey(lot => new { lot.Id, lot.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<SystemAlertRecord>(entity =>
@@ -222,6 +301,30 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("system_alerts");
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Metadata).HasColumnType("jsonb");
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<ProductRecipeItemRecord>(entity =>
+        {
+            entity.ToTable("product_recipe_items");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            // Mirrors fk_recipe_items_product_org and uq_recipe_items_prod_variety,
+            // so a new product is inserted before its items and replacing a blend
+            // deletes the old rows before inserting the new ones.
+            entity.HasOne<ProductRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.ProductId, record.OrganizationId })
+                .HasPrincipalKey(product => new { product.Id, product.OrganizationId });
+            entity.HasIndex(record => new { record.ProductId, record.CropVarietyId }).IsUnique();
+        });
+
+        modelBuilder.Entity<ProductionPlanVersionRecord>(entity =>
+        {
+            entity.ToTable("production_plan_versions");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.Summary).HasColumnType("jsonb");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
