@@ -5,6 +5,7 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 using MicroFarmManager.Api.Security;
 
@@ -538,7 +539,7 @@ public static partial class InventoryEndpoints
             }
 
             var supplierName = EndpointHelpers.NullIfBlank(request.SupplierName) ?? "Unspecified supplier";
-            if (supplierName.Length > 200 || request.Notes?.Trim().Length > 2000)
+            if (supplierName.Length > 150 || request.Notes?.Trim().Length > 2000)
             {
                 return EndpointHelpers.Invalid("Text", "Supplier name or notes are too long.");
             }
@@ -581,12 +582,12 @@ public static partial class InventoryEndpoints
             }
             else
             {
-                var nameKey = supplierName.ToLower();
-                supplier = await db.Suppliers
-                    .Where(s => s.IsActive && s.Name.ToLower() == nameKey)
-                    .OrderBy(s => s.CreatedAt)
-                    .FirstOrDefaultAsync(cancellationToken)
-                    .ConfigureAwait(false);
+                // uq_suppliers_org_name is on lower(name) and covers archived suppliers, so the lookup must too.
+                var nameKey = supplierName.ToLowerInvariant();
+                Task<SupplierRecord?> FindByName() => db.Suppliers
+                    .FirstOrDefaultAsync(s => s.Name.ToLower() == nameKey, cancellationToken);
+
+                supplier = await FindByName().ConfigureAwait(false);
                 if (supplier is null)
                 {
                     supplier = new SupplierRecord
@@ -598,10 +599,30 @@ public static partial class InventoryEndpoints
                         UpdatedByUserId = userId,
                     };
                     db.Suppliers.Add(supplier);
+                    try
+                    {
+                        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (DbUpdateException e) when (e.InnerException is PostgresException
+                    {
+                        SqlState: PostgresErrorCodes.UniqueViolation,
+                        ConstraintName: "uq_suppliers_org_name",
+                    })
+                    {
+                        // A concurrent request created the same supplier first.
+                        db.ChangeTracker.Clear();
+                        supplier = await FindByName().ConfigureAwait(false)
+                            ?? throw new InvalidOperationException("Supplier vanished after a duplicate-name conflict.");
+                    }
+                }
+                else if (!supplier.IsActive)
+                {
+                    supplier.IsActive = true;
+                    supplier.UpdatedByUserId = userId;
                 }
             }
 
-            var lotKey = lotNumber.ToLower();
+            var lotKey = lotNumber.ToLowerInvariant();
             var duplicate = await db.SeedLots
                 .AnyAsync(s => s.SupplierId == supplier.Id && s.LotNumber.ToLower() == lotKey, cancellationToken)
                 .ConfigureAwait(false);
@@ -661,7 +682,7 @@ public static partial class InventoryEndpoints
                     lot.InitialQuantityGrams,
                     lot.CostPerGram,
                     lot.Notes,
-                    DateTimeOffset.UtcNow)),
+                    lot.CreatedAt)),
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateSeedLot")

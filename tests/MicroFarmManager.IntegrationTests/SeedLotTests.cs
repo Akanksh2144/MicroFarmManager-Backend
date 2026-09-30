@@ -69,6 +69,39 @@ public sealed class SeedLotTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ArchivedSupplierIsReusedByName()
+    {
+        var farm = await factory.CreateFarmAsync("seedarch");
+        var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
+
+        var first = await farm.Client.PostExpectingAsync("/api/v1/inventory/seed-lots", new
+        {
+            cropVarietyId = varietyId,
+            lotNumber = "A-1",
+            supplierName = "Old Seed House",
+            quantityGrams = 100m,
+        }, HttpStatusCode.Created);
+        Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
+            "update public.suppliers set is_active = false where id = (select supplier_id from public.seed_lots where id = @id) returning is_active",
+            first.Id()));
+
+        var second = await farm.Client.PostExpectingAsync("/api/v1/inventory/seed-lots", new
+        {
+            cropVarietyId = varietyId,
+            lotNumber = "A-2",
+            supplierName = "old seed house",
+            quantityGrams = 100m,
+        }, HttpStatusCode.Created);
+
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select is_active from public.suppliers where id = (select supplier_id from public.seed_lots where id = @id)",
+            second.Id()));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(distinct supplier_id) from public.seed_lots where organization_id = (select organization_id from public.seed_lots where id = @id)",
+            second.Id()));
+    }
+
+    [IntegrationFact]
     public async Task InvalidSeedLotsAreRejected()
     {
         var farm = await factory.CreateFarmAsync("seedbad");
