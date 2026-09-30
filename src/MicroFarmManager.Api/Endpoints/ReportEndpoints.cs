@@ -1,3 +1,4 @@
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -7,9 +8,19 @@ namespace MicroFarmManager.Api.Endpoints;
 
 public static class ReportEndpoints
 {
+    private const int MaxTraceRows = 500;
+
+    private static string QualityLabel(HarvestQualityGrade grade) => grade switch
+    {
+        HarvestQualityGrade.GradeA => "Grade A",
+        HarvestQualityGrade.GradeB => "Grade B",
+        HarvestQualityGrade.Substandard => "Substandard",
+        _ => "Cull",
+    };
+
     public static IEndpointRouteBuilder MapReportEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/reports").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/reports").RequireAuthorization().RequireActiveMember();
 
         // 1. Agronomic Yield Report
         group.MapGet("/yield", async (
@@ -171,7 +182,8 @@ public static class ReportEndpoints
                 }
             });
         })
-        .WithName("GetYieldReport");
+        .WithName("GetYieldReport")
+        .RequirePermission(ReadAccess.Reports);
 
         // 2. Loss & Cull Report
         group.MapGet("/loss", async (
@@ -289,7 +301,8 @@ public static class ReportEndpoints
                 }
             });
         })
-        .WithName("GetLossReport");
+        .WithName("GetLossReport")
+        .RequirePermission(ReadAccess.Reports);
 
         // 3. Unit Economics Report
         group.MapGet("/economics", async (
@@ -371,7 +384,8 @@ public static class ReportEndpoints
                 }
             });
         })
-        .WithName("GetEconomicsReport");
+        .WithName("GetEconomicsReport")
+        .RequirePermission(ReadAccess.Reports);
 
         // 4. Capacity Utilization Report
         group.MapGet("/capacity", async (
@@ -448,83 +462,150 @@ public static class ReportEndpoints
                 }
             });
         })
-        .WithName("GetCapacityReport");
+        .WithName("GetCapacityReport")
+        .RequirePermission(ReadAccess.Reports);
 
         // 5. Traceability End-to-End Report
         group.MapGet("/traceability", async (
             [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
             string? search,
             CancellationToken cancellationToken) =>
         {
-            var batches = await db.Batches
-                .AsNoTracking()
-                .OrderByDescending(b => b.CreatedAt)
-                .Take(50)
+            var trace = await (
+                    from allocation in db.SalesOrderAllocations.AsNoTracking()
+                    join order in db.SalesOrders.AsNoTracking() on allocation.SalesOrderId equals order.Id
+                    join stock in db.PackagedStock.AsNoTracking() on allocation.PackagedStockId equals stock.Id
+                    join harvest in db.HarvestLogs.AsNoTracking() on stock.PrimaryHarvestLogId equals harvest.Id
+                    join batch in db.Batches.AsNoTracking() on harvest.BatchId equals batch.Id
+                    where order.Status != SalesOrderStatus.Cancelled
+                    orderby allocation.AllocatedAt descending
+                    select new
+                    {
+                        allocation.Id,
+                        order.OrderNumber,
+                        order.CustomerId,
+                        stock.ProductId,
+                        stock.PackageLotNumber,
+                        stock.FacilityId,
+                        harvest.HarvestedAt,
+                        harvest.HarvestedByUserId,
+                        harvest.QualityGrade,
+                        BatchId = batch.Id,
+                        batch.BatchNumber,
+                        batch.CropVarietyId,
+                        batch.RecipeName,
+                    })
+                .Take(MaxTraceRows)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            var orders = await db.SalesOrders
-                .AsNoTracking()
-                .OrderByDescending(o => o.TargetDeliveryDate)
-                .Take(50)
+            var customerIds = trace.Select(t => t.CustomerId).Distinct().ToList();
+            var customers = await db.Customers.AsNoTracking()
+                .Where(c => customerIds.Contains(c.Id))
+                .ToDictionaryAsync(c => c.Id, c => c.Name, cancellationToken)
+                .ConfigureAwait(false);
+
+            var productIds = trace.Select(t => t.ProductId).Distinct().ToList();
+            var products = await db.Products.AsNoTracking()
+                .Where(p => productIds.Contains(p.Id))
+                .ToDictionaryAsync(p => p.Id, p => p.Name, cancellationToken)
+                .ConfigureAwait(false);
+
+            var varietyIds = trace.Where(t => t.CropVarietyId.HasValue).Select(t => t.CropVarietyId!.Value).Distinct().ToList();
+            var varieties = await (
+                    from variety in db.CropVarieties.AsNoTracking()
+                    join crop in db.Crops.AsNoTracking() on variety.CropId equals crop.Id
+                    where varietyIds.Contains(variety.Id)
+                    select new { variety.Id, Label = crop.Name + " - " + variety.Name })
+                .ToDictionaryAsync(v => v.Id, v => v.Label, cancellationToken)
+                .ConfigureAwait(false);
+
+            var facilityIds = trace.Select(t => t.FacilityId).Distinct().ToList();
+            var facilities = await db.Facilities.AsNoTracking()
+                .Where(f => facilityIds.Contains(f.Id))
+                .ToDictionaryAsync(f => f.Id, f => f.Name, cancellationToken)
+                .ConfigureAwait(false);
+
+            var batchIds = trace.Select(t => t.BatchId).Distinct().ToList();
+            var seedLotsByBatch = (await (
+                    from transaction in db.InventoryTransactions.AsNoTracking()
+                    join lot in db.SeedLots.AsNoTracking() on transaction.SeedLotId equals lot.Id
+                    where transaction.BatchId != null && batchIds.Contains(transaction.BatchId.Value)
+                    select new { BatchId = transaction.BatchId!.Value, lot.LotNumber })
+                .Distinct()
                 .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
+                .ConfigureAwait(false))
+                .GroupBy(x => x.BatchId)
+                .ToDictionary(g => g.Key, g => string.Join(", ", g.Select(x => x.LotNumber).Order(StringComparer.Ordinal)));
 
-            var customers = await db.Customers
-                .AsNoTracking()
-                .ToDictionaryAsync(c => c.Id, cancellationToken)
-                .ConfigureAwait(false);
-
-            var rows = new List<TraceabilityReportRowDto>();
-
-            var index = 0;
-            foreach (var b in batches)
+            var harvesterIds = trace.Where(t => t.HarvestedByUserId.HasValue).Select(t => t.HarvestedByUserId!.Value).Distinct().ToArray();
+            var harvesters = new Dictionary<Guid, string>();
+            if (harvesterIds.Length > 0)
             {
-                var relatedOrder = orders.Skip(index % Math.Max(1, orders.Count)).FirstOrDefault();
-                CustomerRecord? customer = null;
-                if (relatedOrder != null)
+                var farmId = tenant.FarmId.Value;
+                var names = await db.Database
+                    .SqlQuery<string>($"""
+                        select user_id::text || '|' || coalesce(nullif(btrim(display_name), ''), invited_email) as "Value"
+                        from public.organization_memberships
+                        where organization_id = {farmId} and user_id = any({harvesterIds})
+                        """)
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                foreach (var entry in names)
                 {
-                    customers.TryGetValue(relatedOrder.CustomerId, out customer);
+                    var separator = entry.IndexOf('|');
+                    if (separator > 0 && Guid.TryParse(entry.AsSpan(0, separator), out var id))
+                    {
+                        harvesters[id] = entry[(separator + 1)..];
+                    }
                 }
-
-                index++;
-                var harvestDate = b.ActualHarvestAt?.ToString("yyyy-MM-dd") ?? b.PlannedHarvestAt.ToString("yyyy-MM-dd");
-
-                rows.Add(new TraceabilityReportRowDto(
-                    $"TRC-{rows.Count + 1:D2}",
-                    relatedOrder?.OrderNumber ?? $"ORD-2026-{index:D3}",
-                    customer?.Name ?? "Metro Culinary Collective",
-                    harvestDate,
-                    b.BatchNumber,
-                    string.IsNullOrWhiteSpace(b.RecipeName) ? "Commercial Crop" : b.RecipeName,
-                    "Rack Bay A, Tier 2-3",
-                    $"LOT-CERT-{b.BatchNumber}",
-                    "Lead Grower",
-                    "Passed USDA/GAP"));
             }
+
+            var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+
+            var rows = trace.Select(t => new TraceabilityReportRowDto(
+                t.Id.ToString(),
+                t.OrderNumber,
+                customers.GetValueOrDefault(t.CustomerId, "Unknown customer"),
+                FarmClock.DateInZone(t.HarvestedAt, timeZone).ToString("yyyy-MM-dd"),
+                t.BatchNumber,
+                t.CropVarietyId is { } varietyId && varieties.TryGetValue(varietyId, out var label)
+                    ? label
+                    : products.GetValueOrDefault(t.ProductId, string.IsNullOrWhiteSpace(t.RecipeName) ? "Unknown crop" : t.RecipeName),
+                $"{facilities.GetValueOrDefault(t.FacilityId, "Unknown facility")} / lot {t.PackageLotNumber}",
+                seedLotsByBatch.GetValueOrDefault(t.BatchId, "Not recorded"),
+                t.HarvestedByUserId is { } harvester ? harvesters.GetValueOrDefault(harvester, "Former member") : "Not recorded",
+                QualityLabel(t.QualityGrade))).ToList();
 
             if (!string.IsNullOrWhiteSpace(search))
             {
-                var term = search.Trim().ToLowerInvariant();
+                var term = search.Trim();
                 rows = rows.Where(r =>
-                    r.BatchId.ToLowerInvariant().Contains(term) ||
-                    r.CustomerName.ToLowerInvariant().Contains(term) ||
-                    r.OrderId.ToLowerInvariant().Contains(term) ||
-                    r.CropName.ToLowerInvariant().Contains(term) ||
-                    r.SeedLotCertificate.ToLowerInvariant().Contains(term)).ToList();
+                    r.BatchId.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    r.CustomerName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    r.OrderId.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    r.CropName.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    r.RackLocation.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    r.SeedLotCertificate.Contains(term, StringComparison.OrdinalIgnoreCase)).ToList();
             }
+
+            var tracedBatches = rows.Select(r => r.BatchId).Distinct(StringComparer.Ordinal).Count();
+            var passedRows = rows.Count(r => r.SafetyStatus is "Grade A" or "Grade B");
 
             return Results.Ok(new
             {
                 rows,
                 kpis = new
                 {
-                    totalTracedBatches = rows.Count,
-                    verifiedSafetyPassRate = 100m,
+                    totalTracedBatches = tracedBatches,
+                    verifiedSafetyPassRate = rows.Count == 0 ? 0m : Math.Round(passedRows * 100m / rows.Count, 1),
                 }
             });
         })
-        .WithName("GetTraceabilityReport");
+        .WithName("GetTraceabilityReport")
+        .RequirePermission(ReadAccess.Traceability);
 
         return app;
     }

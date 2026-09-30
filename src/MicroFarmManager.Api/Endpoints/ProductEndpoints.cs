@@ -18,7 +18,7 @@ public static partial class ProductEndpoints
 {
     public static IEndpointRouteBuilder MapProductEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/products").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/products").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,

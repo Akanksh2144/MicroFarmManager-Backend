@@ -1,3 +1,5 @@
+using MicroFarmManager.Api.Errors;
+using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 
@@ -5,14 +7,12 @@ namespace MicroFarmManager.Api.Endpoints;
 
 internal static class EndpointHelpers
 {
-    // Raised by the schema's plan-limit triggers (enforce_plan_limits).
-    private const string PlanLimitReached = "53400";
-
     /// <summary>
     /// The schema carries real constraints (unique batch numbers, production
     /// type integrity, timeline ordering). Translating them into HTTP responses
     /// makes the database the single validation authority instead of duplicating
-    /// every rule in C#.
+    /// every rule in C#. A concurrent write to a row-versioned record becomes a
+    /// 409; server faults propagate to the exception handler.
     /// </summary>
     public static async Task<IResult> SaveAsync(
         DbContext db,
@@ -24,39 +24,14 @@ internal static class EndpointHelpers
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             return onSuccess();
         }
-        catch (DbUpdateException exception) when (exception.InnerException is PostgresException postgres)
+        catch (DbUpdateConcurrencyException)
         {
-            return postgres.SqlState switch
-            {
-                PostgresErrorCodes.UniqueViolation => Results.Problem(
-                    title: "Duplicate value",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status409Conflict),
-                PostgresErrorCodes.ForeignKeyViolation => Results.Problem(
-                    title: "Related record not found",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status400BadRequest),
-                PostgresErrorCodes.CheckViolation => Results.Problem(
-                    title: "Constraint violated",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status400BadRequest),
-                PostgresErrorCodes.NotNullViolation => Results.Problem(
-                    title: "Missing required value",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status400BadRequest),
-                PostgresErrorCodes.RaiseException => Results.Problem(
-                    title: "Business rule violated",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status409Conflict),
-                PlanLimitReached => Results.Problem(
-                    title: "Plan limit reached",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status402PaymentRequired),
-                _ => Results.Problem(
-                    title: "Database error",
-                    detail: Describe(postgres),
-                    statusCode: StatusCodes.Status500InternalServerError),
-            };
+            return PostgresProblems.Concurrency();
+        }
+        catch (DbUpdateException exception) when (exception.InnerException is PostgresException postgres
+            && PostgresProblems.TryMap(postgres, out var problem))
+        {
+            return problem;
         }
     }
 
@@ -82,6 +57,13 @@ internal static class EndpointHelpers
         }
     }
 
+    /// <summary>The organization's IANA time zone; null or unknown zones read as UTC in FarmClock.</summary>
+    public static Task<string?> FarmTimeZoneAsync(MicroFarmDbContext db, CancellationToken cancellationToken) =>
+        db.Organizations
+            .AsNoTracking()
+            .Select(o => (string?)o.Timezone)
+            .FirstOrDefaultAsync(cancellationToken);
+
     public static IResult InUse(string detail) => Results.Problem(
         title: "Record in use",
         detail: detail,
@@ -95,9 +77,4 @@ internal static class EndpointHelpers
         {
             [field] = [message],
         });
-
-    private static string Describe(PostgresException postgres) =>
-        string.IsNullOrWhiteSpace(postgres.ConstraintName)
-            ? postgres.MessageText
-            : $"{postgres.MessageText} (constraint: {postgres.ConstraintName})";
 }

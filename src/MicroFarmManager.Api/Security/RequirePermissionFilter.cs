@@ -27,8 +27,40 @@ public sealed class RequirePermissionFilter(params string[] anyOf) : IEndpointFi
     }
 }
 
+/// <summary>
+/// Endpoint filter for routes that any member of the farm may use (reference
+/// data, notifications). Rejects callers whose token still names the farm
+/// after their membership was removed or suspended.
+/// </summary>
+public sealed class RequireActiveMemberFilter : IEndpointFilter
+{
+    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var checker = context.HttpContext.RequestServices.GetRequiredService<IPermissionChecker>();
+        if (!await checker.IsActiveMemberAsync(context.HttpContext.RequestAborted).ConfigureAwait(false))
+        {
+            return PermissionAuthorizationExtensions.NotAMember();
+        }
+
+        return await next(context).ConfigureAwait(false);
+    }
+}
+
 public static class PermissionAuthorizationExtensions
 {
+    /// <summary>Requires an active membership in the resolved tenant for every route in the group.</summary>
+    public static TBuilder RequireActiveMember<TBuilder>(this TBuilder builder)
+        where TBuilder : IEndpointConventionBuilder
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        return builder.AddEndpointFilter(new RequireActiveMemberFilter());
+    }
+
+    public static IResult NotAMember() => Results.Problem(
+        title: "Not a member of this farm",
+        detail: "Your access to this farm has been removed or suspended. Ask an owner to restore it, or switch farms.",
+        statusCode: StatusCodes.Status403Forbidden);
+
     /// <summary>
     /// Requires the caller to hold at least one of the given permission codes
     /// in the resolved tenant. Runs after tenant resolution, before the handler.

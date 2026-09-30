@@ -16,7 +16,7 @@ public static class HarvestAllocationEndpoints
 {
     public static IEndpointRouteBuilder MapHarvestAllocationEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/harvest").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/harvest").RequireAuthorization().RequireActiveMember();
 
         group.MapPost("/log", async (
             LogHarvestRequest request,
@@ -185,7 +185,8 @@ public static class HarvestAllocationEndpoints
 
             return Results.Ok(responses);
         })
-        .WithName("ListHarvestLogs");
+        .WithName("ListHarvestLogs")
+        .RequirePermission(ReadAccess.Harvest);
 
         group.MapPost("/allocate", async (
             AllocateHarvestRequest request,
@@ -223,7 +224,15 @@ public static class HarvestAllocationEndpoints
                 return Results.NotFound(new { error = "Associated sales order not found" });
             }
 
-            if (order.Status is SalesOrderStatus.Delivered or SalesOrderStatus.Cancelled)
+            if (order.Status is SalesOrderStatus.Draft)
+            {
+                return Results.Problem(
+                    title: "Order not confirmed",
+                    detail: "Confirm the order before allocating stock to it.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (order.Status is not (SalesOrderStatus.Confirmed or SalesOrderStatus.InPreparation or SalesOrderStatus.Packed))
             {
                 return Results.Problem(
                     title: "Order closed",
@@ -280,6 +289,15 @@ public static class HarvestAllocationEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
+            var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            if (stock.BestByDate < FarmClock.TodayInZone(timeZone, DateTimeOffset.UtcNow))
+            {
+                return Results.Problem(
+                    title: "Lot past best-by",
+                    detail: $"This lot was best by {stock.BestByDate:yyyy-MM-dd} and cannot be sold.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
             var available = stock.UnitsOnHand - stock.UnitsReserved;
             if (request.Quantity > available)
             {
@@ -293,21 +311,34 @@ public static class HarvestAllocationEndpoints
 
             var now = DateTimeOffset.UtcNow;
 
-            var allocation = new SalesOrderAllocationRecord
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = tenant.FarmId.Value,
-                FacilityId = order.FacilityId,
-                SalesOrderId = order.Id,
-                SalesOrderLineId = line.Id,
-                PackagedStockId = stock.Id,
-                QuantityAllocated = request.Quantity,
-                QuantityFulfilled = request.Quantity,
-                AllocatedAt = now,
-                FulfilledAt = now,
-            };
+            var allocation = await db.SalesOrderAllocations
+                .FirstOrDefaultAsync(a => a.SalesOrderLineId == line.Id && a.PackagedStockId == stock.Id, cancellationToken)
+                .ConfigureAwait(false);
 
-            db.SalesOrderAllocations.Add(allocation);
+            if (allocation is null)
+            {
+                allocation = new SalesOrderAllocationRecord
+                {
+                    Id = Guid.NewGuid(),
+                    OrganizationId = tenant.FarmId.Value,
+                    FacilityId = order.FacilityId,
+                    SalesOrderId = order.Id,
+                    SalesOrderLineId = line.Id,
+                    PackagedStockId = stock.Id,
+                    QuantityAllocated = request.Quantity,
+                    QuantityFulfilled = request.Quantity,
+                    AllocatedAt = now,
+                    FulfilledAt = now,
+                };
+
+                db.SalesOrderAllocations.Add(allocation);
+            }
+            else
+            {
+                allocation.QuantityAllocated += request.Quantity;
+                allocation.QuantityFulfilled += request.Quantity;
+                allocation.FulfilledAt = now;
+            }
 
             // Update line fulfillment progress
             line.QuantityAllocated += request.Quantity;
@@ -439,7 +470,8 @@ public static class HarvestAllocationEndpoints
 
             return Results.Ok(responses);
         })
-        .WithName("ListHarvestAllocations");
+        .WithName("ListHarvestAllocations")
+        .RequirePermission(ReadAccess.Harvest);
 
         return app;
     }

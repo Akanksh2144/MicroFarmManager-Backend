@@ -141,6 +141,7 @@ public sealed class MicroFarmDbContext : DbContext
         modelBuilder.Entity<SalesOrderLineRecord>(entity =>
         {
             entity.ToTable("sales_order_lines");
+            entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
             entity.Property(record => record.LineSubtotal).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.LineTax).ValueGeneratedOnAddOrUpdate();
@@ -158,6 +159,7 @@ public sealed class MicroFarmDbContext : DbContext
         modelBuilder.Entity<BatchRecord>(entity =>
         {
             entity.ToTable("batches");
+            entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
@@ -235,6 +237,7 @@ public sealed class MicroFarmDbContext : DbContext
         modelBuilder.Entity<PackagedStockRecord>(entity =>
         {
             entity.ToTable("packaged_stock");
+            entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
             entity.Property(record => record.UnitsAvailable).ValueGeneratedOnAddOrUpdate();
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);

@@ -72,6 +72,40 @@ public sealed class RequirePermissionFilterTests
         Assert.Equal(new[] { "orders:edit", "orders:fulfill" }, checker.RequestedCodes);
     }
 
+    [Fact]
+    public async Task ActiveMemberFilterRejectsRemovedMember()
+    {
+        var filter = new RequireActiveMemberFilter();
+        var (context, invocation) = CreateInvocation(new FakePermissionChecker { IsMember = false });
+        var nextCalled = false;
+
+        var result = await filter.InvokeAsync(invocation, _ =>
+        {
+            nextCalled = true;
+            return ValueTask.FromResult<object?>(Results.Ok());
+        });
+
+        Assert.False(nextCalled);
+        await Assert.IsAssignableFrom<IResult>(result).ExecuteAsync(context);
+        Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task ActiveMemberFilterPassesActiveMember()
+    {
+        var filter = new RequireActiveMemberFilter();
+        var (_, invocation) = CreateInvocation(new FakePermissionChecker());
+        var nextCalled = false;
+
+        await filter.InvokeAsync(invocation, _ =>
+        {
+            nextCalled = true;
+            return ValueTask.FromResult<object?>(Results.Ok());
+        });
+
+        Assert.True(nextCalled);
+    }
+
     private static (DefaultHttpContext Context, EndpointFilterInvocationContext Invocation) CreateInvocation(
         IPermissionChecker checker)
     {
@@ -88,6 +122,11 @@ public sealed class RequirePermissionFilterTests
         private readonly HashSet<string> _granted = new(granted, StringComparer.Ordinal);
 
         public IReadOnlyCollection<string> RequestedCodes { get; private set; } = [];
+
+        public bool IsMember { get; init; } = true;
+
+        public Task<bool> IsActiveMemberAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(IsMember);
 
         public Task<bool> HasPermissionAsync(string permissionCode, CancellationToken cancellationToken = default)
         {

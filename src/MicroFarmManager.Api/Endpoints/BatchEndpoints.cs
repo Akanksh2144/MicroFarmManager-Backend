@@ -16,7 +16,7 @@ public static class BatchEndpoints
 {
     public static IEndpointRouteBuilder MapBatchEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/batches").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/batches").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -43,15 +43,26 @@ public static class BatchEndpoints
                 query = query.Where(batch => batch.FacilityId == facility);
             }
 
-            var batches = await query
+            var active = await query
+                .Where(batch => batch.Status != BatchStatus.Completed && batch.Status != BatchStatus.Terminated)
                 .OrderBy(batch => batch.PlannedHarvestAt)
                 .Take(500)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
+            var finished = await query
+                .Where(batch => batch.Status == BatchStatus.Completed || batch.Status == BatchStatus.Terminated)
+                .OrderByDescending(batch => batch.PlannedHarvestAt)
+                .Take(200)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            var batches = active.Concat(finished.OrderBy(batch => batch.PlannedHarvestAt));
+
             return Results.Ok(batches.Select(BatchResponse.From).ToList());
         })
-        .WithName("ListBatches");
+        .WithName("ListBatches")
+        .RequirePermission(ReadAccess.Batches);
 
         group.MapGet("/{id:guid}", async (
             Guid id,
@@ -67,7 +78,8 @@ public static class BatchEndpoints
                 ? Results.NotFound()
                 : Results.Ok(BatchResponse.From(batch));
         })
-        .WithName("GetBatch");
+        .WithName("GetBatch")
+        .RequirePermission(ReadAccess.Batches);
 
         group.MapPost("/", async (
             CreateBatchRequest request,

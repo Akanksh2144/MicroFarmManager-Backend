@@ -1,4 +1,5 @@
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Operations;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -11,7 +12,7 @@ public static class NotificationEndpoints
 {
     public static IEndpointRouteBuilder MapNotificationEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/notifications").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/notifications").RequireAuthorization().RequireActiveMember();
 
         // 1. List active alerts for current organization
         group.MapGet("/", async (
@@ -151,132 +152,29 @@ public static class NotificationEndpoints
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
-            var now = DateTimeOffset.UtcNow;
-            var today = DateOnly.FromDateTime(now.UtcDateTime);
-            var newAlerts = new List<SystemAlertRecord>();
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await OperationalAlertScanner.LockAsync(db, cancellationToken).ConfigureAwait(false);
 
-            // 1. Check for batches overdue for harvest
-            var overdueBatches = await db.Batches
-                .Where(b => (b.Status == BatchStatus.Growing || b.Status == BatchStatus.Harvesting)
-                         && b.PlannedHarvestAt < now.AddHours(-4))
-                .ToListAsync(cancellationToken)
+            var newAlerts = await OperationalAlertScanner.ScanAsync(db, tenant.FarmId.Value, DateTimeOffset.UtcNow, cancellationToken)
                 .ConfigureAwait(false);
-
-            foreach (var b in overdueBatches)
-            {
-                var existing = await db.SystemAlerts
-                    .AnyAsync(a => a.EntityId == b.Id && a.AlertType == "harvest_overdue" && !a.IsDismissed, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (!existing)
-                {
-                    var alert = new SystemAlertRecord
-                    {
-                        Id = Guid.NewGuid(),
-                        OrganizationId = tenant.FarmId.Value,
-                        FacilityId = b.FacilityId,
-                        AlertType = "harvest_overdue",
-                        Severity = "critical",
-                        Title = $"Harvest Overdue: {b.BatchNumber}",
-                        Message = $"Batch {b.BatchNumber} ({b.RecipeName}) was scheduled for harvest at {b.PlannedHarvestAt:g} and requires immediate cutting.",
-                        EntityType = "batch",
-                        EntityId = b.Id,
-                        IsRead = false,
-                        IsDismissed = false,
-                        CreatedAt = DateTimeOffset.UtcNow,
-                        UpdatedAt = DateTimeOffset.UtcNow,
-                    };
-                    db.SystemAlerts.Add(alert);
-                    newAlerts.Add(alert);
-                }
-            }
-
-            // 2. Check for upcoming sales orders nearing delivery cutoff
-            var imminentOrders = await db.SalesOrders
-                .Where(o => o.TargetDeliveryDate <= today.AddDays(1)
-                         && o.Status != SalesOrderStatus.Delivered
-                         && o.Status != SalesOrderStatus.Cancelled
-                         && o.FulfillmentStatus != OrderFulfillmentStatus.Fulfilled)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            foreach (var o in imminentOrders)
-            {
-                var existing = await db.SystemAlerts
-                    .AnyAsync(a => a.EntityId == o.Id && a.AlertType == "order_cutoff" && !a.IsDismissed, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (!existing)
-                {
-                    var alert = new SystemAlertRecord
-                    {
-                        Id = Guid.NewGuid(),
-                        OrganizationId = tenant.FarmId.Value,
-                        AlertType = "order_cutoff",
-                        Severity = "warning",
-                        Title = $"Delivery Pending: {o.OrderNumber}",
-                        Message = $"Order {o.OrderNumber} delivery cutoff is on {o.TargetDeliveryDate:yyyy-MM-dd}. Complete packing and allocation.",
-                        EntityType = "order",
-                        EntityId = o.Id,
-                        IsRead = false,
-                        IsDismissed = false,
-                        CreatedAt = DateTimeOffset.UtcNow,
-                        UpdatedAt = DateTimeOffset.UtcNow,
-                    };
-                    db.SystemAlerts.Add(alert);
-                    newAlerts.Add(alert);
-                }
-            }
-
-            // 3. Check for expiring packaged stock
-            var expiringStock = await db.PackagedStock
-                .Where(s => s.BestByDate <= today.AddDays(2) && s.UnitsOnHand > 0 && s.Status == PackagedStockStatus.Available)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            foreach (var s in expiringStock)
-            {
-                var existing = await db.SystemAlerts
-                    .AnyAsync(a => a.EntityId == s.Id && a.AlertType == "stock_expiry" && !a.IsDismissed, cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (!existing)
-                {
-                    var alert = new SystemAlertRecord
-                    {
-                        Id = Guid.NewGuid(),
-                        OrganizationId = tenant.FarmId.Value,
-                        FacilityId = s.FacilityId,
-                        AlertType = "stock_expiry",
-                        Severity = s.BestByDate < today ? "critical" : "warning",
-                        Title = $"Stock {(s.BestByDate < today ? "Expired" : "Expiring Soon")}: Lot {s.PackageLotNumber}",
-                        Message = $"Packaged stock lot {s.PackageLotNumber} has {s.UnitsOnHand} packs expiring on {s.BestByDate:yyyy-MM-dd}.",
-                        EntityType = "packaged_stock",
-                        EntityId = s.Id,
-                        IsRead = false,
-                        IsDismissed = false,
-                        CreatedAt = DateTimeOffset.UtcNow,
-                        UpdatedAt = DateTimeOffset.UtcNow,
-                    };
-                    db.SystemAlerts.Add(alert);
-                    newAlerts.Add(alert);
-                }
-            }
 
             if (newAlerts.Count > 0)
             {
                 await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                foreach (var a in newAlerts)
+            }
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+            foreach (var a in newAlerts)
+            {
+                realtime.Publish(tenant.FarmId.Value, "alert.created", new
                 {
-                    realtime.Publish(tenant.FarmId.Value, "alert.created", new
-                    {
-                        alertId = a.Id,
-                        alertType = a.AlertType,
-                        severity = a.Severity,
-                        title = a.Title,
-                        message = a.Message,
-                    });
-                }
+                    alertId = a.Id,
+                    alertType = a.AlertType,
+                    severity = a.Severity,
+                    title = a.Title,
+                    message = a.Message,
+                });
             }
 
             return Results.Ok(new
@@ -297,7 +195,7 @@ public static class NotificationEndpoints
             });
         })
         .WithName("TriggerOperationalAuditScan")
-        .RequirePermission("production:batch_view");
+        .RequirePermission("production:batch_view", "orders:view", "inventory:view");
 
         return app;
     }

@@ -195,10 +195,13 @@ public static class OnboardingEndpoints
                 statusCode: StatusCodes.Status400BadRequest);
         }
 
-        return Results.Problem(
-            title: "Organization onboarding failed",
-            detail: detail,
-            statusCode: StatusCodes.Status500InternalServerError);
+        if (Errors.PostgresProblems.TryMap(exception, out var mapped))
+        {
+            return mapped;
+        }
+
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(exception);
+        return null!;
     }
 
     /// <summary>
@@ -240,7 +243,7 @@ public static class OnboardingEndpoints
             await using var reader = await userCmd.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
             {
-                email = reader.GetString(0);
+                email = reader.IsDBNull(0) ? "" : reader.GetString(0);
                 rawMetadata = reader.IsDBNull(1) ? null : reader.GetString(1);
                 phone = reader.IsDBNull(2) ? null : reader.GetString(2);
                 emailConfirmed = reader.GetBoolean(3);
@@ -435,15 +438,92 @@ public static class OnboardingEndpoints
         return Results.Ok(response);
     }
 
+    private static readonly HashSet<string> OnboardingCropCategories =
+        new(StringComparer.Ordinal) { "microgreens", "herbs", "flowers", "mushrooms" };
+
+    private const int MaxOnboardingCrops = 200;
+
+    private static Dictionary<string, string[]> ValidateCompletion(SaveOnboardingRequest? request)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (request?.Profile is null)
+        {
+            errors["profile"] = ["Profile details are required."];
+        }
+
+        if (request?.Farm is null)
+        {
+            errors["farm"] = ["Farm details are required."];
+            return errors;
+        }
+
+        if (request.Farm.Name?.Trim().Length > 120)
+        {
+            errors["farm.name"] = ["Farm name must be 120 characters or fewer."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Farm.Handle)
+            && !System.Text.RegularExpressions.Regex.IsMatch(request.Farm.Handle.Trim().ToLowerInvariant(), "^[a-z0-9]+(-[a-z0-9]+)*$"))
+        {
+            errors["farm.handle"] = ["Use lowercase letters, numbers, and single hyphens."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Farm.Timezone) && !IsKnownTimeZone(request.Farm.Timezone.Trim()))
+        {
+            errors["farm.timezone"] = ["Choose a valid timezone, for example Asia/Kolkata."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.Farm.CountryCode) && request.Farm.CountryCode.Trim().Length != 2)
+        {
+            errors["farm.countryCode"] = ["Country must be a 2-letter ISO code."];
+        }
+
+        var crops = (request.Crops?.Selected ?? []).Concat(request.Crops?.Custom ?? []).ToList();
+        if (crops.Any(pair => !OnboardingCropCategories.Contains(pair.Key)))
+        {
+            errors["crops"] = ["Crop categories must be microgreens, herbs, flowers or mushrooms."];
+        }
+        else if (crops.Sum(pair => pair.Value?.Count ?? 0) > MaxOnboardingCrops)
+        {
+            errors["crops"] = [$"Pick at most {MaxOnboardingCrops} crops; you can add more later."];
+        }
+        else if (crops.Any(pair => pair.Value?.Any(name => string.IsNullOrWhiteSpace(name) || name.Trim().Length > 120) == true))
+        {
+            errors["crops"] = ["Crop names must be between 1 and 120 characters."];
+        }
+
+        return errors;
+    }
+
+    private static bool IsKnownTimeZone(string timeZoneId)
+    {
+        try
+        {
+            _ = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+            return true;
+        }
+        catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException)
+        {
+            return false;
+        }
+    }
+
     private static async Task<IResult> CompleteOnboardingAsync(
         SaveOnboardingRequest request,
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] MicroFarmManager.Application.Abstractions.ITenantContext tenant,
         CancellationToken cancellationToken)
     {
         if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
         {
             return Results.Problem("Invalid identity", statusCode: StatusCodes.Status401Unauthorized);
+        }
+
+        var validationErrors = ValidateCompletion(request);
+        if (validationErrors.Count != 0)
+        {
+            return Results.ValidationProblem(validationErrors);
         }
 
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
@@ -459,11 +539,20 @@ public static class OnboardingEndpoints
                 await identityCmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            Guid? orgId = null;
-            await using (var checkCmd = connection.CreateCommand())
+            // The farm the caller is working in (token claim or active selection)
+            // is the one being onboarded; only a caller with no farm yet falls
+            // back to their oldest membership, as GET /onboarding does.
+            Guid? orgId = tenant.HasFarm ? tenant.FarmId.Value : null;
+            if (!orgId.HasValue)
             {
+                await using var checkCmd = connection.CreateCommand();
                 checkCmd.Transaction = transaction;
-                checkCmd.CommandText = "SELECT organization_id FROM public.organization_memberships WHERE user_id = @id AND status = 'active' LIMIT 1";
+                checkCmd.CommandText = """
+                    SELECT organization_id FROM public.organization_memberships
+                    WHERE user_id = @id AND status = 'active'
+                    ORDER BY created_at, organization_id
+                    LIMIT 1
+                    """;
                 checkCmd.Parameters.AddWithValue("id", userId);
                 var val = await checkCmd.ExecuteScalarAsync(cancellationToken);
                 if (val is Guid g) orgId = g;
@@ -472,30 +561,24 @@ public static class OnboardingEndpoints
             if (orgId.HasValue)
             {
                 // Rewriting organization settings is an owner/manager action. The
-                // app_roles claim can be stale before a token refresh, so fall
-                // back to the roles table inside this transaction.
-                var isAdmin = OrganizationEndpoints.HasOrgAdminRole(user);
-                if (!isAdmin)
-                {
-                    await using var roleCmd = connection.CreateCommand();
-                    roleCmd.Transaction = transaction;
-                    roleCmd.CommandText = """
-                        select 1
-                        from public.organization_memberships m
-                        join public.membership_roles mr on mr.membership_id = m.id
-                        join public.roles r on r.id = mr.role_id
-                        where m.organization_id = @org_id
-                          and m.user_id = @user_id
-                          and m.status = 'active'
-                          and r.code in ('owner', 'manager')
-                        limit 1;
-                        """;
-                    roleCmd.Parameters.AddWithValue("org_id", orgId.Value);
-                    roleCmd.Parameters.AddWithValue("user_id", userId);
-                    isAdmin = await roleCmd.ExecuteScalarAsync(cancellationToken) is not null;
-                }
-
-                if (!isAdmin)
+                // app_roles claim describes the token's farm and can be stale, so
+                // the roles table is the authority, read inside this transaction.
+                await using var roleCmd = connection.CreateCommand();
+                roleCmd.Transaction = transaction;
+                roleCmd.CommandText = """
+                    select 1
+                    from public.organization_memberships m
+                    join public.membership_roles mr on mr.membership_id = m.id
+                    join public.roles r on r.id = mr.role_id
+                    where m.organization_id = @org_id
+                      and m.user_id = @user_id
+                      and m.status = 'active'
+                      and r.code in ('owner', 'manager')
+                    limit 1;
+                    """;
+                roleCmd.Parameters.AddWithValue("org_id", orgId.Value);
+                roleCmd.Parameters.AddWithValue("user_id", userId);
+                if (await roleCmd.ExecuteScalarAsync(cancellationToken) is null)
                 {
                     await transaction.RollbackAsync(cancellationToken);
                     return Results.Problem(
@@ -512,7 +595,6 @@ public static class OnboardingEndpoints
             var timezone = string.IsNullOrWhiteSpace(request.Farm.Timezone) ? "UTC" : request.Farm.Timezone.Trim();
             var units = request.Farm.Units?.Trim().ToLowerInvariant() == "imperial" ? "imperial" : "metric";
             var country = string.IsNullOrWhiteSpace(request.Farm.CountryCode) ? "IN" : request.Farm.CountryCode.Trim().ToUpperInvariant();
-            if (country.Length > 2) country = country[..2];
             var city = request.Farm.City?.Trim() ?? "";
 
             var detailsJson = System.Text.Json.JsonSerializer.Serialize(request);
@@ -602,9 +684,9 @@ public static class OnboardingEndpoints
                     foreach (var (cat, items) in request.Crops.Selected)
                     {
                         var dbCat = cat == "flowers" ? "edible_flowers" : cat;
-                        foreach (var item in items)
+                        foreach (var item in items ?? [])
                         {
-                            var formattedName = System.Globalization.CultureInfo.CurrentCulture.TextInfo.ToTitleCase(item.Replace("-", " "));
+                            var formattedName = System.Globalization.CultureInfo.InvariantCulture.TextInfo.ToTitleCase(item.Trim().Replace("-", " "));
                             cropsToInsert.Add((formattedName, dbCat));
                         }
                     }
@@ -614,7 +696,7 @@ public static class OnboardingEndpoints
                     foreach (var (cat, items) in request.Crops.Custom)
                     {
                         var dbCat = cat == "flowers" ? "edible_flowers" : cat;
-                        foreach (var item in items)
+                        foreach (var item in items ?? [])
                         {
                             var formattedName = item.Trim();
                             cropsToInsert.Add((formattedName, dbCat));
@@ -622,28 +704,21 @@ public static class OnboardingEndpoints
                     }
                 }
 
-                foreach (var (cName, cCat) in cropsToInsert)
+                foreach (var (cName, cCat) in cropsToInsert.DistinctBy(crop => crop.name.ToLowerInvariant()))
                 {
                     await using var cropCmd = connection.CreateCommand();
                     cropCmd.Transaction = transaction;
                     cropCmd.CommandText = """
-                        DO $$
-                        DECLARE
-                            v_crop_id uuid;
-                        BEGIN
-                            SELECT id INTO v_crop_id 
-                            FROM public.crops 
-                            WHERE organization_id = @org_id AND lower(name) = lower(@name);
-
-                            IF v_crop_id IS NULL THEN
-                                INSERT INTO public.crops (organization_id, name, crop_category, is_active)
-                                VALUES (@org_id, @name, @cat::public.crop_category, true)
-                                RETURNING id INTO v_crop_id;
-
-                                INSERT INTO public.crop_varieties (organization_id, crop_id, name, is_active)
-                                VALUES (@org_id, v_crop_id, 'Standard', true);
-                            END IF;
-                        END $$;
+                        with inserted as (
+                            insert into public.crops (organization_id, name, crop_category, is_active)
+                            select @org_id, @name, cast(@cat as public.crop_category), true
+                            where not exists (
+                                select 1 from public.crops
+                                where organization_id = @org_id and lower(name) = lower(@name))
+                            returning id
+                        )
+                        insert into public.crop_varieties (organization_id, crop_id, name, is_active)
+                        select @org_id, id, 'Standard', true from inserted;
                         """;
                     cropCmd.Parameters.AddWithValue("org_id", orgId.Value);
                     cropCmd.Parameters.AddWithValue("name", cName);

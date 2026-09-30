@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.RegularExpressions;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -12,11 +13,19 @@ namespace MicroFarmManager.Api.Endpoints;
 /// Sales Orders and Order Lines management.
 /// Supports order creation, lifecycle transitions, and demand input for planning.
 /// </summary>
-public static class OrderEndpoints
+public static partial class OrderEndpoints
 {
+    private const int MaxListedOrders = 500;
+    private const int MaxOrderLines = 200;
+    private const int MaxLineQuantity = 1_000_000;
+    private const decimal MaxUnitPrice = 10_000_000m;
+
+    [GeneratedRegex("^[A-Za-z]{3}$")]
+    private static partial Regex CurrencyCode();
+
     public static IEndpointRouteBuilder MapOrderEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/orders").RequireAuthorization();
+        var group = app.MapGroup("/api/v1/orders").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
@@ -85,9 +94,9 @@ public static class OrderEndpoints
             }
 
             var orders = await query
-                .OrderBy(o => o.TargetDeliveryDate)
+                .OrderByDescending(o => o.TargetDeliveryDate)
                 .ThenByDescending(o => o.CreatedAt)
-                .Take(200)
+                .Take(MaxListedOrders)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
@@ -105,7 +114,8 @@ public static class OrderEndpoints
 
             return Results.Ok(responses);
         })
-        .WithName("ListOrders");
+        .WithName("ListOrders")
+        .RequirePermission(ReadAccess.Orders);
 
         group.MapGet("/{id:guid}", async (
             Guid id,
@@ -136,7 +146,8 @@ public static class OrderEndpoints
 
             return Results.Ok(OrderDetailResponse.From(order, customer?.Name ?? "Unknown Customer", lines));
         })
-        .WithName("GetOrder");
+        .WithName("GetOrder")
+        .RequirePermission(ReadAccess.Orders);
 
         group.MapPost("/", async (
             CreateOrderRequest request,
@@ -148,6 +159,79 @@ public static class OrderEndpoints
             if (request.CustomerId == Guid.Empty)
             {
                 return EndpointHelpers.Invalid(nameof(request.CustomerId), "Customer is required.");
+            }
+
+            if (request.Lines is not { Count: > 0 })
+            {
+                return EndpointHelpers.Invalid(nameof(request.Lines), "An order needs at least one line.");
+            }
+
+            if (request.Lines.Count > MaxOrderLines)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Lines), $"An order can have at most {MaxOrderLines} lines.");
+            }
+
+            var initialStatus = SalesOrderStatus.Draft;
+            if (!string.IsNullOrWhiteSpace(request.Status))
+            {
+                if (!PgEnum.TryParse<SalesOrderStatus>(request.Status, out var requestedStatus)
+                    || requestedStatus is not (SalesOrderStatus.Draft or SalesOrderStatus.Confirmed))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Status), "New orders start as 'draft' or 'confirmed'.");
+                }
+
+                initialStatus = requestedStatus;
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.Currency) && !CurrencyCode().IsMatch(request.Currency.Trim()))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Currency), "Currency must be a 3-letter ISO code.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(request.DeliveryCountry) && request.DeliveryCountry.Trim().Length != 2)
+            {
+                return EndpointHelpers.Invalid(nameof(request.DeliveryCountry), "Country must be a 2-letter ISO code.");
+            }
+
+            if (request.OrderNumber?.Trim().Length > 64)
+            {
+                return EndpointHelpers.Invalid(nameof(request.OrderNumber), "Order number is too long.");
+            }
+
+            for (var i = 0; i < request.Lines.Count; i++)
+            {
+                var lineReq = request.Lines[i];
+                if (lineReq is null)
+                {
+                    return EndpointHelpers.Invalid($"Lines[{i}]", "Line is empty.");
+                }
+
+                if (lineReq.QuantityOrdered is <= 0 or > MaxLineQuantity)
+                {
+                    return EndpointHelpers.Invalid($"Lines[{i}].QuantityOrdered", $"Quantity must be between 1 and {MaxLineQuantity:N0}.");
+                }
+
+                if (lineReq.UnitPrice is < 0 or > MaxUnitPrice)
+                {
+                    return EndpointHelpers.Invalid($"Lines[{i}].UnitPrice", $"Unit price must be between 0 and {MaxUnitPrice:N0}.");
+                }
+
+                if (lineReq.DiscountPercent is < 0 or > 100 || lineReq.TaxRatePercent is < 0 or > 100)
+                {
+                    return EndpointHelpers.Invalid($"Lines[{i}]", "Discount and tax rates must be between 0 and 100 percent.");
+                }
+            }
+
+            var productIds = request.Lines.Select(l => l.ProductId).Distinct().ToList();
+            var knownProducts = await db.Products
+                .AsNoTracking()
+                .Where(p => productIds.Contains(p.Id))
+                .CountAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (knownProducts != productIds.Count)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Lines), "One or more products were not found.");
             }
 
             var customer = await db.Customers
@@ -165,7 +249,9 @@ public static class OrderEndpoints
             {
                 var defaultFacility = await db.Facilities
                     .AsNoTracking()
-                    .Where(f => f.OrganizationId == tenant.FarmId.Value)
+                    .Where(f => f.IsActive)
+                    .OrderByDescending(f => f.IsPrimary)
+                    .ThenBy(f => f.CreatedAt)
                     .Select(f => (Guid?)f.Id)
                     .FirstOrDefaultAsync(cancellationToken)
                     .ConfigureAwait(false);
@@ -183,7 +269,7 @@ public static class OrderEndpoints
             {
                 var facilityExists = await db.Facilities
                     .AsNoTracking()
-                    .AnyAsync(f => f.Id == facilityId, cancellationToken)
+                    .AnyAsync(f => f.Id == facilityId && f.IsActive, cancellationToken)
                     .ConfigureAwait(false);
 
                 if (!facilityExists)
@@ -192,8 +278,10 @@ public static class OrderEndpoints
                 }
             }
 
+            var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            var farmToday = FarmClock.TodayInZone(timeZone, DateTimeOffset.UtcNow);
             var targetDeliveryDate = request.TargetDeliveryDate == default
-                ? DateOnly.FromDateTime(DateTime.UtcNow.AddDays(7))
+                ? farmToday.AddDays(7)
                 : request.TargetDeliveryDate;
 
             var orderNumber = string.IsNullOrWhiteSpace(request.OrderNumber)
@@ -221,15 +309,6 @@ public static class OrderEndpoints
                 : request.DeliveryCountry.Trim().ToUpperInvariant();
 
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
-
-            var initialStatus = SalesOrderStatus.Draft;
-            if (!string.IsNullOrWhiteSpace(request.Status))
-            {
-                if (PgEnum.TryParse<SalesOrderStatus>(request.Status, out var requestedStatus))
-                {
-                    initialStatus = requestedStatus;
-                }
-            }
 
             var orderId = Guid.NewGuid();
             var lineRecords = new List<SalesOrderLineRecord>();
@@ -297,7 +376,7 @@ public static class OrderEndpoints
                 Status = initialStatus,
                 FulfillmentStatus = OrderFulfillmentStatus.Unfulfilled,
                 PaymentStatus = OrderPaymentStatus.Pending,
-                OrderDate = DateOnly.FromDateTime(DateTime.UtcNow),
+                OrderDate = farmToday,
                 TargetDeliveryDate = targetDeliveryDate,
                 DeliveryRouteCode = request.DeliveryRouteCode ?? customer.DeliveryRouteCode,
                 Currency = currency,
@@ -420,11 +499,13 @@ public static class OrderEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
+            await OrderStock.ApplyTransitionAsync(db, order.Id, order.Status, targetStatus, cancellationToken).ConfigureAwait(false);
             order.Status = targetStatus;
 
             if (targetStatus == SalesOrderStatus.Delivered)
             {
-                order.ActualDeliveryDate = DateOnly.FromDateTime(DateTime.UtcNow);
+                var timeZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+                order.ActualDeliveryDate = FarmClock.TodayInZone(timeZone, DateTimeOffset.UtcNow);
                 order.FulfillmentStatus = OrderFulfillmentStatus.Fulfilled;
             }
             else if (targetStatus == SalesOrderStatus.Cancelled)
@@ -468,6 +549,12 @@ public static class OrderEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
+            if (order.Status == SalesOrderStatus.Cancelled)
+            {
+                return Results.Ok(OrderSummaryResponse.From(order, string.Empty));
+            }
+
+            await OrderStock.ApplyTransitionAsync(db, order.Id, order.Status, SalesOrderStatus.Cancelled, cancellationToken).ConfigureAwait(false);
             order.Status = SalesOrderStatus.Cancelled;
             order.FulfillmentStatus = OrderFulfillmentStatus.Cancelled;
 

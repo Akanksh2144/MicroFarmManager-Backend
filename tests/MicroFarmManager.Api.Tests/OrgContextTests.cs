@@ -14,6 +14,8 @@ public sealed class OrgContextMiddlewareTests
     [InlineData("GET", "/api/v1/me")]
     [InlineData("POST", "/api/v1/me/active-organization")]
     [InlineData("POST", "/api/v1/onboarding/organization")]
+    [InlineData("GET", "/api/v1/onboarding")]
+    [InlineData("POST", "/api/v1/onboarding/complete")]
     public async Task PreTenantRequestsPassWithoutFarmClaim(string method, string path)
     {
         var nextCalled = false;
