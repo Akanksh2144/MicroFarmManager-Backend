@@ -26,6 +26,7 @@ public static class CustomerEndpoints
         group.MapGet("/", async (
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
             string? search,
             string? customerType,
             bool? includeInactive,
@@ -67,7 +68,7 @@ public static class CustomerEndpoints
                 .ConfigureAwait(false);
             customers = EndpointPaging.Truncate(http, customers, MaxListRows);
 
-            var deliveryDays = await LoadDeliveryDaysAsync(db, customers.Select(c => c.Id).ToArray(), cancellationToken).ConfigureAwait(false);
+            var deliveryDays = await LoadDeliveryDaysAsync(db, tenant.FarmId.Value, customers.Select(c => c.Id).ToArray(), cancellationToken).ConfigureAwait(false);
             return Results.Ok(customers.Select(c => CustomerResponse.From(c, deliveryDays.GetValueOrDefault(c.Id))).ToList());
         })
         .WithName("ListCustomers")
@@ -88,7 +89,7 @@ public static class CustomerEndpoints
                 return Results.NotFound();
             }
 
-            var deliveryDays = await LoadDeliveryDaysAsync(db, [id], cancellationToken).ConfigureAwait(false);
+            var deliveryDays = await LoadDeliveryDaysAsync(db, customer.OrganizationId, [id], cancellationToken).ConfigureAwait(false);
             return Results.Ok(CustomerResponse.From(customer, deliveryDays.GetValueOrDefault(id)));
         })
         .WithName("GetCustomer")
@@ -379,6 +380,7 @@ public static class CustomerEndpoints
 
     private static async Task<Dictionary<Guid, IReadOnlyList<int>>> LoadDeliveryDaysAsync(
         MicroFarmDbContext db,
+        Guid organizationId,
         Guid[] customerIds,
         CancellationToken cancellationToken)
     {
@@ -391,7 +393,7 @@ public static class CustomerEndpoints
             .SqlQuery<CustomerDeliveryDaysRow>($$"""
                 select id as "Id", coalesce(preferred_delivery_days, '{}')::int[] as "Days"
                 from public.customers
-                where id = any({{customerIds}})
+                where id = any({{customerIds}}) and organization_id = {{organizationId}}
                 """)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -428,7 +430,7 @@ public static class CustomerEndpoints
                     .ConfigureAwait(false);
             }
 
-            var days = await LoadDeliveryDaysAsync(db, [customer.Id], cancellationToken).ConfigureAwait(false);
+            var days = await LoadDeliveryDaysAsync(db, customer.OrganizationId, [customer.Id], cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             return onSuccess(days.GetValueOrDefault(customer.Id));
         }

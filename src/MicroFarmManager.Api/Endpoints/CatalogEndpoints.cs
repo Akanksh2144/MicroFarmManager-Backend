@@ -1017,7 +1017,7 @@ public static class CatalogEndpoints
                 return EndpointHelpers.NotFound("Recipe not found.");
             }
 
-            var seedMix = await ReadSeedMixAsync(db, id, cancellationToken).ConfigureAwait(false);
+            var seedMix = await ReadSeedMixAsync(db, recipe.OrganizationId, id, cancellationToken).ConfigureAwait(false);
             return Results.Ok(RecipeResponse.From(recipe) with { SeedMix = seedMix });
         })
         .WithName("GetRecipe")
@@ -1172,7 +1172,7 @@ public static class CatalogEndpoints
 
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-            var seedMix = await ReadSeedMixAsync(db, id, cancellationToken).ConfigureAwait(false);
+            var seedMix = await ReadSeedMixAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
             return Results.Ok(RecipeResponse.From(recipe) with { SeedMix = seedMix });
         })
         .WithName("UpdateRecipe")
@@ -1370,12 +1370,12 @@ public static class CatalogEndpoints
         return errors;
     }
 
-    private static async Task<IReadOnlyList<RecipeSeedMixItem>> ReadSeedMixAsync(MicroFarmDbContext db, Guid recipeId, CancellationToken cancellationToken) =>
+    private static async Task<IReadOnlyList<RecipeSeedMixItem>> ReadSeedMixAsync(MicroFarmDbContext db, Guid organizationId, Guid recipeId, CancellationToken cancellationToken) =>
         await db.Database
             .SqlQuery<RecipeSeedMixItem>($"""
                 select crop_variety_id as "CropVarietyId", ratio_percentage as "Percentage"
                 from public.recipe_seed_mix_components
-                where growing_recipe_id = {recipeId}
+                where growing_recipe_id = {recipeId} and organization_id = {organizationId}
                 order by ratio_percentage desc
                 """)
             .ToListAsync(cancellationToken)

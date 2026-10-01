@@ -51,8 +51,8 @@ internal static class ZoneRacks
         {
             var retired = active.Skip(targetRacks).ToArray();
             await using var cmd = Command(conn, tx, """
-                update public.racks set is_active = false, updated_at = now() where id = any(@ids);
-                update public.shelves set is_active = false, updated_at = now() where rack_id = any(@ids);
+                update public.racks set is_active = false, updated_at = now() where id = any(@ids) and organization_id = @org_id;
+                update public.shelves set is_active = false, updated_at = now() where rack_id = any(@ids) and organization_id = @org_id;
                 """, zoneId, organizationId);
             cmd.Parameters.AddWithValue("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, retired);
             await cmd.ExecuteNonQueryAsync(cancellationToken);
@@ -62,8 +62,8 @@ internal static class ZoneRacks
         foreach (var rack in racks.Where(rack => !rack.IsActive).Take(targetRacks - active.Count).ToList())
         {
             await using var cmd = Command(conn, tx, """
-                update public.racks set is_active = true, updated_at = now() where id = @rack_id;
-                update public.shelves set is_active = true, updated_at = now() where rack_id = @rack_id;
+                update public.racks set is_active = true, updated_at = now() where id = @rack_id and organization_id = @org_id;
+                update public.shelves set is_active = true, updated_at = now() where rack_id = @rack_id and organization_id = @org_id;
                 """, zoneId, organizationId);
             cmd.Parameters.AddWithValue("rack_id", NpgsqlDbType.Uuid, rack.Id);
             await cmd.ExecuteNonQueryAsync(cancellationToken);
@@ -126,7 +126,7 @@ internal static class ZoneRacks
     {
         var shelves = new List<Guid>();
         await using (var cmd = Command(conn, tx, """
-            select id from public.shelves where rack_id = @rack_id and is_active order by tier_number;
+            select id from public.shelves where rack_id = @rack_id and organization_id = @org_id and is_active order by tier_number;
             """, zoneId, organizationId))
         {
             cmd.Parameters.AddWithValue("rack_id", NpgsqlDbType.Uuid, rackId);
@@ -147,8 +147,8 @@ internal static class ZoneRacks
                        r.code || '-s' || (coalesce(max(s.tier_number), 0) + 1),
                        @cap, true, 1, true, now(), now()
                 from public.racks r
-                left join public.shelves s on s.rack_id = r.id
-                where r.id = @rack_id
+                left join public.shelves s on s.rack_id = r.id and s.organization_id = r.organization_id
+                where r.id = @rack_id and r.organization_id = @org_id
                 group by r.code;
                 """, zoneId, organizationId);
             insert.Parameters.AddWithValue("shelf_id", NpgsqlDbType.Uuid, Guid.NewGuid());
@@ -165,7 +165,7 @@ internal static class ZoneRacks
         for (var i = 0; i < shelves.Count; i++)
         {
             await using var update = Command(conn, tx, """
-                update public.shelves set tray_capacity = @cap, updated_at = now() where id = @shelf_id;
+                update public.shelves set tray_capacity = @cap, updated_at = now() where id = @shelf_id and organization_id = @org_id;
                 """, zoneId, organizationId);
             update.Parameters.AddWithValue("cap", NpgsqlDbType.Integer, shelfSlots[i]);
             update.Parameters.AddWithValue("shelf_id", NpgsqlDbType.Uuid, shelves[i]);

@@ -98,13 +98,6 @@ public static class SupabaseAuthentication
                             return Task.CompletedTask;
                         }
 
-                        // The MFM Ops mobile app still passes its access token in the query string.
-                        var accessToken = context.Request.Query["access_token"].ToString();
-                        if (!string.IsNullOrEmpty(accessToken))
-                        {
-                            context.Token = accessToken;
-                        }
-
                         return Task.CompletedTask;
                     },
                     OnAuthenticationFailed = context =>

@@ -4,7 +4,7 @@ namespace MicroFarmManager.Api.Security;
 
 /// <summary>
 /// Strips credentials that may travel in query strings (the realtime stream's
-/// ticket and the mobile app's access_token) before URLs reach telemetry.
+/// ticket, or an access_token an outdated client still appends) before URLs reach telemetry.
 /// </summary>
 public static partial class TelemetryRedaction
 {
