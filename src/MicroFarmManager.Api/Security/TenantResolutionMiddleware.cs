@@ -70,10 +70,16 @@ public sealed class TenantResolutionMiddleware
     /// has a farm_id claim: the onboarding wizard (read, create the first
     /// organization, complete), reading the session bootstrap, choosing the
     /// active organization, and listing or accepting invitations. The database RPCs and queries behind these routes
-    /// scope everything to the verified sub claim instead of a tenant.
+    /// scope everything to the verified sub claim instead of a tenant. Checking a referral code on the
+    /// signup screen and the platform-admin referral review are not farm-scoped either.
     /// </summary>
     public static bool IsPreTenantRequest(HttpRequest request) =>
-        IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request);
+        IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request) || IsReferralPlatformRequest(request);
+
+    public static bool IsReferralPlatformRequest(HttpRequest request) =>
+        (HttpMethods.IsGet(request.Method)
+            && request.Path.StartsWithSegments("/api/v1/referrals/validate", StringComparison.OrdinalIgnoreCase))
+        || request.Path.StartsWithSegments("/api/v1/admin/referrals", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsOrganizationOnboardingRequest(HttpRequest request) =>
         (HttpMethods.IsPost(request.Method)

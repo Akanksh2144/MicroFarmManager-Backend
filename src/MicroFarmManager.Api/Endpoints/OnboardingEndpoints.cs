@@ -162,7 +162,9 @@ public static class OnboardingEndpoints
                         p_measurement_system => @measurement_system,
                         p_country => cast(@country as character(2)),
                         p_idempotency_key => @idempotency_key,
-                        p_invite_token => @invite_token
+                        p_invite_token => @invite_token,
+                        p_referral_code => @referral_code,
+                        p_referral_source => @referral_source
                     ) as payload
                 )
                 select
@@ -170,7 +172,8 @@ public static class OnboardingEndpoints
                     (payload ->> 'membership_id')::uuid,
                     (payload ->> 'owner_role_id')::uuid,
                     nullif(payload ->> 'facility_id', '')::uuid,
-                    nullif(payload ->> 'invite_id', '')::uuid
+                    nullif(payload ->> 'invite_id', '')::uuid,
+                    payload -> 'referral' ->> 'status'
                 from result;
                 """;
 
@@ -190,6 +193,8 @@ public static class OnboardingEndpoints
                 {
                     Value = request.InviteToken is null ? DBNull.Value : request.InviteToken.Value,
                 });
+            command.Parameters.AddTyped("referral_code", NpgsqlDbType.Text, ReferralCodes.Normalize(request.ReferralCode));
+            command.Parameters.AddTyped("referral_source", NpgsqlDbType.Text, ReferralCodes.NormalizeSource(request.ReferralSource));
 
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -203,7 +208,8 @@ public static class OnboardingEndpoints
                 reader.GetGuid(2),
                 reader.IsDBNull(3) ? null : reader.GetGuid(3),
                 reader.IsDBNull(4) ? null : reader.GetGuid(4),
-                TokenRefreshRequired: true);
+                TokenRefreshRequired: true,
+                ReferralStatus: reader.IsDBNull(5) ? null : reader.GetString(5));
 
             await reader.DisposeAsync().ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -591,21 +597,28 @@ public static class OnboardingEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
+            string? referralStatus = null;
             if (!orgId.HasValue)
             {
                 await using var rpcCmd = connection.CreateCommand();
                 rpcCmd.Transaction = transaction;
                 rpcCmd.CommandText = """
-                    select (public.create_organization(
-                        p_name => @name,
-                        p_slug => @slug,
-                        p_timezone => @timezone,
-                        p_currency => cast(@currency as character(3)),
-                        p_measurement_system => @measurement_system,
-                        p_country => cast(@country as character(2)),
-                        p_idempotency_key => @idempotency_key,
-                        p_invite_token => null::uuid
-                    ) ->> 'organization_id')::uuid;
+                    with result as (
+                        select public.create_organization(
+                            p_name => @name,
+                            p_slug => @slug,
+                            p_timezone => @timezone,
+                            p_currency => cast(@currency as character(3)),
+                            p_measurement_system => @measurement_system,
+                            p_country => cast(@country as character(2)),
+                            p_idempotency_key => @idempotency_key,
+                            p_invite_token => null::uuid,
+                            p_referral_code => @referral_code,
+                            p_referral_source => @referral_source
+                        ) as payload
+                    )
+                    select (payload ->> 'organization_id')::uuid, payload -> 'referral' ->> 'status'
+                    from result;
                     """;
                 rpcCmd.Parameters.AddWithValue("currency", NpgsqlDbType.Text, currency ?? OnboardingCompletionRules.DefaultCurrency);
                 rpcCmd.Parameters.AddWithValue("name", farmName);
@@ -614,8 +627,14 @@ public static class OnboardingEndpoints
                 rpcCmd.Parameters.AddWithValue("measurement_system", units);
                 rpcCmd.Parameters.AddWithValue("country", country);
                 rpcCmd.Parameters.AddWithValue("idempotency_key", Guid.NewGuid());
-                var createdId = await rpcCmd.ExecuteScalarAsync(cancellationToken);
-                if (createdId is Guid cGuid) orgId = cGuid;
+                rpcCmd.Parameters.AddTyped("referral_code", NpgsqlDbType.Text, ReferralCodes.Normalize(request.ReferralCode));
+                rpcCmd.Parameters.AddTyped("referral_source", NpgsqlDbType.Text, ReferralCodes.NormalizeSource(request.ReferralSource));
+                await using var rpcReader = await rpcCmd.ExecuteReaderAsync(cancellationToken);
+                if (await rpcReader.ReadAsync(cancellationToken))
+                {
+                    orgId = rpcReader.GetGuid(0);
+                    referralStatus = rpcReader.IsDBNull(1) ? null : rpcReader.GetString(1);
+                }
             }
 
             if (orgId.HasValue && !string.IsNullOrWhiteSpace(request.Profile.FullName))
@@ -780,7 +799,7 @@ public static class OnboardingEndpoints
 
             await transaction.CommitAsync(cancellationToken);
 
-            return Results.Ok(new { success = true, organizationId = orgId });
+            return Results.Ok(new { success = true, organizationId = orgId, referralStatus });
         }
         catch (PostgresException ex)
         {
@@ -901,15 +920,23 @@ public sealed record CreateOrganizationRequest
     public string? Country { get; init; }
 
     public Guid? InviteToken { get; init; }
+
+    /// <summary>Another farm's referral code. A bad or self-referral code never blocks onboarding.</summary>
+    public string? ReferralCode { get; init; }
+
+    /// <summary>link (opened a /r/ share link) or code (typed it in).</summary>
+    public string? ReferralSource { get; init; }
 }
 
+/// <param name="ReferralStatus">applied, invalid, self, duplicate or disabled; null when no code was sent.</param>
 public sealed record CreateOrganizationResponse(
     Guid OrganizationId,
     Guid MembershipId,
     Guid OwnerRoleId,
     Guid? FacilityId,
     Guid? InviteId,
-    bool TokenRefreshRequired);
+    bool TokenRefreshRequired,
+    string? ReferralStatus = null);
 
 public sealed record OnboardingStateResponse(
     bool IsCompleted,
@@ -953,5 +980,7 @@ public sealed record SaveOnboardingRequest(
     OnboardingCropsDto Crops,
     OnboardingPersonalizeDto Personalize,
     string? Path = null,
-    string? Currency = null);
+    string? Currency = null,
+    string? ReferralCode = null,
+    string? ReferralSource = null);
 
