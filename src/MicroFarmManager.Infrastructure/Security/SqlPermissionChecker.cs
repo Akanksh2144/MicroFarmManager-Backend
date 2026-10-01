@@ -6,7 +6,8 @@ namespace MicroFarmManager.Infrastructure.Security;
 
 /// <summary>
 /// SQL implementation of <see cref="IPermissionChecker"/>. Replicates the
-/// has_permission() and has_facility_access() database functions with an
+/// has_permission() and has_facility_access() database functions (permissions
+/// come from private.membership_permission_codes: roles + grants - denies) with an
 /// explicit membership instead of auth.uid(): the membership_id claim is used
 /// when present (verified active, owned by the sub claim's user and belonging
 /// to the current tenant inside the query), otherwise the caller's active membership in the tenant is
@@ -123,11 +124,7 @@ public sealed class SqlPermissionChecker(
             select
                 cm.all_facilities_access,
                 array(
-                    select distinct p.code::text
-                    from caller_roles cr
-                    join public.role_permissions rp
-                      on rp.role_id = cr.id and rp.organization_id = cm.organization_id
-                    join public.permissions p on p.id = rp.permission_id
+                    select code::text from private.membership_permission_codes(cm.id) as code
                 ) as permission_codes,
                 array(select distinct cr.code::text from caller_roles cr) as role_codes,
                 array(

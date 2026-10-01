@@ -562,12 +562,13 @@ public static class OnboardingEndpoints
                 if (val is Guid g) orgId = g;
             }
 
-            // Farm-level settings belong to owners and managers. Anyone else
-            // completing onboarding only updates their own profile.
+            // Farm-level settings belong to members who can manage the
+            // organization. Anyone else completing onboarding only updates
+            // their own profile.
             var canEditFarm = !orgId.HasValue
-                || (await OrganizationAuthorization.GetCallerRolesAsync(
+                || (await TeamAuthorization.GetCallerPermissionsAsync(
                         connection, transaction, orgId.Value, userId, cancellationToken))
-                    .Overlaps(OrganizationAuthorization.AdminRoles);
+                    .Contains("organization:manage");
 
             var farmName = string.IsNullOrWhiteSpace(request.Farm.Name) ? "My Micro Farm" : request.Farm.Name.Trim();
             var farmSlug = string.IsNullOrWhiteSpace(request.Farm.Handle) 
@@ -676,7 +677,7 @@ public static class OnboardingEndpoints
                 updateFacCmd.Parameters.AddWithValue("org_id", orgId.Value);
                 await updateFacCmd.ExecuteNonQueryAsync(cancellationToken);
 
-                var cropsToInsert = new List<(string name, string cat)>();
+                var cropsToInsert = new List<(string Name, string Category, string? Slug)>();
                 if (request.Crops?.Selected != null)
                 {
                     foreach (var (cat, items) in request.Crops.Selected)
@@ -685,7 +686,7 @@ public static class OnboardingEndpoints
                         foreach (var item in items)
                         {
                             var formattedName = System.Globalization.CultureInfo.CurrentCulture.TextInfo.ToTitleCase(item.Replace("-", " "));
-                            cropsToInsert.Add((formattedName, dbCat));
+                            cropsToInsert.Add((formattedName, dbCat, item));
                         }
                     }
                 }
@@ -697,19 +698,22 @@ public static class OnboardingEndpoints
                         foreach (var item in items)
                         {
                             var formattedName = item.Trim();
-                            cropsToInsert.Add((formattedName, dbCat));
+                            cropsToInsert.Add((formattedName, dbCat, null));
                         }
                     }
                 }
 
                 var validCrops = cropsToInsert
-                    .Where(c => !string.IsNullOrWhiteSpace(c.Item1) && c.Item1.Length <= 100
-                        && PgEnum.TryParse<MicroFarmManager.Infrastructure.Persistence.CropCategory>(c.Item2, out _))
-                    .DistinctBy(c => c.Item1.ToLowerInvariant())
+                    .Where(c => !string.IsNullOrWhiteSpace(c.Name) && c.Name.Length <= 100
+                        && PgEnum.TryParse<MicroFarmManager.Infrastructure.Persistence.CropCategory>(c.Category, out _))
+                    .DistinctBy(c => c.Name.ToLowerInvariant())
                     .Take(200);
 
-                foreach (var (cName, cCat) in validCrops)
+                // Each new crop gets a Standard variety and a default recipe, so
+                // the catalog shows growing details and batches can be planned.
+                foreach (var (cName, cCat, cSlug) in validCrops)
                 {
+                    var preset = CropPresets.For(cSlug, cCat);
                     await using var cropCmd = connection.CreateCommand();
                     cropCmd.Transaction = transaction;
                     cropCmd.CommandText = """
@@ -720,13 +724,35 @@ public static class OnboardingEndpoints
                                 select 1 from public.crops
                                 where organization_id = @org_id and lower(name) = lower(@name))
                             returning id
+                        ),
+                        variety as (
+                            insert into public.crop_varieties (organization_id, crop_id, name, is_active)
+                            select @org_id, id, 'Standard', true from inserted
+                            returning id
                         )
-                        insert into public.crop_varieties (organization_id, crop_id, name, is_active)
-                        select @org_id, id, 'Standard', true from inserted;
+                        insert into public.growing_recipes (
+                            organization_id, crop_variety_id, name, recipe_type, tray_size, medium,
+                            seed_density_grams, soak_hours, germination_days, light_days,
+                            expected_yield_grams, light_hours_per_day, is_default, is_active)
+                        select @org_id, id, @recipe_name, 'single_variety'::public.recipe_type,
+                               @tray_size::public.tray_size, @medium::public.growing_medium,
+                               @seed_density, @soak_hours, @germination_days, @light_days,
+                               @expected_yield, @light_hours, true, true
+                        from variety;
                         """;
                     cropCmd.Parameters.AddWithValue("org_id", orgId.Value);
                     cropCmd.Parameters.AddWithValue("name", cName);
                     cropCmd.Parameters.AddWithValue("cat", cCat);
+                    var recipeName = $"{cName} {preset.RecipeSuffix}";
+                    cropCmd.Parameters.AddWithValue("recipe_name", recipeName.Length <= 100 ? recipeName : cName);
+                    cropCmd.Parameters.AddWithValue("tray_size", preset.TraySize);
+                    cropCmd.Parameters.AddWithValue("medium", preset.Medium);
+                    cropCmd.Parameters.AddWithValue("seed_density", preset.SeedDensityGrams);
+                    cropCmd.Parameters.AddWithValue("soak_hours", preset.SoakHours);
+                    cropCmd.Parameters.AddWithValue("germination_days", preset.GerminationDays);
+                    cropCmd.Parameters.AddWithValue("light_days", preset.LightDays);
+                    cropCmd.Parameters.AddWithValue("expected_yield", preset.ExpectedYieldGrams);
+                    cropCmd.Parameters.AddWithValue("light_hours", preset.LightHoursPerDay);
                     await cropCmd.ExecuteNonQueryAsync(cancellationToken);
                 }
             }

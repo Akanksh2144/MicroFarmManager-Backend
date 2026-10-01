@@ -1,0 +1,228 @@
+namespace MicroFarmManager.Api.Security;
+
+/// <summary>
+/// An app area a member can be given off, view or edit access to. Each level
+/// is a bundle of existing permission codes; <see cref="Edit"/> lists the codes
+/// added on top of <see cref="View"/>. An area with no view codes only has off
+/// and edit; one with no edit codes only has off and view.
+/// </summary>
+public sealed record AccessArea(string Code, string Label, string Description, string[] View, string[] Edit)
+{
+    public bool HasView => View.Length > 0;
+
+    public bool HasEdit => Edit.Length > 0;
+
+    public bool Supports(string level) => level switch
+    {
+        AccessLevels.View => HasView,
+        AccessLevels.Edit => HasEdit,
+        _ => level == AccessLevels.Off,
+    };
+
+    public IEnumerable<string> CodesFor(string level) => level switch
+    {
+        AccessLevels.Edit => View.Concat(Edit),
+        AccessLevels.View => View,
+        _ => [],
+    };
+
+    public IEnumerable<string> AllCodes => View.Concat(Edit);
+
+    /// <summary>The highest level whose codes are all present.</summary>
+    public string LevelOf(IReadOnlySet<string> permissions)
+    {
+        if (!View.All(permissions.Contains))
+        {
+            return AccessLevels.Off;
+        }
+
+        if (HasEdit && Edit.All(permissions.Contains))
+        {
+            return AccessLevels.Edit;
+        }
+
+        return HasView ? AccessLevels.View : AccessLevels.Off;
+    }
+}
+
+public static class AccessLevels
+{
+    public const string Off = "off";
+    public const string View = "view";
+    public const string Edit = "edit";
+
+    public static bool IsValid(string? level) => level is Off or View or Edit;
+}
+
+/// <summary>
+/// What a team member can see and do, and who may change it. Owners hold every
+/// permission through the owner role; everyone else holds exactly the codes of
+/// the areas ticked for them, stored as per-member grants. The remaining
+/// system roles only serve as presets for that checklist.
+/// </summary>
+public static class MemberAccess
+{
+    public static readonly AccessArea[] Areas =
+    [
+        new("tasks", "Tasks", "Today's work list",
+            ["tasks:view"],
+            ["tasks:complete", "tasks:edit", "tasks:create", "tasks:delete"]),
+        new("grow", "Grow", "Batches, trays and culls",
+            ["production:batch_view", "production:tray_view"],
+            ["production:batch_create", "production:batch_edit", "production:batch_terminate", "production:tray_move", "production:cull_record"]),
+        new("pack", "Pack", "Harvest weights and order packing",
+            [],
+            ["orders:view", "production:yield_record", "orders:fulfill"]),
+        new("inventory", "Inventory", "Seed, media and packaging stock",
+            ["inventory:view"],
+            ["inventory:receive", "inventory:adjust", "inventory:consume"]),
+        new("orders", "Orders", "Sales orders",
+            ["orders:view"],
+            ["orders:create", "orders:edit"]),
+        new("customers", "Customers", "Customer records",
+            ["customers:view"],
+            ["customers:manage"]),
+        new("deliveries", "Deliveries", "Routes, stops and proof of delivery",
+            ["deliveries:view"],
+            ["deliveries:complete"]),
+        new("catalog", "Crops & recipes", "Crop varieties, products and growing recipes",
+            ["crops:view", "recipes:view"],
+            ["crops:manage", "recipes:create", "recipes:edit", "recipes:delete"]),
+        new("facilities", "Facilities", "Rooms, racks and shelves",
+            ["facilities:view"],
+            ["facilities:manage"]),
+        new("labor", "Labor", "Hours worked and labor costs",
+            ["labor:view"],
+            ["labor:log", "labor:manage"]),
+        new("reports", "Reports", "Yield, loss and economics",
+            ["analytics:view", "audit:traceability_view"],
+            []),
+        new("settings", "Farm settings", "Organization details and plan",
+            ["organization:view", "billing:view"],
+            ["organization:manage"]),
+        new(TeamArea, "Manage team", "Invite members and change their access",
+            [],
+            ["staff:view", "staff:invite", "staff:manage_roles", "staff:remove", "roles:view"]),
+    ];
+
+    /// <summary>The area shown as the "Can manage team" toggle: off or edit only.</summary>
+    public const string TeamArea = "team";
+
+    /// <summary>Each area at the highest level <paramref name="permissions"/> fully covers.</summary>
+    public static Dictionary<string, string> LevelsOf(IReadOnlySet<string> permissions) =>
+        Areas.ToDictionary(a => a.Code, a => a.LevelOf(permissions), StringComparer.Ordinal);
+
+    /// <summary>Every area at its highest level: what an owner sees.</summary>
+    public static Dictionary<string, string> FullLevels() =>
+        Areas.ToDictionary(a => a.Code, a => a.HasEdit ? AccessLevels.Edit : AccessLevels.View, StringComparer.Ordinal);
+
+    public static AccessArea? Find(string code) => Areas.FirstOrDefault(a => a.Code == code);
+
+    /// <summary>
+    /// The member's permissions after applying <paramref name="areas"/> to their
+    /// current state. Codes of areas that are not mentioned keep their current
+    /// state, so an unchanged area is never silently rewritten; codes shared
+    /// between areas (orders:view sits in Pack and Orders) stay when any
+    /// mentioned area still needs them.
+    /// </summary>
+    /// <param name="basePermissions">The permissions of the member's (new) roles.</param>
+    /// <param name="grants">Existing per-member grants.</param>
+    /// <param name="denies">Existing per-member denies.</param>
+    /// <param name="reset">Drop existing adjustments and start from the role preset.</param>
+    public static HashSet<string> ComputeEffective(
+        IReadOnlySet<string> basePermissions,
+        IEnumerable<string> grants,
+        IEnumerable<string> denies,
+        IReadOnlyDictionary<string, string> areas,
+        bool reset)
+    {
+        var effective = new HashSet<string>(basePermissions, StringComparer.Ordinal);
+        if (!reset)
+        {
+            effective.UnionWith(grants);
+            effective.ExceptWith(denies);
+        }
+
+        var required = new HashSet<string>(StringComparer.Ordinal);
+        var covered = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (code, level) in areas)
+        {
+            if (Find(code) is not { } area)
+            {
+                continue;
+            }
+
+            covered.UnionWith(area.AllCodes);
+            required.UnionWith(area.CodesFor(level));
+        }
+
+        covered.ExceptWith(required);
+        effective.ExceptWith(covered);
+        effective.UnionWith(required);
+        return effective;
+    }
+
+    /// <summary>The grant and deny rows that turn <paramref name="basePermissions"/> into <paramref name="effective"/>.</summary>
+    public static (string[] Grants, string[] Denies) Adjustments(IReadOnlySet<string> basePermissions, IReadOnlySet<string> effective) => (
+        effective.Where(p => !basePermissions.Contains(p)).Order(StringComparer.Ordinal).ToArray(),
+        basePermissions.Where(p => !effective.Contains(p)).Order(StringComparer.Ordinal).ToArray());
+
+    /// <summary>Validates the request shape: known areas and levels.</summary>
+    public static TeamRuleViolation? ValidateAreas(IReadOnlyDictionary<string, string>? areas)
+    {
+        foreach (var (code, level) in areas ?? new Dictionary<string, string>())
+        {
+            if (Find(code) is not { } area)
+            {
+                return new(StatusCodes.Status400BadRequest, $"Unknown access area '{code}'.", "Areas");
+            }
+
+            if (!AccessLevels.IsValid(level) || !area.Supports(level))
+            {
+                var levels = string.Join(", ", new[] { AccessLevels.Off, AccessLevels.View, AccessLevels.Edit }.Where(area.Supports));
+                return new(StatusCodes.Status400BadRequest, $"Access for '{code}' must be one of: {levels}.", "Areas");
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Per-member access: owners always keep full access, nobody changes their
+    /// own, and permissions the member gains must all be held by the caller.
+    /// Owner changes are checked separately by <see cref="TeamAuthorization.EvaluateRoleChange"/>.
+    /// </summary>
+    /// <param name="requireManageRoles">False for invites, which are gated by staff:invite instead.</param>
+    public static TeamRuleViolation? EvaluateAccessChange(
+        bool isSelf,
+        IReadOnlySet<string> callerPermissions,
+        bool targetIsOwner,
+        bool hasAdjustments,
+        IReadOnlySet<string> currentEffective,
+        IReadOnlySet<string> newEffective,
+        bool requireManageRoles = true)
+    {
+        if (isSelf)
+        {
+            return new(StatusCodes.Status403Forbidden, "You cannot change your own access.");
+        }
+
+        if (requireManageRoles && !callerPermissions.Contains("staff:manage_roles"))
+        {
+            return new(StatusCodes.Status403Forbidden, "Changing access requires the staff:manage_roles permission.");
+        }
+
+        if (targetIsOwner && hasAdjustments)
+        {
+            return new(StatusCodes.Status400BadRequest, "Owners always have full access; their access cannot be narrowed or widened.", "Areas");
+        }
+
+        var beyond = newEffective
+            .Where(p => !currentEffective.Contains(p) && !callerPermissions.Contains(p))
+            .Order(StringComparer.Ordinal)
+            .ToList();
+        return beyond.Count == 0
+            ? null
+            : new(StatusCodes.Status403Forbidden, $"You cannot give access you do not have yourself: {string.Join(", ", beyond)}.");
+    }
+}

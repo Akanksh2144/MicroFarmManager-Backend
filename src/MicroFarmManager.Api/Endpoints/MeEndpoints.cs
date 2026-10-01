@@ -220,17 +220,11 @@ public static class MeEndpoints
     {
         await using var command = connection.CreateCommand();
         command.CommandText = """
-            select distinct p.code
+            select code::text
             from public.organization_memberships m
-            join public.membership_roles mr
-              on mr.membership_id = m.id and mr.organization_id = m.organization_id
-            join public.roles r
-              on r.id = mr.role_id and r.organization_id = m.organization_id and r.is_active
-            join public.role_permissions rp
-              on rp.role_id = r.id and rp.organization_id = m.organization_id
-            join public.permissions p on p.id = rp.permission_id
+            cross join lateral private.membership_permission_codes(m.id) as code
             where m.id = @membership_id and m.status = 'active'
-            order by p.code;
+            order by 1;
             """;
         command.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, membershipId);
 

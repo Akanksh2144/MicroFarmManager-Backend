@@ -15,9 +15,10 @@ namespace MicroFarmManager.Api.Endpoints;
 /// Settings and team for the caller's current organization (the tenant
 /// resolved from the farm_id claim). Reads are open to any member; settings
 /// need organization:manage, and team changes need staff:invite, staff:remove
-/// or staff:manage_roles. Only owners may grant, change or remove the owner
-/// role, and nobody may grant a role carrying permissions they lack, or
-/// facility access beyond their own.
+/// or staff:manage_roles. Members are owners (full access) or carry the access
+/// areas ticked for them (see <see cref="MemberAccess"/>). Only owners may make,
+/// change or remove an owner, and nobody may give access or facilities beyond
+/// their own.
 /// </summary>
 public static partial class OrganizationEndpoints
 {
@@ -65,9 +66,22 @@ public static partial class OrganizationEndpoints
             .ProducesProblem(StatusCodes.Status404NotFound)
             .ProducesProblem(StatusCodes.Status409Conflict);
 
-        group.MapPut("/members/{id:guid}/roles", ReplaceMemberRolesAsync)
-            .WithName("ReplaceOrganizationMemberRoles")
-            .Produces<MemberRolesResponse>(StatusCodes.Status200OK)
+        group.MapGet("/access-areas", GetAccessCatalogAsync)
+            .WithName("GetAccessCatalog")
+            .RequirePermission(StaffPermissions)
+            .Produces<AccessCatalogResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status403Forbidden);
+
+        group.MapGet("/members/{id:guid}/access", GetMemberAccessAsync)
+            .WithName("GetOrganizationMemberAccess")
+            .RequirePermission(StaffPermissions)
+            .Produces<MemberAccessResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
+        group.MapPut("/members/{id:guid}/access", ReplaceMemberAccessAsync)
+            .WithName("ReplaceOrganizationMemberAccess")
+            .Produces<MemberAccessResponse>(StatusCodes.Status200OK)
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
@@ -190,7 +204,10 @@ public static partial class OrganizationEndpoints
                     select fa.facility_id from public.facility_access fa
                     where fa.membership_id = m.id and fa.organization_id = m.organization_id
                     order by fa.facility_id
-                ) as facility_ids
+                ) as facility_ids,
+                m.phone,
+                m.notes,
+                array(select code::text from private.membership_permission_codes(m.id) as code) as permission_codes
             from public.organization_memberships m
             left join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
             left join public.roles r on r.id = mr.role_id and r.is_active
@@ -206,6 +223,8 @@ public static partial class OrganizationEndpoints
         {
             var roleCodes = JsonSerializer.Deserialize<string[]>(reader.GetFieldValue<string>(8)) ?? [];
             var roleNames = JsonSerializer.Deserialize<string[]>(reader.GetFieldValue<string>(9)) ?? [];
+            var isOwner = roleCodes.Contains(TeamAuthorization.OwnerRole);
+            var permissionCodes = reader.GetFieldValue<string[]>(13).ToHashSet(StringComparer.Ordinal);
             members.Add(new OrgMemberResponse(
                 reader.GetGuid(0),
                 reader.IsDBNull(1) ? null : reader.GetGuid(1),
@@ -217,7 +236,11 @@ public static partial class OrganizationEndpoints
                 reader.GetDateTime(7),
                 roleCodes,
                 roleNames,
-                reader.GetFieldValue<Guid[]>(10)));
+                reader.GetFieldValue<Guid[]>(10),
+                reader.IsDBNull(11) ? null : reader.GetString(11),
+                reader.IsDBNull(12) ? null : reader.GetString(12),
+                isOwner,
+                isOwner ? MemberAccess.FullLevels() : MemberAccess.LevelsOf(permissionCodes)));
         }
 
         return fullView
@@ -238,7 +261,7 @@ public static partial class OrganizationEndpoints
             return EndpointHelpers.Invalid(nameof(request.Email), "A valid email address is required.");
         }
 
-        if (MemberTextValidator.Validate(request.DisplayName, request.JobTitle) is { Count: > 0 } textErrors)
+        if (MemberTextValidator.Validate(request.DisplayName, request.JobTitle, request.Phone, request.Notes) is { Count: > 0 } textErrors)
         {
             return Results.ValidationProblem(textErrors);
         }
@@ -256,7 +279,14 @@ public static partial class OrganizationEndpoints
         }
 
         var jobTitle = EndpointHelpers.TrimOrNull(request.JobTitle);
-        var roleCode = string.IsNullOrWhiteSpace(request.Role) ? "grower" : request.Role.Trim().ToLowerInvariant();
+        var phone = EndpointHelpers.TrimOrNull(request.Phone);
+        var notes = EndpointHelpers.TrimOrNull(request.Notes);
+        var makeOwner = request.Owner == true;
+        var areas = request.Areas ?? new Dictionary<string, string>();
+        if (MemberAccess.ValidateAreas(areas) is { } areaViolation)
+        {
+            return areaViolation.ToResult();
+        }
 
         try
         {
@@ -265,15 +295,37 @@ public static partial class OrganizationEndpoints
 
             var callerRoles = await OrganizationAuthorization.GetCallerRolesAsync(conn, transaction, orgId, callerId, cancellationToken);
             var callerPermissions = await TeamAuthorization.GetCallerPermissionsAsync(conn, transaction, orgId, callerId, cancellationToken);
-            var roles = await LoadRolesAsync(conn, transaction, orgId, [roleCode], cancellationToken);
-            if (!roles.TryGetValue(roleCode, out var role))
+            OrgRole? ownerRole = null;
+            if (makeOwner)
             {
-                return EndpointHelpers.Invalid(nameof(request.Role), $"Unknown role '{roleCode}'.");
+                var roles = await LoadRolesAsync(conn, transaction, orgId, [TeamAuthorization.OwnerRole], cancellationToken);
+                ownerRole = roles.GetValueOrDefault(TeamAuthorization.OwnerRole);
+                if (ownerRole is null)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Owner), "This organization has no owner role.");
+                }
             }
 
-            if (TeamAuthorization.EvaluateInvite(callerRoles.Contains(TeamAuthorization.OwnerRole), callerPermissions, role.Grant) is { } violation)
+            var invitedGrant = ownerRole?.Grant ?? new RoleGrant(MemberRoleCode, []);
+            if (TeamAuthorization.EvaluateInvite(callerRoles.Contains(TeamAuthorization.OwnerRole), callerPermissions, invitedGrant) is { } violation)
             {
                 return violation.ToResult();
+            }
+
+            var effective = makeOwner
+                ? ownerRole!.Grant.Permissions.ToHashSet(StringComparer.Ordinal)
+                : MemberAccess.ComputeEffective(new HashSet<string>(), [], [], areas, reset: true);
+            string[] grants = makeOwner ? [] : effective.Order(StringComparer.Ordinal).ToArray();
+            if (MemberAccess.EvaluateAccessChange(
+                    isSelf: false,
+                    callerPermissions,
+                    targetIsOwner: makeOwner,
+                    hasAdjustments: false,
+                    currentEffective: new HashSet<string>(),
+                    newEffective: effective,
+                    requireManageRoles: false) is { } accessViolation)
+            {
+                return accessViolation.ToResult();
             }
 
             var allFacilities = request.AllFacilities ?? true;
@@ -291,11 +343,11 @@ public static partial class OrganizationEndpoints
                 cmd.Transaction = transaction;
                 cmd.CommandText = """
                     insert into public.organization_memberships (
-                        id, organization_id, invited_email, status, display_name, job_title, all_facilities_access,
-                        invited_at, updated_by_user_id
+                        id, organization_id, invited_email, status, display_name, job_title, phone, notes,
+                        all_facilities_access, invited_at, updated_by_user_id
                     ) values (
-                        @id, @org_id, @email, 'pending_invite'::membership_status, @display_name, @job_title, @all_facilities,
-                        now(), @inviter_id
+                        @id, @org_id, @email, 'pending_invite'::membership_status, @display_name, @job_title, @phone, @notes,
+                        @all_facilities, now(), @inviter_id
                     );
                     """;
                 cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, membershipId);
@@ -303,13 +355,20 @@ public static partial class OrganizationEndpoints
                 cmd.Parameters.AddWithValue("email", NpgsqlDbType.Varchar, email);
                 cmd.Parameters.AddWithValue("display_name", NpgsqlDbType.Varchar, displayName);
                 cmd.Parameters.AddWithValue("job_title", NpgsqlDbType.Varchar, (object?)jobTitle ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("phone", NpgsqlDbType.Varchar, (object?)phone ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("notes", NpgsqlDbType.Text, (object?)notes ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("all_facilities", NpgsqlDbType.Boolean, grant.AllFacilities);
                 cmd.Parameters.AddWithValue("inviter_id", NpgsqlDbType.Uuid, callerId);
                 await cmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            await InsertMembershipRolesAsync(conn, transaction, orgId, membershipId, [role.Id], cancellationToken);
+            if (ownerRole is not null)
+            {
+                await InsertMembershipRolesAsync(conn, transaction, orgId, membershipId, [ownerRole.Id], cancellationToken);
+            }
+
             await ReplaceFacilityAccessAsync(conn, transaction, orgId, membershipId, grant.FacilityIds, cancellationToken);
+            await ReplaceAdjustmentsAsync(conn, transaction, orgId, membershipId, callerId, grants, [], cancellationToken);
             await transaction.CommitAsync(cancellationToken);
 
             return Results.Created($"/api/v1/organization/members/{membershipId}", new OrgMemberResponse(
@@ -321,9 +380,13 @@ public static partial class OrganizationEndpoints
                 jobTitle,
                 grant.AllFacilities,
                 DateTimeOffset.UtcNow,
-                [roleCode],
-                [role.Name],
-                grant.FacilityIds));
+                ownerRole is null ? [] : [TeamAuthorization.OwnerRole],
+                ownerRole is null ? [] : [ownerRole.Name],
+                grant.FacilityIds,
+                phone,
+                notes,
+                makeOwner,
+                makeOwner ? MemberAccess.FullLevels() : MemberAccess.LevelsOf(effective)));
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
@@ -359,7 +422,7 @@ public static partial class OrganizationEndpoints
             return EndpointHelpers.Invalid(nameof(request.DisplayName), "Display name cannot be empty.");
         }
 
-        if (MemberTextValidator.Validate(request.DisplayName, request.JobTitle) is { Count: > 0 } textErrors)
+        if (MemberTextValidator.Validate(request.DisplayName, request.JobTitle, request.Phone, request.Notes) is { Count: > 0 } textErrors)
         {
             return Results.ValidationProblem(textErrors);
         }
@@ -412,6 +475,8 @@ public static partial class OrganizationEndpoints
                     set status = coalesce(@status::membership_status, status),
                         display_name = coalesce(@display_name, display_name),
                         job_title = case when @job_title_set then @job_title else job_title end,
+                        phone = case when @phone_set then @phone else phone end,
+                        notes = case when @notes_set then @notes else notes end,
                         all_facilities_access = coalesce(@all_facilities, all_facilities_access),
                         updated_by_user_id = @caller_id
                     where id = @id and organization_id = @org_id;
@@ -424,14 +489,14 @@ public static partial class OrganizationEndpoints
                 cmd.Parameters.AddWithValue("display_name", NpgsqlDbType.Varchar, (object?)request.DisplayName?.Trim() ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("job_title_set", NpgsqlDbType.Boolean, request.JobTitle is not null);
                 cmd.Parameters.AddWithValue("job_title", NpgsqlDbType.Varchar, (object?)EndpointHelpers.TrimOrNull(request.JobTitle) ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("phone_set", NpgsqlDbType.Boolean, request.Phone is not null);
+                cmd.Parameters.AddWithValue("phone", NpgsqlDbType.Varchar, (object?)EndpointHelpers.TrimOrNull(request.Phone) ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("notes_set", NpgsqlDbType.Boolean, request.Notes is not null);
+                cmd.Parameters.AddWithValue("notes", NpgsqlDbType.Text, (object?)EndpointHelpers.TrimOrNull(request.Notes) ?? DBNull.Value);
                 await cmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
             await transaction.CommitAsync(cancellationToken);
-            if (target!.UserId is { } changedUserId)
-            {
-            }
-
             return Results.Ok(new { message = "Member updated successfully." });
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.CheckViolation && status is not null)
@@ -446,22 +511,82 @@ public static partial class OrganizationEndpoints
         }
     }
 
-    private static async Task<IResult> ReplaceMemberRolesAsync(
+    private static async Task<IResult> GetAccessCatalogAsync(
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        CancellationToken cancellationToken)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await conn.BeginTransactionAsync(cancellationToken);
+        var roles = await LoadRolesAsync(conn, transaction, tenant.FarmId.Value, null, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+
+        return Results.Ok(new AccessCatalogResponse(
+            MemberAccess.Areas.Select(a => new AccessAreaResponse(a.Code, a.Label, a.Description, a.View, a.Edit)).ToArray(),
+            roles.Values
+                .Where(r => r.Grant.Code != TeamAuthorization.OwnerRole)
+                .OrderBy(r => Array.IndexOf(PresetOrder, r.Grant.Code) is var i and >= 0 ? i : int.MaxValue)
+                .ThenBy(r => r.Name, StringComparer.Ordinal)
+                .Select(r => new AccessPresetResponse(
+                    r.Grant.Code,
+                    PresetName(r),
+                    r.Description,
+                    MemberAccess.LevelsOf(r.Grant.Permissions.ToHashSet(StringComparer.Ordinal))))
+                .ToArray()));
+    }
+
+    private static readonly string[] PresetOrder = ["manager", "grower", "harvester", "driver", "viewer"];
+
+    private static string PresetName(OrgRole role) => role.Grant.Code switch
+    {
+        "manager" => "Manager",
+        "harvester" => "Harvest & pack",
+        "viewer" => "Viewer",
+        "driver" => "Driver",
+        _ => role.Name,
+    };
+
+    /// <summary>Stand-in for "no role" when an invite is checked like a role grant.</summary>
+    private const string MemberRoleCode = "member";
+
+    private static async Task<IResult> GetMemberAccessAsync(
         Guid id,
-        ReplaceMemberRolesRequest request,
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
-        var requested = (request.RoleCodes ?? [])
-            .Where(c => !string.IsNullOrWhiteSpace(c))
-            .Select(c => c.Trim().ToLowerInvariant())
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
-        if (requested.Length == 0)
+        if (OrganizationAuthorization.CallerId(user) is not { } callerId)
         {
-            return EndpointHelpers.Invalid(nameof(request.RoleCodes), "A member needs at least one role.");
+            return Results.Unauthorized();
+        }
+
+        var orgId = tenant.FarmId.Value;
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await conn.BeginTransactionAsync(cancellationToken);
+        var target = await LockTargetAsync(conn, transaction, orgId, id, cancellationToken, lockRow: false);
+        if (target is null)
+        {
+            return Results.NotFound();
+        }
+
+        var response = await BuildAccessResponseAsync(conn, transaction, orgId, callerId, id, target, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return Results.Ok(response);
+    }
+
+    private static async Task<IResult> ReplaceMemberAccessAsync(
+        Guid id,
+        ReplaceMemberAccessRequest request,
+        ClaimsPrincipal user,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        CancellationToken cancellationToken)
+    {
+        var areas = request.Areas ?? new Dictionary<string, string>();
+        if (MemberAccess.ValidateAreas(areas) is { } areaViolation)
+        {
+            return areaViolation.ToResult();
         }
 
         if (OrganizationAuthorization.CallerId(user) is not { } callerId)
@@ -475,13 +600,6 @@ public static partial class OrganizationEndpoints
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
             await using var transaction = await conn.BeginTransactionAsync(cancellationToken);
 
-            var roles = await LoadRolesAsync(conn, transaction, orgId, requested, cancellationToken);
-            var unknown = requested.Where(c => !roles.ContainsKey(c)).ToArray();
-            if (unknown.Length > 0)
-            {
-                return EndpointHelpers.Invalid(nameof(request.RoleCodes), $"Unknown role(s): {string.Join(", ", unknown)}.");
-            }
-
             var owners = await LockOwnerMembershipsAsync(conn, transaction, orgId, cancellationToken);
             var target = await LockTargetAsync(conn, transaction, orgId, id, cancellationToken);
             if (target is null)
@@ -489,62 +607,217 @@ public static partial class OrganizationEndpoints
                 return Results.NotFound();
             }
 
+            var roles = await LoadRolesAsync(conn, transaction, orgId, target.RoleCodes.Append(TeamAuthorization.OwnerRole).Distinct().ToArray(), cancellationToken);
+            if (!roles.TryGetValue(TeamAuthorization.OwnerRole, out var ownerRole))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Owner), "This organization has no owner role.");
+            }
+
             var callerRoles = await OrganizationAuthorization.GetCallerRolesAsync(conn, transaction, orgId, callerId, cancellationToken);
             var callerPermissions = await TeamAuthorization.GetCallerPermissionsAsync(conn, transaction, orgId, callerId, cancellationToken);
+            var isSelf = target.UserId == callerId;
+            var isOwner = target.RoleCodes.Contains(TeamAuthorization.OwnerRole);
+            var becomesOwner = request.Owner ?? isOwner;
 
-            var added = requested.Where(c => !target.RoleCodes.Contains(c)).Select(c => roles[c]).ToList();
-            var removed = target.RoleCodes.Where(c => !requested.Contains(c)).ToList();
+            if (becomesOwner != isOwner)
+            {
+                var roleViolation = TeamAuthorization.EvaluateRoleChange(
+                    isSelf,
+                    callerIsOwner: callerRoles.Contains(TeamAuthorization.OwnerRole),
+                    callerPermissions,
+                    target.RoleCodes,
+                    becomesOwner ? [ownerRole.Grant] : [],
+                    becomesOwner ? [] : [TeamAuthorization.OwnerRole],
+                    targetIsActive: target.Status == "active",
+                    otherActiveOwnerExists: owners.Any(o => o.Id != id && o.Status == "active"));
+                if (roleViolation is not null)
+                {
+                    return roleViolation.ToResult();
+                }
+            }
 
-            var violation = TeamAuthorization.EvaluateRoleChange(
-                isSelf: target.UserId == callerId,
-                callerIsOwner: callerRoles.Contains(TeamAuthorization.OwnerRole),
+            var (currentGrants, currentDenies) = await LoadAdjustmentsAsync(conn, transaction, orgId, id, cancellationToken);
+            var currentBase = PermissionsOf(target.RoleCodes.Where(roles.ContainsKey).Select(c => roles[c]));
+            var currentEffective = MemberAccess.ComputeEffective(currentBase, currentGrants, currentDenies, new Dictionary<string, string>(), reset: false);
+
+            // A demoted owner starts from nothing rather than keeping every permission.
+            var newEffective = becomesOwner
+                ? ownerRole.Grant.Permissions.ToHashSet(StringComparer.Ordinal)
+                : MemberAccess.ComputeEffective(isOwner ? new HashSet<string>() : currentEffective, [], [], areas, reset: false);
+
+            var accessViolation = MemberAccess.EvaluateAccessChange(
+                isSelf,
                 callerPermissions,
-                target.RoleCodes,
-                added.Select(r => r.Grant).ToList(),
-                removed,
-                targetIsActive: target.Status == "active",
-                otherActiveOwnerExists: owners.Any(o => o.Id != id && o.Status == "active"));
-            if (violation is not null)
+                targetIsOwner: becomesOwner && isOwner,
+                hasAdjustments: becomesOwner && isOwner && request.Owner is null && areas.Count > 0,
+                currentEffective,
+                newEffective);
+            if (accessViolation is not null)
             {
-                return violation.ToResult();
+                return accessViolation.ToResult();
             }
 
-            if (removed.Count > 0)
-            {
-                await using var delete = conn.CreateCommand();
-                delete.Transaction = transaction;
-                delete.CommandText = """
-                    delete from public.membership_roles mr
-                    using public.roles r
-                    where mr.membership_id = @membership_id
-                      and mr.organization_id = @org_id
-                      and r.id = mr.role_id
-                      and r.organization_id = mr.organization_id
-                      and r.code = any(@codes);
-                    """;
-                delete.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, id);
-                delete.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
-                delete.Parameters.AddWithValue("codes", NpgsqlDbType.Array | NpgsqlDbType.Text, removed.ToArray());
-                await delete.ExecuteNonQueryAsync(cancellationToken);
-            }
+            var removed = target.RoleCodes.Where(c => !becomesOwner || c != TeamAuthorization.OwnerRole).ToList();
+            List<OrgRole> added = becomesOwner && !isOwner ? [ownerRole] : [];
+            string[] grants = becomesOwner ? [] : newEffective.Order(StringComparer.Ordinal).ToArray();
+            await ApplyRoleChangesAsync(conn, transaction, orgId, id, removed, added, cancellationToken);
+            await ReplaceAdjustmentsAsync(conn, transaction, orgId, id, callerId, grants, [], cancellationToken);
 
-            if (added.Count > 0)
+            var updated = target with
             {
-                await InsertMembershipRolesAsync(conn, transaction, orgId, id, added.Select(r => r.Id).ToArray(), cancellationToken);
-            }
-
+                RoleCodes = becomesOwner ? new HashSet<string>(StringComparer.Ordinal) { TeamAuthorization.OwnerRole } : new HashSet<string>(StringComparer.Ordinal),
+            };
+            var response = await BuildAccessResponseAsync(conn, transaction, orgId, callerId, id, updated, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            if (target.UserId is { } changedUserId)
-            {
-            }
-
-            var ordered = requested.Order(StringComparer.Ordinal).ToArray();
-            return Results.Ok(new MemberRolesResponse(id, ordered, ordered.Select(c => roles[c].Name).ToArray()));
+            return Results.Ok(response);
         }
         catch (PostgresException exception)
         {
             return EndpointHelpers.DatabaseProblem(exception);
         }
+    }
+
+    private static HashSet<string> PermissionsOf(IEnumerable<OrgRole> roles) =>
+        roles.SelectMany(r => r.Grant.Permissions).ToHashSet(StringComparer.Ordinal);
+
+    private static async Task<MemberAccessResponse> BuildAccessResponseAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid callerId,
+        Guid membershipId,
+        LockedMember target,
+        CancellationToken cancellationToken)
+    {
+        var roles = await LoadRolesAsync(conn, transaction, orgId, target.RoleCodes.ToArray(), cancellationToken);
+        var (grants, denies) = await LoadAdjustmentsAsync(conn, transaction, orgId, membershipId, cancellationToken);
+        var basePermissions = PermissionsOf(roles.Values);
+        var effective = MemberAccess.ComputeEffective(basePermissions, grants, denies, new Dictionary<string, string>(), reset: false);
+
+        var callerRoles = await OrganizationAuthorization.GetCallerRolesAsync(conn, transaction, orgId, callerId, cancellationToken);
+        var callerPermissions = await TeamAuthorization.GetCallerPermissionsAsync(conn, transaction, orgId, callerId, cancellationToken);
+        var callerIsOwner = callerRoles.Contains(TeamAuthorization.OwnerRole);
+        var isOwner = target.RoleCodes.Contains(TeamAuthorization.OwnerRole);
+        var isSelf = target.UserId == callerId;
+
+        string? lockedReason = isSelf
+            ? "You cannot change your own access."
+            : !callerPermissions.Contains("staff:manage_roles")
+                ? "Changing access requires team management access."
+                : isOwner && !callerIsOwner
+                    ? "Only an owner can change an owner."
+                    : null;
+
+        static string[] Sorted(IEnumerable<string> codes) => codes.Order(StringComparer.Ordinal).ToArray();
+
+        return new MemberAccessResponse(
+            membershipId,
+            Sorted(target.RoleCodes),
+            Sorted(basePermissions),
+            Sorted(grants),
+            Sorted(denies),
+            Sorted(effective),
+            isOwner,
+            isSelf,
+            lockedReason is null,
+            lockedReason,
+            Sorted(callerPermissions),
+            callerIsOwner,
+            isOwner ? MemberAccess.FullLevels() : MemberAccess.LevelsOf(effective));
+    }
+
+    private static async Task ApplyRoleChangesAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid membershipId,
+        IReadOnlyCollection<string> removed,
+        IReadOnlyCollection<OrgRole> added,
+        CancellationToken cancellationToken)
+    {
+        if (removed.Count > 0)
+        {
+            await using var delete = conn.CreateCommand();
+            delete.Transaction = transaction;
+            delete.CommandText = """
+                delete from public.membership_roles mr
+                using public.roles r
+                where mr.membership_id = @membership_id
+                  and mr.organization_id = @org_id
+                  and r.id = mr.role_id
+                  and r.organization_id = mr.organization_id
+                  and r.code = any(@codes);
+                """;
+            delete.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, membershipId);
+            delete.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
+            delete.Parameters.AddWithValue("codes", NpgsqlDbType.Array | NpgsqlDbType.Text, removed.ToArray());
+            await delete.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (added.Count > 0)
+        {
+            await InsertMembershipRolesAsync(conn, transaction, orgId, membershipId, added.Select(r => r.Id).ToArray(), cancellationToken);
+        }
+    }
+
+    private static async Task<(string[] Grants, string[] Denies)> LoadAdjustmentsAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid membershipId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            select p.code::text, mp.effect
+            from public.membership_permissions mp
+            join public.permissions p on p.id = mp.permission_id
+            where mp.membership_id = @membership_id and mp.organization_id = @org_id;
+            """;
+        cmd.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, membershipId);
+        cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
+
+        var grants = new List<string>();
+        var denies = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            (reader.GetString(1) == "grant" ? grants : denies).Add(reader.GetString(0));
+        }
+
+        return (grants.ToArray(), denies.ToArray());
+    }
+
+    /// <summary>Makes the member's grant and deny rows exactly the given codes.</summary>
+    private static async Task ReplaceAdjustmentsAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid membershipId,
+        Guid callerId,
+        string[] grants,
+        string[] denies,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            delete from public.membership_permissions
+            where membership_id = @membership_id and organization_id = @org_id;
+            insert into public.membership_permissions (organization_id, membership_id, permission_id, effect, granted_by)
+            select @org_id, @membership_id, p.id, 'grant', @caller_id
+            from public.permissions p where p.code = any(@grants)
+            union all
+            select @org_id, @membership_id, p.id, 'deny', @caller_id
+            from public.permissions p where p.code = any(@denies);
+            """;
+        cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
+        cmd.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, membershipId);
+        cmd.Parameters.AddWithValue("caller_id", NpgsqlDbType.Uuid, callerId);
+        cmd.Parameters.AddWithValue("grants", NpgsqlDbType.Array | NpgsqlDbType.Text, grants);
+        cmd.Parameters.AddWithValue("denies", NpgsqlDbType.Array | NpgsqlDbType.Text, denies);
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static async Task<IResult> RemoveOrganizationMemberAsync(
@@ -583,10 +856,6 @@ public static partial class OrganizationEndpoints
             }
 
             await transaction.CommitAsync(cancellationToken);
-            if (target!.UserId is { } removedUserId)
-            {
-            }
-
             return Results.NoContent();
         }
         catch (PostgresException exception)
@@ -670,11 +939,12 @@ public static partial class OrganizationEndpoints
         NpgsqlTransaction transaction,
         Guid orgId,
         Guid membershipId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool lockRow = true)
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = transaction;
-        cmd.CommandText = """
+        cmd.CommandText = $"""
             select
                 m.user_id,
                 m.status::text,
@@ -683,14 +953,14 @@ public static partial class OrganizationEndpoints
                      from public.membership_roles mr
                      join public.roles r on r.id = mr.role_id and r.organization_id = mr.organization_id
                      where mr.membership_id = m.id),
-                    '{}'::text[]),
+                    '{"{}"}'::text[]),
                 m.all_facilities_access,
                 array(
                     select fa.facility_id from public.facility_access fa
                     where fa.membership_id = m.id and fa.organization_id = m.organization_id)
             from public.organization_memberships m
             where m.id = @id and m.organization_id = @org_id
-            for update of m;
+            {(lockRow ? "for update of m" : "")};
             """;
         cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, membershipId);
         cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
@@ -758,29 +1028,34 @@ public static partial class OrganizationEndpoints
         NpgsqlConnection conn,
         NpgsqlTransaction transaction,
         Guid orgId,
-        string[] codes,
+        string[]? codes,
         CancellationToken cancellationToken)
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
-            select r.id, r.code::text, r.name,
+            select r.id, r.code::text, r.name, r.description,
                    coalesce(array_agg(distinct p.code::text) filter (where p.code is not null), '{}'::text[])
             from public.roles r
             left join public.role_permissions rp on rp.role_id = r.id and rp.organization_id = r.organization_id
             left join public.permissions p on p.id = rp.permission_id
-            where r.organization_id = @org_id and r.is_active and r.code = any(@codes)
+            where r.organization_id = @org_id and r.is_active and (@all_roles or r.code = any(@codes))
             group by r.id;
             """;
         cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
-        cmd.Parameters.AddWithValue("codes", NpgsqlDbType.Array | NpgsqlDbType.Text, codes);
+        cmd.Parameters.AddWithValue("all_roles", NpgsqlDbType.Boolean, codes is null);
+        cmd.Parameters.AddWithValue("codes", NpgsqlDbType.Array | NpgsqlDbType.Text, codes ?? []);
 
         var roles = new Dictionary<string, OrgRole>(StringComparer.Ordinal);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             var code = reader.GetString(1);
-            roles[code] = new OrgRole(reader.GetGuid(0), reader.GetString(2), new RoleGrant(code, reader.GetFieldValue<string[]>(3)));
+            roles[code] = new OrgRole(
+                reader.GetGuid(0),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                new RoleGrant(code, reader.GetFieldValue<string[]>(4)));
         }
 
         return roles;
@@ -809,18 +1084,33 @@ public static partial class OrganizationEndpoints
 
     private sealed record LockedMember(Guid? UserId, string Status, HashSet<string> RoleCodes, bool AllFacilities, Guid[] FacilityIds);
 
-    private sealed record OrgRole(Guid Id, string Name, RoleGrant Grant);
+    private sealed record OrgRole(Guid Id, string Name, string? Description, RoleGrant Grant);
 
     [GeneratedRegex("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$")]
     private static partial Regex EmailPattern();
 }
 
-/// <summary>display_name and job_title are varchar(100).</summary>
-public static class MemberTextValidator
+/// <summary>display_name and job_title are varchar(100), phone varchar(30), notes at most 1000 characters.</summary>
+public static partial class MemberTextValidator
 {
-    public static Dictionary<string, string[]> Validate(string? displayName, string? jobTitle)
+    public const int PhoneMaxLength = 30;
+
+    public const int NotesMaxLength = 1000;
+
+    public static Dictionary<string, string[]> Validate(string? displayName, string? jobTitle, string? phone = null, string? notes = null)
     {
         var errors = new Dictionary<string, string[]>();
+        var trimmedPhone = phone?.Trim();
+        if (!string.IsNullOrEmpty(trimmedPhone) && (trimmedPhone.Length > PhoneMaxLength || !PhonePattern().IsMatch(trimmedPhone)))
+        {
+            errors["Phone"] = [$"Phone must be at most {PhoneMaxLength} characters of digits, spaces and + ( ) - ."];
+        }
+
+        if (notes is not null && notes.Trim().Length > NotesMaxLength)
+        {
+            errors["Notes"] = [$"Notes must be at most {NotesMaxLength} characters."];
+        }
+
         if (displayName is not null && displayName.Trim().Length > OrganizationEndpoints.MemberTextMaxLength)
         {
             errors["DisplayName"] = [$"Display name must be at most {OrganizationEndpoints.MemberTextMaxLength} characters."];
@@ -833,6 +1123,9 @@ public static class MemberTextValidator
 
         return errors;
     }
+
+    [GeneratedRegex(@"^\+?[0-9 ().-]{5,30}$")]
+    private static partial Regex PhonePattern();
 }
 
 public static class OrganizationSettingsValidator
@@ -930,7 +1223,11 @@ public sealed record OrgMemberResponse(
     DateTimeOffset CreatedAt,
     string[] Roles,
     string[] RoleNames,
-    Guid[] FacilityIds);
+    Guid[] FacilityIds,
+    string? Phone,
+    string? Notes,
+    bool IsOwner,
+    Dictionary<string, string> Areas);
 
 /// <summary>The member list for callers without staff permissions: enough to pick a task assignee.</summary>
 public sealed record OrgMemberSummaryResponse(
@@ -954,22 +1251,57 @@ public sealed record OrgMemberSummaryResponse(
 
 /// <param name="AllFacilities">Defaults to true when omitted.</param>
 /// <param name="FacilityIds">Required, non-empty, when <paramref name="AllFacilities"/> is false.</param>
+/// <param name="Areas">Area code to off, view or edit; areas left out are off. Ignored for owners.</param>
+/// <param name="Owner">Invite as a co-owner with full access; owners only.</param>
 public sealed record InviteMemberRequest(
     string Email,
     string? DisplayName,
-    string? Role,
     string? JobTitle,
     bool? AllFacilities = null,
-    Guid[]? FacilityIds = null);
+    Guid[]? FacilityIds = null,
+    Dictionary<string, string>? Areas = null,
+    string? Phone = null,
+    string? Notes = null,
+    bool? Owner = null);
 
 /// <param name="AllFacilities">Facility access is unchanged when this and <paramref name="FacilityIds"/> are both omitted.</param>
+/// <param name="Phone">Omit to keep; an empty string clears. Same for <paramref name="Notes"/> and <paramref name="JobTitle"/>.</param>
 public sealed record UpdateMemberRequest(
     string? Status,
     string? DisplayName,
     string? JobTitle,
     bool? AllFacilities = null,
-    Guid[]? FacilityIds = null);
+    Guid[]? FacilityIds = null,
+    string? Phone = null,
+    string? Notes = null);
 
-public sealed record ReplaceMemberRolesRequest(string[]? RoleCodes);
+/// <param name="Areas">Area code to off, view or edit. Areas left out keep their current access; ignored for owners.</param>
+/// <param name="Owner">True makes the member an owner, false makes an owner a regular member; owners only.</param>
+public sealed record ReplaceMemberAccessRequest(
+    Dictionary<string, string>? Areas = null,
+    bool? Owner = null);
 
-public sealed record MemberRolesResponse(Guid Id, string[] Roles, string[] RoleNames);
+public sealed record AccessAreaResponse(string Code, string Label, string Description, string[] View, string[] Edit);
+
+/// <summary>A starting point for the access checklist; nothing links a member to it afterwards.</summary>
+public sealed record AccessPresetResponse(string Code, string Name, string? Description, Dictionary<string, string> Areas);
+
+public sealed record AccessCatalogResponse(AccessAreaResponse[] Areas, AccessPresetResponse[] Presets);
+
+/// <param name="BasePermissions">What the member's roles carry.</param>
+/// <param name="EffectivePermissions">Base permissions plus grants minus denies.</param>
+/// <param name="CallerPermissions">Lets the editor show which levels the caller can give.</param>
+public sealed record MemberAccessResponse(
+    Guid MembershipId,
+    string[] Roles,
+    string[] BasePermissions,
+    string[] Grants,
+    string[] Denies,
+    string[] EffectivePermissions,
+    bool IsOwner,
+    bool IsSelf,
+    bool CanEdit,
+    string? LockedReason,
+    string[] CallerPermissions,
+    bool CallerIsOwner,
+    Dictionary<string, string> Areas);

@@ -12,8 +12,6 @@ namespace MicroFarmManager.Api.Security;
 /// </summary>
 public static class OrganizationAuthorization
 {
-    public static readonly string[] AdminRoles = ["owner", "manager"];
-
     public static Guid? CallerId(ClaimsPrincipal user) =>
         Guid.TryParse(user.FindFirstValue("sub"), out var id) && id != Guid.Empty ? id : null;
 
@@ -47,24 +45,6 @@ public static class OrganizationAuthorization
         }
 
         return roles;
-    }
-
-    public static async Task<bool> CallerHasAnyRoleAsync(
-        NpgsqlDataSource dataSource,
-        Guid organizationId,
-        ClaimsPrincipal user,
-        IReadOnlyCollection<string> roles,
-        CancellationToken cancellationToken)
-    {
-        if (CallerId(user) is not { } userId || organizationId == Guid.Empty)
-        {
-            return false;
-        }
-
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        var callerRoles = await GetCallerRolesAsync(connection, null, organizationId, userId, cancellationToken)
-            .ConfigureAwait(false);
-        return callerRoles.Overlaps(roles);
     }
 
     public static IResult Forbidden(string detail) => Results.Problem(

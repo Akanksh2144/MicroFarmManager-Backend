@@ -1,0 +1,147 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using MicroFarmManager.IntegrationTests.Infrastructure;
+using Xunit;
+
+namespace MicroFarmManager.IntegrationTests;
+
+[Collection(ApiCollection.Name)]
+public sealed class TeamAccessTests(ApiFactory factory)
+{
+    [IntegrationFact]
+    public async Task InvitedMemberGetsExactlyTheTickedAreas()
+    {
+        var farm = await factory.CreateFarmAsync("team");
+        var (member, membershipId) = await InviteAndAcceptAsync(farm, new Dictionary<string, string>
+        {
+            ["pack"] = "edit",
+            ["inventory"] = "view",
+        });
+
+        var me = await member.GetExpectingOkAsync("/api/v1/me");
+        var permissions = Codes(me.GetProperty("permissions"));
+        Assert.Contains("orders:fulfill", permissions);
+        Assert.Contains("inventory:view", permissions);
+        Assert.DoesNotContain("inventory:adjust", permissions);
+        Assert.DoesNotContain("staff:view", permissions);
+        Assert.Empty(me.GetProperty("appRoles").EnumerateArray());
+
+        var members = await farm.Client.GetExpectingOkAsync("/api/v1/organization/members");
+        var row = members.EnumerateArray().Single(m => m.Id() == membershipId);
+        Assert.False(row.GetProperty("isOwner").GetBoolean());
+        Assert.Equal("+91 90000 11111", row.Text("phone"));
+        Assert.Equal("edit", row.GetProperty("areas").Text("pack"));
+        Assert.Equal("view", row.GetProperty("areas").Text("inventory"));
+        Assert.Equal("off", row.GetProperty("areas").Text("team"));
+
+        var owner = members.EnumerateArray().Single(m => m.Id() == farm.MembershipId);
+        Assert.True(owner.GetProperty("isOwner").GetBoolean());
+        Assert.Equal("edit", owner.GetProperty("areas").Text("team"));
+    }
+
+    [IntegrationFact]
+    public async Task OwnerChangesAccessAndMemberCannotGiveWhatTheyLack()
+    {
+        var farm = await factory.CreateFarmAsync("team-edit");
+        var (member, membershipId) = await InviteAndAcceptAsync(farm, new Dictionary<string, string>
+        {
+            ["team"] = "edit",
+            ["tasks"] = "view",
+        });
+
+        var updated = await farm.Client.SendExpectingAsync(HttpMethod.Put, $"/api/v1/organization/members/{membershipId}/access", new
+        {
+            areas = new Dictionary<string, string> { ["tasks"] = "edit", ["grow"] = "view" },
+        }, HttpStatusCode.OK);
+        Assert.Equal("edit", updated.GetProperty("areas").Text("tasks"));
+        Assert.Equal("view", updated.GetProperty("areas").Text("grow"));
+        Assert.Equal("edit", updated.GetProperty("areas").Text("team"));
+
+        // The member manages the team but holds no inventory access, so cannot hand it out.
+        using var escalation = await member.PostAsJsonAsync("/api/v1/organization/members", new
+        {
+            email = $"helper-{Guid.NewGuid():N}@integration.test",
+            areas = new Dictionary<string, string> { ["inventory"] = "edit" },
+        });
+        await escalation.AssertStatusAsync(HttpStatusCode.Forbidden);
+
+        // Nor change the owner, nor their own access.
+        await member.SendExpectingAsync(HttpMethod.Put, $"/api/v1/organization/members/{farm.MembershipId}/access", new
+        {
+            owner = false,
+        }, HttpStatusCode.Forbidden);
+        await member.SendExpectingAsync(HttpMethod.Put, $"/api/v1/organization/members/{membershipId}/access", new
+        {
+            areas = new Dictionary<string, string> { ["grow"] = "edit" },
+        }, HttpStatusCode.Forbidden);
+    }
+
+    [IntegrationFact]
+    public async Task OwnerAccessCannotBeNarrowed()
+    {
+        var farm = await factory.CreateFarmAsync("team-owner");
+        var (_, membershipId) = await InviteAndAcceptAsync(farm, new Dictionary<string, string>(), owner: true);
+
+        using var narrowed = await farm.Client.PutAsJsonAsync($"/api/v1/organization/members/{membershipId}/access", new
+        {
+            areas = new Dictionary<string, string> { ["grow"] = "off" },
+        });
+        await narrowed.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        var demoted = await farm.Client.SendExpectingAsync(HttpMethod.Put, $"/api/v1/organization/members/{membershipId}/access", new
+        {
+            owner = false,
+            areas = new Dictionary<string, string> { ["tasks"] = "view" },
+        }, HttpStatusCode.OK);
+        Assert.False(demoted.GetProperty("isOwner").GetBoolean());
+        Assert.Equal(["tasks:view"], Codes(demoted.GetProperty("effectivePermissions")));
+    }
+
+    [IntegrationFact]
+    public async Task CatalogListsAreasAndPresetsWithoutOwner()
+    {
+        var farm = await factory.CreateFarmAsync("team-catalog");
+        var catalog = await farm.Client.GetExpectingOkAsync("/api/v1/organization/access-areas");
+
+        var areas = catalog.GetProperty("areas").EnumerateArray().Select(a => a.Text("code")).ToList();
+        Assert.Contains("catalog", areas);
+        Assert.Contains("team", areas);
+
+        var presets = catalog.GetProperty("presets").EnumerateArray().ToList();
+        Assert.DoesNotContain(presets, p => p.Text("code") == "owner");
+        var driver = presets.Single(p => p.Text("code") == "driver");
+        Assert.Equal("edit", driver.GetProperty("areas").Text("deliveries"));
+        Assert.Equal("off", driver.GetProperty("areas").Text("orders"));
+    }
+
+    private async Task<(HttpClient Client, Guid MembershipId)> InviteAndAcceptAsync(
+        TestFarm farm,
+        Dictionary<string, string> areas,
+        bool owner = false)
+    {
+        var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var invite = await farm.Client.PostExpectingAsync("/api/v1/organization/members", new
+        {
+            email,
+            displayName = "Ravi",
+            jobTitle = "Packer",
+            phone = "+91 90000 11111",
+            notes = "Weekend shifts",
+            areas,
+            owner,
+        }, HttpStatusCode.Created);
+        var membershipId = invite.Id();
+
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        using (var preTenant = factory.CreateClient(TestTokens.Issue(userId, email)))
+        {
+            await preTenant.PostExpectingAsync($"/api/v1/me/invitations/{membershipId}/accept", new { }, HttpStatusCode.OK);
+        }
+
+        return (factory.CreateClient(TestTokens.Issue(userId, email, farm.OrganizationId, membershipId)), membershipId);
+    }
+
+    private static List<string> Codes(JsonElement array) =>
+        array.EnumerateArray().Select(e => e.GetString()!).Order(StringComparer.Ordinal).ToList();
+}

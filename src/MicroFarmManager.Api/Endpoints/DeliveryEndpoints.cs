@@ -128,11 +128,8 @@ public static class DeliveryEndpoints
                 select distinct m.user_id, coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1), 'Driver')
                 from public.organization_memberships m
                 join auth.users u on u.id = m.user_id
-                join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
-                join public.roles r on r.id = mr.role_id and r.is_active
-                join public.role_permissions rp on rp.role_id = r.id
-                join public.permissions p on p.id = rp.permission_id and p.code = 'deliveries:complete'
                 where m.organization_id = @org_id and m.status = 'active' and m.user_id is not null
+                  and 'deliveries:complete' in (select private.membership_permission_codes(m.id))
                 order by 2
                 """);
             command.Parameters.AddWithValue("org_id", tenant.FarmId.Value);
@@ -471,11 +468,8 @@ public static class DeliveryEndpoints
             select exists (
                 select 1
                 from public.organization_memberships m
-                join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
-                join public.roles r on r.id = mr.role_id and r.is_active
-                join public.role_permissions rp on rp.role_id = r.id
-                join public.permissions p on p.id = rp.permission_id and p.code = 'deliveries:complete'
-                where m.organization_id = @org_id and m.user_id = @user_id and m.status = 'active')
+                where m.organization_id = @org_id and m.user_id = @user_id and m.status = 'active'
+                  and 'deliveries:complete' in (select private.membership_permission_codes(m.id)))
             """);
         command.Parameters.AddWithValue("org_id", orgId);
         command.Parameters.AddWithValue("user_id", userId);

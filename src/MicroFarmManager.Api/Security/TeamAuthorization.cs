@@ -41,12 +41,9 @@ public static class TeamAuthorization
         await using var cmd = connection.CreateCommand();
         cmd.Transaction = transaction;
         cmd.CommandText = """
-            select distinct p.code::text
+            select code::text
             from public.organization_memberships m
-            join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
-            join public.roles r on r.id = mr.role_id and r.organization_id = mr.organization_id and r.is_active
-            join public.role_permissions rp on rp.role_id = r.id and rp.organization_id = m.organization_id
-            join public.permissions p on p.id = rp.permission_id
+            cross join lateral private.membership_permission_codes(m.id) as code
             where m.organization_id = @org_id and m.user_id = @user_id and m.status = 'active';
             """;
         cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, organizationId);
