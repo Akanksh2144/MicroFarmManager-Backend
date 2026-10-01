@@ -179,15 +179,21 @@ public static class DeliveryEndpoints
                 return Results.NotFound();
             }
 
-            var dispatcher = await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken);
-            var takingFreeStop = request.DriverUserId == userId && (stop.DriverUserId is null || stop.DriverUserId == userId);
-            if (!dispatcher && !takingFreeStop)
+            // Whoever holds a stop, dispatcher or not, can only ask to hand it back.
+            if (stop.DriverUserId == userId && request.DriverUserId != userId)
             {
                 return Results.Problem(
                     title: "Forbidden",
-                    detail: request.DriverUserId is null
-                        ? "Ask a dispatcher to take this stop off your route."
-                        : "Only a dispatcher can hand a stop to another driver.",
+                    detail: "This stop is on your route. Tell a dispatcher you can't do it so they can reassign it.",
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            var takingFreeStop = request.DriverUserId == userId && (stop.DriverUserId is null || stop.DriverUserId == userId);
+            if (!takingFreeStop && !await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken))
+            {
+                return Results.Problem(
+                    title: "Forbidden",
+                    detail: "Only a dispatcher can hand a stop to another driver.",
                     statusCode: StatusCodes.Status403Forbidden);
             }
 
