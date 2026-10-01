@@ -55,6 +55,11 @@ public static class PostgresConnectionString
         {
             builder.ConnectionIdleLifetime = 60;
         }
+        // Probing GSS encryption loads libgssapi_krb5, which the runtime image does not ship.
+        if (builder.GssEncryptionMode == defaults.GssEncryptionMode)
+        {
+            builder.GssEncryptionMode = GssEncryptionMode.Disable;
+        }
         if (!isDevelopment && builder.SslMode == defaults.SslMode && !IsLoopback(builder.Host))
         {
             builder.SslMode = SslMode.Require;

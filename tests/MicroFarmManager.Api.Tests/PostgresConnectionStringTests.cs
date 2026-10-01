@@ -21,6 +21,7 @@ public sealed class PostgresConnectionStringTests
         Assert.Equal(60, resolved.ConnectionIdleLifetime);
         Assert.Equal(30, resolved.CommandTimeout);
         Assert.Equal(SslMode.Require, resolved.SslMode);
+        Assert.Equal(GssEncryptionMode.Disable, resolved.GssEncryptionMode);
     }
 
     [Fact]
