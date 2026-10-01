@@ -162,6 +162,34 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task DispatchAgainstAnOrderMatchesItsLines()
+    {
+        var farm = await factory.CreateFarmAsync("dispatch-line");
+        var (order, productId) = await CreateOrderAsync(farm, quantity: 6);
+        var orderId = order.Id();
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "confirmed" }, HttpStatusCode.OK);
+
+        var lotId = await CreateLotAsync(farm, productId, units: 20);
+        var otherProduct = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync("Radish")), "Radish 50g");
+        var otherLot = await CreateLotAsync(farm, otherProduct, units: 20);
+
+        using var wrongProduct = await farm.Client.PostAsJsonAsync(
+            $"/api/v1/packaged-stock/{otherLot}/dispatch", new { unitsDispatched = 1, salesOrderId = orderId });
+        await wrongProduct.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        await farm.Client.PostExpectingAsync(
+            $"/api/v1/packaged-stock/{lotId}/dispatch", new { unitsDispatched = 4, salesOrderId = orderId }, HttpStatusCode.OK);
+
+        using var moreThanOrdered = await farm.Client.PostAsJsonAsync(
+            $"/api/v1/packaged-stock/{lotId}/dispatch", new { unitsDispatched = 3, salesOrderId = orderId });
+        await moreThanOrdered.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        await farm.Client.PostExpectingAsync(
+            $"/api/v1/packaged-stock/{lotId}/dispatch", new { unitsDispatched = 2, salesOrderId = orderId }, HttpStatusCode.OK);
+        Assert.Equal(14, (await LotAsync(farm, lotId)).GetProperty("unitsOnHand").GetInt32());
+    }
+
+    [IntegrationFact]
     public async Task ShippingConsumesReservedStockAndCancellingReleasesIt()
     {
         var farm = await factory.CreateFarmAsync("reserve");

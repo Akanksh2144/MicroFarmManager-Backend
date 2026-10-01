@@ -220,13 +220,22 @@ public static class DeliveryEndpoints
                     updated_by_user_id = @user_id,
                     updated_at = now()
                 where id = @id and organization_id = @org_id
+                  and assigned_driver_user_id is not distinct from @checked_driver
+                  and status::text not in ('delivered', 'cancelled')
                 """);
             command.Parameters.AddTyped("driver", NpgsqlDbType.Uuid, request.DriverUserId);
             command.Parameters.AddTyped("sequence", NpgsqlDbType.Smallint, request.StopSequence is { } s ? (short)s : null);
             command.Parameters.AddWithValue("user_id", userId);
             command.Parameters.AddWithValue("id", id);
             command.Parameters.AddWithValue("org_id", orgId);
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            command.Parameters.AddTyped("checked_driver", NpgsqlDbType.Uuid, stop.DriverUserId);
+            if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            {
+                return Results.Problem(
+                    title: "Order changed",
+                    detail: "Someone else changed this stop at the same time. Reload and try again.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
 
             realtime.Publish(orgId, "delivery.assigned", new
             {

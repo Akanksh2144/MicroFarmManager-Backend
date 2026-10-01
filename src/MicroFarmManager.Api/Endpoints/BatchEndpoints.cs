@@ -781,8 +781,6 @@ public sealed record HarvestBatchRequest
 
     public decimal? WasteGrams { get; init; }
 
-    public DateTimeOffset? HarvestedAt { get; init; }
-
     public string? Notes { get; init; }
 }
 

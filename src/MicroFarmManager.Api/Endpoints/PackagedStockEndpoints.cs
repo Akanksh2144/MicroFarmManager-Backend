@@ -602,6 +602,22 @@ public static class PackagedStockEndpoints
                         $"Insufficient unreserved stock ({available} available, {current.Value.UnitsReserved} reserved for orders).");
                 }
 
+                if (request.SalesOrderId is { } orderId)
+                {
+                    var (ordered, shipped) = await LoadOrderedAndShippedAsync(connection, transaction, orgId, orderId, id, cancellationToken).ConfigureAwait(false);
+                    if (ordered == 0)
+                    {
+                        return EndpointHelpers.Invalid(nameof(request.SalesOrderId), "This order has no line for this lot's product.");
+                    }
+
+                    if (request.UnitsDispatched > ordered - shipped)
+                    {
+                        return EndpointHelpers.Invalid(
+                            nameof(request.UnitsDispatched),
+                            $"The order needs {Math.Max(0, ordered - shipped)} more units of this product ({ordered} ordered, {shipped} already sent).");
+                    }
+                }
+
                 await InsertStockTransactionAsync(
                     connection, transaction, orgId, id, current.Value.FacilityId, "order_fulfillment",
                     -request.UnitsDispatched, request.SalesOrderId, request.Reason, request.Notes, userId, cancellationToken).ConfigureAwait(false);
@@ -734,6 +750,32 @@ public static class PackagedStockEndpoints
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
             ? (reader.GetGuid(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetString(3))
             : null;
+    }
+
+    private static async Task<(int Ordered, int Shipped)> LoadOrderedAndShippedAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid orderId, Guid stockId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            """
+            select
+                (select coalesce(sum(l.quantity_ordered), 0)::int
+                 from public.sales_order_lines l
+                 where l.organization_id = ps.organization_id and l.sales_order_id = @order_id and l.product_id = ps.product_id),
+                (select coalesce(-sum(t.units_delta), 0)::int
+                 from public.packaged_stock_transactions t
+                 join public.packaged_stock s on s.id = t.packaged_stock_id and s.organization_id = t.organization_id
+                 where t.organization_id = ps.organization_id and t.sales_order_id = @order_id
+                   and t.transaction_type = 'order_fulfillment' and s.product_id = ps.product_id)
+            from public.packaged_stock ps
+            where ps.id = @stock_id and ps.organization_id = @org_id
+            """,
+            connection, transaction);
+        command.Parameters.AddWithValue("order_id", orderId);
+        command.Parameters.AddWithValue("stock_id", stockId);
+        command.Parameters.AddWithValue("org_id", orgId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        return (reader.GetInt32(0), reader.GetInt32(1));
     }
 
     private static async Task<(Guid FacilityId, string Status)?> LockOrderAsync(
