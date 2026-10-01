@@ -230,6 +230,7 @@ app.MapTaskEndpoints();
 app.MapInventoryEndpoints();
 app.MapHarvestAllocationEndpoints();
 app.MapPackagedStockEndpoints();
+app.MapLabelEndpoints();
 app.MapReportEndpoints();
 app.MapNotificationEndpoints();
 app.MapRealtimeEndpoints();

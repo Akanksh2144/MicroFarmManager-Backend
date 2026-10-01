@@ -9,6 +9,8 @@
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" PrivateAssets="all" />
     <PackageReference Include="NodaTime" />
+    <PackageReference Include="PDFsharp" />
+    <PackageReference Include="QRCoder" />
     <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" />
     <PackageReference Include="OpenTelemetry.Extensions.Hosting" />
     <PackageReference Include="OpenTelemetry.Instrumentation.AspNetCore" />
@@ -19,6 +21,10 @@
 
   <ItemGroup>
     <ProjectReference Include="..\MicroFarmManager.Infrastructure\MicroFarmManager.Infrastructure.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Labels\Fonts\*.ttf" />
   </ItemGroup>
 
   <ItemGroup>
