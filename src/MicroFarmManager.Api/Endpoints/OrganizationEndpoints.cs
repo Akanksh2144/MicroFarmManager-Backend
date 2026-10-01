@@ -1,6 +1,8 @@
 using System.Security.Claims;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -57,6 +59,16 @@ public static partial class OrganizationEndpoints
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status409Conflict);
+
+        group.MapPost("/members/{id:guid}/invite-email", ResendInviteAsync)
+            .WithName("ResendOrganizationInvite")
+            .RequirePermission("staff:invite")
+            .Produces<InviteEmailResponse>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status403Forbidden)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status502BadGateway)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 
         group.MapPatch("/members/{id:guid}", UpdateOrganizationMemberAsync)
             .WithName("UpdateOrganizationMember")
@@ -253,6 +265,7 @@ public static partial class OrganizationEndpoints
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
+        [FromServices] IInviteEmailSender inviteEmails,
         CancellationToken cancellationToken)
     {
         var email = request.Email?.Trim().ToLowerInvariant() ?? string.Empty;
@@ -369,7 +382,11 @@ public static partial class OrganizationEndpoints
 
             await ReplaceFacilityAccessAsync(conn, transaction, orgId, membershipId, grant.FacilityIds, cancellationToken);
             await ReplaceAdjustmentsAsync(conn, transaction, orgId, membershipId, callerId, grants, [], cancellationToken);
+            var organizationName = await LoadOrganizationNameAsync(conn, transaction, orgId, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+
+            // The invite stands even if the email fails; the response says so and Resend retries.
+            var emailResult = await inviteEmails.SendAsync(email, organizationName, CancellationToken.None);
 
             return Results.Created($"/api/v1/organization/members/{membershipId}", new OrgMemberResponse(
                 membershipId,
@@ -386,7 +403,8 @@ public static partial class OrganizationEndpoints
                 phone,
                 notes,
                 makeOwner,
-                makeOwner ? MemberAccess.FullLevels() : MemberAccess.LevelsOf(effective)));
+                makeOwner ? MemberAccess.FullLevels() : MemberAccess.LevelsOf(effective),
+                InviteEmailCode(emailResult)));
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
@@ -399,6 +417,93 @@ public static partial class OrganizationEndpoints
         {
             return EndpointHelpers.DatabaseProblem(exception);
         }
+    }
+
+    /// <summary>Emails a pending invite again and restarts its 30-day window.</summary>
+    private static async Task<IResult> ResendInviteAsync(
+        Guid id,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        [FromServices] IInviteEmailSender inviteEmails,
+        CancellationToken cancellationToken)
+    {
+        var orgId = tenant.FarmId.Value;
+        string email;
+        string organizationName;
+        await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
+        {
+            await using var transaction = await conn.BeginTransactionAsync(cancellationToken);
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = transaction;
+                cmd.CommandText = """
+                    select invited_email, status::text from public.organization_memberships
+                    where id = @id and organization_id = @org_id
+                    for update;
+                    """;
+                cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
+                cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
+                await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken))
+                {
+                    return Results.Problem(title: "Member not found", statusCode: StatusCodes.Status404NotFound);
+                }
+
+                email = reader.GetString(0);
+                if (reader.GetString(1) != "pending_invite")
+                {
+                    return Results.Problem(
+                        title: "Already joined",
+                        detail: $"{email} has already accepted this invite.",
+                        statusCode: StatusCodes.Status409Conflict);
+                }
+            }
+
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = transaction;
+                cmd.CommandText = "update public.organization_memberships set invited_at = now() where id = @id and organization_id = @org_id;";
+                cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
+                cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
+                await cmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            organizationName = await LoadOrganizationNameAsync(conn, transaction, orgId, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+
+        return await inviteEmails.SendAsync(email, organizationName, CancellationToken.None) switch
+        {
+            InviteEmailResult.Sent => Results.Ok(new InviteEmailResponse(InviteEmailCode(InviteEmailResult.Sent))),
+            InviteEmailResult.NotConfigured => Results.Problem(
+                title: "Invite emails are not set up",
+                detail: $"The invite is still open. Ask {email} to sign up with this email address and choose Join a farm.",
+                statusCode: StatusCodes.Status503ServiceUnavailable),
+            _ => Results.Problem(
+                title: "Email not sent",
+                detail: "The email service did not accept it. Wait a minute and try again.",
+                statusCode: StatusCodes.Status502BadGateway),
+        };
+    }
+
+    private static string InviteEmailCode(InviteEmailResult result) => result switch
+    {
+        InviteEmailResult.Sent => "sent",
+        InviteEmailResult.NotConfigured => "not_configured",
+        _ => "failed",
+    };
+
+    private static async Task<string> LoadOrganizationNameAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = "select name from public.organizations where id = @org_id;";
+        cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId);
+        return await cmd.ExecuteScalarAsync(cancellationToken) as string ?? "your farm";
     }
 
     private static async Task<IResult> UpdateOrganizationMemberAsync(
@@ -1227,7 +1332,11 @@ public sealed record OrgMemberResponse(
     string? Phone,
     string? Notes,
     bool IsOwner,
-    Dictionary<string, string> Areas);
+    Dictionary<string, string> Areas,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? InviteEmail = null);
+
+/// <param name="InviteEmail">"sent", "not_configured" or "failed".</param>
+public sealed record InviteEmailResponse(string InviteEmail);
 
 /// <summary>The member list for callers without staff permissions: enough to pick a task assignee.</summary>
 public sealed record OrgMemberSummaryResponse(

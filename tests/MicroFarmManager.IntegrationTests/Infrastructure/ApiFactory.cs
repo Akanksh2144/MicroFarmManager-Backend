@@ -26,6 +26,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public FakeShopifyClient Shopify { get; } = new();
 
+    public FakeInviteEmailSender InviteEmails { get; } = new();
+
     private readonly Lazy<Task<TestFarm>> _sharedFarm;
 
     public ApiFactory() => _sharedFarm = new(() => CreateFarmAsync("shared"));
@@ -56,6 +58,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
             services.RemoveAll<IShopifyClient>();
             services.AddSingleton<IShopifyClient>(Shopify);
+
+            services.RemoveAll<IInviteEmailSender>();
+            services.AddSingleton<IInviteEmailSender>(InviteEmails);
         });
     }
 

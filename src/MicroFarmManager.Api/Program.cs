@@ -115,6 +115,7 @@ builder.Services.AddHostedService<OperationalAlertsWorker>();
 builder.Services.AddMicroFarmPush(builder.Configuration);
 builder.Services.AddSingleton<SecretBox>();
 builder.Services.AddHttpClient<IShopifyClient, ShopifyClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
+builder.Services.AddHttpClient<IInviteEmailSender, SupabaseInviteEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddScoped<ShopifyOrderImporter>();
 builder.Services.AddSingleton<ShopifyAccessTokens>();
 

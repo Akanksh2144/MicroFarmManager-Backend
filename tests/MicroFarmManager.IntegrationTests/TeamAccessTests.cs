@@ -115,6 +115,47 @@ public sealed class TeamAccessTests(ApiFactory factory)
         Assert.Equal("off", driver.GetProperty("areas").Text("orders"));
     }
 
+    [IntegrationFact]
+    public async Task InviteEmailsThePersonAndCanBeResentUntilAccepted()
+    {
+        var farm = await factory.CreateFarmAsync("team-email");
+        var email = $"invitee-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var invite = await farm.Client.PostExpectingAsync("/api/v1/organization/members", new
+        {
+            email,
+            areas = new Dictionary<string, string> { ["tasks"] = "view" },
+        }, HttpStatusCode.Created);
+        var membershipId = invite.Id();
+        Assert.Equal("sent", invite.Text("inviteEmail"));
+        Assert.StartsWith("Integration team-email", Assert.Single(factory.InviteEmails.SentTo(email)));
+
+        var resent = await farm.Client.PostExpectingAsync($"/api/v1/organization/members/{membershipId}/invite-email", new { }, HttpStatusCode.OK);
+        Assert.Equal("sent", resent.Text("inviteEmail"));
+        Assert.Equal(2, factory.InviteEmails.SentTo(email).Count);
+
+        factory.InviteEmails.NextResult = Api.Integrations.InviteEmailResult.NotConfigured;
+        try
+        {
+            await farm.Client.PostExpectingAsync($"/api/v1/organization/members/{membershipId}/invite-email", new { }, HttpStatusCode.ServiceUnavailable);
+        }
+        finally
+        {
+            factory.InviteEmails.NextResult = Api.Integrations.InviteEmailResult.Sent;
+        }
+
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        using (var preTenant = factory.CreateClient(TestTokens.Issue(userId, email)))
+        {
+            await preTenant.PostExpectingAsync($"/api/v1/me/invitations/{membershipId}/accept", new { }, HttpStatusCode.OK);
+        }
+
+        await farm.Client.PostExpectingAsync($"/api/v1/organization/members/{membershipId}/invite-email", new { }, HttpStatusCode.Conflict);
+        await farm.Client.PostExpectingAsync($"/api/v1/organization/members/{Guid.NewGuid()}/invite-email", new { }, HttpStatusCode.NotFound);
+
+        var (member, _) = await InviteAndAcceptAsync(farm, new Dictionary<string, string> { ["tasks"] = "view" });
+        await member.PostExpectingAsync($"/api/v1/organization/members/{membershipId}/invite-email", new { }, HttpStatusCode.Forbidden);
+    }
+
     private async Task<(HttpClient Client, Guid MembershipId)> InviteAndAcceptAsync(
         TestFarm farm,
         Dictionary<string, string> areas,
