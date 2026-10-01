@@ -161,8 +161,12 @@ public static class SupabaseAuthentication
             _keys = new ConfigurationManager<JsonWebKeySet>(
                 jwksAddress,
                 new JsonWebKeySetRetriever(),
-                new HttpDocumentRetriever { RequireHttps = true });
+                new HttpDocumentRetriever { RequireHttps = !IsLoopback(jwksAddress) });
         }
+
+        // A local `supabase start` stack serves its JWKS over plain http on loopback.
+        private static bool IsLoopback(string address) =>
+            Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.IsLoopback;
 
         public async Task<OpenIdConnectConfiguration> GetConfigurationAsync(CancellationToken cancel)
         {

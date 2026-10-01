@@ -18,6 +18,12 @@ public static class OnboardingEndpoints
 {
     private const int MaxOwnedOrganizations = 5;
 
+    private const string HandleTakenMessage =
+        "That farm handle is already taken. Go back to Farm Basics and choose another.";
+
+    private static readonly System.Text.RegularExpressions.Regex HandlePattern =
+        new("^[a-z0-9]+(-[a-z0-9]+)*$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
     /// <summary>
     /// Serializes onboarding writes per user so concurrent submissions cannot each create an organization.
     /// </summary>
@@ -53,7 +59,49 @@ public static class OnboardingEndpoints
             .WithName("CompleteOnboarding")
             .RequireAuthorization();
 
+        app.MapGet("/api/v1/onboarding/handle-availability", GetHandleAvailabilityAsync)
+            .WithName("GetHandleAvailability")
+            .RequireAuthorization()
+            .Produces<HandleAvailabilityResponse>();
+
         return app;
+    }
+
+    /// <summary>
+    /// Whether a farm handle (organization slug) is free. The caller's own farm's handle counts
+    /// as available so editing onboarding does not flag it.
+    /// </summary>
+    private static async Task<IResult> GetHandleAvailabilityAsync(
+        [FromQuery] string? handle,
+        ClaimsPrincipal user,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        if (!Guid.TryParse(user.FindFirstValue("sub"), out var userId) || userId == Guid.Empty)
+        {
+            return Results.Problem("Invalid identity", statusCode: StatusCodes.Status401Unauthorized);
+        }
+
+        var normalized = (handle ?? string.Empty).Trim().ToLowerInvariant();
+        if (normalized.Length is < 3 or > 40 || !HandlePattern.IsMatch(normalized))
+        {
+            return Results.Ok(new HandleAvailabilityResponse(normalized, false, "invalid"));
+        }
+
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            select exists (
+                select 1 from public.organizations o
+                where o.slug = @slug
+                  and not exists (
+                      select 1 from public.organization_memberships m
+                      where m.organization_id = o.id and m.user_id = @user_id and m.status = 'active'))
+            """;
+        command.Parameters.AddWithValue("slug", NpgsqlDbType.Text, normalized);
+        command.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
+        var taken = (bool)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        return Results.Ok(new HandleAvailabilityResponse(normalized, !taken, taken ? "taken" : null));
     }
 
     private static async Task<IResult> CreateOrganizationAsync(
@@ -246,8 +294,18 @@ public static class OnboardingEndpoints
             return Results.Problem(
                 title: "Onboarding conflict",
                 detail: constraint.Contains("slug", StringComparison.OrdinalIgnoreCase)
-                    ? "Slug is already taken."
+                    ? HandleTakenMessage
                     : PostgresProblems.DescribeUnique(exception.ConstraintName),
+                statusCode: StatusCodes.Status409Conflict);
+        }
+
+        if (authored is not null
+            && authored.StartsWith("Slug ", StringComparison.Ordinal)
+            && authored.Contains("already taken", StringComparison.OrdinalIgnoreCase))
+        {
+            return Results.Problem(
+                title: "Onboarding conflict",
+                detail: HandleTakenMessage,
                 statusCode: StatusCodes.Status409Conflict);
         }
 
@@ -983,4 +1041,7 @@ public sealed record SaveOnboardingRequest(
     string? Currency = null,
     string? ReferralCode = null,
     string? ReferralSource = null);
+
+/// <summary><c>Reason</c> is "invalid" or "taken" when the handle cannot be used.</summary>
+public sealed record HandleAvailabilityResponse(string Handle, bool Available, string? Reason);
 
