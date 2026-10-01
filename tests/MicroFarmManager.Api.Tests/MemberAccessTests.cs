@@ -165,6 +165,21 @@ public sealed class MemberAccessTests
     }
 
     [Fact]
+    public void Dispatch_is_a_toggle_that_adds_and_removes_assigning()
+    {
+        Assert.Equal(StatusCodes.Status400BadRequest, MemberAccess.ValidateAreas(Areas(("dispatch", "view")))?.StatusCode);
+
+        var on = MemberAccess.ComputeEffective(Driver, [], [], Areas(("dispatch", "edit")), reset: false);
+        var off = MemberAccess.ComputeEffective(on, [], [], Areas(("dispatch", "off"), ("deliveries", "edit")), reset: false);
+
+        Assert.Contains("deliveries:assign", on);
+        Assert.Equal(AccessLevels.Edit, MemberAccess.Find("dispatch")!.LevelOf(on));
+        Assert.DoesNotContain("deliveries:assign", off);
+        Assert.Contains("deliveries:view", off);
+        Assert.Equal(AccessLevels.Off, MemberAccess.LevelsOf(Driver)["dispatch"]);
+    }
+
+    [Fact]
     public void Member_without_roles_holds_exactly_the_ticked_areas()
     {
         var effective = MemberAccess.ComputeEffective(
@@ -222,7 +237,7 @@ public sealed class MemberAccessTests
             "production:batch_terminate", "production:tray_move", "production:cull_record", "production:yield_record",
             "orders:view", "orders:fulfill", "orders:create", "orders:edit",
             "inventory:view", "inventory:receive", "inventory:adjust", "inventory:consume",
-            "customers:view", "customers:manage", "deliveries:view", "deliveries:complete",
+            "customers:view", "customers:manage", "deliveries:view", "deliveries:complete", "deliveries:assign",
             "analytics:view", "audit:traceability_view", "staff:view", "staff:invite", "staff:manage_roles", "staff:remove",
         ];
 

@@ -17,7 +17,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class DeliveryEndpoints
 {
-    private static readonly string[] Dispatchers = ["orders:edit", "orders:fulfill"];
+    private static readonly string[] Dispatchers = ["orders:edit", "orders:fulfill", "staff:manage_roles", "deliveries:assign"];
 
     private const int MaxStops = 300;
 
@@ -144,7 +144,7 @@ public static class DeliveryEndpoints
             return Results.Ok(drivers);
         })
         .WithName("ListDrivers")
-        .RequirePermission("orders:edit", "orders:fulfill");
+        .RequirePermission(Dispatchers);
 
         group.MapPost("/{id:guid}/assign", async (
             Guid id,
@@ -226,7 +226,7 @@ public static class DeliveryEndpoints
             return Results.NoContent();
         })
         .WithName("AssignDelivery")
-        .RequirePermission("orders:edit", "orders:fulfill", "deliveries:complete")
+        .RequirePermission([.. Dispatchers, "deliveries:complete"])
         .WithIdempotency();
 
         group.MapPost("/{id:guid}/start", async (

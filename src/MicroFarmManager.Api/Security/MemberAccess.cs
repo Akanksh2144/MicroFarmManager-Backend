@@ -100,10 +100,16 @@ public static class MemberAccess
         new(TeamArea, "Manage team", "Invite members and change their access",
             [],
             ["staff:view", "staff:invite", "staff:manage_roles", "staff:remove", "roles:view"]),
+        new(DispatchArea, "Assign deliveries", "Give delivery stops to drivers",
+            [],
+            ["deliveries:view", "deliveries:assign"]),
     ];
 
     /// <summary>The area shown as the "Can manage team" toggle: off or edit only.</summary>
     public const string TeamArea = "team";
+
+    /// <summary>The area shown as the "Can assign deliveries" toggle: off or edit only.</summary>
+    public const string DispatchArea = "dispatch";
 
     /// <summary>Each area at the highest level <paramref name="permissions"/> fully covers.</summary>
     public static Dictionary<string, string> LevelsOf(IReadOnlySet<string> permissions) =>
