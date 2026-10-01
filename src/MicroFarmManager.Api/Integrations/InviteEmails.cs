@@ -98,7 +98,11 @@ public sealed class SupabaseInviteEmailSender(
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
         request.Headers.Add("apikey", serviceKey);
-        request.Headers.Authorization = new("Bearer", serviceKey);
+        // Legacy service_role keys are JWTs; new sb_secret_ keys are opaque and must not be sent as a bearer token.
+        if (serviceKey.StartsWith("eyJ", StringComparison.Ordinal))
+        {
+            request.Headers.Authorization = new("Bearer", serviceKey);
+        }
         return await http.SendAsync(request, cancellationToken);
     }
 

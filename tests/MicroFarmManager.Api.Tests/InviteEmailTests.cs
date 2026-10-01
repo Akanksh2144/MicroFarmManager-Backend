@@ -12,7 +12,7 @@ public sealed class InviteEmailTests
     private static readonly Dictionary<string, string?> Configured = new()
     {
         ["Supabase:Url"] = "https://project.supabase.co/",
-        [SupabaseInviteEmailSender.ServiceRoleKeySetting] = "service-key",
+        [SupabaseInviteEmailSender.ServiceRoleKeySetting] = "sb_secret_test",
         ["Cors:AllowedOrigins:0"] = "http://localhost:3000",
         ["Cors:AllowedOrigins:1"] = "https://www.microfarmmanager.com",
     };
@@ -29,7 +29,8 @@ public sealed class InviteEmailTests
             "https://project.supabase.co/auth/v1/invite?redirect_to=" +
             Uri.EscapeDataString("https://www.microfarmmanager.com/auth/callback?next=/invitations"),
             request.Url);
-        Assert.Equal("service-key", request.ApiKey);
+        Assert.Equal("sb_secret_test", request.ApiKey);
+        Assert.Null(request.Bearer);
         Assert.Contains("\"invited_to\":\"Green Acres\"", request.Body);
     }
 
@@ -85,7 +86,17 @@ public sealed class InviteEmailTests
     private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
         new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
 
-    private sealed record SentRequest(string Url, string? ApiKey, string Body);
+    [Fact]
+    public async Task LegacyJwtKeyIsAlsoSentAsBearer()
+    {
+        var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK));
+        var settings = new Dictionary<string, string?>(Configured) { [SupabaseInviteEmailSender.ServiceRoleKeySetting] = "eyJhbGciOi.legacy" };
+        await Sender(handler, settings).SendAsync("ravi@farm.test", "Green Acres", CancellationToken.None);
+
+        Assert.Equal("eyJhbGciOi.legacy", Assert.Single(handler.Requests).Bearer);
+    }
+
+    private sealed record SentRequest(string Url, string? ApiKey, string? Bearer, string Body);
 
     private sealed class StubHandler(Func<string, HttpResponseMessage> respond) : HttpMessageHandler
     {
@@ -95,7 +106,11 @@ public sealed class InviteEmailTests
         {
             var url = request.RequestUri!.AbsoluteUri;
             var body = request.Content is null ? "" : await request.Content.ReadAsStringAsync(cancellationToken);
-            Requests.Add(new(url, request.Headers.TryGetValues("apikey", out var keys) ? keys.Single() : null, body));
+            Requests.Add(new(
+                url,
+                request.Headers.TryGetValues("apikey", out var keys) ? keys.Single() : null,
+                request.Headers.Authorization?.Parameter,
+                body));
             return respond(url);
         }
     }
