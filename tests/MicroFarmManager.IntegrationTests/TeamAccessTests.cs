@@ -156,10 +156,48 @@ public sealed class TeamAccessTests(ApiFactory factory)
         await member.PostExpectingAsync($"/api/v1/organization/members/{membershipId}/invite-email", new { }, HttpStatusCode.Forbidden);
     }
 
+    [IntegrationFact]
+    public async Task FacilityLimitedManagerOnlyManagesMembersWithinTheirFacilities()
+    {
+        var farm = await factory.CreateFarmAsync("team-facility");
+        var north = farm.RequireFacility();
+        var south = (await farm.Client.PostExpectingAsync("/api/v1/facilities", new
+        {
+            name = "South Shed",
+            code = $"S{Guid.NewGuid():N}"[..8],
+            country = "IN",
+        }, HttpStatusCode.Created)).Id();
+
+        var (manager, _) = await InviteAndAcceptAsync(farm, new Dictionary<string, string> { ["team"] = "edit", ["tasks"] = "edit" }, facilityIds: [north]);
+        var (_, northMember) = await InviteAndAcceptAsync(farm, new Dictionary<string, string> { ["tasks"] = "view" }, facilityIds: [north]);
+        var (_, southMember) = await InviteAndAcceptAsync(farm, new Dictionary<string, string> { ["tasks"] = "view" }, facilityIds: [south]);
+        var (_, everywhereMember) = await InviteAndAcceptAsync(farm, new Dictionary<string, string> { ["tasks"] = "view" });
+
+        foreach (var outOfReach in new[] { southMember, everywhereMember })
+        {
+            await manager.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/organization/members/{outOfReach}", new { status = "suspended" }, HttpStatusCode.Forbidden);
+            await manager.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/organization/members/{outOfReach}", new { jobTitle = "Lead" }, HttpStatusCode.Forbidden);
+            await manager.SendExpectingAsync(HttpMethod.Put, $"/api/v1/organization/members/{outOfReach}/access", new
+            {
+                areas = new Dictionary<string, string> { ["tasks"] = "edit" },
+            }, HttpStatusCode.Forbidden);
+            using var removed = await manager.DeleteAsync($"/api/v1/organization/members/{outOfReach}");
+            await removed.AssertStatusAsync(HttpStatusCode.Forbidden);
+        }
+
+        await manager.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/organization/members/{northMember}", new { jobTitle = "Lead" }, HttpStatusCode.OK);
+        await manager.SendExpectingAsync(HttpMethod.Put, $"/api/v1/organization/members/{northMember}/access", new
+        {
+            areas = new Dictionary<string, string> { ["tasks"] = "edit" },
+        }, HttpStatusCode.OK);
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/organization/members/{southMember}", new { status = "suspended" }, HttpStatusCode.OK);
+    }
+
     private async Task<(HttpClient Client, Guid MembershipId)> InviteAndAcceptAsync(
         TestFarm farm,
         Dictionary<string, string> areas,
-        bool owner = false)
+        bool owner = false,
+        Guid[]? facilityIds = null)
     {
         var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
         var invite = await farm.Client.PostExpectingAsync("/api/v1/organization/members", new
@@ -171,6 +209,8 @@ public sealed class TeamAccessTests(ApiFactory factory)
             notes = "Weekend shifts",
             areas,
             owner,
+            allFacilities = facilityIds is null,
+            facilityIds,
         }, HttpStatusCode.Created);
         var membershipId = invite.Id();
 

@@ -101,6 +101,22 @@ public sealed class FacilityGrantTests
     }
 
     [Fact]
+    public void Limited_caller_cannot_reach_members_outside_own_facilities()
+    {
+        Assert.Equal(StatusCodes.Status403Forbidden, TeamAuthorization.EvaluateFacilityReach(NorthOnly, FacilityAccessScope.Everything)?.StatusCode);
+        Assert.Equal(StatusCodes.Status403Forbidden, TeamAuthorization.EvaluateFacilityReach(NorthOnly, new(false, [South]))?.StatusCode);
+        Assert.Equal(StatusCodes.Status403Forbidden, TeamAuthorization.EvaluateFacilityReach(NorthOnly, new(false, [North, South]))?.StatusCode);
+    }
+
+    [Fact]
+    public void Members_within_reach_can_be_managed()
+    {
+        Assert.Null(TeamAuthorization.EvaluateFacilityReach(NorthOnly, new(false, [North])));
+        Assert.Null(TeamAuthorization.EvaluateFacilityReach(FacilityAccessScope.Everything, FacilityAccessScope.Everything));
+        Assert.Null(TeamAuthorization.EvaluateFacilityReach(FacilityAccessScope.Everything, new(false, [South])));
+    }
+
+    [Fact]
     public void Realtime_event_facility_is_read_from_object_and_json_payloads()
     {
         var fromObject = new RealtimeEvent(Guid.NewGuid(), "alert.created", new { facilityId = North }, DateTimeOffset.UtcNow);

@@ -724,6 +724,11 @@ public static partial class OrganizationEndpoints
             var isOwner = target.RoleCodes.Contains(TeamAuthorization.OwnerRole);
             var becomesOwner = request.Owner ?? isOwner;
 
+            if (!isSelf && await EvaluateFacilityReachAsync(conn, transaction, orgId, callerId, target, cancellationToken) is { } reach)
+            {
+                return reach;
+            }
+
             if (becomesOwner != isOwner)
             {
                 var roleViolation = TeamAuthorization.EvaluateRoleChange(
@@ -1002,8 +1007,27 @@ public static partial class OrganizationEndpoints
             targetIsActive: target.Status == "active",
             targetLosesActiveStatus,
             otherActiveOwnerExists: owners.Any(o => o.Id != membershipId && o.Status == "active"));
+        if (violation is not null)
+        {
+            return (target, violation.ToResult());
+        }
 
-        return violation is null ? (target, null) : (target, violation.ToResult());
+        var reach = await EvaluateFacilityReachAsync(conn, transaction, orgId, callerId, target, cancellationToken);
+        return (target, reach);
+    }
+
+    private static async Task<IResult?> EvaluateFacilityReachAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid callerId,
+        LockedMember target,
+        CancellationToken cancellationToken)
+    {
+        var callerScope = await TeamAuthorization.GetCallerFacilityScopeAsync(conn, transaction, orgId, callerId, cancellationToken);
+        return TeamAuthorization.EvaluateFacilityReach(
+            callerScope,
+            new FacilityAccessScope(target.AllFacilities, target.FacilityIds))?.ToResult();
     }
 
     private static async Task<List<(Guid Id, string Status)>> LockOwnerMembershipsAsync(

@@ -145,6 +145,17 @@ public static class TeamAuthorization
         static FacilityGrantDecision Refuse(TeamRuleViolation violation) => new(false, [], violation);
     }
 
+    /// <summary>
+    /// A caller limited to some facilities may only change members whose facilities they can all
+    /// access; a member with every facility is out of their reach.
+    /// </summary>
+    public static TeamRuleViolation? EvaluateFacilityReach(FacilityAccessScope caller, FacilityAccessScope target) =>
+        caller.AllFacilities || (!target.AllFacilities && target.FacilityIds.All(caller.Allows))
+            ? null
+            : new(
+                StatusCodes.Status403Forbidden,
+                "You can only manage members whose facilities you can all access yourself.");
+
     /// <summary>Mirrors private.role_exceeds_caller: the permissions of the role the caller does not hold.</summary>
     public static IReadOnlyList<string> PermissionsBeyondCaller(RoleGrant role, IReadOnlySet<string> callerPermissions) =>
         role.Permissions.Where(p => !callerPermissions.Contains(p)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
