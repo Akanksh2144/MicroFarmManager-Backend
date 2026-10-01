@@ -612,6 +612,15 @@ public static partial class OrderEndpoints
                 return delivered is Ok ? await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false) : delivered;
             }
 
+            if (targetStatus == SalesOrderStatus.Packed
+                && !await HasStockForOrderAsync(dataSource, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.Problem(
+                    title: "Nothing packed",
+                    detail: "Allocate or dispatch stock to this order before marking it packed, so the driver can deliver it.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
             var currentStatus = order.Status;
             var now = DateTimeOffset.UtcNow;
             var updated = await db.SalesOrders
@@ -705,6 +714,19 @@ public static partial class OrderEndpoints
     /// through packaged-stock dispatch counts as fulfilled, and an order that
     /// no stock has left for cannot be delivered.
     /// </summary>
+    private static async Task<bool> HasStockForOrderAsync(
+        NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("""
+            select exists (select 1 from public.sales_order_allocations where sales_order_id = @id and organization_id = @org_id)
+                or exists (select 1 from public.packaged_stock_transactions
+                           where sales_order_id = @id and organization_id = @org_id and transaction_type = 'order_fulfillment')
+            """);
+        command.Parameters.AddWithValue("id", orderId);
+        command.Parameters.AddWithValue("org_id", orgId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+    }
+
     internal static async Task<IResult> DeliverViaDatabaseAsync(
         NpgsqlDataSource dataSource,
         Guid orgId,

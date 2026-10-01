@@ -190,6 +190,24 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AnOrderCannotBePackedWithoutStock()
+    {
+        var farm = await factory.CreateFarmAsync("pack-empty");
+        var (order, productId) = await CreateOrderAsync(farm, quantity: 3);
+        var orderId = order.Id();
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "confirmed" }, HttpStatusCode.OK);
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "in_preparation" }, HttpStatusCode.OK);
+
+        using var empty = await farm.Client.PostAsJsonAsync($"/api/v1/orders/{orderId}/status", new { status = "packed" });
+        await empty.AssertStatusAsync(HttpStatusCode.Conflict);
+
+        var lotId = await CreateLotAsync(farm, productId, units: 5);
+        await farm.Client.PostExpectingAsync(
+            $"/api/v1/packaged-stock/{lotId}/dispatch", new { unitsDispatched = 3, salesOrderId = orderId }, HttpStatusCode.OK);
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "packed" }, HttpStatusCode.OK);
+    }
+
+    [IntegrationFact]
     public async Task ShippingConsumesReservedStockAndCancellingReleasesIt()
     {
         var farm = await factory.CreateFarmAsync("reserve");
