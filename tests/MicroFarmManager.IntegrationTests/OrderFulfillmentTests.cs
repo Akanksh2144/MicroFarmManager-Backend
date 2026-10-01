@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -26,8 +27,8 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
             productId,
             primaryHarvestLogId = await HarvestForAsync(farm, productId, 25),
             unitsPackaged = 25,
-            packDate = DateOnly.FromDateTime(DateTime.UtcNow),
-            bestByDate = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(7)),
+            packDate = FarmClock.TodayInZone("Asia/Kolkata", DateTimeOffset.UtcNow),
+            bestByDate = FarmClock.TodayInZone("Asia/Kolkata", DateTimeOffset.UtcNow).AddDays(7),
         }, HttpStatusCode.Created);
 
         await farm.Client.PostExpectingAsync("/api/v1/harvest/allocate", new
