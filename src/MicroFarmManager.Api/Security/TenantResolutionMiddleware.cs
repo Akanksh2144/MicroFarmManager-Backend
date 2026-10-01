@@ -86,7 +86,8 @@ public sealed class TenantResolutionMiddleware
             && (request.Path.Equals("/api/v1/onboarding/organization", StringComparison.OrdinalIgnoreCase)
                 || request.Path.Equals("/api/v1/onboarding/complete", StringComparison.OrdinalIgnoreCase)))
         || (HttpMethods.IsGet(request.Method)
-            && request.Path.Equals("/api/v1/onboarding", StringComparison.OrdinalIgnoreCase));
+            && (request.Path.Equals("/api/v1/onboarding", StringComparison.OrdinalIgnoreCase)
+                || request.Path.Equals("/api/v1/onboarding/handle-availability", StringComparison.OrdinalIgnoreCase)));
 
     public static bool IsSelfContextRequest(HttpRequest request) =>
         (HttpMethods.IsGet(request.Method)

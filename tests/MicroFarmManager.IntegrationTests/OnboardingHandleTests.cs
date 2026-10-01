@@ -33,6 +33,20 @@ public sealed class OnboardingHandleTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task SomeoneWithoutAFarmYetCanCheckAHandle()
+    {
+        var existing = await factory.CreateFarmAsync("prefarm");
+        var slug = await IntegrationDatabase.ScalarAsync<string>(
+            "select slug from public.organizations where id = @id", existing.OrganizationId);
+        var email = $"prefarm-{Guid.NewGuid():N}@integration.test";
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        using var client = factory.CreateClient(TestTokens.Issue(userId, email));
+
+        var taken = await client.GetExpectingOkAsync($"/api/v1/onboarding/handle-availability?handle={slug}");
+        Assert.False(taken.GetProperty("available").GetBoolean());
+    }
+
+    [IntegrationFact]
     public async Task ATakenHandleIsExplainedInPlainWords()
     {
         var existing = await factory.CreateFarmAsync("taken");
