@@ -3,6 +3,7 @@ using MicroFarmManager.Api.Contracts;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Errors;
 using MicroFarmManager.Api.Hosting;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Json;
 using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Http.Timeouts;
@@ -112,6 +113,10 @@ builder.Services.AddMicroFarmInfrastructure(PostgresConnectionString.Resolve(
     builder.Environment.IsDevelopment()));
 builder.Services.AddHostedService<OperationalAlertsWorker>();
 builder.Services.AddMicroFarmPush(builder.Configuration);
+builder.Services.AddSingleton<SecretBox>();
+builder.Services.AddHttpClient<IShopifyClient, ShopifyClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
+builder.Services.AddScoped<ShopifyOrderImporter>();
+builder.Services.AddSingleton<ShopifyAccessTokens>();
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Outside Development the API refuses to start without an
@@ -230,6 +235,7 @@ app.MapNotificationEndpoints();
 app.MapRealtimeEndpoints();
 app.MapDeviceEndpoints();
 app.MapDeliveryEndpoints();
+app.MapShopifyEndpoints();
 
 app.Run();
 

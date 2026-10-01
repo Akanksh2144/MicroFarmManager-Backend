@@ -1,0 +1,225 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using MicroFarmManager.IntegrationTests.Infrastructure;
+using Xunit;
+
+namespace MicroFarmManager.IntegrationTests;
+
+[Collection(ApiCollection.Name)]
+public sealed class ShopifyIntegrationTests(ApiFactory factory)
+{
+    private const string ApiSecret = "shpss_integration_secret";
+    private const string ShopifyOrdersSql = """
+        select count(*) from public.sales_orders
+        where organization_id = @id and order_number like 'shopify-%'
+        """;
+
+    [IntegrationFact]
+    public async Task ConnectingStoresEncryptedCredentialsAndNeverReturnsThem()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-connect");
+        var domain = NewDomain();
+
+        var status = await ConnectAsync(farm, domain, autoConfirm: true, legacyToken: true);
+
+        Assert.True(status.GetProperty("connected").GetBoolean());
+        Assert.Equal("custom_app_token", status.Text("credentialType"));
+        Assert.Equal(domain, status.Text("shopDomain"));
+        Assert.True(status.GetProperty("webhookActive").GetBoolean());
+        var json = status.GetRawText();
+        Assert.DoesNotContain(FakeShopifyClient.ValidToken, json, StringComparison.Ordinal);
+        Assert.DoesNotContain(ApiSecret, json, StringComparison.Ordinal);
+
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.integration_connections
+            where organization_id = @id
+              and (position(convert_to('shpat_', 'UTF8') in access_token_ciphertext) > 0
+                or position(convert_to('shpss_', 'UTF8') in api_secret_ciphertext) > 0)
+            """, farm.OrganizationId));
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Put, "/api/v1/integrations/shopify", new
+        {
+            shopDomain = NewDomain(),
+            accessToken = "shpat_wrong",
+            apiSecret = ApiSecret,
+        }, HttpStatusCode.BadRequest);
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Put, "/api/v1/integrations/shopify", new
+        {
+            shopDomain = NewDomain(),
+            clientId = "wrong-client",
+            apiSecret = ApiSecret,
+        }, HttpStatusCode.BadRequest);
+
+        var app = await ConnectAsync(farm, domain, autoConfirm: true);
+        Assert.Equal("client_credentials", app.Text("credentialType"));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.integration_connections
+            where organization_id = @id and client_id is not null and access_token_ciphertext is null
+            """, farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task SignedWebhookImportsAMatchedOrderOnce()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-hook");
+        await CreateProductWithSkuAsync(farm, "micro-mix");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        var order = Order(1001, "Micro-Mix");
+
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, await PostWebhookAsync(anonymous, connectionId, domain, order, "wrong-secret"));
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, domain, order, ApiSecret));
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, domain, order, ApiSecret));
+
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+        Assert.Equal("confirmed", await IntegrationDatabase.ScalarAsync<string>("""
+            select status::text from public.sales_orders
+            where organization_id = @id and order_number = 'shopify-1001'
+            """, farm.OrganizationId));
+        Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>("""
+            select payment_status::text from public.sales_orders
+            where organization_id = @id and order_number = 'shopify-1001'
+            """, farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task UnmatchedItemsWaitForMappingThenImportAsDraftsWhenAutoConfirmIsOff()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-map");
+        var productId = await CreateProductWithSkuAsync(farm, "pea-shoots");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: false);
+        var connectionId = await ConnectionIdAsync(farm);
+
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, domain, Order(2002, "SHOP-PEAS-100"), ApiSecret));
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+
+        var waiting = await farm.Client.GetExpectingOkAsync("/api/v1/integrations/shopify/imports");
+        var item = Assert.Single(waiting.EnumerateArray());
+        Assert.Equal("needs_mapping", item.Text("status"));
+        var unmatched = Assert.Single(item.GetProperty("unmatchedItems").EnumerateArray());
+        Assert.Equal("shop-peas-100", unmatched.Text("key"));
+
+        var retried = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/mappings", new
+        {
+            mappings = new[] { new { externalKey = "shop-peas-100", externalTitle = "Pea shoots", productId } },
+        }, HttpStatusCode.OK);
+        Assert.Equal(1, retried.GetProperty("imported").GetInt32());
+
+        Assert.Equal("draft", await IntegrationDatabase.ScalarAsync<string>("""
+            select status::text from public.sales_orders
+            where organization_id = @id and order_number = 'shopify-2002'
+            """, farm.OrganizationId));
+
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, domain, Order(2003, "shop-peas-100"), ApiSecret));
+        Assert.Equal(2L, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task SyncNowPullsOrdersAndSkipsOnesAlreadyImported()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-sync");
+        await CreateProductWithSkuAsync(farm, "sunflower");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        factory.Shopify.AddOrder(domain, Order(3001, "sunflower"));
+        factory.Shopify.AddOrder(domain, Order(3002, "sunflower", cancelled: true));
+
+        var first = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.Equal(1, first.GetProperty("imported").GetInt32());
+        Assert.Equal(1, first.GetProperty("skipped").GetInt32());
+
+        var second = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.Equal(0, second.GetProperty("imported").GetInt32());
+        Assert.Equal(2, second.GetProperty("alreadyImported").GetInt32());
+
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Delete, "/api/v1/integrations/shopify", null, HttpStatusCode.NoContent);
+        var status = await farm.Client.GetExpectingOkAsync("/api/v1/integrations/shopify");
+        Assert.False(status.GetProperty("connected").GetBoolean());
+    }
+
+    private static string NewDomain() => $"farm-{Guid.NewGuid():N}"[..20] + ".myshopify.com";
+
+    /// <param name="legacyToken">Admin-created custom app instead of a Dev Dashboard app.</param>
+    private static Task<JsonElement> ConnectAsync(TestFarm farm, string domain, bool autoConfirm, bool legacyToken = false) =>
+        farm.Client.SendExpectingAsync(HttpMethod.Put, "/api/v1/integrations/shopify", new
+        {
+            shopDomain = domain,
+            clientId = legacyToken ? null : FakeShopifyClient.ValidClientId,
+            accessToken = legacyToken ? FakeShopifyClient.ValidToken : null,
+            apiSecret = ApiSecret,
+            autoConfirm,
+        }, HttpStatusCode.OK);
+
+    private static Task<Guid> ConnectionIdAsync(TestFarm farm) =>
+        IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.integration_connections where organization_id = @id", farm.OrganizationId);
+
+    private static async Task<Guid> CreateProductWithSkuAsync(TestFarm farm, string sku)
+    {
+        var cropId = await farm.CreateCropAsync();
+        var varietyId = await farm.CreateVarietyAsync(cropId);
+        var product = await farm.Client.PostExpectingAsync("/api/v1/products", new
+        {
+            name = $"Shopify {sku}",
+            sku,
+            cropVarietyId = varietyId,
+            targetNetWeightGrams = 100m,
+            unitPrice = 150m,
+        }, HttpStatusCode.Created);
+        return product.Id();
+    }
+
+    private static JsonElement Order(long number, string sku, bool cancelled = false)
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            id = 9_000_000_000L + number,
+            name = $"#{number}",
+            order_number = number,
+            currency = "INR",
+            financial_status = "paid",
+            cancelled_at = cancelled ? "2026-10-01T10:00:00Z" : null,
+            email = $"buyer-{number}@integration.test",
+            customer = new { first_name = "Asha", last_name = "Rao" },
+            shipping_address = new { address1 = "12 MG Road", city = "Bengaluru", zip = "560001", country_code = "IN" },
+            taxes_included = false,
+            line_items = new[]
+            {
+                new { id = number * 10, variant_id = number * 100, sku, title = "Shopify item", quantity = 2, price = "150.00" },
+            },
+        });
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.Clone();
+    }
+
+    private static async Task<HttpStatusCode> PostWebhookAsync(
+        HttpClient client,
+        Guid connectionId,
+        string domain,
+        JsonElement order,
+        string secret)
+    {
+        var body = Encoding.UTF8.GetBytes(order.GetRawText());
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/integrations/shopify/webhooks/{connectionId}")
+        {
+            Content = new ByteArrayContent(body),
+        };
+        request.Content.Headers.ContentType = new("application/json");
+        request.Headers.Add("X-Shopify-Topic", "orders/create");
+        request.Headers.Add("X-Shopify-Shop-Domain", domain);
+        request.Headers.Add("X-Shopify-Hmac-Sha256", Convert.ToBase64String(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), body)));
+        using var response = await client.SendAsync(request);
+        return response.StatusCode;
+    }
+}

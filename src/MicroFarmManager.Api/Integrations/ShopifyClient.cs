@@ -1,0 +1,220 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace MicroFarmManager.Api.Integrations;
+
+public sealed record ShopifyShop(string Name, string Currency);
+
+/// <param name="NextPageInfo">Cursor for the next page, or null on the last page.</param>
+public sealed record ShopifyOrderPage(IReadOnlyList<JsonElement> Orders, string? NextPageInfo);
+
+/// <summary>A Shopify Admin API call failed; <see cref="Exception.Message"/> is safe to show the farm.</summary>
+public sealed class ShopifyApiException(string message, HttpStatusCode? status = null) : Exception(message)
+{
+    public HttpStatusCode? Status { get; } = status;
+}
+
+public sealed record ShopifyAccessToken(string Token, DateTimeOffset ExpiresAt);
+
+/// <summary>The Shopify Admin REST API calls the order import needs.</summary>
+public interface IShopifyClient
+{
+    /// <summary>Client credentials grant for a Dev Dashboard app in the store's own organization.</summary>
+    Task<ShopifyAccessToken> RequestAccessTokenAsync(string shopDomain, string clientId, string clientSecret, CancellationToken cancellationToken);
+
+    Task<ShopifyShop> GetShopAsync(string shopDomain, string accessToken, CancellationToken cancellationToken);
+
+    /// <summary>Orders created at or after <paramref name="createdAtMin"/>, oldest first; pass the previous page's cursor to continue.</summary>
+    Task<ShopifyOrderPage> ListOrdersAsync(
+        string shopDomain,
+        string accessToken,
+        DateTimeOffset createdAtMin,
+        string? pageInfo,
+        CancellationToken cancellationToken);
+
+    Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken);
+
+    Task DeleteWebhookAsync(string shopDomain, string accessToken, long webhookId, CancellationToken cancellationToken);
+}
+
+public sealed partial class ShopifyClient(HttpClient http, IConfiguration configuration) : IShopifyClient
+{
+    public const string DefaultApiVersion = "2026-07";
+    private const int PageSize = 50;
+
+    private readonly string _apiVersion = configuration["Shopify:ApiVersion"] is { Length: > 0 } version ? version : DefaultApiVersion;
+
+    public async Task<ShopifyAccessToken> RequestAccessTokenAsync(
+        string shopDomain,
+        string clientId,
+        string clientSecret,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"https://{shopDomain}/admin/oauth/access_token")
+        {
+            Content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                ["grant_type"] = "client_credentials",
+                ["client_id"] = clientId,
+                ["client_secret"] = clientSecret,
+            }),
+        };
+
+        using var response = await SendRawAsync(request, shopDomain, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new ShopifyApiException(
+                response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound
+                    ? "Shopify did not accept the Client ID and secret. Check them, and that the app is installed on this store and belongs to the same Shopify organization."
+                    : $"Shopify answered {(int)response.StatusCode} when asked for an access token.",
+                response.StatusCode);
+        }
+
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        var token = body.TryGetProperty("access_token", out var t) ? t.GetString() : null;
+        if (string.IsNullOrEmpty(token))
+        {
+            throw new ShopifyApiException("Shopify did not return an access token.");
+        }
+
+        var seconds = body.TryGetProperty("expires_in", out var e) && e.TryGetInt32(out var s) ? s : 3600;
+        return new(token, DateTimeOffset.UtcNow.AddSeconds(seconds));
+    }
+
+    public async Task<ShopifyShop> GetShopAsync(string shopDomain, string accessToken, CancellationToken cancellationToken)
+    {
+        using var response = await SendAsync(HttpMethod.Get, shopDomain, accessToken, "shop.json", null, cancellationToken);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        var shop = body.GetProperty("shop");
+        return new(
+            shop.TryGetProperty("name", out var name) ? name.GetString() ?? shopDomain : shopDomain,
+            shop.TryGetProperty("currency", out var currency) ? currency.GetString() ?? "USD" : "USD");
+    }
+
+    public async Task<ShopifyOrderPage> ListOrdersAsync(
+        string shopDomain,
+        string accessToken,
+        DateTimeOffset createdAtMin,
+        string? pageInfo,
+        CancellationToken cancellationToken)
+    {
+        // Shopify rejects other filters alongside page_info; the cursor carries them.
+        var path = pageInfo is null
+            ? $"orders.json?status=any&limit={PageSize}&order=created_at%20asc&created_at_min={Uri.EscapeDataString(createdAtMin.ToString("o"))}"
+            : $"orders.json?limit={PageSize}&page_info={Uri.EscapeDataString(pageInfo)}";
+        using var response = await SendAsync(HttpMethod.Get, shopDomain, accessToken, path, null, cancellationToken);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        var orders = body.GetProperty("orders").EnumerateArray().Select(o => o.Clone()).ToList();
+        return new(orders, NextPageInfo(response));
+    }
+
+    public async Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken)
+    {
+        var payload = new { webhook = new { topic, address, format = "json" } };
+        using var response = await SendAsync(HttpMethod.Post, shopDomain, accessToken, "webhooks.json", payload, cancellationToken);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        return body.GetProperty("webhook").GetProperty("id").GetInt64();
+    }
+
+    public async Task DeleteWebhookAsync(string shopDomain, string accessToken, long webhookId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var _ = await SendAsync(HttpMethod.Delete, shopDomain, accessToken, $"webhooks/{webhookId}.json", null, cancellationToken);
+        }
+        catch (ShopifyApiException exception) when (exception.Status == HttpStatusCode.NotFound)
+        {
+        }
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(
+        HttpMethod method,
+        string shopDomain,
+        string accessToken,
+        string path,
+        object? payload,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(method, $"https://{shopDomain}/admin/api/{_apiVersion}/{path}");
+        request.Headers.Add("X-Shopify-Access-Token", accessToken);
+        if (payload is not null)
+        {
+            request.Content = JsonContent.Create(payload);
+        }
+
+        var response = await SendRawAsync(request, shopDomain, cancellationToken);
+        if (response.IsSuccessStatusCode)
+        {
+            return response;
+        }
+
+        var status = response.StatusCode;
+        var detail = await ErrorDetailAsync(response, cancellationToken);
+        response.Dispose();
+        throw new ShopifyApiException(status switch
+        {
+            HttpStatusCode.Unauthorized => "Shopify rejected the Admin API access token.",
+            HttpStatusCode.Forbidden => "The Shopify app is missing a permission. Give it the read_orders scope (and access to customer data), then reinstall it.",
+            HttpStatusCode.NotFound => $"Shopify could not find {path.Split('?')[0]} on {shopDomain}.",
+            HttpStatusCode.TooManyRequests => "Shopify is rate limiting requests. Try again in a minute.",
+            _ => $"Shopify answered {(int)status}{(detail is null ? "" : $": {detail}")}.",
+        }, status);
+    }
+
+    private async Task<HttpResponseMessage> SendRawAsync(HttpRequestMessage request, string shopDomain, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await http.SendAsync(request, cancellationToken);
+        }
+        catch (HttpRequestException)
+        {
+            throw new ShopifyApiException($"Could not reach {shopDomain}. Check the store domain.");
+        }
+        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new ShopifyApiException("Shopify did not answer in time. Try again.");
+        }
+    }
+
+    private static async Task<string?> ErrorDetailAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+            if (body.TryGetProperty("errors", out var errors))
+            {
+                var text = errors.ValueKind == JsonValueKind.String ? errors.GetString() : errors.GetRawText();
+                return text is { Length: > 300 } ? text[..300] : text;
+            }
+        }
+        catch (JsonException)
+        {
+        }
+
+        return null;
+    }
+
+    private static string? NextPageInfo(HttpResponseMessage response)
+    {
+        if (!response.Headers.TryGetValues("Link", out var links))
+        {
+            return null;
+        }
+
+        foreach (var link in string.Join(",", links).Split(','))
+        {
+            if (link.Contains("rel=\"next\"", StringComparison.Ordinal) && PageInfoPattern().Match(link) is { Success: true } match)
+            {
+                return Uri.UnescapeDataString(match.Groups[1].Value);
+            }
+        }
+
+        return null;
+    }
+
+    [GeneratedRegex(@"[?&]page_info=([^&>]+)")]
+    private static partial Regex PageInfoPattern();
+}

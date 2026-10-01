@@ -1,11 +1,13 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Infrastructure.Operations;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Xunit;
 
@@ -20,6 +22,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 {
     public const string SupabaseUrl = "http://supabase.integration.test";
     public const string JwtSecret = "integration-tests-signing-secret-0123456789abcdef";
+    public const string EncryptionKey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    public FakeShopifyClient Shopify { get; } = new();
 
     private readonly Lazy<Task<TestFarm>> _sharedFarm;
 
@@ -37,6 +42,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("Supabase:Url", SupabaseUrl);
         builder.UseSetting("Supabase:JwtSecret", JwtSecret);
         builder.UseSetting("Cors:AllowedOrigins:0", "http://localhost:3000");
+        builder.UseSetting(SecretBox.ConfigurationKey, EncryptionKey);
+        builder.UseSetting("Integrations:PublicBaseUrl", "https://api.integration.test");
 
         builder.ConfigureTestServices(services =>
         {
@@ -46,6 +53,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(OperationalAlertsWorker));
             services.Remove(alertsWorker);
+
+            services.RemoveAll<IShopifyClient>();
+            services.AddSingleton<IShopifyClient>(Shopify);
         });
     }
 
