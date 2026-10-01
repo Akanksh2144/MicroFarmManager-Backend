@@ -6,13 +6,16 @@ public enum LabelKind
     Pack,
 }
 
-/// <summary>How one kind of label looks: what it shows, how big it is, and which detail lines it carries.</summary>
-public sealed record LabelLayout(string Content, string Size, IReadOnlyList<string> Fields);
+/// <summary>
+/// How one kind of label looks: what it shows, how big it is, and which detail lines it carries.
+/// <see cref="CopiesMatchCount"/> starts each print at one label per tray (or per unit on hand) instead of one.
+/// </summary>
+public sealed record LabelLayout(string Content, string Size, IReadOnlyList<string> Fields, bool CopiesMatchCount = true);
 
 /// <summary>A farm's label defaults. <see cref="OnePerPage"/> is for label printers fed from a roll.</summary>
 public sealed record LabelSettings(LabelLayout Tray, LabelLayout Pack, bool OnePerPage);
 
-public sealed record LabelLayoutInput(string? Content, string? Size, IReadOnlyList<string>? Fields);
+public sealed record LabelLayoutInput(string? Content, string? Size, IReadOnlyList<string>? Fields, bool? CopiesMatchCount = null);
 
 public sealed record LabelSettingsInput(LabelLayoutInput? Tray, LabelLayoutInput? Pack, bool? OnePerPage);
 
@@ -34,7 +37,7 @@ public static class LabelOptions
         };
 
     /// <summary>Detail lines in the order they print. The crop or product name always prints.</summary>
-    public static readonly string[] TrayFields = ["batch", "trays", "sow", "harvest", "density", "seed_lot"];
+    public static readonly string[] TrayFields = ["batch", "trays", "sow", "harvest", "density", "seed_lot", "location"];
 
     public static readonly string[] PackFields = ["weight", "lot", "packed", "best_by", "harvest_lot", "farm"];
 
@@ -99,7 +102,7 @@ public static class LabelOptions
             fields = allowed.Where(picked.Contains).ToList();
         }
 
-        return (new LabelLayout(content, size, fields), null);
+        return (new LabelLayout(content, size, fields, input.CopiesMatchCount ?? fallback.CopiesMatchCount), null);
     }
 
     /// <summary>Stored settings with every invalid or missing choice replaced by its default.</summary>

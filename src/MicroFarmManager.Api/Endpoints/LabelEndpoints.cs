@@ -144,7 +144,7 @@ public static class LabelEndpoints
             var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
             var ids = items.Select(item => item.Id).Distinct().ToList();
             var contents = kind == LabelKind.Tray
-                ? await TrayLabelsAsync(db, scope, ids, layout, farm, LinkBase(configuration), cancellationToken).ConfigureAwait(false)
+                ? await TrayLabelsAsync(db, dataSource, scope, ids, layout, farm, LinkBase(configuration), cancellationToken).ConfigureAwait(false)
                 : await PackLabelsAsync(db, scope, ids, layout, farm, cancellationToken).ConfigureAwait(false);
 
             var missing = ids.FirstOrDefault(id => !contents.ContainsKey(id));
@@ -188,6 +188,7 @@ public static class LabelEndpoints
 
     private static async Task<Dictionary<Guid, LabelFactory>> TrayLabelsAsync(
         MicroFarmDbContext db,
+        NpgsqlDataSource dataSource,
         FacilityAccessScope scope,
         List<Guid> ids,
         LabelLayout layout,
@@ -212,6 +213,33 @@ public static class LabelEndpoints
                 .ConfigureAwait(false);
             seedLots = used.GroupBy(u => u.BatchId)
                 .ToDictionary(g => g.Key, g => string.Join(", ", g.Select(u => u.LotNumber).Order(StringComparer.Ordinal)));
+        }
+
+        var locations = new Dictionary<Guid, string>();
+        if (layout.Fields.Contains("location") && batches.Count > 0)
+        {
+            var facilityIds = batches.Select(batch => batch.FacilityId).Distinct().ToList();
+            var facilities = await db.Facilities.AsNoTracking()
+                .Where(f => facilityIds.Contains(f.Id))
+                .ToDictionaryAsync(f => f.Id, f => f.Name, cancellationToken)
+                .ConfigureAwait(false);
+            var zones = await TrayZonesAsync(dataSource, batches.Select(batch => batch.Id).ToArray(), cancellationToken).ConfigureAwait(false);
+            foreach (var batch in batches)
+            {
+                var parts = new List<string>();
+                if (facilities.TryGetValue(batch.FacilityId, out var facility))
+                {
+                    parts.Add(facility);
+                }
+                if (zones.TryGetValue(batch.Id, out var zone))
+                {
+                    parts.Add(zone);
+                }
+                if (parts.Count > 0)
+                {
+                    locations[batch.Id] = string.Join(" · ", parts);
+                }
+            }
         }
 
         return batches.ToDictionary(batch => batch.Id, batch =>
@@ -243,12 +271,39 @@ public static class LabelEndpoints
                         case "seed_lot" when seedLots.TryGetValue(batch.Id, out var lots):
                             lines.Add($"Seed lot {lots}");
                             break;
+                        case "location" when locations.TryGetValue(batch.Id, out var location):
+                            lines.Add(location);
+                            break;
                     }
                 }
 
                 return new LabelContent(batch.RecipeName, lines, qr);
             });
         });
+    }
+
+    /// <summary>Grow zones each batch's trays sit on. Most trays are never shelved, so this is often empty.</summary>
+    private static async Task<Dictionary<Guid, string>> TrayZonesAsync(NpgsqlDataSource dataSource, Guid[] batchIds, CancellationToken cancellationToken)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            select t.batch_id, string_agg(distinct z.name, ', ' order by z.name)
+            from public.batch_trays t
+            join public.shelves s on s.id = t.current_shelf_id and s.organization_id = t.organization_id
+            join public.facility_zones z on z.id = s.zone_id and z.organization_id = s.organization_id
+            where t.batch_id = any(@batch_ids)
+            group by t.batch_id
+            """;
+        cmd.Parameters.AddWithValue("batch_ids", batchIds);
+        var zones = new Dictionary<Guid, string>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            zones[reader.GetGuid(0)] = reader.GetString(1);
+        }
+
+        return zones;
     }
 
     private static async Task<Dictionary<Guid, LabelFactory>> PackLabelsAsync(

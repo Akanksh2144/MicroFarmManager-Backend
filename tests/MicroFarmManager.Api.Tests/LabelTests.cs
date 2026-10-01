@@ -21,6 +21,19 @@ public sealed class LabelTests
         Assert.Equal(["batch", "harvest"], layout.Fields);
     }
 
+    [Fact]
+    public void CopiesMatchCountDefaultsOnAndKeepsTheFallbackWhenOmitted()
+    {
+        Assert.True(LabelOptions.Defaults.Tray.CopiesMatchCount);
+
+        var (off, _) = LabelOptions.Apply(LabelKind.Tray, new LabelLayoutInput(null, null, ["location"], CopiesMatchCount: false), LabelOptions.Defaults.Tray);
+        Assert.False(off.CopiesMatchCount);
+        Assert.Equal(["location"], off.Fields);
+
+        var (kept, _) = LabelOptions.Apply(LabelKind.Tray, new LabelLayoutInput("text", null, null), off);
+        Assert.False(kept.CopiesMatchCount);
+    }
+
     [Theory]
     [InlineData("hologram", null, null)]
     [InlineData(null, "poster", null)]
