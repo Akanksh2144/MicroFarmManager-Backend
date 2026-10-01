@@ -40,6 +40,42 @@ public sealed class DeliveryDispatchTests(ApiFactory factory)
         await driverList.AssertStatusAsync(HttpStatusCode.Forbidden);
     }
 
+    [IntegrationFact]
+    public async Task DriverAsksToHandBackAStopAndOnlyADispatcherTakesItOff()
+    {
+        var farm = await factory.CreateFarmAsync("handback");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        var orderId = await CreateConfirmedOrderAsync(farm, day);
+        var (driver, driverId) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
+        var (otherDriver, _) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{orderId}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+
+        using (var unassign = await driver.PostAsJsonAsync($"/api/v1/deliveries/{orderId}/assign", new { driverUserId = (Guid?)null }))
+        {
+            await unassign.AssertStatusAsync(HttpStatusCode.Forbidden);
+        }
+
+        using (var blank = await driver.PostAsJsonAsync($"/api/v1/deliveries/{orderId}/handback", new { reason = " " }))
+        {
+            await blank.AssertStatusAsync(HttpStatusCode.BadRequest);
+        }
+
+        using (var notTheirs = await otherDriver.PostAsJsonAsync($"/api/v1/deliveries/{orderId}/handback", new { reason = "Too far" }))
+        {
+            await notTheirs.AssertStatusAsync(HttpStatusCode.Forbidden);
+        }
+
+        await driver.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{orderId}/handback", new { reason = "Vehicle issue" }, HttpStatusCode.NoContent);
+
+        var stop = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}")).EnumerateArray().Single(s => s.Id() == orderId);
+        Assert.Equal("Vehicle issue", stop.GetProperty("handbackReason").GetString());
+        Assert.Equal(driverId, stop.GetProperty("assignedDriverUserId").GetGuid());
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{orderId}/assign", new { driverUserId = (Guid?)null }, HttpStatusCode.NoContent);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_orders where id = @id and (assigned_driver_user_id is not null or delivery_handback_reason is not null or delivery_handback_at is not null)", orderId));
+    }
+
     private static async Task<Guid> CreateConfirmedOrderAsync(TestFarm farm, DateOnly day)
     {
         var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));

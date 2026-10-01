@@ -17,7 +17,9 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class DeliveryEndpoints
 {
-    private static readonly string[] Dispatchers = ["orders:edit", "orders:fulfill", "staff:manage_roles", "deliveries:assign"];
+    private static readonly string[] Dispatchers = DeliveryDispatch.PermissionCodes;
+
+    private const int MaxHandbackReason = 300;
 
     private const int MaxStops = 300;
 
@@ -60,7 +62,8 @@ public static class DeliveryEndpoints
                        o.delivery_started_at, o.delivered_at,
                        (select count(*) from public.sales_order_lines l where l.sales_order_id = o.id)::int,
                        (select coalesce(sum(l.quantity_ordered), 0) from public.sales_order_lines l where l.sales_order_id = o.id)::int,
-                       (select count(*) from public.delivery_proofs p where p.sales_order_id = o.id)::int
+                       (select count(*) from public.delivery_proofs p where p.sales_order_id = o.id)::int,
+                       o.delivery_handback_reason, o.delivery_handback_at
                 from public.sales_orders o
                 join public.customers c on c.id = o.customer_id
                 where o.organization_id = @org_id
@@ -111,7 +114,9 @@ public static class DeliveryEndpoints
                     reader.IsDBNull(19) ? null : reader.GetFieldValue<DateTimeOffset>(19),
                     reader.GetInt32(20),
                     reader.GetInt32(21),
-                    reader.GetInt32(22)));
+                    reader.GetInt32(22),
+                    Text(23),
+                    reader.IsDBNull(24) ? null : reader.GetFieldValue<DateTimeOffset>(24)));
             }
 
             return Results.Ok(EndpointPaging.Truncate(http, stops, MaxStops));
@@ -175,14 +180,14 @@ public static class DeliveryEndpoints
             }
 
             var dispatcher = await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken);
-            var selfService = request.DriverUserId == userId
-                ? stop.DriverUserId is null || stop.DriverUserId == userId
-                : request.DriverUserId is null && stop.DriverUserId == userId;
-            if (!dispatcher && !selfService)
+            var takingFreeStop = request.DriverUserId == userId && (stop.DriverUserId is null || stop.DriverUserId == userId);
+            if (!dispatcher && !takingFreeStop)
             {
                 return Results.Problem(
                     title: "Forbidden",
-                    detail: "Only a dispatcher can hand a stop to another driver.",
+                    detail: request.DriverUserId is null
+                        ? "Ask a dispatcher to take this stop off your route."
+                        : "Only a dispatcher can hand a stop to another driver.",
                     statusCode: StatusCodes.Status403Forbidden);
             }
 
@@ -204,6 +209,8 @@ public static class DeliveryEndpoints
                 update public.sales_orders
                 set assigned_driver_user_id = @driver,
                     delivery_stop_sequence = coalesce(@sequence, delivery_stop_sequence),
+                    delivery_handback_reason = null,
+                    delivery_handback_at = null,
                     updated_by_user_id = @user_id,
                     updated_at = now()
                 where id = @id and organization_id = @org_id
@@ -227,6 +234,84 @@ public static class DeliveryEndpoints
         })
         .WithName("AssignDelivery")
         .RequirePermission([.. Dispatchers, "deliveries:complete"])
+        .WithIdempotency();
+
+        group.MapPost("/{id:guid}/handback", async (
+            Guid id,
+            HandbackDeliveryRequest request,
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] ICallerContext caller,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            if (caller.UserId is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
+            var reason = EndpointHelpers.TrimOrNull(request.Reason);
+            if (reason is null || reason.Length > MaxHandbackReason)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Reason), $"Say why in 1 to {MaxHandbackReason} characters.");
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var stop = await LoadStopAsync(dataSource, orgId, id, cancellationToken).ConfigureAwait(false);
+            if (stop is null || !(await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false)).Allows(stop.FacilityId))
+            {
+                return Results.NotFound();
+            }
+
+            if (stop.DriverUserId != userId)
+            {
+                return Results.Problem(
+                    title: "Forbidden",
+                    detail: "Only the driver on this stop can hand it back.",
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (stop.Status is "delivered" or "cancelled")
+            {
+                return Results.Problem(
+                    title: "Order closed",
+                    detail: $"This order is already {stop.Status}.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            await using var command = dataSource.CreateCommand("""
+                update public.sales_orders
+                set delivery_handback_reason = @reason,
+                    delivery_handback_at = now(),
+                    updated_by_user_id = @user_id,
+                    updated_at = now()
+                where id = @id and organization_id = @org_id and assigned_driver_user_id = @user_id
+                """);
+            command.Parameters.AddWithValue("reason", reason);
+            command.Parameters.AddWithValue("user_id", userId);
+            command.Parameters.AddWithValue("id", id);
+            command.Parameters.AddWithValue("org_id", orgId);
+            if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            {
+                return Results.Problem(
+                    title: "Order changed",
+                    detail: "The stop changed while this request was in flight. Reload and try again.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            realtime.Publish(orgId, DeliveryDispatch.HandbackEvent, new
+            {
+                orderId = id,
+                orderNumber = stop.OrderNumber,
+                facilityId = stop.FacilityId,
+                driverUserId = userId,
+                reason,
+            });
+            return Results.NoContent();
+        })
+        .WithName("HandBackDelivery")
+        .RequirePermission("deliveries:complete")
         .WithIdempotency();
 
         group.MapPost("/{id:guid}/start", async (
@@ -502,11 +587,15 @@ public sealed record DeliveryStopResponse(
     DateTimeOffset? DeliveredAt,
     int LineCount,
     int Units,
-    int ProofCount);
+    int ProofCount,
+    string? HandbackReason,
+    DateTimeOffset? HandbackAt);
 
 public sealed record DriverResponse(Guid UserId, string Name);
 
 public sealed record AssignDeliveryRequest(Guid? DriverUserId, int? StopSequence);
+
+public sealed record HandbackDeliveryRequest(string? Reason);
 
 public sealed record DeliveryProofRequest(
     string? ProofType,
