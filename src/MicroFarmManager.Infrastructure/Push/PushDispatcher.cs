@@ -11,7 +11,7 @@ namespace MicroFarmManager.Infrastructure.Push;
 /// <summary>
 /// Turns realtime events into phone notifications: new alerts go to every
 /// active member who can access the alert's facility, task assignments to the
-/// assignee's devices.
+/// assignee's devices, and a driver handing a stop back to the dispatchers.
 /// Each API replica sends its own copy, so the API runs as a single replica.
 /// </summary>
 public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender, ILogger<PushDispatcher> logger)
@@ -34,7 +34,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
 
     public void OnEvent(RealtimeEvent @event)
     {
-        if (@event.EventType is AlertCreatedEvent.EventType or TaskUpdated or DeliveryAssigned)
+        if (@event.EventType is AlertCreatedEvent.EventType or TaskUpdated or DeliveryAssigned or DeliveryDispatch.HandbackEvent)
         {
             _queue.Writer.TryWrite(@event);
         }
@@ -105,6 +105,26 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
             return;
         }
 
+        if (@event.EventType == DeliveryDispatch.HandbackEvent)
+        {
+            if (!Guid.TryParse(Text("orderId"), out var orderId) || !Guid.TryParse(Text("driverUserId"), out var driver))
+            {
+                return;
+            }
+
+            await SendAsync(
+                @event.OrganizationId,
+                userId: null,
+                facilityId,
+                $"Driver can't do {Text("orderNumber")}",
+                Text("reason") ?? "Reassign this stop.",
+                new Dictionary<string, string> { ["type"] = "delivery", ["orderId"] = orderId.ToString() },
+                cancellationToken,
+                anyPermission: DeliveryDispatch.PermissionCodes,
+                exceptUserId: driver).ConfigureAwait(false);
+            return;
+        }
+
         // Only the assign endpoint includes assignedToUserId, so reopen and completion updates are ignored.
         if (Text("status") != "assigned" || !Guid.TryParse(Text("assignedToUserId"), out var assignee) || !Guid.TryParse(Text("taskId"), out var taskId))
         {
@@ -138,7 +158,9 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
         string title,
         string body,
         IReadOnlyDictionary<string, string> payload,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string[]? anyPermission = null,
+        Guid? exceptUserId = null)
     {
         var tokens = new List<string>();
         await using (var command = dataSource.CreateCommand("""
@@ -147,14 +169,19 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
             join public.organization_memberships m
               on m.organization_id = d.organization_id and m.user_id = d.user_id and m.status = 'active'
             where d.organization_id = @org and (@user::uuid is null or d.user_id = @user::uuid)
+              and (@except::uuid is null or d.user_id <> @except::uuid)
               and (@facility::uuid is null or m.all_facilities_access or exists (
                   select 1 from public.facility_access fa
                   where fa.membership_id = m.id and fa.organization_id = m.organization_id and fa.facility_id = @facility::uuid))
+              and (@codes::text[] is null or exists (
+                  select 1 from private.membership_permission_codes(m.id) c(code) where c.code = any(@codes::text[])))
             """))
         {
             command.Parameters.AddWithValue("org", organizationId);
             command.Parameters.Add(new NpgsqlParameter("user", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)userId ?? DBNull.Value });
+            command.Parameters.Add(new NpgsqlParameter("except", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)exceptUserId ?? DBNull.Value });
             command.Parameters.Add(new NpgsqlParameter("facility", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)facilityId ?? DBNull.Value });
+            command.Parameters.Add(new NpgsqlParameter("codes", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)anyPermission ?? DBNull.Value });
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
