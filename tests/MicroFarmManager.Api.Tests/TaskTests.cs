@@ -72,7 +72,7 @@ public sealed class TaskTests
             CompletedAt = DateTimeOffset.UtcNow,
         };
 
-        var response = TaskResponse.From(record, "today", "Sunflower, Black Oil");
+        var response = TaskResponse.From(record, "today", new TaskBatchInfo("SUN-2609-01", 4, "Sunflower, Black Oil", IsBlend: false));
 
         Assert.Equal(record.Id, response.Id);
         Assert.Equal("TSK-2026-001", response.TaskNumber);
@@ -81,7 +81,32 @@ public sealed class TaskTests
         Assert.Equal("Plant and humidity dome", response.Name);
         Assert.Equal("today", response.DateType);
         Assert.Equal("Sunflower, Black Oil", response.Crop);
+        Assert.Equal("SUN-2609-01", response.BatchNumber);
+        Assert.Equal(4, response.Trays);
         Assert.True(response.Completed);
+    }
+
+    [Fact]
+    public void TaskResponseWithoutBatchHasNoTrays()
+    {
+        var record = new TaskRecord
+        {
+            Id = Guid.NewGuid(),
+            OrganizationId = Guid.NewGuid(),
+            FacilityId = Guid.NewGuid(),
+            TaskNumber = "TSK-2026-002",
+            Category = TaskCategory.Other,
+            Priority = TaskPriority.Low,
+            Status = OperationalTaskStatus.Pending,
+            Title = "Clean the soak area",
+            DueDate = new DateOnly(2026, 9, 26),
+        };
+
+        var response = TaskResponse.From(record, "today", batch: null);
+
+        Assert.Null(response.BatchNumber);
+        Assert.Equal(0, response.Trays);
+        Assert.Equal(string.Empty, response.Crop);
     }
 
     [Fact]

@@ -152,6 +152,8 @@ public sealed class EditAndDeleteTests(ApiFactory factory)
             category = "seeding",
             dueDate = DateOnly.FromDateTime(sowAt.UtcDateTime),
         }, HttpStatusCode.Created);
+        Assert.Equal(2, task.GetProperty("trays").GetInt32());
+        Assert.Equal(batch.GetProperty("batchNumber").GetString(), task.GetProperty("batchNumber").GetString());
 
         var moved = await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/batches/{batchId}", new
         {

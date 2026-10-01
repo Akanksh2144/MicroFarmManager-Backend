@@ -104,10 +104,12 @@ public static class TaskEndpoints
             storedTasks = EndpointPaging.Truncate(http, storedTasks, MaxListRows);
 
             var taskItems = new List<TaskResponse>();
+            var taskBatches = await TaskBatchInfo.LoadAsync(db, storedTasks.Select(t => t.BatchId), cancellationToken).ConfigureAwait(false);
 
             foreach (var t in storedTasks)
             {
-                taskItems.Add(TaskResponse.From(t, TaskDateWindow.Classify(t.DueDate, today), cropName: string.Empty));
+                var batch = t.BatchId is { } batchId ? taskBatches.GetValueOrDefault(batchId) : null;
+                taskItems.Add(TaskResponse.From(t, TaskDateWindow.Classify(t.DueDate, today), batch));
             }
 
             // Synthesized batch steps are unassigned, so only callers who see every task get them.
@@ -527,9 +529,10 @@ public static class TaskEndpoints
             db.Tasks.Add(task);
 
             var today = await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
+            var taskBatch = await TaskBatchInfo.LoadAsync(db, task.BatchId, cancellationToken).ConfigureAwait(false);
             return await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Created($"/api/v1/tasks/{task.Id}", TaskResponse.From(task, TaskDateWindow.Classify(dueDate, today), cropName: string.Empty)),
+                () => Results.Created($"/api/v1/tasks/{task.Id}", TaskResponse.From(task, TaskDateWindow.Classify(dueDate, today), taskBatch)),
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateTask")
@@ -862,7 +865,8 @@ public static class TaskEndpoints
                 facilityId = task.FacilityId,
                 status = PgEnum.Label(task.Status),
             });
-            return Results.Ok(TaskResponse.From(task, TaskDateWindow.Classify(task.DueDate, today), cropName: string.Empty));
+            var taskBatch = await TaskBatchInfo.LoadAsync(db, task.BatchId, cancellationToken).ConfigureAwait(false);
+            return Results.Ok(TaskResponse.From(task, TaskDateWindow.Classify(task.DueDate, today), taskBatch));
         })
         .WithName("ReopenTask")
         .WithIdempotency();
@@ -963,7 +967,8 @@ public static class TaskEndpoints
                 assignedToUserId = task.AssignedToUserId,
                 status = PgEnum.Label(task.Status),
             });
-            return Results.Ok(TaskResponse.From(task, TaskDateWindow.Classify(task.DueDate, today), cropName: string.Empty));
+            var taskBatch = await TaskBatchInfo.LoadAsync(db, task.BatchId, cancellationToken).ConfigureAwait(false);
+            return Results.Ok(TaskResponse.From(task, TaskDateWindow.Classify(task.DueDate, today), taskBatch));
         })
         .WithName("AssignTask")
         .RequirePermission("tasks:edit")
@@ -1162,17 +1167,17 @@ public sealed record TaskResponse(
     Guid? AssignedToUserId = null,
     string Status = "pending")
 {
-    public static TaskResponse From(TaskRecord record, string dateType, string cropName) => new(
+    public static TaskResponse From(TaskRecord record, string dateType, TaskBatchInfo? batch) => new(
         record.Id,
         record.BatchId,
-        null,
+        batch?.BatchNumber,
         record.TaskNumber,
         record.Title,
         PgEnum.Label(record.Category),
         PgEnum.Label(record.Priority),
-        0,
-        cropName,
-        false,
+        batch?.Trays ?? 0,
+        batch?.Crop ?? string.Empty,
+        batch?.IsBlend ?? false,
         record.DueDate,
         record.ScheduledStartAt ?? new DateTimeOffset(record.DueDate.ToDateTime(new TimeOnly(8, 0)), TimeSpan.Zero),
         record.DueDate.ToString("ddd, MMM dd"),
@@ -1184,6 +1189,44 @@ public sealed record TaskResponse(
         record.Description,
         record.AssignedToUserId,
         PgEnum.Label(record.Status));
+}
+
+public sealed record TaskBatchInfo(string BatchNumber, int Trays, string Crop, bool IsBlend)
+{
+    public static async Task<Dictionary<Guid, TaskBatchInfo>> LoadAsync(
+        MicroFarmDbContext db,
+        IEnumerable<Guid?> batchIds,
+        CancellationToken cancellationToken)
+    {
+        var ids = batchIds.OfType<Guid>().Distinct().ToList();
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+
+        var rows = await db.Batches.AsNoTracking()
+            .Where(b => ids.Contains(b.Id))
+            .Select(b => new
+            {
+                b.Id,
+                b.BatchNumber,
+                Trays = b.TrayCountStarted ?? b.TrayCountPlanned,
+                Variety = db.CropVarieties.Where(v => v.Id == b.CropVarietyId).Select(v => v.Name).FirstOrDefault(),
+                b.RecipeName,
+                b.ProductionType,
+            })
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        return rows.ToDictionary(
+            r => r.Id,
+            r => new TaskBatchInfo(r.BatchNumber, r.Trays, r.Variety ?? r.RecipeName, r.ProductionType == BatchProductionType.PreHarvestBlend));
+    }
+
+    public static async Task<TaskBatchInfo?> LoadAsync(MicroFarmDbContext db, Guid? batchId, CancellationToken cancellationToken) =>
+        batchId is { } id && (await LoadAsync(db, [id], cancellationToken).ConfigureAwait(false)).TryGetValue(id, out var info)
+            ? info
+            : null;
 }
 
 public sealed record SeedPrepResponse(
