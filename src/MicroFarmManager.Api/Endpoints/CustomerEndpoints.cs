@@ -202,7 +202,8 @@ public static class CustomerEndpoints
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateCustomer")
-        .RequirePermission("customers:manage");
+        .RequirePermission("customers:manage")
+        .WithIdempotency();
 
         group.MapPatch("/{id:guid}", async (
             Guid id,

@@ -48,7 +48,9 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
             {
                 await HandleAsync(@event, stoppingToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // HttpClient timeouts also surface as OperationCanceledException; only
+            // shutdown may end this loop.
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
                 logger.LogWarning(ex, "Push for {EventType} failed.", @event.EventType);
             }

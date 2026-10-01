@@ -165,8 +165,8 @@ public sealed class EditAndDeleteTests(ApiFactory factory)
         Assert.Equal(sowAt.AddDays(5), moved.GetProperty("plannedLightAt").GetDateTimeOffset());
         Assert.Equal(sowAt.AddDays(2).AddHours(-8), moved.GetProperty("plannedSoakAt").GetDateTimeOffset());
 
-        var dueDate = await IntegrationDatabase.ScalarAsync<DateTime>("select due_date from public.tasks where id = @id", task.Id());
-        Assert.Equal(DateOnly.FromDateTime(sowAt.UtcDateTime).AddDays(2), DateOnly.FromDateTime(dueDate));
+        var dueDate = await IntegrationDatabase.ScalarAsync<DateOnly>("select due_date from public.tasks where id = @id", task.Id());
+        Assert.Equal(DateOnly.FromDateTime(sowAt.UtcDateTime).AddDays(2), dueDate);
 
         using var backwards = await farm.Client.PatchAsJsonAsync($"/api/v1/batches/{batchId}", new
         {

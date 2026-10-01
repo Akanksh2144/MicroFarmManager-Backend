@@ -429,7 +429,8 @@ public static partial class OrderEndpoints
             return await EndpointHelpers.SaveAsync(db, CreatedResult, cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateOrder")
-        .RequirePermission("orders:create");
+        .RequirePermission("orders:create")
+        .WithIdempotency();
 
         group.MapPatch("/{id:guid}", async (
             Guid id,
@@ -663,7 +664,8 @@ public static partial class OrderEndpoints
             return await CancelViaDatabaseAsync(db, dataSource, tenant.FarmId.Value, userId, id, request?.Reason, cancellationToken).ConfigureAwait(false);
         })
         .WithName("CancelOrder")
-        .RequirePermission("orders:edit");
+        .RequirePermission("orders:edit")
+        .WithIdempotency();
 
         return app;
     }

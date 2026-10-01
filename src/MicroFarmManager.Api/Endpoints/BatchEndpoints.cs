@@ -209,7 +209,8 @@ public static class BatchEndpoints
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateBatch")
-        .RequirePermission("production:batch_create");
+        .RequirePermission("production:batch_create")
+        .WithIdempotency();
 
         group.MapPost("/{id:guid}/advance", async (
             Guid id,

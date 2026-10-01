@@ -16,7 +16,7 @@ public sealed class PostgresConnectionStringTests
         Assert.Equal("mfm_api.ref", resolved.Username);
         Assert.Equal("p@ss", resolved.Password);
         Assert.Equal("mfm-api", resolved.ApplicationName);
-        Assert.Equal(10, resolved.MaxPoolSize);
+        Assert.Equal(7, resolved.MaxPoolSize);
         Assert.Equal(30, resolved.KeepAlive);
         Assert.Equal(60, resolved.ConnectionIdleLifetime);
         Assert.Equal(30, resolved.CommandTimeout);

@@ -40,10 +40,11 @@ public static class PostgresConnectionString
         }
 
         // Two instances overlap during a deploy; both must fit the session pooler's pool
-        // (~15 on small Supabase plans) and the mfm_api role's 40-connection limit.
+        // (15 on small Supabase plans) and the mfm_api role's 40-connection limit.
+        // One connection per instance is held by the realtime LISTEN loop.
         if (builder.MaxPoolSize == defaults.MaxPoolSize)
         {
-            builder.MaxPoolSize = 10;
+            builder.MaxPoolSize = 7;
         }
         if (builder.KeepAlive == defaults.KeepAlive)
         {

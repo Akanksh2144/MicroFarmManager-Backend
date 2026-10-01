@@ -377,7 +377,8 @@ public static class InventoryEndpoints
             }, cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateConsumableItem")
-        .RequirePermission("inventory:adjust");
+        .RequirePermission("inventory:adjust")
+        .WithIdempotency();
 
         group.MapPatch("/consumables/{id:guid}", async (
             Guid id,
