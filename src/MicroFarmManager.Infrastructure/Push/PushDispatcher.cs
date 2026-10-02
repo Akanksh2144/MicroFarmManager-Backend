@@ -14,23 +14,58 @@ namespace MicroFarmManager.Infrastructure.Push;
 /// assignee's devices, and a driver handing a stop back to the dispatchers.
 /// Each API replica sends its own copy, so the API runs as a single replica.
 /// </summary>
-public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender, ILogger<PushDispatcher> logger)
-    : BackgroundService, IRealtimeEventObserver
+public sealed class PushDispatcher : BackgroundService, IRealtimeEventObserver
 {
     private const string TaskUpdated = "task.updated";
 
     private const string DeliveryAssigned = "delivery.assigned";
 
+    private const long DropWarningIntervalMs = 60_000;
+
     private static readonly JsonSerializerOptions WebJson = new(JsonSerializerDefaults.Web);
 
     private static readonly HashSet<string> QuietSeverities = new(StringComparer.OrdinalIgnoreCase) { "info", "low" };
 
-    private readonly Channel<RealtimeEvent> _queue = Channel.CreateBounded<RealtimeEvent>(new BoundedChannelOptions(1024)
+    private readonly NpgsqlDataSource _dataSource;
+
+    private readonly FcmSender _sender;
+
+    private readonly ILogger<PushDispatcher> _logger;
+
+    private readonly Channel<RealtimeEvent> _queue;
+
+    private long _dropped;
+
+    private long _lastDropWarningAt = long.MinValue;
+
+    public PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender, ILogger<PushDispatcher> logger)
     {
-        FullMode = BoundedChannelFullMode.DropOldest,
-        SingleReader = true,
-        SingleWriter = false,
-    });
+        _dataSource = dataSource;
+        _sender = sender;
+        _logger = logger;
+        _queue = Channel.CreateBounded<RealtimeEvent>(
+            new BoundedChannelOptions(1024)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false,
+            },
+            OnDropped);
+    }
+
+    internal long DroppedEvents => Interlocked.Read(ref _dropped);
+
+    private void OnDropped(RealtimeEvent dropped)
+    {
+        var count = Interlocked.Increment(ref _dropped);
+        var now = Environment.TickCount64;
+        var last = Interlocked.Read(ref _lastDropWarningAt);
+        if ((last == long.MinValue || now - last >= DropWarningIntervalMs)
+            && Interlocked.CompareExchange(ref _lastDropWarningAt, now, last) == last)
+        {
+            _logger.LogWarning("Staff push queue is full; dropped {Count} events so far (latest {EventType}).", count, dropped.EventType);
+        }
+    }
 
     public void OnEvent(RealtimeEvent @event)
     {
@@ -52,7 +87,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
             // shutdown may end this loop.
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                logger.LogWarning(ex, "Push for {EventType} failed.", @event.EventType);
+                _logger.LogWarning(ex, "Push for {EventType} failed.", @event.EventType);
             }
         }
     }
@@ -154,7 +189,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
 
     private async Task<string?> TaskTitleAsync(Guid organizationId, Guid taskId, CancellationToken cancellationToken)
     {
-        await using var command = dataSource.CreateCommand(
+        await using var command = _dataSource.CreateCommand(
             "select title from public.tasks where id = @id and organization_id = @org");
         command.Parameters.AddWithValue("id", taskId);
         command.Parameters.AddWithValue("org", organizationId);
@@ -173,7 +208,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
         Guid? exceptUserId = null)
     {
         var tokens = new List<string>();
-        await using (var command = dataSource.CreateCommand("""
+        await using (var command = _dataSource.CreateCommand("""
             select d.token
             from public.device_push_tokens d
             join public.organization_memberships m
@@ -201,9 +236,9 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
 
         foreach (var token in tokens)
         {
-            if (await sender.SendAsync(token, title, body, payload, cancellationToken).ConfigureAwait(false) == PushResult.InvalidToken)
+            if (await _sender.SendAsync(token, title, body, payload, cancellationToken).ConfigureAwait(false) == PushResult.InvalidToken)
             {
-                await using var delete = dataSource.CreateCommand("delete from public.device_push_tokens where token = @token");
+                await using var delete = _dataSource.CreateCommand("delete from public.device_push_tokens where token = @token");
                 delete.Parameters.AddWithValue("token", token);
                 await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
