@@ -47,6 +47,54 @@ public sealed class SeedLotTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task RetriedSeedLotWithTheSameKeyIsRecordedOnce()
+    {
+        var farm = await factory.CreateFarmAsync("seedretry");
+        var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
+        var lotNumber = $"RT-{Guid.NewGuid():N}"[..12];
+        var body = new
+        {
+            cropVarietyId = varietyId,
+            lotNumber,
+            supplierName = "Retry Seeds",
+            quantityGrams = 250m,
+        };
+        var key = Guid.NewGuid();
+
+        async Task<(JsonElement Body, bool Replayed)> PostAsync()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, "/api/v1/inventory/seed-lots")
+            {
+                Content = JsonContent.Create(body),
+            };
+            request.Headers.Add("Idempotency-Key", key.ToString());
+            using var response = await farm.Client.SendAsync(request);
+            await response.AssertStatusAsync(HttpStatusCode.Created);
+            var text = await response.Content.ReadAsStringAsync();
+            var replayed = response.Headers.TryGetValues("Idempotent-Replayed", out var values)
+                && values.Contains("true");
+            return (JsonDocument.Parse(text).RootElement.Clone(), replayed);
+        }
+
+        var first = await PostAsync();
+        var retry = await PostAsync();
+
+        Assert.False(first.Replayed);
+        Assert.True(retry.Replayed);
+        Assert.Equal(first.Body.Id(), retry.Body.Id());
+
+        var orgId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select organization_id from public.seed_lots where id = @id", first.Body.Id());
+        Assert.Equal(farm.OrganizationId, orgId);
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            $"select count(*) from public.seed_lots where organization_id = @id and lot_number = '{lotNumber}'",
+            farm.OrganizationId));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.inventory_transactions where seed_lot_id = @id",
+            first.Body.Id()));
+    }
+
+    [IntegrationFact]
     public async Task DuplicateLotFromTheSameSupplierIsRefused()
     {
         var farm = await factory.CreateFarmAsync("seeddup");

@@ -707,7 +707,8 @@ public static class InventoryEndpoints
             }, cancellationToken).ConfigureAwait(false);
         })
         .WithName("ReceiveSeedLot")
-        .RequirePermission("inventory:receive");
+        .RequirePermission("inventory:receive")
+        .WithIdempotency();
 
         // -------------------------------------------------------------
         // ADJUSTMENTS & TRANSACTIONS
