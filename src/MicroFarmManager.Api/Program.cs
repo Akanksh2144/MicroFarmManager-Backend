@@ -239,6 +239,7 @@ app.MapDeviceEndpoints();
 app.MapDeliveryEndpoints();
 app.MapShopifyEndpoints();
 app.MapReferralEndpoints();
+app.MapBuyerConnectEndpoints();
 
 app.Run();
 

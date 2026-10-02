@@ -1,0 +1,44 @@
+using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Api.Security;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
+using Xunit;
+
+namespace MicroFarmManager.Api.Tests;
+
+public sealed class BuyerConnectTests
+{
+    [Theory]
+    [InlineData("PA2ZSTM3", "PA2Z-STM3")]
+    [InlineData("ABC", "ABC")]
+    public void DisplaySplitsEightCharacterCodes(string code, string expected) =>
+        Assert.Equal(expected, BuyerConnectEndpoints.Display(code));
+
+    [Fact]
+    public void ShareUrlUsesTheFarmPathOnThePublicUrl()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["App:PublicUrl"] = "https://www.microfarmmanager.com/" })
+            .Build();
+
+        Assert.Equal("https://www.microfarmmanager.com/f/PA2ZSTM3", BuyerConnectEndpoints.ShareUrl(configuration, "PA2ZSTM3"));
+    }
+
+    [Fact]
+    public void ShareUrlFallsBackToTheAppUrl() =>
+        Assert.Equal(
+            $"{ReferralEndpoints.DefaultAppUrl}/f/PA2ZSTM3",
+            BuyerConnectEndpoints.ShareUrl(new ConfigurationBuilder().Build(), "PA2ZSTM3"));
+
+    [Theory]
+    [InlineData("GET", "/api/v1/buyer-connect/lookup/PA2ZSTM3", true)]
+    [InlineData("GET", "/api/v1/buyer-connect", false)]
+    [InlineData("POST", "/api/v1/buyer-connect/rotate", false)]
+    [InlineData("POST", "/api/v1/buyer-connect/lookup/PA2ZSTM3", false)]
+    public void OnlyTheLookupRunsWithoutAFarm(string method, string path, bool expected)
+    {
+        var request = new DefaultHttpContext { Request = { Method = method, Path = path } }.Request;
+
+        Assert.Equal(expected, TenantResolutionMiddleware.IsPreTenantRequest(request));
+    }
+}
