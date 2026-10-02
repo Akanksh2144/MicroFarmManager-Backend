@@ -132,6 +132,10 @@ builder.Services.AddHttpClient<IWhatsAppClient, WhatsAppClient>(client => client
 builder.Services.AddScoped<WhatsAppInbox>();
 builder.Services.AddMicroFarmMcp();
 builder.Services.AddScoped<FarmCalendarFeed>();
+builder.Services.AddSingleton<QuickBooksOAuth>();
+builder.Services.AddHttpClient<IQuickBooksClient, QuickBooksClient>(client => client.Timeout = TimeSpan.FromSeconds(30));
+builder.Services.AddScoped<QuickBooksSync>();
+builder.Services.AddHostedService<QuickBooksSyncWorker>();
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Outside Development the API refuses to start without an
@@ -266,6 +270,7 @@ app.MapBuyerOrderEndpoints();
 app.MapBuyerCreditEndpoints();
 app.MapMcpTokenEndpoints();
 app.MapCalendarFeedEndpoints();
+app.MapQuickBooksEndpoints();
 app.MapMicroFarmMcp();
 app.MapBuyerDeviceEndpoints();
 app.MapDeliveryZoneEndpoints();
