@@ -43,7 +43,10 @@ public sealed class FakeShopifyClient : IShopifyClient
         string? pageInfo,
         CancellationToken cancellationToken)
     {
-        List<JsonElement> orders = _orders.TryGetValue(shopDomain, out var stored) ? [.. stored] : [];
+        List<JsonElement> orders = _orders.TryGetValue(shopDomain, out var stored)
+            ? [.. stored.Where(o => (ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MaxValue) >= createdAtMin)
+                .OrderBy(o => ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MinValue)]
+            : [];
         if (!_paging.TryGetValue(shopDomain, out var paging))
         {
             return new ShopifyOrderPage(orders, null);

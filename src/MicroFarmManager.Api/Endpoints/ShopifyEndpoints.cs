@@ -406,6 +406,7 @@ public static partial class ShopifyEndpoints
             };
             var alreadyImported = 0;
             var complete = false;
+            var resumePoint = new SyncResumePoint(startedAt);
 
             try
             {
@@ -432,6 +433,8 @@ public static partial class ShopifyEndpoints
                         {
                             counts[outcome.Status]++;
                         }
+
+                        resumePoint.Finished(ShopifyOrder.ProviderCreatedAt(order));
                     }
 
                     if (outOfTime)
@@ -456,7 +459,7 @@ public static partial class ShopifyEndpoints
             await SetSyncStateAsync(
                 dataSource,
                 connection.Id,
-                complete ? startedAt : null,
+                complete ? startedAt : resumePoint.Value,
                 complete ? null : "More orders are waiting in Shopify; run Sync now again.",
                 cancellationToken);
 
@@ -1095,7 +1098,7 @@ public static partial class ShopifyEndpoints
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             update public.integration_connections
-            set last_synced_at = coalesce(@synced_at, last_synced_at), last_error = @error
+            set last_synced_at = greatest(last_synced_at, @synced_at), last_error = @error
             where id = @id
             """;
         cmd.Parameters.AddWithValue("id", connectionId);

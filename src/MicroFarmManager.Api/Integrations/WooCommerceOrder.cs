@@ -56,15 +56,19 @@ public static class WooCommerceOrder
 
     private static string StatusOf(JsonElement order) => (Text(order, "status") ?? "pending").ToLowerInvariant();
 
-    private static DateTimeOffset CreatedAt(JsonElement order)
+    private static DateTimeOffset CreatedAt(JsonElement order) => ProviderCreatedAt(order) ?? DateTimeOffset.UtcNow;
+
+    /// <summary>The order's created time as WooCommerce sent it, or null when it has none.</summary>
+    public static DateTimeOffset? ProviderCreatedAt(JsonElement order)
     {
-        if (Text(order, "date_created_gmt") is { } gmt
+        if (order.ValueKind == JsonValueKind.Object
+            && Text(order, "date_created_gmt") is { } gmt
             && DateTime.TryParse(gmt, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var utc))
         {
             return new DateTimeOffset(utc, TimeSpan.Zero);
         }
 
-        return DateTimeOffset.UtcNow;
+        return null;
     }
 
     /// <summary>

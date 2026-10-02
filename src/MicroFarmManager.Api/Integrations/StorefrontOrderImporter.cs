@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Endpoints;
@@ -37,7 +38,43 @@ public static class StorefrontProviders
     /// finish well inside the request timeout so the progress is saved and reported.
     /// </summary>
     public static TimeSpan SyncBudget(IConfiguration configuration) =>
-        TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("Integrations:SyncBudgetSeconds", 20), 1, 25));
+        TimeSpan.FromSeconds(Math.Clamp(
+            int.TryParse(configuration["Integrations:SyncBudgetSeconds"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var seconds) ? seconds : 20,
+            1,
+            25));
+}
+
+/// <summary>
+/// Where an unfinished "Sync now" saves its progress: the store's created time of the last
+/// order it finished. Both stores list oldest first, so every order not yet seen was created
+/// at or after it. An order without a created time from the store stops it moving, because
+/// guessing would skip orders.
+/// </summary>
+public sealed class SyncResumePoint(DateTimeOffset startedAt)
+{
+    private bool _stopped;
+
+    public DateTimeOffset? Value { get; private set; }
+
+    public void Finished(DateTimeOffset? providerCreatedAt)
+    {
+        if (_stopped)
+        {
+            return;
+        }
+
+        if (providerCreatedAt is not { } createdAt)
+        {
+            _stopped = true;
+            return;
+        }
+
+        var at = createdAt > startedAt ? startedAt : createdAt;
+        if (Value is null || at > Value)
+        {
+            Value = at;
+        }
+    }
 }
 
 public sealed record ImportOutcome(string Status, Guid? SalesOrderId, string[] UnmatchedKeys, string? Error, bool AlreadyRecorded = false);

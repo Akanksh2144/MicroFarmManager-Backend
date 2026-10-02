@@ -45,16 +45,29 @@ public sealed class FakeWooCommerceClient : IWooCommerceClient
         CancellationToken cancellationToken)
     {
         Check(credentials);
+        List<JsonElement> all = _orders.TryGetValue(storeAddress, out var stored)
+            ? [.. stored.Where(o => (ModifiedAt(o) ?? DateTimeOffset.MaxValue) >= modifiedAfter)
+                .OrderBy(o => WooCommerceOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MinValue)]
+            : [];
         if (!_paging.TryGetValue(storeAddress, out var paging))
         {
-            var orders = page == 1 && _orders.TryGetValue(storeAddress, out var stored) ? [.. stored] : new List<JsonElement>();
-            return new WooCommerceOrderPage(orders, false);
+            return new WooCommerceOrderPage(page == 1 ? all : [], false);
         }
 
         await Task.Delay(paging.Delay, cancellationToken);
-        List<JsonElement> all = _orders.TryGetValue(storeAddress, out var paged) ? [.. paged] : [];
         return new WooCommerceOrderPage([.. all.Skip((page - 1) * paging.PageSize).Take(paging.PageSize)], page * paging.PageSize < all.Count);
     }
+
+    private static DateTimeOffset? ModifiedAt(JsonElement order) =>
+        order.TryGetProperty("date_modified_gmt", out var modified)
+            && modified.ValueKind == JsonValueKind.String
+            && DateTime.TryParse(
+                modified.GetString(),
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal,
+                out var utc)
+            ? new DateTimeOffset(utc, TimeSpan.Zero)
+            : WooCommerceOrder.ProviderCreatedAt(order);
 
     public Task<long> CreateWebhookAsync(
         string storeAddress,

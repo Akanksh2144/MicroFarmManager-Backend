@@ -58,6 +58,15 @@ public static class ShopifyOrder
             lines);
     }
 
+    /// <summary>The order's created time as Shopify sent it, or null when it has none.</summary>
+    public static DateTimeOffset? ProviderCreatedAt(JsonElement order) =>
+        order.ValueKind == JsonValueKind.Object
+            && order.TryGetProperty("created_at", out var created)
+            && created.ValueKind == JsonValueKind.String
+            && created.TryGetDateTimeOffset(out var at)
+            ? at
+            : null;
+
     private static string PaymentStatus(string? financialStatus) => financialStatus switch
     {
         "paid" => "paid",
