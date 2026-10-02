@@ -102,13 +102,65 @@ public sealed class FcmSender(FirebaseServiceAccount account, ILogger<FcmSender>
         }
 
         var error = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        if (response.StatusCode == HttpStatusCode.NotFound || error.Contains("UNREGISTERED", StringComparison.Ordinal))
+        var result = Classify(response.StatusCode, error);
+        if (result == PushResult.Failed)
         {
-            return PushResult.InvalidToken;
+            logger.LogWarning("FCM send failed with {Status}: {Error}", (int)response.StatusCode, error);
         }
 
-        logger.LogWarning("FCM send failed with {Status}: {Error}", (int)response.StatusCode, error);
-        return PushResult.Failed;
+        return result;
+    }
+
+    /// <summary>
+    /// Only FCM's own verdict on the token counts as dead: a wrong project or API path also
+    /// answers 404 or SENDER_ID_MISMATCH for every token, and must not unregister every device.
+    /// </summary>
+    internal static PushResult Classify(HttpStatusCode status, string body)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("error", out var error)
+                || error.ValueKind != JsonValueKind.Object)
+            {
+                return PushResult.Failed;
+            }
+
+            var detailCodes = new List<string>();
+            if (error.TryGetProperty("details", out var details) && details.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var detail in details.EnumerateArray())
+                {
+                    if (detail.ValueKind == JsonValueKind.Object
+                        && detail.TryGetProperty("errorCode", out var code)
+                        && code.ValueKind == JsonValueKind.String)
+                    {
+                        detailCodes.Add(code.GetString()!);
+                    }
+                }
+            }
+
+            if (detailCodes.Contains("UNREGISTERED"))
+            {
+                return PushResult.InvalidToken;
+            }
+
+            var errorStatus = error.TryGetProperty("status", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
+            var message = error.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()! : "";
+            if (status == HttpStatusCode.BadRequest
+                && (errorStatus == "INVALID_ARGUMENT" || detailCodes.Contains("INVALID_ARGUMENT"))
+                && message.Contains("registration token", StringComparison.OrdinalIgnoreCase))
+            {
+                return PushResult.InvalidToken;
+            }
+
+            return PushResult.Failed;
+        }
+        catch (JsonException)
+        {
+            return PushResult.Failed;
+        }
     }
 
     private async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken)

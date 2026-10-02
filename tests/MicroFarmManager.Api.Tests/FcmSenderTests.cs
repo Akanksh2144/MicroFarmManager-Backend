@@ -42,6 +42,24 @@ public sealed class FcmSenderTests
             sender.SendAsync("device-token-for-test", "Title", "Body", new Dictionary<string, string>(), cancelled.Token));
     }
 
+    [Theory]
+    [InlineData(404, """{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}""")]
+    [InlineData(400, """{"error":{"code":400,"message":"The registration token is not a valid FCM registration token","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"INVALID_ARGUMENT"}]}}""")]
+    public void FcmsVerdictOnTheTokenMarksItDead(int status, string body) =>
+        Assert.Equal(PushResult.InvalidToken, FcmSender.Classify((HttpStatusCode)status, body));
+
+    [Theory]
+    [InlineData(400, """{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"foo\"","status":"INVALID_ARGUMENT"}}""")]
+    [InlineData(404, "<html><body>Not Found</body></html>")]
+    [InlineData(404, "")]
+    [InlineData(404, """{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}""")]
+    [InlineData(403, """{"error":{"code":403,"message":"SenderId mismatch","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"SENDER_ID_MISMATCH"}]}}""")]
+    [InlineData(429, """{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"errorCode":"QUOTA_EXCEEDED"}]}}""")]
+    [InlineData(503, """{"error":{"code":503,"status":"UNAVAILABLE"}}""")]
+    [InlineData(404, """[1,2]""")]
+    public void AnythingElseIsAFailedSendThatKeepsTheToken(int status, string body) =>
+        Assert.Equal(PushResult.Failed, FcmSender.Classify((HttpStatusCode)status, body));
+
     private static int UnusedPort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
