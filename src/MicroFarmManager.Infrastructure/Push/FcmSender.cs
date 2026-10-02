@@ -60,6 +60,24 @@ public sealed class FcmSender(FirebaseServiceAccount account, ILogger<FcmSender>
         IReadOnlyDictionary<string, string> data,
         CancellationToken cancellationToken)
     {
+        try
+        {
+            return await SendCoreAsync(deviceToken, title, body, data, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            logger.LogWarning(ex, "FCM send could not reach Google.");
+            return PushResult.Failed;
+        }
+    }
+
+    private async Task<PushResult> SendCoreAsync(
+        string deviceToken,
+        string title,
+        string body,
+        IReadOnlyDictionary<string, string> data,
+        CancellationToken cancellationToken)
+    {
         var accessToken = await GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
         using var request = new HttpRequestMessage(HttpMethod.Post, $"https://fcm.googleapis.com/v1/projects/{account.ProjectId}/messages:send")
         {

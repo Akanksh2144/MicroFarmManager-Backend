@@ -8,12 +8,13 @@ namespace MicroFarmManager.Infrastructure.Push;
 
 /// <summary>
 /// Sends what database triggers put in <c>buyer_push_outbox</c> to the Tatsoi phones
-/// of the buyer business members who cover the outlet. Rows are claimed with
-/// <c>for update skip locked</c>, so replicas never send the same row twice.
+/// of the buyer business members who cover the outlet. Rows are leased through
+/// <c>claimed_until</c> by one auto-committed claim, so replicas never send the same
+/// row twice and no lock or transaction is held while FCM is called.
 /// </summary>
 public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sender, ILogger<BuyerPushWorker> logger) : BackgroundService
 {
-    private const int BatchSize = 50;
+    private const int BatchSize = 20;
     private const int MaxAttempts = 5;
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(5);
 
@@ -69,22 +70,22 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
         return handled;
     }
 
-    private sealed record Row(Guid Id, Guid BusinessId, Guid? LocationId, string Audience, string Title, string Body, string Data);
+    private sealed record Row(Guid Id, Guid BusinessId, Guid? LocationId, string Audience, string Title, string Body, string Data, DateTime CreatedAt);
 
     private async Task<int> SendBatchAsync(CancellationToken cancellationToken)
     {
-        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var tx = await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-
         var rows = new List<Row>();
-        await using (var claim = new NpgsqlCommand("""
-            select id, buyer_business_id, buyer_location_id, audience, title, body, data::text
-            from public.buyer_push_outbox
-            where sent_at is null and attempts < @max
-            order by created_at
-            limit @limit
-            for update skip locked
-            """, conn, tx))
+        await using (var claim = dataSource.CreateCommand("""
+            update public.buyer_push_outbox o
+            set claimed_until = now() + interval '5 minutes', attempts = o.attempts + 1
+            where o.id in (
+                select id from public.buyer_push_outbox
+                where sent_at is null and attempts < @max and (claimed_until is null or claimed_until < now())
+                order by created_at
+                limit @limit
+                for update skip locked)
+            returning o.id, o.buyer_business_id, o.buyer_location_id, o.audience, o.title, o.body, o.data::text, o.created_at
+            """))
         {
             claim.Parameters.AddWithValue("max", (short)MaxAttempts);
             claim.Parameters.AddWithValue("limit", BatchSize);
@@ -98,25 +99,37 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
                     reader.GetString(3),
                     reader.GetString(4),
                     reader.GetString(5),
-                    reader.GetString(6)));
+                    reader.GetString(6),
+                    reader.GetDateTime(7)));
             }
         }
 
-        foreach (var row in rows)
+        foreach (var row in rows.OrderBy(r => r.CreatedAt))
         {
-            var tokens = await TokensAsync(conn, tx, row, cancellationToken).ConfigureAwait(false);
+            var tokens = await TokensAsync(row, cancellationToken).ConfigureAwait(false);
             var data = Payload(row.Data);
             var sent = tokens.Count == 0;
             var failed = false;
             foreach (var token in tokens)
             {
-                switch (await sender.SendAsync(token, row.Title, row.Body, data, cancellationToken).ConfigureAwait(false))
+                PushResult result;
+                try
+                {
+                    result = await sender.SendAsync(token, row.Title, row.Body, data, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(ex, "Buyer push {OutboxId} could not be sent to one device.", row.Id);
+                    result = PushResult.Failed;
+                }
+
+                switch (result)
                 {
                     case PushResult.Sent:
                         sent = true;
                         break;
                     case PushResult.InvalidToken:
-                        await using (var delete = new NpgsqlCommand("delete from public.buyer_push_tokens where token = @token", conn, tx))
+                        await using (var delete = dataSource.CreateCommand("delete from public.buyer_push_tokens where token = @token"))
                         {
                             delete.Parameters.AddWithValue("token", token);
                             await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -129,35 +142,33 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
                 }
             }
 
-            await using var mark = new NpgsqlCommand(
+            // Recorded even during shutdown: pushes that already went out must not be sent again.
+            await using var mark = dataSource.CreateCommand(
                 sent || !failed
-                    ? "update public.buyer_push_outbox set sent_at = now(), attempts = attempts + 1 where id = @id"
-                    : "update public.buyer_push_outbox set attempts = attempts + 1 where id = @id",
-                conn,
-                tx);
+                    ? "update public.buyer_push_outbox set sent_at = now(), claimed_until = null where id = @id"
+                    : "update public.buyer_push_outbox set claimed_until = now() + make_interval(secs => 30 * attempts) where id = @id");
             mark.Parameters.AddWithValue("id", row.Id);
-            await mark.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await mark.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
         }
 
-        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         return rows.Count;
     }
 
-    private static async Task<List<string>> TokensAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Row row, CancellationToken cancellationToken)
+    private async Task<List<string>> TokensAsync(Row row, CancellationToken cancellationToken)
     {
         if (!Roles.TryGetValue(row.Audience, out var roles))
         {
             return [];
         }
 
-        await using var command = new NpgsqlCommand("""
+        await using var command = dataSource.CreateCommand("""
             select distinct t.token
             from public.buyer_push_tokens t
             join public.buyer_business_members m on m.user_id = t.user_id and m.status = 'active'
             where m.business_id = @business
               and m.role = any(@roles)
               and (@location::uuid is null or cardinality(m.location_ids) = 0 or @location::uuid = any(m.location_ids))
-            """, conn, tx);
+            """);
         command.Parameters.AddWithValue("business", row.BusinessId);
         command.Parameters.AddWithValue("roles", roles);
         command.Parameters.Add(new NpgsqlParameter("location", NpgsqlDbType.Uuid) { Value = (object?)row.LocationId ?? DBNull.Value });
