@@ -203,6 +203,13 @@ public static class BuyerOrderEndpoints
         var total = header.Total + deliveryFee;
         if (outlet.PaymentMode == BuyerCatalogEndpoints.PaymentModes.Credit && outlet.CreditLimit is { } limit)
         {
+            // Held to commit, so a concurrent order for the same customer sees this one before checking its own limit.
+            await using (var lockCmd = EndpointHelpers.Sql(conn, tx, "select pg_advisory_xact_lock(hashtextextended(@key, 0))"))
+            {
+                lockCmd.Parameters.AddWithValue("key", $"buyer_credit:{outlet.CustomerId}");
+                await lockCmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+
             var outstanding = await BuyerCatalogEndpoints.OutstandingAsync(conn, tx, outlet, cancellationToken);
             if (outstanding + total > limit)
             {

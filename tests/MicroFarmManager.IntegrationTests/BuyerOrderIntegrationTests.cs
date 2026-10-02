@@ -227,6 +227,35 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
         await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
     }
 
+    [IntegrationFact]
+    public async Task ConcurrentOrdersCannotTogetherExceedTheCreditLimit()
+    {
+        var shop = await ShopAsync("order-credit-race");
+        using var buyer = shop.Buyer;
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.customers set payment_terms = 'net', payment_terms_days = 15, credit_limit = 1000 where id = @id",
+            ("id", shop.CustomerId));
+
+        async Task<HttpStatusCode> PlaceRaw()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, Orders) { Content = JsonContent.Create(OrderBody(shop, quantity: 4)) };
+            request.Headers.Add("Idempotency-Key", Guid.NewGuid().ToString());
+            using var response = await buyer.SendAsync(request);
+            var text = await response.Content.ReadAsStringAsync();
+            Assert.True(
+                response.StatusCode == HttpStatusCode.Created || text.Contains("Over the credit limit", StringComparison.Ordinal),
+                $"Unexpected {response.StatusCode}: {text}");
+            return response.StatusCode;
+        }
+
+        var results = await Task.WhenAll(PlaceRaw(), PlaceRaw());
+
+        Assert.Equal(1, results.Count(s => s == HttpStatusCode.Created));
+        Assert.Equal(1, results.Count(s => s == HttpStatusCode.Conflict));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_orders where customer_id = @id and status <> 'cancelled'", shop.CustomerId));
+    }
+
     private sealed record Shop(TestFarm Farm, HttpClient Buyer, Guid LocationId, Guid ProductId, Guid CustomerId, Guid CustomerLocationId);
 
     /// <summary>
