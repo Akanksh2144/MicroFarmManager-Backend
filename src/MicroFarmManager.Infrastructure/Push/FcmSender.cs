@@ -18,10 +18,21 @@ public sealed record FirebaseServiceAccount(string ProjectId, string ClientEmail
             ? text
             : throw new InvalidOperationException($"Firebase service account is missing '{name}'.");
 
+        var privateKey = Read("private_key");
+        try
+        {
+            using var rsa = RSA.Create();
+            rsa.ImportFromPem(privateKey);
+        }
+        catch (Exception ex) when (ex is ArgumentException or CryptographicException)
+        {
+            throw new InvalidOperationException("Firebase service account 'private_key' is not a valid PEM private key.", ex);
+        }
+
         return new FirebaseServiceAccount(
             Read("project_id"),
             Read("client_email"),
-            Read("private_key"),
+            privateKey,
             root.TryGetProperty("token_uri", out var uri) && uri.GetString() is { Length: > 0 } tokenUri
                 ? tokenUri
                 : "https://oauth2.googleapis.com/token");

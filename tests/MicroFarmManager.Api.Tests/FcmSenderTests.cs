@@ -60,6 +60,36 @@ public sealed class FcmSenderTests
     public void AnythingElseIsAFailedSendThatKeepsTheToken(int status, string body) =>
         Assert.Equal(PushResult.Failed, FcmSender.Classify((HttpStatusCode)status, body));
 
+    [Fact]
+    public void AServiceAccountWithAWorkingPrivateKeyParses()
+    {
+        using var rsa = RSA.Create(2048);
+        var account = FirebaseServiceAccount.Parse(ServiceAccountJson(rsa.ExportPkcs8PrivateKeyPem()));
+
+        Assert.Equal("test-project", account.ProjectId);
+        Assert.Equal("https://oauth2.googleapis.com/token", account.TokenUri);
+    }
+
+    [Fact]
+    public void AServiceAccountWithABrokenPrivateKeyFailsWhenParsed()
+    {
+        using var rsa = RSA.Create(2048);
+        var pem = rsa.ExportPkcs8PrivateKeyPem();
+
+        foreach (var key in new[] { "not a key", pem[..(pem.Length / 2)], pem.Replace("\n", "\\n", StringComparison.Ordinal) })
+        {
+            var ex = Assert.Throws<InvalidOperationException>(() => FirebaseServiceAccount.Parse(ServiceAccountJson(key)));
+            Assert.Contains("private_key", ex.Message, StringComparison.Ordinal);
+        }
+    }
+
+    private static string ServiceAccountJson(string privateKey) => System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, string>
+    {
+        ["project_id"] = "test-project",
+        ["client_email"] = "push@test-project.iam.gserviceaccount.com",
+        ["private_key"] = privateKey,
+    });
+
     private static int UnusedPort()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);

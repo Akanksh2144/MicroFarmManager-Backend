@@ -156,6 +156,9 @@ builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 
 var app = builder.Build();
 
+// A malformed key must stop the deploy, not turn every integration request into a 500 later.
+app.Services.GetRequiredService<SecretBox>();
+
 var databaseLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MicroFarmManager.Api.Database");
 EndpointHelpers.Logger = databaseLogger;
 // The logger dies with this host; a static reference outliving it would make
