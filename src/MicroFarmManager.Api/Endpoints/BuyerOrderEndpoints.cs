@@ -210,6 +210,12 @@ public static class BuyerOrderEndpoints
                 await lockCmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
+            // A same-key retry that waited on the lock must see the order it is retrying, not count it against the limit.
+            if (await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, cancellationToken) is { } lockedReplay)
+            {
+                return lockedReplay;
+            }
+
             var outstanding = await BuyerCatalogEndpoints.OutstandingAsync(conn, tx, outlet, cancellationToken);
             if (outstanding + total > limit)
             {

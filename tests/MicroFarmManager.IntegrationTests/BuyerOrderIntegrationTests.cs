@@ -256,6 +256,42 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
             "select count(*) from public.sales_orders where customer_id = @id and status <> 'cancelled'", shop.CustomerId));
     }
 
+    [IntegrationFact]
+    public async Task SameKeyRetryNearTheCreditLimitIsReplayedNotRejected()
+    {
+        var shop = await ShopAsync("order-credit-retry");
+        using var buyer = shop.Buyer;
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.customers set payment_terms = 'net', payment_terms_days = 15, credit_limit = 1000 where id = @id",
+            ("id", shop.CustomerId));
+        var body = OrderBody(shop, quantity: 4);
+
+        async Task<(HttpStatusCode Status, Guid? Id, string Text)> PlaceRaw(Guid key)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, Orders) { Content = JsonContent.Create(body) };
+            request.Headers.Add("Idempotency-Key", key.ToString());
+            using var response = await buyer.SendAsync(request);
+            var text = await response.Content.ReadAsStringAsync();
+            Guid? id = response.IsSuccessStatusCode ? JsonDocument.Parse(text).RootElement.GetProperty("id").GetGuid() : null;
+            return (response.StatusCode, id, text);
+        }
+
+        for (var round = 0; round < 3; round++)
+        {
+            var key = Guid.NewGuid();
+            var results = await Task.WhenAll(PlaceRaw(key), PlaceRaw(key));
+
+            Assert.True(
+                results.Count(r => r.Status == HttpStatusCode.Created) == 1 && results.Count(r => r.Status == HttpStatusCode.OK) == 1,
+                $"Round {round}: {string.Join(" | ", results.Select(r => $"{r.Status}: {r.Text}"))}");
+            Assert.Equal(results[0].Id, results[1].Id);
+            Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+                "select count(*) from public.sales_orders where customer_id = @id and status <> 'cancelled'", shop.CustomerId));
+
+            await buyer.PostExpectingAsync($"{Orders}/{results[0].Id}/cancel", new { }, HttpStatusCode.OK);
+        }
+    }
+
     private sealed record Shop(TestFarm Farm, HttpClient Buyer, Guid LocationId, Guid ProductId, Guid CustomerId, Guid CustomerLocationId);
 
     /// <summary>
