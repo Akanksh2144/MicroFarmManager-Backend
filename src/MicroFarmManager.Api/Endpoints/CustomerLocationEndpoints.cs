@@ -513,7 +513,11 @@ public static class CustomerLocationEndpoints
         NpgsqlConnection conn, NpgsqlTransaction? tx, Guid orgId, Guid customerId, CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand("""
-            with outlet as (
+            with farm_today as (
+                select (now() at time zone coalesce(nullif(timezone, ''), 'UTC'))::date as today
+                from public.organizations where id = @org_id
+            ),
+            outlet as (
                 select l.id, l.name, l.status, l.is_primary, l.credit_limit
                 from public.customer_locations l
                 where l.customer_id = @customer_id and l.organization_id = @org_id
@@ -530,7 +534,7 @@ public static class CustomerLocationEndpoints
             invoiced as (
                 select coalesce(i.customer_location_id, so.customer_location_id, (select id from primary_outlet)) as location_id,
                        sum(i.balance_due) as due,
-                       sum(i.balance_due) filter (where i.due_date < current_date) as overdue
+                       sum(i.balance_due) filter (where i.due_date < (select today from farm_today)) as overdue
                 from public.invoices i
                 left join public.sales_orders so on so.id = i.sales_order_id
                 where i.customer_id = @customer_id and i.organization_id = @org_id
@@ -690,7 +694,7 @@ public static class CustomerLocationEndpoints
                     where c.group_id = g.id and c.is_active and l.status = 'active'),
                    coalesce((select sum(o.total_amount) from public.sales_orders o join public.customers c on c.id = o.customer_id
                              where c.group_id = g.id and o.status not in ('draft', 'cancelled')
-                               and o.order_date >= date_trunc('month', current_date)), 0)
+                               and o.order_date >= date_trunc('month', (select (now() at time zone coalesce(nullif(timezone, ''), 'UTC'))::date from public.organizations where id = @org_id))), 0)
             from public.customer_groups g
             where g.organization_id = @org_id and (@id::uuid is null or g.id = @id)
             order by g.name
