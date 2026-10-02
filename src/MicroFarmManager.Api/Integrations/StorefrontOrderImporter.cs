@@ -31,6 +31,13 @@ public static class StorefrontProviders
         WooCommerce => WooCommerceOrder.Parse(payload),
         _ => throw new InvalidOperationException($"Unknown store provider {provider}."),
     };
+
+    /// <summary>
+    /// How long "Sync now" keeps importing before it stops and asks to be run again; it must
+    /// finish well inside the request timeout so the progress is saved and reported.
+    /// </summary>
+    public static TimeSpan SyncBudget(IConfiguration configuration) =>
+        TimeSpan.FromSeconds(Math.Clamp(configuration.GetValue("Integrations:SyncBudgetSeconds", 20), 1, 25));
 }
 
 public sealed record ImportOutcome(string Status, Guid? SalesOrderId, string[] UnmatchedKeys, string? Error, bool AlreadyRecorded = false);

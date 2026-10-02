@@ -32,7 +32,12 @@ public sealed class FakeWooCommerceClient : IWooCommerceClient
         return Task.CompletedTask;
     }
 
-    public Task<WooCommerceOrderPage> ListOrdersAsync(
+    private readonly ConcurrentDictionary<string, (int PageSize, TimeSpan Delay)> _paging = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Serves the store's orders <paramref name="pageSize"/> at a time, each page taking <paramref name="delay"/>.</summary>
+    public void SetPaging(string storeAddress, int pageSize, TimeSpan delay) => _paging[storeAddress] = (pageSize, delay);
+
+    public async Task<WooCommerceOrderPage> ListOrdersAsync(
         string storeAddress,
         WooCommerceCredentials credentials,
         DateTimeOffset modifiedAfter,
@@ -40,8 +45,15 @@ public sealed class FakeWooCommerceClient : IWooCommerceClient
         CancellationToken cancellationToken)
     {
         Check(credentials);
-        var orders = page == 1 && _orders.TryGetValue(storeAddress, out var stored) ? [.. stored] : new List<JsonElement>();
-        return Task.FromResult(new WooCommerceOrderPage(orders, false));
+        if (!_paging.TryGetValue(storeAddress, out var paging))
+        {
+            var orders = page == 1 && _orders.TryGetValue(storeAddress, out var stored) ? [.. stored] : new List<JsonElement>();
+            return new WooCommerceOrderPage(orders, false);
+        }
+
+        await Task.Delay(paging.Delay, cancellationToken);
+        List<JsonElement> all = _orders.TryGetValue(storeAddress, out var paged) ? [.. paged] : [];
+        return new WooCommerceOrderPage([.. all.Skip((page - 1) * paging.PageSize).Take(paging.PageSize)], page * paging.PageSize < all.Count);
     }
 
     public Task<long> CreateWebhookAsync(

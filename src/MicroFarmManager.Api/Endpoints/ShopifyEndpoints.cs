@@ -378,8 +378,12 @@ public static partial class ShopifyEndpoints
             [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOAuth oauth,
             [FromServices] StorefrontOrderImporter importer,
+            [FromServices] IConfiguration configuration,
+            [FromServices] TimeProvider time,
             CancellationToken cancellationToken) =>
         {
+            var budget = StorefrontProviders.SyncBudget(configuration);
+            var started = time.GetTimestamp();
             if (!secrets.IsConfigured)
             {
                 return NotConfigured();
@@ -407,11 +411,18 @@ public static partial class ShopifyEndpoints
             {
                 var token = await AccessTokenAsync(new TokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken);
                 string? pageInfo = null;
-                for (var page = 0; page < MaxSyncPages; page++)
+                for (var page = 0; page < MaxSyncPages && time.GetElapsedTime(started) <= budget; page++)
                 {
                     var result = await shopify.ListOrdersAsync(connection.ShopDomain, token, since, pageInfo, cancellationToken);
+                    var outOfTime = false;
                     foreach (var order in result.Orders)
                     {
+                        if (time.GetElapsedTime(started) > budget)
+                        {
+                            outOfTime = true;
+                            break;
+                        }
+
                         var outcome = await importer.ImportAsync(connection.Target, order, cancellationToken);
                         if (outcome.AlreadyRecorded)
                         {
@@ -421,6 +432,11 @@ public static partial class ShopifyEndpoints
                         {
                             counts[outcome.Status]++;
                         }
+                    }
+
+                    if (outOfTime)
+                    {
+                        break;
                     }
 
                     pageInfo = result.NextPageInfo;

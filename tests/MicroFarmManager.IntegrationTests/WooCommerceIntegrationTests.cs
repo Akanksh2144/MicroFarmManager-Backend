@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
+using Microsoft.AspNetCore.Hosting;
 using Xunit;
 
 namespace MicroFarmManager.IntegrationTests;
@@ -150,6 +151,49 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
         Assert.Equal(1, retried.GetProperty("imported").GetInt32());
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
     }
+
+    [IntegrationFact]
+    public async Task SyncStopsAtItsTimeBudgetAndSaysMoreIsWaiting()
+    {
+        var farm = await factory.CreateFarmAsync("woo-budget");
+        await CreateProductWithSkuAsync(farm, "pea-shoots");
+        var store = NewStore();
+        await ConnectAsync(farm, store);
+        var connectionId = await ConnectionIdAsync(farm);
+        for (var number = 8101; number <= 8105; number++)
+        {
+            factory.WooCommerce.AddOrder(store, Order(number, "pea-shoots", "processing"));
+        }
+
+        factory.WooCommerce.SetPaging(store, pageSize: 1, delay: TimeSpan.FromMilliseconds(400));
+        var syncedBefore = await LastSyncedAsync(connectionId);
+
+        await using (var budgeted = factory.WithWebHostBuilder(builder => builder.UseSetting("Integrations:SyncBudgetSeconds", "1")))
+        {
+            using var client = budgeted.CreateClient();
+            client.DefaultRequestHeaders.Authorization = farm.Client.DefaultRequestHeaders.Authorization;
+            var partial = await client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+            Assert.False(partial.GetProperty("complete").GetBoolean());
+            Assert.InRange(partial.GetProperty("imported").GetInt32(), 1, 4);
+        }
+
+        Assert.Equal("More orders are waiting in WooCommerce; run Sync now again.", await IntegrationDatabase.ScalarAsync<string>(
+            "select last_error from public.integration_connections where id = @id", connectionId));
+        Assert.Equal(syncedBefore, await LastSyncedAsync(connectionId));
+        var importedFirst = await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId);
+
+        factory.WooCommerce.SetPaging(store, pageSize: 1, delay: TimeSpan.Zero);
+        var rest = await farm.Client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+        Assert.True(rest.GetProperty("complete").GetBoolean());
+        Assert.Equal(5 - importedFirst, rest.GetProperty("imported").GetInt32());
+        Assert.Equal(importedFirst, rest.GetProperty("alreadyImported").GetInt32());
+        Assert.Equal(5L, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
+        Assert.NotEqual(syncedBefore, await LastSyncedAsync(connectionId));
+    }
+
+    private static Task<string> LastSyncedAsync(Guid connectionId) =>
+        IntegrationDatabase.ScalarAsync<string>(
+            "select coalesce(last_synced_at::text, '') from public.integration_connections where id = @id", connectionId);
 
     private static string NewStore() => $"woo-{Guid.NewGuid():N}"[..16] + ".example.com";
 

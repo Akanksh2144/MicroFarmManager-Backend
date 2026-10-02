@@ -357,8 +357,12 @@ public static partial class WooCommerceEndpoints
             [FromServices] SecretBox secrets,
             [FromServices] IWooCommerceClient woo,
             [FromServices] StorefrontOrderImporter importer,
+            [FromServices] IConfiguration configuration,
+            [FromServices] TimeProvider time,
             CancellationToken cancellationToken) =>
         {
+            var budget = StorefrontProviders.SyncBudget(configuration);
+            var started = time.GetTimestamp();
             if (!secrets.IsConfigured)
             {
                 return NotConfigured();
@@ -385,11 +389,18 @@ public static partial class WooCommerceEndpoints
             try
             {
                 var credentials = Credentials(secrets, connection);
-                for (var page = 1; page <= MaxSyncPages; page++)
+                for (var page = 1; page <= MaxSyncPages && time.GetElapsedTime(started) <= budget; page++)
                 {
                     var result = await woo.ListOrdersAsync(connection.StoreAddress, credentials, since, page, cancellationToken);
+                    var outOfTime = false;
                     foreach (var order in result.Orders)
                     {
+                        if (time.GetElapsedTime(started) > budget)
+                        {
+                            outOfTime = true;
+                            break;
+                        }
+
                         if (WooCommerceOrder.IsAwaitingCheckout(order))
                         {
                             continue;
@@ -404,6 +415,11 @@ public static partial class WooCommerceEndpoints
                         {
                             counts[outcome.Status]++;
                         }
+                    }
+
+                    if (outOfTime)
+                    {
+                        break;
                     }
 
                     if (!result.HasMore)

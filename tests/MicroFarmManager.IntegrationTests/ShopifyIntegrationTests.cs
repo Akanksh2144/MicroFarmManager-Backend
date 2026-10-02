@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
+using Microsoft.AspNetCore.Hosting;
 using Xunit;
 
 namespace MicroFarmManager.IntegrationTests;
@@ -169,6 +170,49 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
         var status = await farm.Client.GetExpectingOkAsync("/api/v1/integrations/shopify");
         Assert.False(status.GetProperty("connected").GetBoolean());
     }
+
+    [IntegrationFact]
+    public async Task SyncStopsAtItsTimeBudgetAndSaysMoreIsWaiting()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-budget");
+        await CreateProductWithSkuAsync(farm, "sunflower");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        for (var number = 4001; number <= 4005; number++)
+        {
+            factory.Shopify.AddOrder(domain, Order(number, "sunflower"));
+        }
+
+        factory.Shopify.SetPaging(domain, pageSize: 1, delay: TimeSpan.FromMilliseconds(400));
+        var syncedBefore = await LastSyncedAsync(connectionId);
+
+        await using (var budgeted = factory.WithWebHostBuilder(builder => builder.UseSetting("Integrations:SyncBudgetSeconds", "1")))
+        {
+            using var client = budgeted.CreateClient();
+            client.DefaultRequestHeaders.Authorization = farm.Client.DefaultRequestHeaders.Authorization;
+            var partial = await client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+            Assert.False(partial.GetProperty("complete").GetBoolean());
+            Assert.InRange(partial.GetProperty("imported").GetInt32(), 1, 4);
+        }
+
+        Assert.Equal("More orders are waiting in Shopify; run Sync now again.", await IntegrationDatabase.ScalarAsync<string>(
+            "select last_error from public.integration_connections where id = @id", connectionId));
+        Assert.Equal(syncedBefore, await LastSyncedAsync(connectionId));
+        var importedFirst = await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId);
+
+        factory.Shopify.SetPaging(domain, pageSize: 1, delay: TimeSpan.Zero);
+        var rest = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.True(rest.GetProperty("complete").GetBoolean());
+        Assert.Equal(5 - importedFirst, rest.GetProperty("imported").GetInt32());
+        Assert.Equal(importedFirst, rest.GetProperty("alreadyImported").GetInt32());
+        Assert.Equal(5L, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+        Assert.NotEqual(syncedBefore, await LastSyncedAsync(connectionId));
+    }
+
+    private static Task<string> LastSyncedAsync(Guid connectionId) =>
+        IntegrationDatabase.ScalarAsync<string>(
+            "select coalesce(last_synced_at::text, '') from public.integration_connections where id = @id", connectionId);
 
     private static string NewDomain() => $"farm-{Guid.NewGuid():N}"[..20] + ".myshopify.com";
 
