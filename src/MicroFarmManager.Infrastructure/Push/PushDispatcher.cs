@@ -65,6 +65,16 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
                 ? value.GetString()
                 : null;
         var facilityId = RealtimeEventFacility.Of(@event);
+        Dictionary<string, string> DeliveryPayload(Guid orderId)
+        {
+            var payload = new Dictionary<string, string> { ["type"] = "delivery", ["orderId"] = orderId.ToString() };
+            if (Text("deliveryDate") is { } date)
+            {
+                payload["date"] = date;
+            }
+
+            return payload;
+        }
 
         if (@event.EventType == AlertCreatedEvent.EventType)
         {
@@ -100,7 +110,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
                 facilityId,
                 "New delivery stop",
                 $"Order {Text("orderNumber")} was added to your route.",
-                new Dictionary<string, string> { ["type"] = "delivery", ["orderId"] = orderId.ToString() },
+                DeliveryPayload(orderId),
                 cancellationToken).ConfigureAwait(false);
             return;
         }
@@ -118,7 +128,7 @@ public sealed class PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender
                 facilityId,
                 $"Driver can't do {Text("orderNumber")}",
                 Text("reason") ?? "Reassign this stop.",
-                new Dictionary<string, string> { ["type"] = "delivery", ["orderId"] = orderId.ToString() },
+                DeliveryPayload(orderId),
                 cancellationToken,
                 anyPermission: DeliveryDispatch.PermissionCodes,
                 exceptUserId: driver).ConfigureAwait(false);
