@@ -253,6 +253,8 @@ app.MapReferralEndpoints();
 app.MapBuyerConnectEndpoints();
 app.MapBuyerRequestEndpoints();
 app.MapBuyerBusinessEndpoints();
+app.MapBuyerCatalogEndpoints();
+app.MapBuyerOrderEndpoints();
 app.MapDeliveryZoneEndpoints();
 app.MapCustomerLocationEndpoints();
 

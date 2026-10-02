@@ -1,0 +1,257 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using MicroFarmManager.IntegrationTests.Infrastructure;
+using Xunit;
+
+namespace MicroFarmManager.IntegrationTests;
+
+[Collection(ApiCollection.Name)]
+public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
+{
+    private const string Orders = "/api/v1/buyer/orders";
+
+    [IntegrationFact]
+    public async Task OrdersArePricedForTheOutletCheckedAgainstItsAreaAndConfirmedByTheFarm()
+    {
+        var shop = await ShopAsync("order-place");
+        using var buyer = shop.Buyer;
+
+        var catalog = await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}");
+        var product = Assert.Single(catalog.GetProperty("products").EnumerateArray());
+        Assert.Equal(150m, product.GetProperty("price").GetDecimal());
+        Assert.Equal("100 g", product.Text("unit"));
+        Assert.Equal("West Hyderabad", catalog.GetProperty("terms").Text("areaName"));
+        Assert.Equal("on_delivery", catalog.GetProperty("payment").Text("mode"));
+        Assert.False(catalog.GetProperty("payment").GetProperty("onlinePayment").GetBoolean());
+        Assert.NotEmpty(catalog.GetProperty("deliveryDates").EnumerateArray());
+
+        var other = await factory.CreateFarmAsync("order-other");
+        await buyer.SendExpectingAsync(HttpMethod.Get, $"/api/v1/buyer/farms/{other.OrganizationId}/catalog?locationId={shop.LocationId}", null, HttpStatusCode.NotFound);
+
+        var body = OrderBody(shop, quantity: 4);
+        await buyer.PostExpectingAsync(Orders, body, HttpStatusCode.BadRequest);
+        await PlaceAsync(buyer, OrderBody(shop, quantity: 2), Guid.NewGuid(), HttpStatusCode.Conflict);
+        await PlaceAsync(buyer, OrderBody(shop, quantity: 4, deliveryDate: DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1)), Guid.NewGuid(), HttpStatusCode.Conflict);
+
+        var key = Guid.NewGuid();
+        var placed = await PlaceAsync(buyer, body, key, HttpStatusCode.Created);
+        Assert.StartsWith("ts-", placed.Text("number"), StringComparison.Ordinal);
+        Assert.Equal("draft", placed.Text("status"));
+        Assert.Equal(600m, placed.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(50m, placed.GetProperty("deliveryFee").GetDecimal());
+        Assert.Equal(650m, placed.GetProperty("total").GetDecimal());
+        Assert.True(placed.GetProperty("canCancel").GetBoolean());
+        Assert.False(placed.GetProperty("payOnline").GetBoolean());
+
+        var replayed = await PlaceAsync(buyer, body, key, HttpStatusCode.OK);
+        Assert.Equal(placed.Id(), replayed.Id());
+        await PlaceAsync(buyer, OrderBody(shop, quantity: 5), key, HttpStatusCode.UnprocessableEntity);
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_orders where organization_id = @id", shop.Farm.OrganizationId));
+
+        var free = await PlaceAsync(buyer, OrderBody(shop, quantity: 7), Guid.NewGuid(), HttpStatusCode.Created);
+        Assert.Equal(0m, free.GetProperty("deliveryFee").GetDecimal());
+
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.system_alerts
+            where alert_type = 'buyer_order' and entity_id = @id and not is_dismissed
+            """, placed.Id()));
+        var farmView = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/orders/{placed.Id()}");
+        Assert.Equal("draft", farmView.Text("status"));
+        Assert.Equal(650m, farmView.GetProperty("totalAmount").GetDecimal());
+
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status = "confirmed" }, HttpStatusCode.OK);
+        var confirmed = await buyer.GetExpectingOkAsync($"{Orders}/{placed.Id()}");
+        Assert.Equal("confirmed", confirmed.Text("status"));
+        Assert.False(confirmed.GetProperty("canCancel").GetBoolean());
+        await buyer.PostExpectingAsync($"{Orders}/{placed.Id()}/cancel", new { }, HttpStatusCode.Conflict);
+
+        Assert.Equal(2, (await buyer.GetExpectingOkAsync(Orders)).GetArrayLength());
+        Assert.Equal(2, (await buyer.GetExpectingOkAsync($"{Orders}?status=open")).GetArrayLength());
+        Assert.Equal(0, (await buyer.GetExpectingOkAsync($"{Orders}?status=past")).GetArrayLength());
+    }
+
+    [IntegrationFact]
+    public async Task BuyersCancelUntilTheFarmConfirmsAndSeeWhenTheFarmDeclines()
+    {
+        var shop = await ShopAsync("order-cancel");
+        using var buyer = shop.Buyer;
+
+        var first = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        var cancelled = await buyer.PostExpectingAsync($"{Orders}/{first.Id()}/cancel", new { }, HttpStatusCode.OK);
+        Assert.Equal("cancelled", cancelled.Text("status"));
+        Assert.Equal("buyer", cancelled.Text("cancelledBy"));
+        await buyer.PostExpectingAsync($"{Orders}/{first.Id()}/cancel", new { }, HttpStatusCode.Conflict);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.system_alerts
+            where alert_type = 'buyer_order' and entity_id = @id and not is_dismissed
+            """, first.Id()));
+
+        var second = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{second.Id()}/cancel", new { reason = "Out of sunflower this week." }, HttpStatusCode.OK);
+        var declined = await buyer.GetExpectingOkAsync($"{Orders}/{second.Id()}");
+        Assert.Equal("cancelled", declined.Text("status"));
+        Assert.Equal("farm", declined.Text("cancelledBy"));
+
+        var (stranger, _) = await CreateBuyerAsync("order-stranger");
+        using var _stranger = stranger;
+        await stranger.SendExpectingAsync(HttpMethod.Get, $"{Orders}/{second.Id()}", null, HttpStatusCode.NotFound);
+        await stranger.PostExpectingAsync($"{Orders}/{second.Id()}/cancel", new { }, HttpStatusCode.NotFound);
+    }
+
+    [IntegrationFact]
+    public async Task PrepayOutletsPayInTheAppAndTheSignedPaymentMarksTheOrderPaid()
+    {
+        var shop = await ShopAsync("order-pay");
+        using var buyer = shop.Buyer;
+        var unpaid = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        await buyer.PostExpectingAsync($"{Orders}/{unpaid.Id()}/payment", new { }, HttpStatusCode.Conflict);
+
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/customers/{shop.CustomerId}/locations/{shop.CustomerLocationId}", new { paymentTerms = "prepaid" }, HttpStatusCode.OK);
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        var payment = (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}")).GetProperty("payment");
+        Assert.Equal("prepay", payment.Text("mode"));
+        Assert.True(payment.GetProperty("onlinePayment").GetBoolean());
+
+        var order = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        Assert.Equal("prepay", order.Text("paymentMode"));
+        Assert.True(order.GetProperty("payOnline").GetBoolean());
+
+        var checkout = await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment", new { }, HttpStatusCode.OK);
+        var razorpayOrderId = checkout.Text("razorpayOrderId");
+        Assert.Equal(65000L, checkout.GetProperty("amountMinor").GetInt64());
+        Assert.Equal("INR", checkout.Text("currency"));
+        Assert.StartsWith("rzp_test_", checkout.Text("keyId"), StringComparison.Ordinal);
+        var again = await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment", new { }, HttpStatusCode.OK);
+        Assert.Equal(razorpayOrderId, again.Text("razorpayOrderId"));
+
+        var paid = factory.Razorpay.PayOrder(razorpayOrderId, method: "upi");
+        await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = paid.Id,
+            razorpaySignature = Sign(razorpayOrderId, paid.Id, "not-the-secret"),
+        }, HttpStatusCode.BadRequest);
+        var verify = new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = paid.Id,
+            razorpaySignature = Sign(razorpayOrderId, paid.Id, FakeRazorpayClient.ValidSecret),
+        };
+        var settled = await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment/verify", verify, HttpStatusCode.OK);
+        Assert.Equal("paid", settled.Text("paymentStatus"));
+        Assert.Equal(650m, settled.GetProperty("amountPaid").GetDecimal());
+        Assert.False(settled.GetProperty("payOnline").GetBoolean());
+        await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment/verify", verify, HttpStatusCode.OK);
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.payments
+            where organization_id = @id and gateway_provider = 'razorpay' and amount = 650 and status = 'succeeded'
+            """, shop.Farm.OrganizationId));
+
+        await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment", new { }, HttpStatusCode.Conflict);
+        await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/cancel", new { }, HttpStatusCode.Conflict);
+    }
+
+    [IntegrationFact]
+    public async Task CreditOutletsStopAtTheirLimitCountingOrdersTheFarmHasNotConfirmed()
+    {
+        var shop = await ShopAsync("order-credit");
+        using var buyer = shop.Buyer;
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            with updated as (
+                update public.customers set payment_terms = 'net', payment_terms_days = 15, credit_limit = 1000 where id = @id
+                returning 1)
+            select count(*) from updated
+            """, shop.CustomerId));
+
+        var catalog = await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}");
+        var payment = catalog.GetProperty("payment");
+        Assert.Equal("credit", payment.Text("mode"));
+        Assert.Equal(15, payment.GetProperty("netDays").GetInt32());
+        Assert.Equal(1000m, payment.GetProperty("available").GetDecimal());
+
+        var first = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        Assert.Equal(15, first.GetProperty("netDays").GetInt32());
+        await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Conflict);
+
+        await buyer.PostExpectingAsync($"{Orders}/{first.Id()}/cancel", new { }, HttpStatusCode.OK);
+        await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+    }
+
+    private sealed record Shop(TestFarm Farm, HttpClient Buyer, Guid LocationId, Guid ProductId, Guid CustomerId, Guid CustomerLocationId);
+
+    /// <summary>
+    /// A farm delivering every day to West Hyderabad (minimum ₹500, ₹50 delivery under ₹1,000)
+    /// and a buyer whose Banjara Hills outlet it has approved.
+    /// </summary>
+    private async Task<Shop> ShopAsync(string label)
+    {
+        var farm = await factory.CreateFarmAsync(label);
+        await farm.Client.PostExpectingAsync("/api/v1/delivery-zones", new
+        {
+            name = "West Hyderabad",
+            deliveryDays = new[] { 0, 1, 2, 3, 4, 5, 6 },
+            cutoffDaysBefore = 1,
+            cutoffTime = "23:59",
+            minimumOrderAmount = 500m,
+            deliveryFee = 50m,
+            freeDeliveryAbove = 1000m,
+            postalCodes = new[] { "500034" },
+        }, HttpStatusCode.Created);
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: 150m);
+
+        var code = (await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect")).Text("code");
+        var (buyer, _) = await CreateBuyerAsync(label);
+        var business = await buyer.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = $"Third Wave {label}",
+            businessType = "Café",
+            yourName = "Asha Rao",
+            locations = new[]
+            {
+                new { name = "Banjara Hills", address = "Road No. 12", city = "Hyderabad", postalCode = "500034", contactName = "Asha Rao", phone = "+91 98480 11223" },
+            },
+        }, HttpStatusCode.Created);
+        var locationId = Assert.Single(business.GetProperty("locations").EnumerateArray()).Id();
+        var sent = await buyer.PostExpectingAsync("/api/v1/buyer/connections", new { code }, HttpStatusCode.Created);
+        var approved = await farm.Client.PostExpectingAsync($"/api/v1/buyer-connect/requests/{sent.Id()}/approve", new { }, HttpStatusCode.OK);
+        var customerId = approved.GetProperty("customerId").GetGuid();
+        var customerLocationId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.customer_locations where buyer_location_id = @id", locationId);
+        return new Shop(farm, buyer, locationId, productId, customerId, customerLocationId);
+    }
+
+    private static object OrderBody(Shop shop, int quantity, DateOnly? deliveryDate = null) => new
+    {
+        farmId = shop.Farm.OrganizationId,
+        locationId = shop.LocationId,
+        deliveryDate = deliveryDate ?? DateOnly.FromDateTime(DateTime.UtcNow).AddDays(3),
+        lines = new[] { new { productId = shop.ProductId, quantity } },
+        poNumber = "PO-77",
+    };
+
+    private static async Task<JsonElement> PlaceAsync(HttpClient buyer, object body, Guid key, HttpStatusCode expected)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, Orders) { Content = JsonContent.Create(body) };
+        request.Headers.Add("Idempotency-Key", key.ToString());
+        using var response = await buyer.SendAsync(request);
+        var text = await response.Content.ReadAsStringAsync();
+        Assert.True(response.StatusCode == expected, $"Expected {expected}, got {response.StatusCode}: {text}");
+        return string.IsNullOrEmpty(text) ? default : JsonDocument.Parse(text).RootElement.Clone();
+    }
+
+    private static string Sign(string orderId, string paymentId, string secret) =>
+        Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes($"{orderId}|{paymentId}"))).ToLowerInvariant();
+
+    private async Task<(HttpClient Client, Guid UserId)> CreateBuyerAsync(string label)
+    {
+        var email = $"buyer-{label}-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        return (factory.CreateClient(TestTokens.Issue(userId, email)), userId);
+    }
+}
