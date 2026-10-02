@@ -7,12 +7,36 @@ using NpgsqlTypes;
 
 namespace MicroFarmManager.Api.Integrations;
 
-public sealed record ShopifyConnectionTarget(Guid Id, Guid OrganizationId, Guid FacilityId, bool AutoConfirm);
+/// <param name="Provider">A <see cref="StorefrontProviders"/> value.</param>
+public sealed record StorefrontConnectionTarget(Guid Id, Guid OrganizationId, Guid FacilityId, bool AutoConfirm, string Provider)
+{
+    public string Label => StorefrontProviders.Label(Provider);
+}
+
+public static class StorefrontProviders
+{
+    public const string Shopify = "shopify";
+    public const string WooCommerce = "woocommerce";
+
+    public static string Label(string provider) => provider switch
+    {
+        Shopify => "Shopify",
+        WooCommerce => "WooCommerce",
+        _ => provider,
+    };
+
+    public static StorefrontOrder Parse(string provider, JsonElement payload) => provider switch
+    {
+        Shopify => ShopifyOrder.Parse(payload),
+        WooCommerce => WooCommerceOrder.Parse(payload),
+        _ => throw new InvalidOperationException($"Unknown store provider {provider}."),
+    };
+}
 
 public sealed record ImportOutcome(string Status, Guid? SalesOrderId, string[] UnmatchedKeys, string? Error, bool AlreadyRecorded = false);
 
 /// <summary>An order that cannot be imported for a reason the farm can act on; the message is shown to them.</summary>
-public sealed class ShopifyImportException(string message) : Exception(message);
+public sealed class StorefrontImportException(string message) : Exception(message);
 
 public static class ImportStatuses
 {
@@ -23,55 +47,55 @@ public static class ImportStatuses
 }
 
 /// <summary>
-/// Turns a Shopify order into a farm sales order. Runs as mfm_api without a
-/// signed-in user (webhooks), so every statement is scoped to the connection's
-/// organization explicitly. Recording the Shopify order id first makes a
-/// redelivered webhook or a repeated sync a no-op.
+/// Turns an online store order (Shopify or WooCommerce) into a farm sales order.
+/// Runs as mfm_api without a signed-in user (webhooks), so every statement is
+/// scoped to the connection's organization explicitly. Recording the store's
+/// order id first makes a redelivered webhook or a repeated sync a no-op.
 /// </summary>
-public sealed partial class ShopifyOrderImporter(
+public sealed partial class StorefrontOrderImporter(
     NpgsqlDataSource dataSource,
     IRealtimeEventService realtime,
-    ILogger<ShopifyOrderImporter> logger)
+    ILogger<StorefrontOrderImporter> logger)
 {
     private const int MaxOrderNumberAttempts = 5;
 
     public async Task<ImportOutcome> ImportAsync(
-        ShopifyConnectionTarget connection,
+        StorefrontConnectionTarget connection,
         JsonElement payload,
         CancellationToken cancellationToken)
     {
-        ShopifyOrder order;
+        StorefrontOrder order;
         try
         {
-            order = ShopifyOrder.Parse(payload);
+            order = StorefrontProviders.Parse(connection.Provider, payload);
         }
         catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException)
         {
-            logger.LogWarning(exception, "Shopify order payload for connection {ConnectionId} could not be read.", connection.Id);
-            return new(ImportStatuses.Failed, null, [], "The Shopify order could not be read.");
+            logger.LogWarning(exception, "{Provider} order payload for connection {ConnectionId} could not be read.", connection.Label, connection.Id);
+            return new(ImportStatuses.Failed, null, [], $"The {connection.Label} order could not be read.");
         }
 
         try
         {
             return await ImportParsedAsync(connection, order, payload, cancellationToken);
         }
-        catch (Exception exception) when (exception is PostgresException or ShopifyImportException)
+        catch (Exception exception) when (exception is PostgresException or StorefrontImportException)
         {
             var message = exception switch
             {
                 PostgresException pg when pg.SqlState == PostgresErrorCodes.RaiseException || pg.SqlState.StartsWith("23", StringComparison.Ordinal) => pg.MessageText,
-                ShopifyImportException => exception.Message,
+                StorefrontImportException => exception.Message,
                 _ => "The order could not be saved.",
             };
-            logger.LogWarning(exception, "Shopify order {OrderId} for connection {ConnectionId} failed to import.", order.Id, connection.Id);
+            logger.LogWarning(exception, "{Provider} order {OrderId} for connection {ConnectionId} failed to import.", connection.Label, order.Id, connection.Id);
             await RecordAsync(connection, order, payload, ImportStatuses.Failed, null, [], message, cancellationToken);
             return new(ImportStatuses.Failed, null, [], message);
         }
     }
 
     private async Task<ImportOutcome> ImportParsedAsync(
-        ShopifyConnectionTarget connection,
-        ShopifyOrder order,
+        StorefrontConnectionTarget connection,
+        StorefrontOrder order,
         JsonElement payload,
         CancellationToken cancellationToken)
     {
@@ -80,7 +104,7 @@ public sealed partial class ShopifyOrderImporter(
 
         await using (var lockCmd = EndpointHelpers.Sql(conn, tx, "select pg_advisory_xact_lock(hashtextextended(@key, 0))"))
         {
-            lockCmd.Parameters.AddWithValue("key", $"shopify-import:{connection.Id}:{order.Id}");
+            lockCmd.Parameters.AddWithValue("key", $"{connection.Provider}-import:{connection.Id}:{order.Id}");
             await lockCmd.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -105,14 +129,15 @@ public sealed partial class ShopifyOrderImporter(
 
         if (order.Cancelled)
         {
-            await UpsertImportAsync(conn, tx, connection, order, payload, ImportStatuses.Skipped, null, [], "Cancelled in Shopify.", cancellationToken);
+            var cancelled = $"Cancelled in {connection.Label}.";
+            await UpsertImportAsync(conn, tx, connection, order, payload, ImportStatuses.Skipped, null, [], cancelled, cancellationToken);
             await tx.CommitAsync(cancellationToken);
-            return new(ImportStatuses.Skipped, null, [], "Cancelled in Shopify.");
+            return new(ImportStatuses.Skipped, null, [], cancelled);
         }
 
         if (order.Lines.Count == 0)
         {
-            const string noLines = "The Shopify order has no items to fulfil.";
+            var noLines = $"The {connection.Label} order has no items to fulfil.";
             await UpsertImportAsync(conn, tx, connection, order, payload, ImportStatuses.Failed, null, [], noLines, cancellationToken);
             await tx.CommitAsync(cancellationToken);
             return new(ImportStatuses.Failed, null, [], noLines);
@@ -134,7 +159,7 @@ public sealed partial class ShopifyOrderImporter(
         await UpsertImportAsync(conn, tx, connection, order, payload, ImportStatuses.Imported, salesOrderId, [], null, cancellationToken);
         await tx.CommitAsync(cancellationToken);
 
-        realtime.Publish(connection.OrganizationId, "order.created", new { orderId = salesOrderId, facilityId = connection.FacilityId, source = "shopify" });
+        realtime.Publish(connection.OrganizationId, "order.created", new { orderId = salesOrderId, facilityId = connection.FacilityId, source = connection.Provider });
         return new(ImportStatuses.Imported, salesOrderId, [], null);
     }
 
@@ -145,15 +170,15 @@ public sealed partial class ShopifyOrderImporter(
     private static async Task<Dictionary<string, FarmProduct>> ResolveProductsAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
-        ShopifyConnectionTarget connection,
-        ShopifyOrder order,
+        StorefrontConnectionTarget connection,
+        StorefrontOrder order,
         CancellationToken cancellationToken)
     {
         var keys = order.Lines.Select(l => l.Key).Distinct().ToArray();
         var result = new Dictionary<string, FarmProduct>(StringComparer.Ordinal);
 
         // A remembered mapping wins over a SKU match, so a farm can point a
-        // Shopify SKU at a different product than the one sharing its code.
+        // store SKU at a different product than the one sharing its code.
         await using var cmd = EndpointHelpers.Sql(conn, tx, """
             select k.key, p.id, p.sku
             from unnest(@keys) as k(key)
@@ -180,7 +205,7 @@ public sealed partial class ShopifyOrderImporter(
     private static async Task<FacilityInfo> LoadFacilityAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
-        ShopifyConnectionTarget connection,
+        StorefrontConnectionTarget connection,
         CancellationToken cancellationToken)
     {
         await using var cmd = EndpointHelpers.Sql(conn, tx, """
@@ -194,7 +219,7 @@ public sealed partial class ShopifyOrderImporter(
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
-            throw new ShopifyImportException("The facility Shopify orders go to no longer exists.");
+            throw new StorefrontImportException($"The facility {connection.Label} orders go to no longer exists.");
         }
 
         return new(
@@ -208,13 +233,13 @@ public sealed partial class ShopifyOrderImporter(
     private static async Task<Guid> FindOrCreateCustomerAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
-        ShopifyConnectionTarget connection,
-        ShopifyOrder order,
+        StorefrontConnectionTarget connection,
+        StorefrontOrder order,
         FacilityInfo facility,
         CancellationToken cancellationToken)
     {
         var email = order.Email is { } e && EmailPattern().IsMatch(e) ? e.ToLowerInvariant() : null;
-        var name = Clip(order.CustomerName ?? email ?? $"Shopify customer {order.Name}", 150)!;
+        var name = Clip(order.CustomerName ?? email ?? $"{connection.Label} customer {order.Name}", 150)!;
 
         await using (var find = EndpointHelpers.Sql(conn, tx, """
             select id from public.customers
@@ -242,7 +267,7 @@ public sealed partial class ShopifyOrderImporter(
                 delivery_postal_code, delivery_country, notes)
             values (
                 @org_id, @name, 'direct_consumer', @name, @email, @phone, @currency,
-                @line1, @line2, @city, @province, @postal, @country, 'Created from a Shopify order.')
+                @line1, @line2, @city, @province, @postal, @country, @notes)
             returning id
             """);
         insert.Parameters.AddWithValue("org_id", connection.OrganizationId);
@@ -250,6 +275,7 @@ public sealed partial class ShopifyOrderImporter(
         insert.Parameters.AddTyped("email", NpgsqlDbType.Varchar, email);
         insert.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, Clip(order.Phone, 50));
         insert.Parameters.AddWithValue("currency", order.Currency);
+        insert.Parameters.AddWithValue("notes", $"Created from a {connection.Label} order.");
         AddAddress(insert.Parameters, address);
         return (Guid)(await insert.ExecuteScalarAsync(cancellationToken))!;
     }
@@ -257,8 +283,8 @@ public sealed partial class ShopifyOrderImporter(
     private async Task<Guid> InsertSalesOrderAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
-        ShopifyConnectionTarget connection,
-        ShopifyOrder order,
+        StorefrontConnectionTarget connection,
+        StorefrontOrder order,
         FacilityInfo facility,
         Guid customerId,
         Dictionary<string, FarmProduct> products,
@@ -270,7 +296,7 @@ public sealed partial class ShopifyOrderImporter(
         var header = OrderAmounts.Header(amounts);
         var address = DeliveryAddress(order, facility);
         var salesOrderId = Guid.NewGuid();
-        var baseNumber = EndpointHelpers.IsValidCode(order.SalesOrderNumber) ? order.SalesOrderNumber : $"shopify-{order.Id}";
+        var baseNumber = EndpointHelpers.IsValidCode(order.SalesOrderNumber) ? order.SalesOrderNumber : EndpointHelpers.ToCode($"{connection.Provider}-{order.Id}");
 
         for (var attempt = 1; ; attempt++)
         {
@@ -307,12 +333,12 @@ public sealed partial class ShopifyOrderImporter(
                 insert.Parameters.AddWithValue("discount", header.Discount);
                 insert.Parameters.AddWithValue("tax", header.Tax);
                 insert.Parameters.AddWithValue("total", header.Total);
-                insert.Parameters.AddWithValue("recipient", Clip(order.Address?.Name ?? order.CustomerName ?? order.Email ?? "Shopify customer", 150)!);
+                insert.Parameters.AddWithValue("recipient", Clip(order.Address?.Name ?? order.CustomerName ?? order.Email ?? $"{connection.Label} customer", 150)!);
                 insert.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, Clip(order.Phone, 50));
                 insert.Parameters.AddTyped("email", NpgsqlDbType.Varchar, order.Email is { } e && EmailPattern().IsMatch(e) ? Clip(e, 255) : null);
                 AddAddress(insert.Parameters, address);
                 insert.Parameters.AddTyped("note", NpgsqlDbType.Text, order.Note);
-                insert.Parameters.AddWithValue("internal_note", $"Imported from Shopify order {order.Name}.");
+                insert.Parameters.AddWithValue("internal_note", $"Imported from {connection.Label} order {order.Name}.");
                 await insert.ExecuteNonQueryAsync(cancellationToken);
                 break;
             }
@@ -353,8 +379,8 @@ public sealed partial class ShopifyOrderImporter(
 
     private sealed record Address(string Line1, string? Line2, string City, string? Province, string PostalCode, string Country);
 
-    /// <summary>Shopify's address, else the facility's: pickup orders have no shipping address.</summary>
-    private static Address DeliveryAddress(ShopifyOrder order, FacilityInfo facility)
+    /// <summary>The store's address, else the facility's: pickup orders have no shipping address.</summary>
+    private static Address DeliveryAddress(StorefrontOrder order, FacilityInfo facility)
     {
         var a = order.Address;
         var country = a?.CountryCode is { Length: 2 } code && code.All(char.IsAsciiLetterUpper) ? code : facility.Country;
@@ -380,8 +406,8 @@ public sealed partial class ShopifyOrderImporter(
     private static async Task UpsertImportAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
-        ShopifyConnectionTarget connection,
-        ShopifyOrder order,
+        StorefrontConnectionTarget connection,
+        StorefrontOrder order,
         JsonElement payload,
         string status,
         Guid? salesOrderId,
@@ -417,8 +443,8 @@ public sealed partial class ShopifyOrderImporter(
     }
 
     private async Task RecordAsync(
-        ShopifyConnectionTarget connection,
-        ShopifyOrder order,
+        StorefrontConnectionTarget connection,
+        StorefrontOrder order,
         JsonElement payload,
         string status,
         Guid? salesOrderId,

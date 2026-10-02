@@ -1,0 +1,79 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using MicroFarmManager.Api.Integrations;
+
+namespace MicroFarmManager.IntegrationTests.Infrastructure;
+
+/// <summary>Stands in for a store's WooCommerce REST API; each test uses its own store address.</summary>
+public sealed class FakeWooCommerceClient : IWooCommerceClient
+{
+    public const string ValidKey = "ck_integration_key";
+    public const string ValidSecret = "cs_integration_secret";
+
+    private readonly ConcurrentDictionary<string, List<JsonElement>> _orders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ConcurrentDictionary<long, (string Topic, string Url, string Secret)>> _webhooks =
+        new(StringComparer.OrdinalIgnoreCase);
+    private long _nextWebhookId = 100;
+
+    public void AddOrder(string storeAddress, JsonElement order) =>
+        _orders.GetOrAdd(storeAddress, _ => []).Add(order);
+
+    public IReadOnlyCollection<(string Topic, string Url, string Secret)> Webhooks(string storeAddress) =>
+        _webhooks.TryGetValue(storeAddress, out var hooks) ? [.. hooks.Values] : [];
+
+    public Task<WooCommerceStore> GetStoreAsync(string storeAddress, CancellationToken cancellationToken) =>
+        storeAddress.StartsWith("not-woo", StringComparison.OrdinalIgnoreCase)
+            ? throw new WooCommerceApiException("That address is a WordPress site without WooCommerce's REST API.")
+            : Task.FromResult(new WooCommerceStore($"Store {storeAddress}", storeAddress));
+
+    public Task VerifyCredentialsAsync(string storeAddress, WooCommerceCredentials credentials, CancellationToken cancellationToken)
+    {
+        Check(credentials);
+        return Task.CompletedTask;
+    }
+
+    public Task<WooCommerceOrderPage> ListOrdersAsync(
+        string storeAddress,
+        WooCommerceCredentials credentials,
+        DateTimeOffset modifiedAfter,
+        int page,
+        CancellationToken cancellationToken)
+    {
+        Check(credentials);
+        var orders = page == 1 && _orders.TryGetValue(storeAddress, out var stored) ? [.. stored] : new List<JsonElement>();
+        return Task.FromResult(new WooCommerceOrderPage(orders, false));
+    }
+
+    public Task<long> CreateWebhookAsync(
+        string storeAddress,
+        WooCommerceCredentials credentials,
+        string topic,
+        string deliveryUrl,
+        string secret,
+        CancellationToken cancellationToken)
+    {
+        Check(credentials);
+        var id = Interlocked.Increment(ref _nextWebhookId);
+        _webhooks.GetOrAdd(storeAddress, _ => new())[id] = (topic, deliveryUrl, secret);
+        return Task.FromResult(id);
+    }
+
+    public Task DeleteWebhookAsync(string storeAddress, WooCommerceCredentials credentials, long webhookId, CancellationToken cancellationToken)
+    {
+        Check(credentials);
+        if (_webhooks.TryGetValue(storeAddress, out var hooks))
+        {
+            hooks.TryRemove(webhookId, out _);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private static void Check(WooCommerceCredentials credentials)
+    {
+        if (credentials.ConsumerKey != ValidKey || credentials.ConsumerSecret != ValidSecret)
+        {
+            throw new WooCommerceApiException("WooCommerce did not accept MicroFarm Manager's keys.");
+        }
+    }
+}

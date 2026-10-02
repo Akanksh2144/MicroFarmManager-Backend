@@ -1,62 +1,17 @@
 using System.Globalization;
 using System.Text.Json;
 using MicroFarmManager.Api.Endpoints;
+using static MicroFarmManager.Api.Integrations.StorefrontJson;
 
 namespace MicroFarmManager.Api.Integrations;
 
-public sealed record ShopifyAddress(
-    string? Name,
-    string? Line1,
-    string? Line2,
-    string? City,
-    string? Province,
-    string? PostalCode,
-    string? CountryCode,
-    string? Phone);
-
-/// <param name="Key">What farm products are matched on: the SKU in product code form, else the variant.</param>
-/// <param name="UnitPrice">Per unit, before tax.</param>
-public sealed record ShopifyLine(
-    string Key,
-    string? Sku,
-    string Title,
-    int Quantity,
-    decimal UnitPrice,
-    decimal DiscountPercent,
-    decimal TaxRatePercent);
-
-public sealed record ShopifyOrder(
-    string Id,
-    string Name,
-    string OrderNumber,
-    DateTimeOffset CreatedAt,
-    string Currency,
-    string FinancialStatus,
-    bool Cancelled,
-    string? Email,
-    string? Phone,
-    string? CustomerName,
-    string? Note,
-    ShopifyAddress? Address,
-    IReadOnlyList<ShopifyLine> Lines)
+public static class ShopifyOrder
 {
-    /// <summary>The sales order number: <c>shopify-1001</c>.</summary>
-    public string SalesOrderNumber => EndpointHelpers.ToCode($"shopify-{OrderNumber}");
-
-    public string PaymentStatus => FinancialStatus switch
-    {
-        "paid" => "paid",
-        "partially_paid" => "partially_paid",
-        "refunded" or "partially_refunded" => "refunded",
-        "voided" => "voided",
-        _ => "pending",
-    };
-
     /// <summary>
     /// Reads the fields the import uses from a Shopify order (REST Admin API or
     /// orders/create webhook body; both have the same shape).
     /// </summary>
-    public static ShopifyOrder Parse(JsonElement order)
+    public static StorefrontOrder Parse(JsonElement order)
     {
         var id = order.GetProperty("id").ValueKind == JsonValueKind.Number
             ? order.GetProperty("id").GetInt64().ToString(CultureInfo.InvariantCulture)
@@ -74,7 +29,7 @@ public sealed record ShopifyOrder(
             ? Join(Text(cu, "first_name"), Text(cu, "last_name"))
             : null;
 
-        var lines = new List<ShopifyLine>();
+        var lines = new List<StorefrontLine>();
         if (order.TryGetProperty("line_items", out var items) && items.ValueKind == JsonValueKind.Array)
         {
             foreach (var item in items.EnumerateArray())
@@ -90,10 +45,10 @@ public sealed record ShopifyOrder(
         return new(
             id,
             name,
-            orderNumber,
+            EndpointHelpers.ToCode($"shopify-{orderNumber}"),
             order.TryGetProperty("created_at", out var created) && created.TryGetDateTimeOffset(out var at) ? at : DateTimeOffset.UtcNow,
             (Text(order, "currency") ?? "USD").ToUpperInvariant(),
-            Text(order, "financial_status") ?? "pending",
+            PaymentStatus(Text(order, "financial_status")),
             order.TryGetProperty("cancelled_at", out var cancelled) && cancelled.ValueKind == JsonValueKind.String,
             Text(order, "email") ?? (customer is { } ce ? Text(ce, "email") : null),
             Text(order, "phone") ?? address?.Phone ?? (customer is { } cp ? Text(cp, "phone") : null),
@@ -103,18 +58,20 @@ public sealed record ShopifyOrder(
             lines);
     }
 
-    /// <summary>The key a line item matches farm products on.</summary>
-    public static string LineKey(string? sku, string? variantId, string title)
+    private static string PaymentStatus(string? financialStatus) => financialStatus switch
     {
-        if (sku is not null && EndpointHelpers.ToCode(sku) is { } code && EndpointHelpers.IsValidCode(code))
-        {
-            return code;
-        }
+        "paid" => "paid",
+        "partially_paid" => "partially_paid",
+        "refunded" or "partially_refunded" => "refunded",
+        "voided" => "voided",
+        _ => "pending",
+    };
 
-        return variantId is not null ? $"variant-{variantId}" : EndpointHelpers.ToCode($"title-{title}");
-    }
+    /// <summary>The key a line item matches farm products on.</summary>
+    public static string LineKey(string? sku, string? variantId, string title) =>
+        StorefrontOrder.LineKey(sku, variantId is null ? null : $"variant-{variantId}", title);
 
-    private static ShopifyLine? ReadLine(JsonElement item, bool taxesIncluded)
+    private static StorefrontLine? ReadLine(JsonElement item, bool taxesIncluded)
     {
         var quantity = item.TryGetProperty("quantity", out var q) && q.TryGetInt32(out var qty) ? qty : 0;
         if (quantity <= 0)
@@ -167,14 +124,14 @@ public sealed record ShopifyOrder(
             taxRate);
     }
 
-    private static ShopifyAddress? ReadAddress(JsonElement parent, string property)
+    private static StorefrontAddress? ReadAddress(JsonElement parent, string property)
     {
         if (!parent.TryGetProperty(property, out var a) || a.ValueKind != JsonValueKind.Object)
         {
             return null;
         }
 
-        var address = new ShopifyAddress(
+        var address = new StorefrontAddress(
             Text(a, "name") ?? Join(Text(a, "first_name"), Text(a, "last_name")),
             Text(a, "address1"),
             Text(a, "address2"),
@@ -185,48 +142,4 @@ public sealed record ShopifyOrder(
             Text(a, "phone"));
         return address.Line1 is null && address.City is null ? null : address;
     }
-
-    private static string? Text(JsonElement element, string property)
-    {
-        if (!element.TryGetProperty(property, out var value))
-        {
-            return null;
-        }
-
-        var text = value.ValueKind switch
-        {
-            JsonValueKind.String => value.GetString(),
-            JsonValueKind.Number => value.GetRawText(),
-            _ => null,
-        };
-        return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
-    }
-
-    /// <summary>Shopify sends money as strings ("12.50") and rates as numbers; anything else reads as 0.</summary>
-    private static decimal Decimal(JsonElement element, string property)
-    {
-        if (!element.TryGetProperty(property, out var value))
-        {
-            return 0m;
-        }
-
-        if (value.ValueKind == JsonValueKind.Number && value.TryGetDecimal(out var number))
-        {
-            return number;
-        }
-
-        return value.ValueKind == JsonValueKind.String
-            && decimal.TryParse(value.GetString(), NumberStyles.Number, CultureInfo.InvariantCulture, out var parsed)
-            ? parsed
-            : 0m;
-    }
-
-    private static string? Join(string? first, string? second) =>
-        (first, second) switch
-        {
-            (null, null) => null,
-            (null, _) => second,
-            (_, null) => first,
-            _ => $"{first} {second}",
-        };
 }

@@ -22,7 +22,6 @@ public static partial class ShopifyEndpoints
     public const string WebhookTopic = "orders/create";
     private const int MaxWebhookBytes = 1_048_576;
     private const int MaxSyncPages = 10;
-    private const int MaxRetryImports = 200;
     private static readonly TimeSpan InitialSyncWindow = TimeSpan.FromDays(7);
     private static readonly TimeSpan SyncOverlap = TimeSpan.FromHours(1);
 
@@ -62,10 +61,6 @@ public static partial class ShopifyEndpoints
         DateTimeOffset? AccessTokenExpiresAt,
         string? GrantedScopes);
 
-    public sealed record MappingInput(string? ExternalKey, string? ExternalTitle, Guid ProductId);
-
-    public sealed record MappingsRequest(IReadOnlyList<MappingInput>? Mappings);
-
     private sealed record ConnectionRow(
         Guid Id,
         Guid OrganizationId,
@@ -83,7 +78,7 @@ public static partial class ShopifyEndpoints
         DateTimeOffset? LastSyncedAt,
         string? LastError)
     {
-        public ShopifyConnectionTarget Target => new(Id, OrganizationId, FacilityId, AutoConfirm);
+        public StorefrontConnectionTarget Target => new(Id, OrganizationId, FacilityId, AutoConfirm, StorefrontProviders.Shopify);
     }
 
     public static IEndpointRouteBuilder MapShopifyEndpoints(this IEndpointRouteBuilder app)
@@ -147,7 +142,7 @@ public static partial class ShopifyEndpoints
                     clientId is null ? "Paste the API secret key from your Shopify custom app." : "Paste the client secret from your Shopify app.");
             }
 
-            var facilityId = await ResolveFacilityAsync(dataSource, orgId, request.FacilityId, cancellationToken);
+            var facilityId = await StorefrontImportEndpoints.ResolveFacilityAsync(dataSource, orgId, request.FacilityId, cancellationToken);
             if (facilityId is null)
             {
                 return EndpointHelpers.Invalid("facilityId", "Choose an active facility for Shopify orders.");
@@ -196,7 +191,7 @@ public static partial class ShopifyEndpoints
                 return EndpointHelpers.Invalid("shopDomain", "Enter your store's .myshopify.com address, for example green-leaf.myshopify.com.");
             }
 
-            var facilityId = await ResolveFacilityAsync(dataSource, orgId, request.FacilityId, cancellationToken);
+            var facilityId = await StorefrontImportEndpoints.ResolveFacilityAsync(dataSource, orgId, request.FacilityId, cancellationToken);
             if (facilityId is null)
             {
                 return EndpointHelpers.Invalid("facilityId", "Choose an active facility for Shopify orders.");
@@ -268,7 +263,7 @@ public static partial class ShopifyEndpoints
                     title: "Shopify sign-in did not match");
             }
 
-            var facilityId = await ResolveFacilityAsync(dataSource, orgId, state.FacilityId, cancellationToken);
+            var facilityId = await StorefrontImportEndpoints.ResolveFacilityAsync(dataSource, orgId, state.FacilityId, cancellationToken);
             if (facilityId is null)
             {
                 return EndpointHelpers.Invalid("facilityId", "Choose an active facility for Shopify orders.");
@@ -320,7 +315,7 @@ public static partial class ShopifyEndpoints
             var facilityId = connection.FacilityId;
             if (request.FacilityId is { } requested)
             {
-                var resolved = await ResolveFacilityAsync(dataSource, orgId, requested, cancellationToken);
+                var resolved = await StorefrontImportEndpoints.ResolveFacilityAsync(dataSource, orgId, requested, cancellationToken);
                 if (resolved is null)
                 {
                     return EndpointHelpers.Invalid("facilityId", "Choose an active facility for Shopify orders.");
@@ -382,7 +377,7 @@ public static partial class ShopifyEndpoints
             [FromServices] IShopifyClient shopify,
             [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOAuth oauth,
-            [FromServices] ShopifyOrderImporter importer,
+            [FromServices] StorefrontOrderImporter importer,
             CancellationToken cancellationToken) =>
         {
             if (!secrets.IsConfigured)
@@ -460,170 +455,7 @@ public static partial class ShopifyEndpoints
             });
         }).RequirePermission("orders:create");
 
-        group.MapGet("/imports", async (
-            string? status,
-            [FromServices] ITenantContext tenant,
-            [FromServices] NpgsqlDataSource dataSource,
-            CancellationToken cancellationToken) =>
-        {
-            var filter = string.IsNullOrWhiteSpace(status) ? ImportStatuses.NeedsMapping : status.Trim();
-            if (filter is not (ImportStatuses.NeedsMapping or ImportStatuses.Failed or ImportStatuses.Imported or ImportStatuses.Skipped or "all"))
-            {
-                return EndpointHelpers.Invalid(nameof(status), "Expected needs_mapping, failed, imported, skipped or all.");
-            }
-
-            var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
-            if (connection is null)
-            {
-                return Results.Ok(Array.Empty<object>());
-            }
-
-            var items = new List<object>();
-            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                select id, external_order_id, external_order_name, status, sales_order_id, payload,
-                       unmatched_keys, error, received_at, imported_at
-                from public.integration_order_imports
-                where connection_id = @connection_id and (@status = 'all' or status = @status)
-                order by received_at desc
-                limit 100
-                """;
-            cmd.Parameters.AddWithValue("connection_id", connection.Id);
-            cmd.Parameters.AddWithValue("status", filter);
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var unmatched = reader.GetFieldValue<string[]>(6);
-                items.Add(new
-                {
-                    id = reader.GetGuid(0),
-                    externalOrderId = reader.GetString(1),
-                    externalOrderName = reader.IsDBNull(2) ? null : reader.GetString(2),
-                    status = reader.GetString(3),
-                    salesOrderId = reader.IsDBNull(4) ? (Guid?)null : reader.GetGuid(4),
-                    unmatchedItems = UnmatchedItems(reader.GetString(5), unmatched),
-                    error = reader.IsDBNull(7) ? null : reader.GetString(7),
-                    receivedAt = reader.GetFieldValue<DateTimeOffset>(8),
-                    importedAt = reader.IsDBNull(9) ? (DateTimeOffset?)null : reader.GetFieldValue<DateTimeOffset>(9),
-                });
-            }
-
-            return Results.Ok(items);
-        }).RequirePermission("orders:view");
-
-        group.MapPost("/mappings", async (
-            [FromBody] MappingsRequest request,
-            [FromServices] ITenantContext tenant,
-            [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] ShopifyOrderImporter importer,
-            CancellationToken cancellationToken) =>
-        {
-            var mappings = request.Mappings ?? [];
-            if (mappings.Count is 0 or > 200)
-            {
-                return EndpointHelpers.Invalid("mappings", "Send between 1 and 200 mappings.");
-            }
-
-            if (mappings.Any(m => string.IsNullOrWhiteSpace(m.ExternalKey) || m.ExternalKey.Trim().Length > 255 || m.ProductId == Guid.Empty))
-            {
-                return EndpointHelpers.Invalid("mappings", "Each mapping needs a Shopify item key and a product.");
-            }
-
-            var orgId = tenant.FarmId.Value;
-            var connection = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
-            if (connection is null)
-            {
-                return NotConnected();
-            }
-
-            await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
-            await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
-            {
-                var productIds = mappings.Select(m => m.ProductId).Distinct().ToArray();
-                await using (var check = EndpointHelpers.Sql(conn, tx, """
-                    select count(*) from public.products
-                    where organization_id = @org_id and id = any(@ids) and is_active
-                    """))
-                {
-                    check.Parameters.AddWithValue("org_id", orgId);
-                    check.Parameters.AddWithValue("ids", productIds);
-                    if ((long)(await check.ExecuteScalarAsync(cancellationToken))! != productIds.Length)
-                    {
-                        return EndpointHelpers.Invalid("mappings", "Pick active products from your catalog.");
-                    }
-                }
-
-                foreach (var mapping in mappings)
-                {
-                    await using var upsert = EndpointHelpers.Sql(conn, tx, """
-                        insert into public.integration_product_mappings
-                            (connection_id, organization_id, external_key, external_title, product_id)
-                        values (@connection_id, @org_id, @key, @title, @product_id)
-                        on conflict (connection_id, external_key) do update set
-                            external_title = coalesce(excluded.external_title, public.integration_product_mappings.external_title),
-                            product_id = excluded.product_id
-                        """);
-                    upsert.Parameters.AddWithValue("connection_id", connection.Id);
-                    upsert.Parameters.AddWithValue("org_id", orgId);
-                    upsert.Parameters.AddWithValue("key", mapping.ExternalKey!.Trim());
-                    upsert.Parameters.AddWithValue("title", (object?)Clip(mapping.ExternalTitle, 255) ?? DBNull.Value);
-                    upsert.Parameters.AddWithValue("product_id", mapping.ProductId);
-                    await upsert.ExecuteNonQueryAsync(cancellationToken);
-                }
-
-                await tx.CommitAsync(cancellationToken);
-            }
-
-            var retried = await RetryImportsAsync(dataSource, importer, connection, [ImportStatuses.NeedsMapping], null, cancellationToken);
-            return Results.Ok(retried);
-        }).RequirePermission("orders:create");
-
-        group.MapPost("/imports/{id:guid}/retry", async (
-            Guid id,
-            [FromServices] ITenantContext tenant,
-            [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] ShopifyOrderImporter importer,
-            CancellationToken cancellationToken) =>
-        {
-            var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
-            if (connection is null)
-            {
-                return NotConnected();
-            }
-
-            var retried = await RetryImportsAsync(
-                dataSource, importer, connection, [ImportStatuses.NeedsMapping, ImportStatuses.Failed], id, cancellationToken);
-            return retried.Attempted == 0
-                ? EndpointHelpers.NotFound("No waiting Shopify order with that id.")
-                : Results.Ok(retried);
-        }).RequirePermission("orders:create");
-
-        group.MapPost("/imports/{id:guid}/skip", async (
-            Guid id,
-            [FromServices] ITenantContext tenant,
-            [FromServices] NpgsqlDataSource dataSource,
-            CancellationToken cancellationToken) =>
-        {
-            var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
-            if (connection is null)
-            {
-                return NotConnected();
-            }
-
-            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                update public.integration_order_imports
-                set status = 'skipped', error = 'Skipped by the farm.'
-                where id = @id and connection_id = @connection_id and status in ('needs_mapping', 'failed')
-                """;
-            cmd.Parameters.AddWithValue("id", id);
-            cmd.Parameters.AddWithValue("connection_id", connection.Id);
-            return await cmd.ExecuteNonQueryAsync(cancellationToken) == 0
-                ? EndpointHelpers.NotFound("No waiting Shopify order with that id.")
-                : Results.NoContent();
-        }).RequirePermission("orders:create");
+        group.MapStorefrontImportRoutes(StorefrontProviders.Shopify);
 
         app.MapPost("/api/v1/integrations/shopify/webhooks/{connectionId:guid}", async (
             Guid connectionId,
@@ -632,7 +464,7 @@ public static partial class ShopifyEndpoints
             [FromServices] SecretBox secrets,
             [FromServices] ShopifyOAuth oauth,
             [FromServices] ShopifyAccessTokens tokens,
-            [FromServices] ShopifyOrderImporter importer,
+            [FromServices] StorefrontOrderImporter importer,
             [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
@@ -641,7 +473,7 @@ public static partial class ShopifyEndpoints
                 return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
             }
 
-            var body = await ReadBodyAsync(http.Request, cancellationToken);
+            var body = await StorefrontImportEndpoints.ReadBodyAsync(http.Request, MaxWebhookBytes, cancellationToken);
             if (body is null)
             {
                 return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
@@ -717,7 +549,7 @@ public static partial class ShopifyEndpoints
                 return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
             }
 
-            var body = await ReadBodyAsync(http.Request, cancellationToken);
+            var body = await StorefrontImportEndpoints.ReadBodyAsync(http.Request, MaxWebhookBytes, cancellationToken);
             if (body is null)
             {
                 return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
@@ -963,7 +795,7 @@ public static partial class ShopifyEndpoints
                 title: "Store already connected");
         }
 
-        var address = $"{PublicBaseUrl(http, configuration)}/api/v1/integrations/shopify/webhooks/{connectionId}";
+        var address = $"{StorefrontImportEndpoints.PublicBaseUrl(http, configuration)}/api/v1/integrations/shopify/webhooks/{connectionId}";
         string? webhookError = null;
         var webhookIds = new List<long>();
         if (!address.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
@@ -1030,31 +862,7 @@ public static partial class ShopifyEndpoints
         }
     }
 
-    private static IResult NotConnected() => EndpointHelpers.NotFound("Shopify is not connected.");
-
-    private static string PublicBaseUrl(HttpContext http, IConfiguration configuration)
-    {
-        var configured = EndpointHelpers.TrimOrNull(configuration["Integrations:PublicBaseUrl"]);
-        return (configured ?? $"{http.Request.Scheme}://{http.Request.Host}").TrimEnd('/');
-    }
-
-    private static async Task<byte[]?> ReadBodyAsync(HttpRequest request, CancellationToken cancellationToken)
-    {
-        using var buffer = new MemoryStream();
-        var chunk = new byte[16 * 1024];
-        int read;
-        while ((read = await request.Body.ReadAsync(chunk, cancellationToken)) > 0)
-        {
-            if (buffer.Length + read > MaxWebhookBytes)
-            {
-                return null;
-            }
-
-            buffer.Write(chunk, 0, read);
-        }
-
-        return buffer.ToArray();
-    }
+    private static IResult NotConnected() => StorefrontImportEndpoints.NotConnected("Shopify");
 
     private static async Task<object> StatusAsync(
         NpgsqlDataSource dataSource,
@@ -1069,59 +877,7 @@ public static partial class ShopifyEndpoints
             return new { configured = secrets.IsConfigured, oauthAvailable, connected = false };
         }
 
-        long needsMapping = 0, failed = 0, imported = 0;
-        var recentOrders = new List<object>();
-        await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
-        {
-            await using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = """
-                    select count(*) filter (where status = 'needs_mapping'),
-                           count(*) filter (where status = 'failed'),
-                           count(*) filter (where status = 'imported')
-                    from public.integration_order_imports
-                    where connection_id = @id
-                    """;
-                cmd.Parameters.AddWithValue("id", connection.Id);
-                await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-                if (await reader.ReadAsync(cancellationToken))
-                {
-                    needsMapping = reader.GetInt64(0);
-                    failed = reader.GetInt64(1);
-                    imported = reader.GetInt64(2);
-                }
-            }
-
-            await using (var cmd = conn.CreateCommand())
-            {
-                cmd.CommandText = """
-                    select i.external_order_name, s.id, coalesce(c.name, s.delivery_recipient_name),
-                           s.total_amount, s.currency, s.status::text, coalesce(i.imported_at, i.received_at)
-                    from public.integration_order_imports i
-                    join public.sales_orders s on s.id = i.sales_order_id and s.organization_id = i.organization_id
-                    left join public.customers c on c.id = s.customer_id and c.organization_id = s.organization_id
-                    where i.connection_id = @id and i.status = 'imported'
-                    order by coalesce(i.imported_at, i.received_at) desc
-                    limit 5
-                    """;
-                cmd.Parameters.AddWithValue("id", connection.Id);
-                await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    recentOrders.Add(new
-                    {
-                        name = reader.GetString(0),
-                        salesOrderId = reader.GetGuid(1),
-                        customerName = reader.IsDBNull(2) ? null : reader.GetString(2),
-                        totalAmount = reader.GetDecimal(3),
-                        currency = reader.GetString(4).Trim(),
-                        status = reader.GetString(5),
-                        importedAt = reader.GetFieldValue<DateTimeOffset>(6),
-                    });
-                }
-            }
-        }
-
+        var summary = await StorefrontImportEndpoints.SummaryAsync(dataSource, connection.Id, cancellationToken);
         return new
         {
             configured = secrets.IsConfigured,
@@ -1135,10 +891,10 @@ public static partial class ShopifyEndpoints
             webhookActive = connection.WebhookIds.Length > 0,
             lastSyncedAt = connection.LastSyncedAt,
             lastError = connection.LastError,
-            needsMappingCount = needsMapping,
-            failedCount = failed,
-            importedCount = imported,
-            recentOrders,
+            needsMappingCount = summary.NeedsMapping,
+            failedCount = summary.Failed,
+            importedCount = summary.Imported,
+            recentOrders = summary.RecentOrders,
         };
     }
 
@@ -1182,25 +938,6 @@ public static partial class ShopifyEndpoints
             reader.GetFieldValue<long[]>(12),
             reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
             reader.IsDBNull(14) ? null : reader.GetString(14));
-    }
-
-    private static async Task<Guid?> ResolveFacilityAsync(
-        NpgsqlDataSource dataSource,
-        Guid organizationId,
-        Guid? requested,
-        CancellationToken cancellationToken)
-    {
-        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            select id from public.facilities
-            where organization_id = @org_id and is_active and (@requested::uuid is null or id = @requested)
-            order by is_primary desc, created_at
-            limit 1
-            """;
-        cmd.Parameters.AddWithValue("org_id", organizationId);
-        cmd.Parameters.AddTyped("requested", NpgsqlDbType.Uuid, requested);
-        return await cmd.ExecuteScalarAsync(cancellationToken) as Guid?;
     }
 
     private static Task<string> AccessTokenAsync(TokenSource source, ConnectionRow connection, CancellationToken cancellationToken)
@@ -1338,90 +1075,6 @@ public static partial class ShopifyEndpoints
         cmd.Parameters.AddTyped("synced_at", NpgsqlDbType.TimestampTz, syncedAt);
         cmd.Parameters.AddWithValue("error", (object?)error ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    public sealed record RetryResult(int Attempted, int Imported, int NeedsMapping, int Failed);
-
-    private static async Task<RetryResult> RetryImportsAsync(
-        NpgsqlDataSource dataSource,
-        ShopifyOrderImporter importer,
-        ConnectionRow connection,
-        string[] statuses,
-        Guid? importId,
-        CancellationToken cancellationToken)
-    {
-        var payloads = new List<string>();
-        await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
-        await using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = $"""
-                select payload::text from public.integration_order_imports
-                where connection_id = @connection_id and status = any(@statuses)
-                  and (@import_id::uuid is null or id = @import_id)
-                order by received_at
-                limit {MaxRetryImports}
-                """;
-            cmd.Parameters.AddWithValue("connection_id", connection.Id);
-            cmd.Parameters.AddWithValue("statuses", statuses);
-            cmd.Parameters.AddTyped("import_id", NpgsqlDbType.Uuid, importId);
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                payloads.Add(reader.GetString(0));
-            }
-        }
-
-        int imported = 0, needsMapping = 0, failed = 0;
-        foreach (var payload in payloads)
-        {
-            using var document = JsonDocument.Parse(payload);
-            var outcome = await importer.ImportAsync(connection.Target, document.RootElement, cancellationToken);
-            switch (outcome.Status)
-            {
-                case ImportStatuses.Imported:
-                    imported++;
-                    break;
-                case ImportStatuses.NeedsMapping:
-                    needsMapping++;
-                    break;
-                case ImportStatuses.Failed:
-                    failed++;
-                    break;
-            }
-        }
-
-        return new RetryResult(payloads.Count, imported, needsMapping, failed);
-    }
-
-    private static object[] UnmatchedItems(string payloadJson, string[] unmatchedKeys)
-    {
-        if (unmatchedKeys.Length == 0)
-        {
-            return [];
-        }
-
-        try
-        {
-            using var document = JsonDocument.Parse(payloadJson);
-            var order = ShopifyOrder.Parse(document.RootElement);
-            return unmatchedKeys
-                .Select(key =>
-                {
-                    var line = order.Lines.FirstOrDefault(l => l.Key == key);
-                    return (object)new
-                    {
-                        key,
-                        title = line?.Title ?? key,
-                        sku = line?.Sku,
-                        quantity = order.Lines.Where(l => l.Key == key).Sum(l => l.Quantity),
-                    };
-                })
-                .ToArray();
-        }
-        catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException)
-        {
-            return unmatchedKeys.Select(key => (object)new { key, title = key, sku = (string?)null, quantity = 0m }).ToArray();
-        }
     }
 
     private static string? Clip(string? value, int max)

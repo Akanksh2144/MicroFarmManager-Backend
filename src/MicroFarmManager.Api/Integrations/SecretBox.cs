@@ -66,6 +66,13 @@ public sealed class SecretBox
         return output;
     }
 
+    /// <summary>A key for <paramref name="purpose"/> alone (for signing), derived so the encryption key itself is never reused.</summary>
+    public byte[] DeriveKey(string purpose)
+    {
+        var key = _key ?? throw new InvalidOperationException($"{ConfigurationKey} is not configured.");
+        return HMACSHA256.HashData(key, Encoding.UTF8.GetBytes($"mfm:derived:{purpose}"));
+    }
+
     public string Open(byte[] sealedValue, string context)
     {
         var key = _key ?? throw new InvalidOperationException($"{ConfigurationKey} is not configured.");

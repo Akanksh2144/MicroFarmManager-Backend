@@ -116,9 +116,12 @@ builder.Services.AddMicroFarmPush(builder.Configuration);
 builder.Services.AddSingleton<SecretBox>();
 builder.Services.AddHttpClient<IShopifyClient, ShopifyClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHttpClient<IInviteEmailSender, SupabaseInviteEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(10));
-builder.Services.AddScoped<ShopifyOrderImporter>();
+builder.Services.AddScoped<StorefrontOrderImporter>();
 builder.Services.AddSingleton<ShopifyAccessTokens>();
 builder.Services.AddSingleton<ShopifyOAuth>();
+builder.Services.AddHttpClient<IWooCommerceClient, WooCommerceClient>(client => client.Timeout = TimeSpan.FromSeconds(20))
+    .ConfigurePrimaryHttpMessageHandler(() => PublicNetworkGuard.CreateHandler());
+builder.Services.AddSingleton<WooCommerceAuth>();
 builder.Services.AddHttpClient<IWhatsAppClient, WhatsAppClient>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddScoped<WhatsAppInbox>();
 
@@ -241,6 +244,7 @@ app.MapRealtimeEndpoints();
 app.MapDeviceEndpoints();
 app.MapDeliveryEndpoints();
 app.MapShopifyEndpoints();
+app.MapWooCommerceEndpoints();
 app.MapWhatsAppEndpoints();
 app.MapReferralEndpoints();
 app.MapBuyerConnectEndpoints();
