@@ -158,6 +158,50 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task BuyersPickStripeWhenTheFarmTakesBothAndTheSessionMarksTheOrderPaid()
+    {
+        var shop = await ShopAsync("order-stripe");
+        using var buyer = shop.Buyer;
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put, "/api/v1/integrations/stripe", new { secretKey = FakeStripeClient.NewSecretKey() }, HttpStatusCode.OK);
+        var payment = (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}")).GetProperty("payment");
+        Assert.Equal(new[] { "razorpay", "stripe" }, payment.GetProperty("paymentProviders").EnumerateArray().Select(p => p.GetString()!).ToArray());
+
+        var order = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        Assert.Equal(2, order.GetProperty("paymentProviders").GetArrayLength());
+
+        await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment", new { provider = "paypal" }, HttpStatusCode.BadRequest);
+        var checkout = await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment", new { provider = "stripe" }, HttpStatusCode.OK);
+        Assert.Equal("stripe", checkout.Text("provider"));
+        var sessionId = checkout.Text("sessionId");
+        Assert.Equal($"https://checkout.stripe.com/c/pay/{sessionId}", checkout.Text("checkoutUrl"));
+        Assert.Equal(65000L, checkout.GetProperty("amountMinor").GetInt64());
+        var request = factory.Stripe.Request(sessionId);
+        Assert.Equal("https://api.integration.test/api/v1/integrations/stripe/return?result=paid&app=tatsoi", request.SuccessUrl);
+        var again = await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment", new { provider = "stripe" }, HttpStatusCode.OK);
+        Assert.Equal(sessionId, again.Text("sessionId"));
+
+        var open = await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment/verify", new { provider = "stripe", sessionId }, HttpStatusCode.OK);
+        Assert.Equal("pending", open.Text("paymentStatus"));
+
+        factory.Stripe.Pay(sessionId);
+        var settled = await buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment/verify", new { provider = "stripe", sessionId }, HttpStatusCode.OK);
+        Assert.Equal("paid", settled.Text("paymentStatus"));
+        Assert.Equal(650m, settled.GetProperty("amountPaid").GetDecimal());
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.payments
+            where organization_id = @id and gateway_provider = 'stripe' and payment_method = 'credit_card'
+              and amount = 650 and payment_number like 'stripe-pi_%'
+            """, shop.Farm.OrganizationId));
+
+        using var anonymous = factory.CreateClient();
+        using var page = await anonymous.GetAsync("/api/v1/integrations/stripe/return?result=paid&app=tatsoi");
+        Assert.Contains("tatsoi://payment?result=paid", await page.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+    }
+
+    [IntegrationFact]
     public async Task CreditOutletsStopAtTheirLimitCountingOrdersTheFarmHasNotConfirmed()
     {
         var shop = await ShopAsync("order-credit");

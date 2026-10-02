@@ -22,7 +22,6 @@ namespace MicroFarmManager.Api.Endpoints;
 public static partial class RazorpayEndpoints
 {
     public const string CredentialType = "razorpay_keys";
-    public const string PaymentEvent = "order.payment_updated";
     public static readonly string[] WebhookEvents =
     [
         "payment_link.paid",
@@ -271,7 +270,7 @@ public static partial class RazorpayEndpoints
                 : "";
             var eventId = EndpointHelpers.TrimOrNull(http.Request.Headers["X-Razorpay-Event-Id"].ToString());
 
-            RazorpayPayments.Outcome? outcome = null;
+            GatewayPayments.Outcome? outcome = null;
             Guid? orderId = null;
             await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
             await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
@@ -315,12 +314,7 @@ public static partial class RazorpayEndpoints
 
             if (outcome is not null && orderId is { } id)
             {
-                realtime.Publish(connection.OrganizationId, PaymentEvent, new
-                {
-                    orderId = id,
-                    linkStatus = outcome.LinkStatus,
-                    paymentStatus = outcome.OrderPaymentStatus,
-                });
+                GatewayPayments.Publish(realtime, connection.OrganizationId, id, outcome);
             }
 
             return Results.Ok();
@@ -355,7 +349,7 @@ public static partial class RazorpayEndpoints
     public static bool IsValidCheckoutSignature(string orderId, string paymentId, string? signature, string keySecret) =>
         IsValidSignature(Encoding.UTF8.GetBytes($"{orderId}|{paymentId}"), signature, keySecret);
 
-    private static async Task<(RazorpayPayments.Outcome?, Guid?)> HandleEventAsync(
+    private static async Task<(GatewayPayments.Outcome?, Guid?)> HandleEventAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         Guid organizationId,
@@ -369,7 +363,7 @@ public static partial class RazorpayEndpoints
         }
 
         var payment = Entity(inner, "payment") is { } p ? RazorpayJson.ParsePayment(p) : null;
-        RazorpayPayments.LinkRow? link;
+        GatewayPayments.LinkRow? link;
         string status;
         decimal amountPaid;
 
@@ -381,7 +375,7 @@ public static partial class RazorpayEndpoints
             }
 
             var parsed = RazorpayJson.ParseLink(entity);
-            link = await RazorpayPayments.FindByExternalIdAsync(conn, tx, organizationId, parsed.Id, cancellationToken);
+            link = await GatewayPayments.FindByExternalIdAsync(conn, tx, organizationId, GatewayPayments.Razorpay, parsed.Id, cancellationToken);
             status = parsed.Status;
             amountPaid = parsed.AmountPaid;
         }
@@ -394,8 +388,8 @@ public static partial class RazorpayEndpoints
                 return (null, null);
             }
 
-            link = await RazorpayPayments.FindByExternalIdAsync(conn, tx, organizationId, razorpayOrderId, cancellationToken);
-            if (link is null || link.Kind != RazorpayPayments.CheckoutKind)
+            link = await GatewayPayments.FindByExternalIdAsync(conn, tx, organizationId, GatewayPayments.Razorpay, razorpayOrderId, cancellationToken);
+            if (link is null || link.Kind != GatewayPayments.CheckoutKind)
             {
                 return (null, null);
             }
@@ -409,8 +403,8 @@ public static partial class RazorpayEndpoints
             return (null, null);
         }
 
-        var outcome = await RazorpayPayments.ApplyAsync(
-            conn, tx, link, status, amountPaid, payment is null ? [] : [payment], cancellationToken);
+        var outcome = await GatewayPayments.ApplyAsync(
+            conn, tx, link, status, amountPaid, GatewayPayments.Captured(payment is null ? [] : [payment]), cancellationToken);
         return (outcome, link.SalesOrderId);
     }
 

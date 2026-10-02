@@ -1,28 +1,41 @@
 using System.Text;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Application.Abstractions;
 using Npgsql;
 using NpgsqlTypes;
 
 namespace MicroFarmManager.Api.Integrations;
 
 /// <summary>
-/// Records what Razorpay reports about a payment link or checkout order: the
-/// captured payments become <c>payments</c> rows, the link's status follows
-/// Razorpay's, and the sales order's payment status follows what has been paid
-/// across all of its links.
+/// Records what a payment gateway (Razorpay or Stripe) reports about a payment link or
+/// checkout: the captured payments become <c>payments</c> rows, the link's status follows
+/// the gateway's, and the sales order's payment status follows what has been paid across
+/// all of its links.
 /// </summary>
-public static class RazorpayPayments
+public static class GatewayPayments
 {
-    public const string Provider = "razorpay";
+    public const string Razorpay = "razorpay";
+    public const string Stripe = "stripe";
     public const string LinkKind = "link";
     public const string CheckoutKind = "checkout";
+    public const string PaymentEvent = "order.payment_updated";
+    public static readonly string[] Providers = [Razorpay, Stripe];
     public static readonly string[] LinkStatuses = ["created", "partially_paid", "paid", "expired", "cancelled"];
+
+    public static string DisplayName(string provider) => provider == Stripe ? "Stripe" : "Razorpay";
+
+    /// <param name="Amount">Major units.</param>
+    public sealed record CapturedPayment(string Id, decimal Amount, string Currency, string? Method, decimal Fee);
+
+    public static IEnumerable<CapturedPayment> Captured(IEnumerable<RazorpayPayment> payments) =>
+        payments.Where(p => p.Status == "captured").Select(p => new CapturedPayment(p.Id, p.Amount, p.Currency, p.Method, p.Fee));
 
     public sealed record LinkRow(
         Guid Id,
         Guid OrganizationId,
         Guid SalesOrderId,
         Guid? ConnectionId,
+        string Provider,
         string Kind,
         string ExternalId,
         string? ShortUrl,
@@ -40,6 +53,7 @@ public static class RazorpayPayments
         {
             id = Id,
             orderId = SalesOrderId,
+            provider = Provider,
             kind = Kind,
             externalId = ExternalId,
             shortUrl = ShortUrl,
@@ -56,7 +70,7 @@ public static class RazorpayPayments
     public sealed record Outcome(string LinkStatus, string? OrderPaymentStatus, int PaymentsRecorded);
 
     public const string LinkColumns = """
-        id, organization_id, sales_order_id, connection_id, kind, external_id, short_url,
+        id, organization_id, sales_order_id, connection_id, provider, kind, external_id, short_url,
         amount, amount_paid, currency, status, expires_at, paid_at, created_at
         """;
 
@@ -67,28 +81,31 @@ public static class RazorpayPayments
         reader.IsDBNull(3) ? null : reader.GetGuid(3),
         reader.GetString(4),
         reader.GetString(5),
-        reader.IsDBNull(6) ? null : reader.GetString(6),
-        reader.GetDecimal(7),
+        reader.GetString(6),
+        reader.IsDBNull(7) ? null : reader.GetString(7),
         reader.GetDecimal(8),
-        reader.GetString(9).Trim(),
-        reader.GetString(10),
-        reader.IsDBNull(11) ? null : reader.GetFieldValue<DateTimeOffset>(11),
+        reader.GetDecimal(9),
+        reader.GetString(10).Trim(),
+        reader.GetString(11),
         reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12),
-        reader.GetFieldValue<DateTimeOffset>(13));
+        reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
+        reader.GetFieldValue<DateTimeOffset>(14));
 
     public static async Task<LinkRow?> FindByExternalIdAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
         Guid organizationId,
+        string provider,
         string externalId,
         CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand($"""
             select {LinkColumns}
             from public.payment_links
-            where provider = 'razorpay' and external_id = @external_id and organization_id = @org_id
+            where provider = @provider and external_id = @external_id and organization_id = @org_id
             for update
             """, conn, tx);
+        cmd.Parameters.AddWithValue("provider", provider);
         cmd.Parameters.AddWithValue("external_id", externalId);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
@@ -123,10 +140,10 @@ public static class RazorpayPayments
         _ => "other",
     };
 
-    /// <summary>A <c>payments.payment_number</c> for a Razorpay payment id: lower-case, at most 50 characters.</summary>
-    public static string PaymentNumber(string paymentId)
+    /// <summary>A <c>payments.payment_number</c> for a gateway payment id: lower-case, at most 50 characters.</summary>
+    public static string PaymentNumber(string provider, string paymentId)
     {
-        var builder = new StringBuilder("rzp-");
+        var builder = new StringBuilder(provider == Stripe ? "stripe-" : "rzp-");
         foreach (var c in paymentId.ToLowerInvariant())
         {
             if (char.IsAsciiLetterOrDigit(c) || c is '_' or '-')
@@ -139,9 +156,9 @@ public static class RazorpayPayments
     }
 
     /// <summary>
-    /// Applies Razorpay's view of a link: records each captured payment once,
-    /// moves the link to <paramref name="status"/> (a paid link stays paid) and
-    /// recomputes the order's payment status. Call inside a transaction.
+    /// Applies the gateway's view of a link: records each captured payment once, moves
+    /// the link to <paramref name="status"/> (a paid link stays paid) and recomputes the
+    /// order's payment status. Call inside a transaction.
     /// </summary>
     public static async Task<Outcome> ApplyAsync(
         NpgsqlConnection conn,
@@ -149,12 +166,13 @@ public static class RazorpayPayments
         LinkRow link,
         string status,
         decimal amountPaid,
-        IEnumerable<RazorpayPayment> payments,
+        IEnumerable<CapturedPayment> payments,
         CancellationToken cancellationToken)
     {
         var recorded = 0;
         var capturedTotal = 0m;
-        foreach (var payment in payments.Where(p => p.Status == "captured"))
+        var gateway = DisplayName(link.Provider);
+        foreach (var payment in payments)
         {
             capturedTotal += payment.Amount;
             await using var insert = new NpgsqlCommand("""
@@ -163,7 +181,7 @@ public static class RazorpayPayments
                      amount_allocated, payment_date, gateway_provider, gateway_transaction_id, gateway_fee,
                      reference_number, notes)
                 select so.organization_id, so.customer_id, @number, @method::public.payment_method_type, 'succeeded',
-                       @currency, @amount, 0, current_date, 'razorpay', @transaction_id, @fee,
+                       @currency, @amount, 0, current_date, @provider, @transaction_id, @fee,
                        so.order_number, @notes
                 from public.sales_orders so
                 where so.id = @order_id and so.organization_id = @org_id
@@ -174,13 +192,14 @@ public static class RazorpayPayments
                     where gateway_transaction_id is not null
                 do nothing
                 """, conn, tx);
-            insert.Parameters.AddWithValue("number", PaymentNumber(payment.Id));
+            insert.Parameters.AddWithValue("number", PaymentNumber(link.Provider, payment.Id));
             insert.Parameters.AddWithValue("method", MethodType(payment.Method));
             insert.Parameters.AddWithValue("currency", (payment.Currency is { Length: 3 } c ? c : link.Currency).ToUpperInvariant());
             insert.Parameters.AddWithValue("amount", payment.Amount);
+            insert.Parameters.AddWithValue("provider", link.Provider);
             insert.Parameters.AddWithValue("transaction_id", payment.Id);
             insert.Parameters.AddWithValue("fee", payment.Fee);
-            insert.Parameters.AddWithValue("notes", link.Kind == CheckoutKind ? "Paid in Tatsoi with Razorpay" : "Paid by Razorpay payment link");
+            insert.Parameters.AddWithValue("notes", link.Kind == CheckoutKind ? $"Paid in Tatsoi with {gateway}" : $"Paid by {gateway} payment link");
             insert.Parameters.AddWithValue("order_id", link.SalesOrderId);
             insert.Parameters.AddWithValue("org_id", link.OrganizationId);
             recorded += await insert.ExecuteNonQueryAsync(cancellationToken);
@@ -236,12 +255,52 @@ public static class RazorpayPayments
         return new Outcome(nextStatus, orderStatus, recorded);
     }
 
+    /// <summary>
+    /// Applies the gateway's view of <paramref name="link"/> under a row lock and tells the
+    /// farm's screens when the link or the order's payment status changed.
+    /// </summary>
+    public static async Task<(Outcome Outcome, LinkRow Saved)> ApplyAndPublishAsync(
+        NpgsqlConnection conn,
+        LinkRow link,
+        string status,
+        decimal amountPaid,
+        IEnumerable<CapturedPayment> payments,
+        IRealtimeEventService realtime,
+        CancellationToken cancellationToken)
+    {
+        Outcome outcome;
+        LinkRow saved;
+        await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
+        {
+            var locked = await FindByExternalIdAsync(conn, tx, link.OrganizationId, link.Provider, link.ExternalId, cancellationToken) ?? link;
+            outcome = await ApplyAsync(conn, tx, locked, status, amountPaid, payments, cancellationToken);
+            saved = await FindAsync(conn, tx, link.OrganizationId, link.SalesOrderId, link.Id, cancellationToken) ?? locked;
+            await tx.CommitAsync(cancellationToken);
+        }
+
+        if (outcome.OrderPaymentStatus is not null || outcome.LinkStatus != link.Status)
+        {
+            Publish(realtime, link.OrganizationId, link.SalesOrderId, outcome);
+        }
+
+        return (outcome, saved);
+    }
+
+    public static void Publish(IRealtimeEventService realtime, Guid organizationId, Guid orderId, Outcome outcome) =>
+        realtime.Publish(organizationId, PaymentEvent, new
+        {
+            orderId,
+            linkStatus = outcome.LinkStatus,
+            paymentStatus = outcome.OrderPaymentStatus,
+        });
+
     public static async Task<LinkRow> InsertAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
         Guid organizationId,
         Guid orderId,
         Guid connectionId,
+        string provider,
         string kind,
         string externalId,
         string? shortUrl,
@@ -255,13 +314,14 @@ public static class RazorpayPayments
             insert into public.payment_links
                 (organization_id, sales_order_id, connection_id, provider, kind, external_id, short_url,
                  amount, amount_paid, currency, status, expires_at, created_by)
-            values (@org_id, @order_id, @connection_id, 'razorpay', @kind, @external_id, @short_url,
+            values (@org_id, @order_id, @connection_id, @provider, @kind, @external_id, @short_url,
                     @amount, 0, @currency, 'created', @expires_at, @created_by)
             returning {LinkColumns}
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("order_id", orderId);
         cmd.Parameters.AddWithValue("connection_id", connectionId);
+        cmd.Parameters.AddWithValue("provider", provider);
         cmd.Parameters.AddWithValue("kind", kind);
         cmd.Parameters.AddWithValue("external_id", externalId);
         cmd.Parameters.AddTyped("short_url", NpgsqlDbType.Text, shortUrl);

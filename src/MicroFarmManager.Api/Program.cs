@@ -123,6 +123,7 @@ builder.Services.AddHttpClient<IWooCommerceClient, WooCommerceClient>(client => 
     .ConfigurePrimaryHttpMessageHandler(() => PublicNetworkGuard.CreateHandler());
 builder.Services.AddSingleton<WooCommerceAuth>();
 builder.Services.AddHttpClient<IRazorpayClient, RazorpayClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
+builder.Services.AddHttpClient<IStripeClient, StripeClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddHttpClient<IWhatsAppClient, WhatsAppClient>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddScoped<WhatsAppInbox>();
 
@@ -247,6 +248,7 @@ app.MapDeliveryEndpoints();
 app.MapShopifyEndpoints();
 app.MapWooCommerceEndpoints();
 app.MapRazorpayEndpoints();
+app.MapStripeEndpoints();
 app.MapPaymentLinkEndpoints();
 app.MapWhatsAppEndpoints();
 app.MapReferralEndpoints();

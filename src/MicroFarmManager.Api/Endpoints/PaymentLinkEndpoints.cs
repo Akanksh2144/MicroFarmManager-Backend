@@ -9,13 +9,20 @@ using Npgsql;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Razorpay payment links for one sales order. Razorpay texts and emails the
-/// link to the customer; the farm can also copy it, check its status or cancel
-/// it. Payments arrive by webhook, or by "Check status" when a webhook is late.
+/// Payment links for one sales order, through the farm's Razorpay or Stripe account.
+/// Razorpay texts and emails its link to the customer; a Stripe link is a Checkout page
+/// the farm copies and shares. The farm can check a link's status or cancel it. Payments
+/// arrive by webhook, or by "Check status" when a webhook is late.
 /// </summary>
 public static class PaymentLinkEndpoints
 {
     public static readonly TimeSpan LinkLifetime = TimeSpan.FromDays(7);
+
+    /// <summary>Stripe Checkout Sessions last at most 24 hours from creation.</summary>
+    public static readonly TimeSpan StripeLinkLifetime = TimeSpan.FromHours(23).Add(TimeSpan.FromMinutes(55));
+
+    /// <param name="Provider">razorpay or stripe; by default Razorpay when connected, else Stripe.</param>
+    public sealed record CreateLinkRequest(string? Provider);
 
     private sealed record OrderRow(
         Guid Id,
@@ -27,6 +34,8 @@ public static class PaymentLinkEndpoints
         string? CustomerName,
         string? CustomerEmail,
         string? CustomerPhone);
+
+    private sealed record GatewayState(string Status, decimal AmountPaid, IReadOnlyList<GatewayPayments.CapturedPayment> Payments);
 
     public static IEndpointRouteBuilder MapPaymentLinkEndpoints(this IEndpointRouteBuilder app)
     {
@@ -40,7 +49,7 @@ public static class PaymentLinkEndpoints
         {
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
             await using var cmd = new NpgsqlCommand($"""
-                select {RazorpayPayments.LinkColumns}
+                select {GatewayPayments.LinkColumns}
                 from public.payment_links
                 where sales_order_id = @order_id and organization_id = @org_id
                 order by created_at desc
@@ -52,7 +61,7 @@ public static class PaymentLinkEndpoints
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
-                links.Add(RazorpayPayments.ReadLink(reader).ToDto());
+                links.Add(GatewayPayments.ReadLink(reader).ToDto());
             }
 
             return Results.Ok(links);
@@ -60,13 +69,23 @@ public static class PaymentLinkEndpoints
 
         group.MapPost("/", async (
             Guid orderId,
+            [FromBody] CreateLinkRequest? request,
+            HttpContext http,
             ClaimsPrincipal user,
             [FromServices] ITenantContext tenant,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
             [FromServices] IRazorpayClient razorpay,
+            [FromServices] IStripeClient stripe,
+            [FromServices] IConfiguration configuration,
             CancellationToken cancellationToken) =>
         {
+            var requested = EndpointHelpers.TrimOrNull(request?.Provider)?.ToLowerInvariant();
+            if (requested is not null && !GatewayPayments.Providers.Contains(requested))
+            {
+                return EndpointHelpers.Invalid("provider", "Provider must be razorpay or stripe.");
+            }
+
             var orgId = tenant.FarmId.Value;
             var order = await LoadOrderAsync(dataSource, orgId, orderId, cancellationToken);
             if (order is null)
@@ -84,17 +103,31 @@ public static class PaymentLinkEndpoints
                 return Conflict("This order is already settled.");
             }
 
-            var keys = await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken);
-            if (keys is null)
+            var razorpayKeys = requested is null or GatewayPayments.Razorpay
+                ? await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken)
+                : null;
+            var stripeKeys = razorpayKeys is null && requested is null or GatewayPayments.Stripe
+                ? await StripeEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken)
+                : null;
+            if (razorpayKeys is null && stripeKeys is null)
             {
-                return RazorpayEndpoints.NotConnected();
+                return requested switch
+                {
+                    GatewayPayments.Razorpay => RazorpayEndpoints.NotConnected(),
+                    GatewayPayments.Stripe => StripeEndpoints.NotConnected(),
+                    _ => StorefrontImportEndpoints.NotConnected("Razorpay or Stripe"),
+                };
             }
 
+            var provider = razorpayKeys is not null ? GatewayPayments.Razorpay : GatewayPayments.Stripe;
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
             var open = await OpenLinkAsync(conn, orgId, orderId, cancellationToken);
             if (open is not null)
             {
-                return Results.Ok(open.ToDto());
+                return open.Provider == provider
+                    ? Results.Ok(open.ToDto())
+                    : Conflict($"This order already has an open {GatewayPayments.DisplayName(open.Provider)} payment link. " +
+                        $"Cancel it to send a {GatewayPayments.DisplayName(provider)} link instead.");
             }
 
             var paidSoFar = await PaidSoFarAsync(conn, orgId, orderId, cancellationToken);
@@ -104,34 +137,70 @@ public static class PaymentLinkEndpoints
                 return Conflict("Nothing is left to pay on this order.");
             }
 
-            var expiresAt = DateTimeOffset.UtcNow.Add(LinkLifetime);
             var reference = $"{Clip(order.OrderNumber, 33)}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}";
-            RazorpayPaymentLink created;
-            try
+            var metadata = new Dictionary<string, string>
             {
-                created = await razorpay.CreatePaymentLinkAsync(keys.Value.Credentials, new RazorpayLinkRequest(
-                    amount,
-                    order.Currency,
-                    reference,
-                    $"Order {order.OrderNumber}",
-                    Clip(order.CustomerName, 100),
-                    order.CustomerEmail,
-                    order.CustomerPhone,
-                    expiresAt,
-                    new Dictionary<string, string>
-                    {
-                        ["order_id"] = order.Id.ToString(),
-                        ["order_number"] = order.OrderNumber,
-                    }), cancellationToken);
+                ["order_id"] = order.Id.ToString(),
+                ["order_number"] = order.OrderNumber,
+            };
+            Guid connectionId;
+            string externalId;
+            string? shortUrl;
+            DateTimeOffset expiresAt;
+            if (razorpayKeys is { } keys)
+            {
+                expiresAt = DateTimeOffset.UtcNow.Add(LinkLifetime);
+                RazorpayPaymentLink created;
+                try
+                {
+                    created = await razorpay.CreatePaymentLinkAsync(keys.Credentials, new RazorpayLinkRequest(
+                        amount,
+                        order.Currency,
+                        reference,
+                        $"Order {order.OrderNumber}",
+                        Clip(order.CustomerName, 100),
+                        order.CustomerEmail,
+                        order.CustomerPhone,
+                        expiresAt,
+                        metadata), cancellationToken);
+                }
+                catch (RazorpayApiException exception)
+                {
+                    return GatewayError(GatewayPayments.Razorpay, exception.Message);
+                }
+
+                (connectionId, externalId, shortUrl, expiresAt) = (keys.Connection.Id, created.Id, created.ShortUrl, created.ExpiresAt ?? expiresAt);
             }
-            catch (RazorpayApiException exception)
+            else
             {
-                return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Razorpay error");
+                var stripeAccount = stripeKeys!.Value;
+                expiresAt = DateTimeOffset.UtcNow.Add(StripeLinkLifetime);
+                var (success, cancel) = StripeEndpoints.ReturnUrls(http, configuration, tatsoi: false);
+                StripeCheckoutSession created;
+                try
+                {
+                    created = await stripe.CreateCheckoutSessionAsync(stripeAccount.Credentials, new StripeCheckoutRequest(
+                        amount,
+                        order.Currency,
+                        $"Order {order.OrderNumber}",
+                        reference,
+                        order.CustomerEmail,
+                        success,
+                        cancel,
+                        expiresAt,
+                        metadata), cancellationToken);
+                }
+                catch (StripeApiException exception)
+                {
+                    return GatewayError(GatewayPayments.Stripe, exception.Message);
+                }
+
+                (connectionId, externalId, shortUrl, expiresAt) = (stripeAccount.Connection.Id, created.Id, created.Url, created.ExpiresAt ?? expiresAt);
             }
 
-            var link = await RazorpayPayments.InsertAsync(
-                conn, null, orgId, orderId, keys.Value.Connection.Id, RazorpayPayments.LinkKind, created.Id, created.ShortUrl,
-                amount, order.Currency, created.ExpiresAt ?? expiresAt, OrganizationAuthorization.CallerId(user), cancellationToken);
+            var link = await GatewayPayments.InsertAsync(
+                conn, null, orgId, orderId, connectionId, provider, GatewayPayments.LinkKind, externalId, shortUrl,
+                amount, order.Currency, expiresAt, OrganizationAuthorization.CallerId(user), cancellationToken);
             return Results.Created($"/api/v1/orders/{orderId}/payment-links/{link.Id}", link.ToDto());
         }).RequirePermission("orders:edit");
 
@@ -142,49 +211,65 @@ public static class PaymentLinkEndpoints
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
             [FromServices] IRazorpayClient razorpay,
+            [FromServices] IStripeClient stripe,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             var orgId = tenant.FarmId.Value;
-            var keys = await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken);
-            if (keys is null)
-            {
-                return RazorpayEndpoints.NotConnected();
-            }
-
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            var link = await RazorpayPayments.FindAsync(conn, null, orgId, orderId, linkId, cancellationToken);
+            var link = await GatewayPayments.FindAsync(conn, null, orgId, orderId, linkId, cancellationToken);
             if (link is null)
             {
                 return EndpointHelpers.NotFound("Payment link not found.");
             }
 
-            string status;
-            decimal amountPaid;
-            IReadOnlyList<RazorpayPayment> payments;
-            try
+            GatewayState state;
+            if (link.Provider == GatewayPayments.Stripe)
             {
-                if (link.Kind == RazorpayPayments.CheckoutKind)
+                if (await StripeEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken) is not { } keys)
                 {
-                    var remote = await razorpay.GetOrderAsync(keys.Value.Credentials, link.ExternalId, cancellationToken);
-                    payments = await razorpay.GetOrderPaymentsAsync(keys.Value.Credentials, link.ExternalId, cancellationToken);
-                    status = remote.Status == "paid" ? "paid" : link.Status;
-                    amountPaid = remote.AmountPaid;
+                    return StripeEndpoints.NotConnected();
                 }
-                else
+
+                try
                 {
-                    var remote = await razorpay.GetPaymentLinkAsync(keys.Value.Credentials, link.ExternalId, cancellationToken);
-                    payments = remote.Payments;
-                    status = remote.Status;
-                    amountPaid = remote.AmountPaid;
+                    var session = await stripe.GetCheckoutSessionAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                    state = new GatewayState(session.LinkStatus, session.AmountPaid, session.Payments);
+                }
+                catch (StripeApiException exception)
+                {
+                    return GatewayError(GatewayPayments.Stripe, exception.Message);
                 }
             }
-            catch (RazorpayApiException exception)
+            else
             {
-                return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Razorpay error");
+                if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken) is not { } keys)
+                {
+                    return RazorpayEndpoints.NotConnected();
+                }
+
+                try
+                {
+                    if (link.Kind == GatewayPayments.CheckoutKind)
+                    {
+                        var remote = await razorpay.GetOrderAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                        var payments = await razorpay.GetOrderPaymentsAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                        state = new GatewayState(remote.Status == "paid" ? "paid" : link.Status, remote.AmountPaid, [.. GatewayPayments.Captured(payments)]);
+                    }
+                    else
+                    {
+                        var remote = await razorpay.GetPaymentLinkAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                        state = new GatewayState(remote.Status, remote.AmountPaid, [.. GatewayPayments.Captured(remote.Payments)]);
+                    }
+                }
+                catch (RazorpayApiException exception)
+                {
+                    return GatewayError(GatewayPayments.Razorpay, exception.Message);
+                }
             }
 
-            var saved = await ApplyAndReloadAsync(conn, link, status, amountPaid, payments, realtime, cancellationToken);
+            var (_, saved) = await GatewayPayments.ApplyAndPublishAsync(
+                conn, link, state.Status, state.AmountPaid, state.Payments, realtime, cancellationToken);
             return Results.Ok(saved.ToDto());
         }).RequirePermission("orders:view");
 
@@ -195,85 +280,75 @@ public static class PaymentLinkEndpoints
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
             [FromServices] IRazorpayClient razorpay,
+            [FromServices] IStripeClient stripe,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             var orgId = tenant.FarmId.Value;
-            var keys = await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken);
-            if (keys is null)
-            {
-                return RazorpayEndpoints.NotConnected();
-            }
-
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            var link = await RazorpayPayments.FindAsync(conn, null, orgId, orderId, linkId, cancellationToken);
+            var link = await GatewayPayments.FindAsync(conn, null, orgId, orderId, linkId, cancellationToken);
             if (link is null)
             {
                 return EndpointHelpers.NotFound("Payment link not found.");
             }
 
-            if (link.Kind != RazorpayPayments.LinkKind || link.Status is not ("created" or "partially_paid"))
+            if (link.Kind != GatewayPayments.LinkKind || link.Status is not ("created" or "partially_paid"))
             {
                 return Conflict("Only an unpaid payment link can be cancelled.");
             }
 
-            RazorpayPaymentLink remote;
-            try
+            GatewayState state;
+            if (link.Provider == GatewayPayments.Stripe)
             {
-                remote = await razorpay.CancelPaymentLinkAsync(keys.Value.Credentials, link.ExternalId, cancellationToken);
+                if (await StripeEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken) is not { } keys)
+                {
+                    return StripeEndpoints.NotConnected();
+                }
+
+                try
+                {
+                    var session = await stripe.ExpireCheckoutSessionAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                    state = new GatewayState(session.Paid ? "paid" : "cancelled", session.AmountPaid, session.Payments);
+                }
+                catch (StripeApiException exception)
+                {
+                    return GatewayError(GatewayPayments.Stripe, exception.Message);
+                }
             }
-            catch (RazorpayApiException exception)
+            else
             {
-                return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Razorpay error");
+                if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken) is not { } keys)
+                {
+                    return RazorpayEndpoints.NotConnected();
+                }
+
+                try
+                {
+                    var remote = await razorpay.CancelPaymentLinkAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                    state = new GatewayState(remote.Status, remote.AmountPaid, [.. GatewayPayments.Captured(remote.Payments)]);
+                }
+                catch (RazorpayApiException exception)
+                {
+                    return GatewayError(GatewayPayments.Razorpay, exception.Message);
+                }
             }
 
-            var saved = await ApplyAndReloadAsync(conn, link, remote.Status, remote.AmountPaid, remote.Payments, realtime, cancellationToken);
+            var (_, saved) = await GatewayPayments.ApplyAndPublishAsync(
+                conn, link, state.Status, state.AmountPaid, state.Payments, realtime, cancellationToken);
             return Results.Ok(saved.ToDto());
         }).RequirePermission("orders:edit");
 
         return app;
     }
 
-    private static async Task<RazorpayPayments.LinkRow> ApplyAndReloadAsync(
-        NpgsqlConnection conn,
-        RazorpayPayments.LinkRow link,
-        string status,
-        decimal amountPaid,
-        IReadOnlyList<RazorpayPayment> payments,
-        IRealtimeEventService realtime,
-        CancellationToken cancellationToken)
-    {
-        RazorpayPayments.Outcome outcome;
-        RazorpayPayments.LinkRow saved;
-        await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
-        {
-            var locked = await RazorpayPayments.FindByExternalIdAsync(conn, tx, link.OrganizationId, link.ExternalId, cancellationToken) ?? link;
-            outcome = await RazorpayPayments.ApplyAsync(conn, tx, locked, status, amountPaid, payments, cancellationToken);
-            saved = await RazorpayPayments.FindAsync(conn, tx, link.OrganizationId, link.SalesOrderId, link.Id, cancellationToken) ?? locked;
-            await tx.CommitAsync(cancellationToken);
-        }
-
-        if (outcome.OrderPaymentStatus is not null || outcome.LinkStatus != link.Status)
-        {
-            realtime.Publish(link.OrganizationId, RazorpayEndpoints.PaymentEvent, new
-            {
-                orderId = link.SalesOrderId,
-                linkStatus = outcome.LinkStatus,
-                paymentStatus = outcome.OrderPaymentStatus,
-            });
-        }
-
-        return saved;
-    }
-
-    private static async Task<RazorpayPayments.LinkRow?> OpenLinkAsync(
+    private static async Task<GatewayPayments.LinkRow?> OpenLinkAsync(
         NpgsqlConnection conn,
         Guid organizationId,
         Guid orderId,
         CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand($"""
-            select {RazorpayPayments.LinkColumns}
+            select {GatewayPayments.LinkColumns}
             from public.payment_links
             where sales_order_id = @order_id and organization_id = @org_id and kind = 'link'
               and status in ('created', 'partially_paid')
@@ -284,7 +359,7 @@ public static class PaymentLinkEndpoints
         cmd.Parameters.AddWithValue("order_id", orderId);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? RazorpayPayments.ReadLink(reader) : null;
+        return await reader.ReadAsync(cancellationToken) ? GatewayPayments.ReadLink(reader) : null;
     }
 
     private static async Task<decimal> PaidSoFarAsync(NpgsqlConnection conn, Guid organizationId, Guid orderId, CancellationToken cancellationToken)
@@ -330,6 +405,9 @@ public static class PaymentLinkEndpoints
             reader.IsDBNull(7) ? null : reader.GetString(7),
             reader.IsDBNull(8) ? null : reader.GetString(8));
     }
+
+    public static IResult GatewayError(string provider, string detail) =>
+        Results.Problem(detail, statusCode: StatusCodes.Status502BadGateway, title: $"{GatewayPayments.DisplayName(provider)} error");
 
     private static IResult Conflict(string detail) => Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Cannot request payment");
 

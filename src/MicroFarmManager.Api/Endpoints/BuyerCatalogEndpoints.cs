@@ -52,7 +52,7 @@ public sealed record FarmOutlet(
     FarmOutletZone? Zone,
     Guid FacilityId,
     DateTime LocalNow,
-    bool OnlinePayment)
+    IReadOnlyList<string> PaymentProviders)
 {
     /// <summary>prepay, on_delivery or credit: how the farm wants this outlet to pay.</summary>
     public string PaymentMode => BuyerCatalogEndpoints.PaymentModeFor(PaymentTerms);
@@ -175,7 +175,17 @@ public static class BuyerCatalogEndpoints
         outlet.CreditLimit,
         outlet.CreditLimit is null ? 0m : outstanding,
         outlet.CreditLimit is { } limit ? Math.Max(0m, limit - outstanding) : null,
-        outlet.OnlinePayment);
+        outlet.PaymentProviders.Count > 0,
+        outlet.PaymentProviders);
+
+    /// <summary>A select expression: the farm's connected payment gateways, as a sorted text[].</summary>
+    public static string PaymentProvidersSql(string organizationIdColumn) => $"""
+        array(select ic.provider::text from public.integration_connections ic
+              where ic.organization_id = {organizationIdColumn}
+                and ((ic.provider = 'razorpay' and ic.credential_type = 'razorpay_keys')
+                     or (ic.provider = 'stripe' and ic.credential_type = 'stripe_keys'))
+              order by ic.provider)
+        """;
 
     public static IResult NotServed() => Results.Problem(
         "This farm does not deliver to that outlet yet.",
@@ -194,7 +204,7 @@ public static class BuyerCatalogEndpoints
         Guid buyerLocationId,
         CancellationToken cancellationToken)
     {
-        await using var cmd = new NpgsqlCommand("""
+        await using var cmd = new NpgsqlCommand($"""
             select o.id, o.name, o.logo_url, c.id, c.name, nullif(btrim(coalesce(c.email, c.billing_email)), ''),
                    cl.id, cl.buyer_location_id, cl.name, cl.address_line1, cl.address_line2, cl.city, cl.state_province,
                    cl.postal_code, cl.country, cl.contact_name, cl.phone, cl.instructions,
@@ -209,8 +219,7 @@ public static class BuyerCatalogEndpoints
                    z.free_delivery_above,
                    f.id,
                    (now() at time zone coalesce(nullif(f.timezone, ''), nullif(o.timezone, ''), 'UTC')),
-                   exists (select 1 from public.integration_connections ic
-                           where ic.organization_id = o.id and ic.provider = 'razorpay' and ic.credential_type = 'razorpay_keys')
+                   {PaymentProvidersSql("o.id")}
             from public.customer_locations cl
             join public.customers c on c.id = cl.customer_id and c.is_active
             join public.organizations o on o.id = cl.organization_id and o.status = 'active'
@@ -279,7 +288,7 @@ public static class BuyerCatalogEndpoints
             zone,
             reader.GetGuid(31),
             reader.GetDateTime(32),
-            reader.GetBoolean(33));
+            reader.GetFieldValue<string[]>(33));
     }
 
     /// <summary>The farm's active products in the outlet's currency, priced for the outlet.</summary>
@@ -390,14 +399,16 @@ public sealed record BuyerCatalogTerms(
 public sealed record BuyerDeliveryDate(DateOnly Date, DateTime CutoffAt);
 
 /// <param name="Mode">prepay, on_delivery or credit.</param>
-/// <param name="OnlinePayment">The farm takes payment in the app (Razorpay is connected).</param>
+/// <param name="OnlinePayment">The farm takes payment in the app (Razorpay or Stripe is connected).</param>
+/// <param name="PaymentProviders">razorpay and/or stripe.</param>
 public sealed record BuyerPaymentTerms(
     string Mode,
     int? NetDays,
     decimal? CreditLimit,
     decimal Outstanding,
     decimal? Available,
-    bool OnlinePayment);
+    bool OnlinePayment,
+    IReadOnlyList<string> PaymentProviders);
 
 public sealed record BuyerCatalogResponse(
     Guid FarmId,

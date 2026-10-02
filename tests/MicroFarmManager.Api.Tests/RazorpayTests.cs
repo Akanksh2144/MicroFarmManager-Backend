@@ -44,13 +44,14 @@ public sealed class RazorpayTests
     [InlineData("paylater", "other")]
     [InlineData(null, "other")]
     public void MapsPaymentMethods(string? method, string expected) =>
-        Assert.Equal(expected, RazorpayPayments.MethodType(method));
+        Assert.Equal(expected, GatewayPayments.MethodType(method));
 
     [Fact]
     public void PaymentNumbersFitTheCodeFormat()
     {
-        Assert.Equal("rzp-pay_29qqeaq5ndmnpq", RazorpayPayments.PaymentNumber("pay_29QQeaQ5NdMnPq"));
-        Assert.True(RazorpayPayments.PaymentNumber(new string('A', 80)).Length <= 50);
+        Assert.Equal("rzp-pay_29qqeaq5ndmnpq", GatewayPayments.PaymentNumber(GatewayPayments.Razorpay, "pay_29QQeaQ5NdMnPq"));
+        Assert.Equal("stripe-pi_3nx9qq", GatewayPayments.PaymentNumber(GatewayPayments.Stripe, "pi_3Nx9QQ"));
+        Assert.True(GatewayPayments.PaymentNumber(GatewayPayments.Razorpay, new string('A', 80)).Length <= 50);
     }
 
     [Fact]

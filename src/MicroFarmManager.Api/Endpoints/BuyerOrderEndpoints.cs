@@ -17,7 +17,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// sales order (numbered ts-..., draft until the farm confirms it) priced at the outlet's
 /// prices, checked against its delivery area's days, cutoff and minimum, and its credit limit.
 /// The buyer can cancel until the farm confirms, and pay in the app when the farm has
-/// Razorpay connected.
+/// Razorpay or Stripe connected.
 /// </summary>
 public static class BuyerOrderEndpoints
 {
@@ -41,7 +41,20 @@ public static class BuyerOrderEndpoints
         string? PoNumber,
         bool? AllowSubstitutes);
 
-    public sealed record VerifyPaymentRequest(string? RazorpayOrderId, string? RazorpayPaymentId, string? RazorpaySignature);
+    /// <param name="Provider">razorpay or stripe; by default Razorpay when the farm has it, else Stripe.</param>
+    public sealed record StartPaymentRequest(string? Provider);
+
+    /// <param name="Provider">razorpay (the default) or stripe.</param>
+    /// <param name="SessionId">The Stripe Checkout Session id, for stripe.</param>
+    public sealed record VerifyPaymentRequest(
+        string? Provider,
+        string? SessionId,
+        string? RazorpayOrderId,
+        string? RazorpayPaymentId,
+        string? RazorpaySignature);
+
+    /// <summary>Tatsoi checkouts are short: Stripe allows 30 minutes to 24 hours.</summary>
+    private static readonly TimeSpan StripeCheckoutLifetime = TimeSpan.FromHours(2);
 
     public static IEndpointRouteBuilder MapBuyerOrderEndpoints(this IEndpointRouteBuilder app)
     {
@@ -380,17 +393,28 @@ public static class BuyerOrderEndpoints
     // ----------------------------------------------------------------------------- payment
 
     /// <summary>
-    /// A Razorpay order for what is left to pay, made with the farm's keys, for the app to open
-    /// Razorpay Checkout with. An unpaid one for the same amount is reused.
+    /// Starts paying what is left on the order with one of the farm's gateways: a Razorpay
+    /// order for the app to open Razorpay Checkout with, or a Stripe Checkout Session for the
+    /// app to open in the browser. An unpaid one for the same amount is reused.
     /// </summary>
     private static async Task<IResult> StartPaymentAsync(
         Guid id,
+        HttpContext http,
         ClaimsPrincipal user,
+        [FromBody] StartPaymentRequest? request,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] SecretBox secrets,
         [FromServices] IRazorpayClient razorpay,
+        [FromServices] IStripeClient stripe,
+        [FromServices] IConfiguration configuration,
         CancellationToken cancellationToken)
     {
+        var requested = EndpointHelpers.TrimOrNull(request?.Provider)?.ToLowerInvariant();
+        if (requested is not null && !GatewayPayments.Providers.Contains(requested))
+        {
+            return EndpointHelpers.Invalid("provider", "Provider must be razorpay or stripe.");
+        }
+
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         if (await BuyerAccess.LoadAsync(conn, null, user, cancellationToken) is not { } member)
         {
@@ -418,59 +442,110 @@ public static class BuyerOrderEndpoints
             return PaymentConflict("This order is already paid.");
         }
 
-        var keys = await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken);
-        if (keys is null)
+        var razorpayKeys = requested is null or GatewayPayments.Razorpay
+            ? await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken)
+            : null;
+        var stripeKeys = razorpayKeys is null && requested is null or GatewayPayments.Stripe
+            ? await StripeEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken)
+            : null;
+        if (razorpayKeys is null && stripeKeys is null)
         {
-            return PaymentConflict($"{order.FarmName} does not take payments in the app yet. Pay them on delivery or as they invoice you.");
+            return PaymentConflict(requested is null
+                ? $"{order.FarmName} does not take payments in the app yet. Pay them on delivery or as they invoice you."
+                : $"{order.FarmName} does not take {GatewayPayments.DisplayName(requested)} payments. Pick another way to pay.");
         }
 
-        var link = await OpenCheckoutAsync(conn, order.FarmId, id, due, cancellationToken);
+        var provider = razorpayKeys is not null ? GatewayPayments.Razorpay : GatewayPayments.Stripe;
+        var receipt = $"{Clip(order.Number, 33)}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}";
+        var metadata = new Dictionary<string, string>
+        {
+            ["order_id"] = order.Id.ToString(),
+            ["order_number"] = order.Number,
+            ["source"] = "tatsoi",
+        };
+        var contact = await CheckoutContactAsync(conn, member, user, cancellationToken);
+        var link = await OpenCheckoutAsync(conn, order.FarmId, id, provider, due, cancellationToken);
+
+        if (razorpayKeys is { } keys)
+        {
+            if (link is null)
+            {
+                RazorpayOrder created;
+                try
+                {
+                    created = await razorpay.CreateOrderAsync(keys.Credentials, due, order.Currency, receipt, metadata, cancellationToken);
+                }
+                catch (RazorpayApiException exception)
+                {
+                    return PaymentLinkEndpoints.GatewayError(GatewayPayments.Razorpay, exception.Message);
+                }
+
+                link = await GatewayPayments.InsertAsync(
+                    conn, null, order.FarmId, id, keys.Connection.Id, GatewayPayments.Razorpay, GatewayPayments.CheckoutKind, created.Id, null,
+                    due, order.Currency, null, OrganizationAuthorization.CallerId(user), cancellationToken);
+            }
+
+            return Results.Ok(new BuyerCheckoutResponse(
+                GatewayPayments.Razorpay,
+                link.Amount,
+                RazorpayAmounts.ToMinor(link.Amount),
+                link.Currency,
+                order.FarmName,
+                $"Order {order.Number}",
+                contact.Name,
+                contact.Email,
+                contact.Phone,
+                KeyId: keys.Connection.KeyId,
+                RazorpayOrderId: link.ExternalId));
+        }
+
+        var stripeAccount = stripeKeys!.Value;
         if (link is null)
         {
-            RazorpayOrder created;
+            var (success, cancel) = StripeEndpoints.ReturnUrls(http, configuration, tatsoi: true);
+            StripeCheckoutSession created;
             try
             {
-                created = await razorpay.CreateOrderAsync(
-                    keys.Value.Credentials,
+                created = await stripe.CreateCheckoutSessionAsync(stripeAccount.Credentials, new StripeCheckoutRequest(
                     due,
                     order.Currency,
-                    $"{Clip(order.Number, 33)}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}",
-                    new Dictionary<string, string>
-                    {
-                        ["order_id"] = order.Id.ToString(),
-                        ["order_number"] = order.Number,
-                        ["source"] = "tatsoi",
-                    },
-                    cancellationToken);
+                    $"{order.FarmName}: order {order.Number}",
+                    receipt,
+                    contact.Email,
+                    success,
+                    cancel,
+                    DateTimeOffset.UtcNow.Add(StripeCheckoutLifetime),
+                    metadata), cancellationToken);
             }
-            catch (RazorpayApiException exception)
+            catch (StripeApiException exception)
             {
-                return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Razorpay error");
+                return PaymentLinkEndpoints.GatewayError(GatewayPayments.Stripe, exception.Message);
             }
 
-            link = await RazorpayPayments.InsertAsync(
-                conn, null, order.FarmId, id, keys.Value.Connection.Id, RazorpayPayments.CheckoutKind, created.Id, null,
-                due, order.Currency, null, OrganizationAuthorization.CallerId(user), cancellationToken);
+            link = await GatewayPayments.InsertAsync(
+                conn, null, order.FarmId, id, stripeAccount.Connection.Id, GatewayPayments.Stripe, GatewayPayments.CheckoutKind, created.Id, created.Url,
+                due, order.Currency, created.ExpiresAt, OrganizationAuthorization.CallerId(user), cancellationToken);
         }
 
-        var contact = await CheckoutContactAsync(conn, member, user, cancellationToken);
         return Results.Ok(new BuyerCheckoutResponse(
-            keys.Value.Connection.KeyId,
-            link.ExternalId,
+            GatewayPayments.Stripe,
             link.Amount,
-            RazorpayAmounts.ToMinor(link.Amount),
+            StripeAmounts.ToMinor(link.Amount, link.Currency),
             link.Currency,
             order.FarmName,
             $"Order {order.Number}",
             contact.Name,
             contact.Email,
-            contact.Phone));
+            contact.Phone,
+            SessionId: link.ExternalId,
+            CheckoutUrl: link.ShortUrl));
     }
 
     /// <summary>
-    /// Records a payment Razorpay Checkout reported as successful, once its signature checks out
-    /// with the farm's key secret. The webhook records the same payment once; whichever comes
-    /// first wins.
+    /// Records a payment the app reports as finished. A Razorpay payment counts once its
+    /// Checkout signature checks out with the farm's key secret; a Stripe payment is read back
+    /// from the Checkout Session with the farm's key. The webhook records the same payment
+    /// once; whichever comes first wins.
     /// </summary>
     private static async Task<IResult> VerifyPaymentAsync(
         Guid id,
@@ -479,12 +554,26 @@ public static class BuyerOrderEndpoints
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] SecretBox secrets,
         [FromServices] IRazorpayClient razorpay,
+        [FromServices] IStripeClient stripe,
         [FromServices] IRealtimeEventService realtime,
         CancellationToken cancellationToken)
     {
-        var orderId = EndpointHelpers.TrimOrNull(request.RazorpayOrderId);
+        var provider = EndpointHelpers.TrimOrNull(request.Provider)?.ToLowerInvariant() ?? GatewayPayments.Razorpay;
+        if (!GatewayPayments.Providers.Contains(provider))
+        {
+            return EndpointHelpers.Invalid("provider", "Provider must be razorpay or stripe.");
+        }
+
+        var externalId = provider == GatewayPayments.Stripe
+            ? EndpointHelpers.TrimOrNull(request.SessionId)
+            : EndpointHelpers.TrimOrNull(request.RazorpayOrderId);
         var paymentId = EndpointHelpers.TrimOrNull(request.RazorpayPaymentId);
-        if (orderId is null || paymentId is null || EndpointHelpers.TrimOrNull(request.RazorpaySignature) is null)
+        if (provider == GatewayPayments.Stripe && externalId is null)
+        {
+            return EndpointHelpers.Invalid("sessionId", "Send the Stripe Checkout Session id.");
+        }
+
+        if (provider == GatewayPayments.Razorpay && (externalId is null || paymentId is null || EndpointHelpers.TrimOrNull(request.RazorpaySignature) is null))
         {
             return EndpointHelpers.Invalid("razorpaySignature", "Send the order id, payment id and signature Razorpay Checkout returned.");
         }
@@ -500,57 +589,60 @@ public static class BuyerOrderEndpoints
             return NotFound();
         }
 
-        var link = await RazorpayPayments.FindByExternalIdAsync(conn, null, order.FarmId, orderId, cancellationToken);
-        if (link is null || link.SalesOrderId != id || link.Kind != RazorpayPayments.CheckoutKind)
+        var link = await GatewayPayments.FindByExternalIdAsync(conn, null, order.FarmId, provider, externalId!, cancellationToken);
+        if (link is null || link.SalesOrderId != id || link.Kind != GatewayPayments.CheckoutKind)
         {
-            return EndpointHelpers.NotFound("No payment for this order with that Razorpay order id.");
+            return EndpointHelpers.NotFound($"No {GatewayPayments.DisplayName(provider)} payment for this order with that id.");
         }
 
-        var keys = await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken);
-        if (keys is null)
+        string status;
+        decimal amountPaid;
+        IReadOnlyList<GatewayPayments.CapturedPayment> payments;
+        if (provider == GatewayPayments.Stripe)
         {
-            return RazorpayEndpoints.NotConnected();
-        }
-
-        if (!RazorpayEndpoints.IsValidCheckoutSignature(orderId, paymentId, request.RazorpaySignature, keys.Value.Credentials.KeySecret))
-        {
-            return Results.Problem(
-                "Razorpay's signature for this payment does not match. If money left your account, the farm will see it once Razorpay confirms it.",
-                statusCode: StatusCodes.Status400BadRequest,
-                title: "Payment not verified");
-        }
-
-        RazorpayOrder remote;
-        IReadOnlyList<RazorpayPayment> payments;
-        try
-        {
-            remote = await razorpay.GetOrderAsync(keys.Value.Credentials, orderId, cancellationToken);
-            payments = await razorpay.GetOrderPaymentsAsync(keys.Value.Credentials, orderId, cancellationToken);
-        }
-        catch (RazorpayApiException)
-        {
-            return Results.Accepted($"/api/v1/buyer/orders/{id}", order);
-        }
-
-        RazorpayPayments.Outcome outcome;
-        await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
-        {
-            var locked = await RazorpayPayments.FindByExternalIdAsync(conn, tx, order.FarmId, orderId, cancellationToken) ?? link;
-            outcome = await RazorpayPayments.ApplyAsync(
-                conn, tx, locked, remote.Status == "paid" ? "paid" : locked.Status, remote.AmountPaid, payments, cancellationToken);
-            await tx.CommitAsync(cancellationToken);
-        }
-
-        if (outcome.OrderPaymentStatus is not null || outcome.LinkStatus != link.Status)
-        {
-            realtime.Publish(order.FarmId, RazorpayEndpoints.PaymentEvent, new
+            if (await StripeEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken) is not { } keys)
             {
-                orderId = id,
-                linkStatus = outcome.LinkStatus,
-                paymentStatus = outcome.OrderPaymentStatus,
-            });
+                return StripeEndpoints.NotConnected();
+            }
+
+            try
+            {
+                var session = await stripe.GetCheckoutSessionAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                (status, amountPaid, payments) = (session.LinkStatus, session.AmountPaid, session.Payments);
+            }
+            catch (StripeApiException)
+            {
+                return Results.Accepted($"/api/v1/buyer/orders/{id}", order);
+            }
+        }
+        else
+        {
+            if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken) is not { } keys)
+            {
+                return RazorpayEndpoints.NotConnected();
+            }
+
+            if (!RazorpayEndpoints.IsValidCheckoutSignature(link.ExternalId, paymentId!, request.RazorpaySignature, keys.Credentials.KeySecret))
+            {
+                return Results.Problem(
+                    "Razorpay's signature for this payment does not match. If money left your account, the farm will see it once Razorpay confirms it.",
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "Payment not verified");
+            }
+
+            try
+            {
+                var remote = await razorpay.GetOrderAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                var captured = await razorpay.GetOrderPaymentsAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                (status, amountPaid, payments) = (remote.Status == "paid" ? "paid" : link.Status, remote.AmountPaid, GatewayPayments.Captured(captured).ToList());
+            }
+            catch (RazorpayApiException)
+            {
+                return Results.Accepted($"/api/v1/buyer/orders/{id}", order);
+            }
         }
 
+        await GatewayPayments.ApplyAndPublishAsync(conn, link, status, amountPaid, payments, realtime, cancellationToken);
         return Results.Ok(await LoadOneAsync(conn, null, member, id, cancellationToken));
     }
 
@@ -787,8 +879,7 @@ public static class BuyerOrderEndpoints
                    coalesce((select sum(pl.amount_paid) from public.payment_links pl
                              where pl.sales_order_id = so.id and pl.organization_id = so.organization_id), 0),
                    coalesce(cl.payment_terms, c.payment_terms)::text, coalesce(cl.payment_terms_days, c.payment_terms_days)::int,
-                   exists (select 1 from public.integration_connections ic
-                           where ic.organization_id = so.organization_id and ic.provider = 'razorpay' and ic.credential_type = 'razorpay_keys'),
+                   {BuyerCatalogEndpoints.PaymentProvidersSql("so.organization_id")},
                    so.target_delivery_date, bo.created_at, bo.placed_by_name, so.currency, so.subtotal_amount, so.discount_amount,
                    so.tax_amount, bo.delivery_fee, so.total_amount, so.customer_notes, bo.po_number, bo.allow_substitutes
             from public.buyer_orders bo
@@ -824,7 +915,7 @@ public static class BuyerOrderEndpoints
                 var paid = reader.GetDecimal(9);
                 var total = reader.GetDecimal(21);
                 var mode = BuyerCatalogEndpoints.PaymentModeFor(reader.GetString(10));
-                var online = reader.GetBoolean(12);
+                var providers = reader.GetFieldValue<string[]>(12);
                 orders.Add(new BuyerOrderResponse(
                     reader.GetGuid(0),
                     reader.GetString(1),
@@ -838,7 +929,8 @@ public static class BuyerOrderEndpoints
                     paid,
                     mode,
                     mode == BuyerCatalogEndpoints.PaymentModes.Credit ? (reader.IsDBNull(11) ? 0 : reader.GetInt32(11)) : null,
-                    online && status != "cancelled" && paymentStatus is "pending" or "partially_paid" && total - paid >= 1m,
+                    providers.Length > 0 && status != "cancelled" && paymentStatus is "pending" or "partially_paid" && total - paid >= 1m,
+                    providers,
                     reader.GetFieldValue<DateOnly>(13),
                     reader.GetFieldValue<DateTimeOffset>(14),
                     reader.IsDBNull(15) ? null : reader.GetString(15),
@@ -888,22 +980,25 @@ public static class BuyerOrderEndpoints
         return orders.Select(o => o with { Lines = lines[o.Id] }).ToList();
     }
 
-    private static async Task<RazorpayPayments.LinkRow?> OpenCheckoutAsync(
-        NpgsqlConnection conn, Guid orgId, Guid orderId, decimal amount, CancellationToken cancellationToken)
+    /// <summary>An unpaid checkout for the same amount the buyer can still finish (a Stripe one with time to spare).</summary>
+    private static async Task<GatewayPayments.LinkRow?> OpenCheckoutAsync(
+        NpgsqlConnection conn, Guid orgId, Guid orderId, string provider, decimal amount, CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand($"""
-            select {RazorpayPayments.LinkColumns}
+            select {GatewayPayments.LinkColumns}
             from public.payment_links
-            where sales_order_id = @order_id and organization_id = @org_id and kind = 'checkout'
+            where sales_order_id = @order_id and organization_id = @org_id and kind = 'checkout' and provider = @provider
               and status = 'created' and amount = @amount and created_at > now() - interval '1 day'
+              and (expires_at is null or expires_at > now() + interval '15 minutes')
             order by created_at desc
             limit 1
             """, conn);
         cmd.Parameters.AddWithValue("order_id", orderId);
         cmd.Parameters.AddWithValue("org_id", orgId);
+        cmd.Parameters.AddWithValue("provider", provider);
         cmd.Parameters.AddWithValue("amount", amount);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? RazorpayPayments.ReadLink(reader) : null;
+        return await reader.ReadAsync(cancellationToken) ? GatewayPayments.ReadLink(reader) : null;
     }
 
     private static async Task<(string? Name, string? Email, string? Phone)> CheckoutContactAsync(
@@ -953,6 +1048,7 @@ public sealed record BuyerOrderLineResponse(
 /// <param name="CancelledBy">buyer or farm (the farm declined), when cancelled.</param>
 /// <param name="PaymentMode">prepay, on_delivery or credit, as the farm set it for the outlet.</param>
 /// <param name="PayOnline">The order can be paid in the app now.</param>
+/// <param name="PaymentProviders">The farm's gateways the app can pay with: razorpay and/or stripe.</param>
 /// <param name="Total">Including tax and the delivery fee.</param>
 public sealed record BuyerOrderResponse(
     Guid Id,
@@ -968,6 +1064,7 @@ public sealed record BuyerOrderResponse(
     string PaymentMode,
     int? NetDays,
     bool PayOnline,
+    IReadOnlyList<string> PaymentProviders,
     DateOnly DeliveryDate,
     DateTimeOffset PlacedAt,
     string? PlacedBy,
@@ -983,11 +1080,13 @@ public sealed record BuyerOrderResponse(
     bool CanCancel,
     IReadOnlyList<BuyerOrderLineResponse> Lines);
 
-/// <summary>What the app passes to Razorpay Checkout.</summary>
-/// <param name="AmountMinor">In paise, as Checkout expects.</param>
+/// <summary>
+/// What the app needs to take the payment: for razorpay, what it passes to Razorpay Checkout;
+/// for stripe, the Checkout page to open and the session id to verify afterwards.
+/// </summary>
+/// <param name="AmountMinor">In the currency's smallest unit (paise for INR).</param>
 public sealed record BuyerCheckoutResponse(
-    string KeyId,
-    string RazorpayOrderId,
+    string Provider,
     decimal Amount,
     long AmountMinor,
     string Currency,
@@ -995,4 +1094,8 @@ public sealed record BuyerCheckoutResponse(
     string Description,
     string? Name,
     string? Email,
-    string? Phone);
+    string? Phone,
+    string? KeyId = null,
+    string? RazorpayOrderId = null,
+    string? SessionId = null,
+    string? CheckoutUrl = null);
