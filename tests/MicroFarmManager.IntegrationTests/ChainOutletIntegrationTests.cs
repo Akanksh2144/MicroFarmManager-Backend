@@ -220,6 +220,76 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task BuyerAsksForCreditFarmOffersAndAcceptingPutsTheCustomerOnNetTerms()
+    {
+        var farm = await factory.CreateFarmAsync("credit-central");
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "credit", ("Banjara Hills", "500034"), ("Jubilee Hills", "500033"));
+        using var _buyer = buyer;
+        var outlets = await IntegrationDatabase.ScalarAsync<Guid[]>(
+            "select array_agg(id order by name) from public.buyer_locations where business_id = @id", businessId);
+        var (banjara, jubilee) = (outlets[0], outlets[1]);
+        var ask = new { farmId = farm.OrganizationId, locationId = banjara, netDays = 15, note = "We order twice a week." };
+
+        var asked = await buyer.PostExpectingAsync("/api/v1/buyer/credit-requests", ask, HttpStatusCode.OK);
+        Assert.Equal(("requested", "customer"), (asked.Text("status"), asked.Text("scope")));
+        await buyer.SendExpectingAsync(HttpMethod.Post, "/api/v1/buyer/credit-requests", ask with { locationId = jubilee }, HttpStatusCode.Conflict);
+
+        var waiting = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/credit-requests")).EnumerateArray());
+        Assert.Equal(15, waiting.GetProperty("requestedDays").GetInt32());
+        Assert.Equal("We order twice a week.", waiting.Text("note"));
+        Assert.Equal("Banjara Hills", waiting.Text("outletName"));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.system_alerts where entity_id = @id and alert_type = 'buyer_credit_request' and not is_dismissed", asked.Id()));
+
+        await buyer.SendExpectingAsync(HttpMethod.Post, $"/api/v1/buyer/credit-requests/{asked.Id()}/accept", new { }, HttpStatusCode.Conflict);
+        await farm.Client.PostExpectingAsync($"/api/v1/credit-requests/{asked.Id()}/offer", new { netDays = 30, creditLimit = 20000m }, HttpStatusCode.OK);
+        var offered = Assert.Single((await buyer.GetExpectingOkAsync("/api/v1/buyer/credit-requests")).EnumerateArray());
+        Assert.Equal(("offered", 30, 20000m), (offered.Text("status"), offered.GetProperty("offeredDays").GetInt32(), offered.GetProperty("offeredLimit").GetDecimal()));
+
+        await buyer.PostExpectingAsync($"/api/v1/buyer/credit-requests/{asked.Id()}/accept", new { }, HttpStatusCode.OK);
+        Assert.Equal("net/30/20000.00", await IntegrationDatabase.ScalarAsync<string>(
+            "select c.payment_terms::text || '/' || c.payment_terms_days || '/' || c.credit_limit from public.customers c join public.buyer_connection_requests r on r.customer_id = c.id where r.buyer_business_id = @id",
+            businessId));
+        var payment = (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{farm.OrganizationId}/catalog?locationId={jubilee}")).GetProperty("payment");
+        Assert.Equal(("credit", 30), (payment.Text("mode"), payment.GetProperty("netDays").GetInt32()));
+        Assert.Empty((await farm.Client.GetExpectingOkAsync("/api/v1/credit-requests")).EnumerateArray());
+        await buyer.SendExpectingAsync(HttpMethod.Post, "/api/v1/buyer/credit-requests", ask, HttpStatusCode.Conflict);
+    }
+
+    [IntegrationFact]
+    public async Task OutletsBilledOnTheirOwnAskForCreditSeparately()
+    {
+        var farm = await factory.CreateFarmAsync("credit-outlets");
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "credit-own", ("Banjara Hills", "500034"), ("Jubilee Hills", "500033"));
+        using var _buyer = buyer;
+        var customerId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.buyer_connection_requests where buyer_business_id = @id", businessId);
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/customers/{customerId}/account", new { billingMode = "per_location" }, HttpStatusCode.OK);
+        var outlets = await IntegrationDatabase.ScalarAsync<Guid[]>(
+            "select array_agg(id order by name) from public.buyer_locations where business_id = @id", businessId);
+        var (banjara, jubilee) = (outlets[0], outlets[1]);
+
+        var first = await buyer.PostExpectingAsync("/api/v1/buyer/credit-requests", new { farmId = farm.OrganizationId, locationId = banjara, netDays = 7 }, HttpStatusCode.OK);
+        var second = await buyer.PostExpectingAsync("/api/v1/buyer/credit-requests", new { farmId = farm.OrganizationId, locationId = jubilee, netDays = 15 }, HttpStatusCode.OK);
+        Assert.Equal("outlet", first.Text("scope"));
+
+        await farm.Client.PostExpectingAsync($"/api/v1/credit-requests/{first.Id()}/decline", new { reason = "Order a few more weeks first." }, HttpStatusCode.OK);
+        await farm.Client.PostExpectingAsync($"/api/v1/credit-requests/{second.Id()}/offer", new { netDays = 15, creditLimit = 5000m }, HttpStatusCode.OK);
+        await buyer.PostExpectingAsync($"/api/v1/buyer/credit-requests/{second.Id()}/accept", new { }, HttpStatusCode.OK);
+
+        var mine = (await buyer.GetExpectingOkAsync("/api/v1/buyer/credit-requests")).EnumerateArray().ToDictionary(r => r.GetProperty("locationId").GetGuid());
+        Assert.Equal(("declined", "Order a few more weeks first."), (mine[banjara].Text("status"), mine[banjara].Text("declineReason")));
+        Assert.Equal("accepted", mine[jubilee].Text("status"));
+        Assert.Equal("due_on_receipt", await IntegrationDatabase.ScalarAsync<string>("select payment_terms::text from public.customers where id = @id", customerId));
+        Assert.Equal("credit", (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{farm.OrganizationId}/catalog?locationId={jubilee}")).GetProperty("payment").Text("mode"));
+        Assert.Equal("on_delivery", (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{farm.OrganizationId}/catalog?locationId={banjara}")).GetProperty("payment").Text("mode"));
+
+        var again = await buyer.PostExpectingAsync("/api/v1/buyer/credit-requests", new { farmId = farm.OrganizationId, locationId = banjara, netDays = 7 }, HttpStatusCode.OK);
+        var withdrawn = await buyer.PostExpectingAsync($"/api/v1/buyer/credit-requests/{again.Id()}/turn-down", new { }, HttpStatusCode.OK);
+        Assert.Equal("withdrawn", withdrawn.Text("status"));
+    }
+
+    [IntegrationFact]
     public async Task OutletsAlreadyApprovedJoinAnAreaDrawnAroundThem()
     {
         var farm = await factory.CreateFarmAsync("chain-late-area");
