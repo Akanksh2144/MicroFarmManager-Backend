@@ -23,6 +23,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     public const string SupabaseUrl = "http://supabase.integration.test";
     public const string JwtSecret = "integration-tests-signing-secret-0123456789abcdef";
     public const string EncryptionKey = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    public const string ShopifyAppClientId = "mfm-integration-app";
+    public const string ShopifyAppClientSecret = "shpss_mfm_app_integration_secret";
 
     public FakeShopifyClient Shopify { get; } = new();
 
@@ -48,6 +50,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("Cors:AllowedOrigins:0", "http://localhost:3000");
         builder.UseSetting(SecretBox.ConfigurationKey, EncryptionKey);
         builder.UseSetting("Integrations:PublicBaseUrl", "https://api.integration.test");
+        builder.UseSetting("Shopify:AppClientId", ShopifyAppClientId);
+        builder.UseSetting("Shopify:AppClientSecret", ShopifyAppClientSecret);
+        builder.UseSetting("Shopify:RedirectUrl", "https://app.integration.test/integrations/shopify/callback");
 
         builder.ConfigureTestServices(services =>
         {

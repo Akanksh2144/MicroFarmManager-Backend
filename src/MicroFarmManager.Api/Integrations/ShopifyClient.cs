@@ -18,6 +18,11 @@ public sealed class ShopifyApiException(string message, HttpStatusCode? status =
 
 public sealed record ShopifyAccessToken(string Token, DateTimeOffset ExpiresAt);
 
+/// <param name="ExpiresAt">Null for non-expiring offline tokens.</param>
+/// <param name="RefreshToken">Only for expiring offline tokens.</param>
+/// <param name="Scope">Comma-separated scopes the merchant granted.</param>
+public sealed record ShopifyOAuthToken(string AccessToken, DateTimeOffset? ExpiresAt, string? RefreshToken, string Scope);
+
 /// <summary>The Shopify Admin REST API calls the order import needs.</summary>
 public interface IShopifyClient
 {
@@ -37,6 +42,14 @@ public interface IShopifyClient
     Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken);
 
     Task DeleteWebhookAsync(string shopDomain, string accessToken, long webhookId, CancellationToken cancellationToken);
+
+    /// <summary>Authorization code grant for MicroFarm Manager's own app; asks for an expiring offline token.</summary>
+    Task<ShopifyOAuthToken> ExchangeCodeAsync(string shopDomain, string clientId, string clientSecret, string code, CancellationToken cancellationToken);
+
+    Task<ShopifyOAuthToken> RefreshTokenAsync(string shopDomain, string clientId, string clientSecret, string refreshToken, CancellationToken cancellationToken);
+
+    /// <summary>Uninstalls the app from the store; a token Shopify already revoked is not an error.</summary>
+    Task RevokeAsync(string shopDomain, string accessToken, CancellationToken cancellationToken);
 }
 
 public sealed partial class ShopifyClient(HttpClient http, IConfiguration configuration) : IShopifyClient
@@ -127,6 +140,90 @@ public sealed partial class ShopifyClient(HttpClient http, IConfiguration config
         catch (ShopifyApiException exception) when (exception.Status == HttpStatusCode.NotFound)
         {
         }
+    }
+
+    public Task<ShopifyOAuthToken> ExchangeCodeAsync(
+        string shopDomain,
+        string clientId,
+        string clientSecret,
+        string code,
+        CancellationToken cancellationToken) =>
+        RequestOAuthTokenAsync(
+            shopDomain,
+            new Dictionary<string, string>
+            {
+                ["client_id"] = clientId,
+                ["client_secret"] = clientSecret,
+                ["code"] = code,
+                ["expiring"] = "1",
+            },
+            "Shopify did not accept the sign-in. Start connecting again from MicroFarm Manager.",
+            cancellationToken);
+
+    public Task<ShopifyOAuthToken> RefreshTokenAsync(
+        string shopDomain,
+        string clientId,
+        string clientSecret,
+        string refreshToken,
+        CancellationToken cancellationToken) =>
+        RequestOAuthTokenAsync(
+            shopDomain,
+            new Dictionary<string, string>
+            {
+                ["client_id"] = clientId,
+                ["client_secret"] = clientSecret,
+                ["grant_type"] = "refresh_token",
+                ["refresh_token"] = refreshToken,
+            },
+            "Shopify no longer accepts MicroFarm Manager's access. Disconnect and connect Shopify again.",
+            cancellationToken);
+
+    public async Task RevokeAsync(string shopDomain, string accessToken, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Delete, $"https://{shopDomain}/admin/api_permissions/current.json");
+        request.Headers.Add("X-Shopify-Access-Token", accessToken);
+        using var response = await SendRawAsync(request, shopDomain, cancellationToken);
+        if (!response.IsSuccessStatusCode
+            && response.StatusCode is not (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound))
+        {
+            throw new ShopifyApiException($"Shopify answered {(int)response.StatusCode} when removing the app.", response.StatusCode);
+        }
+    }
+
+    private async Task<ShopifyOAuthToken> RequestOAuthTokenAsync(
+        string shopDomain,
+        Dictionary<string, string> form,
+        string rejectedMessage,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"https://{shopDomain}/admin/oauth/access_token")
+        {
+            Content = new FormUrlEncodedContent(form),
+        };
+
+        using var response = await SendRawAsync(request, shopDomain, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new ShopifyApiException(
+                response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+                    ? rejectedMessage
+                    : $"Shopify answered {(int)response.StatusCode} when asked for an access token.",
+                response.StatusCode);
+        }
+
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        var token = body.TryGetProperty("access_token", out var t) ? t.GetString() : null;
+        if (string.IsNullOrEmpty(token))
+        {
+            throw new ShopifyApiException("Shopify did not return an access token.");
+        }
+
+        DateTimeOffset? expiresAt = body.TryGetProperty("expires_in", out var e) && e.TryGetInt32(out var seconds)
+            ? DateTimeOffset.UtcNow.AddSeconds(seconds)
+            : null;
+        var refresh = body.TryGetProperty("refresh_token", out var r) ? r.GetString() : null;
+        var scope = body.TryGetProperty("scope", out var s) ? s.GetString() ?? "" : "";
+        return new(token, expiresAt, string.IsNullOrEmpty(refresh) ? null : refresh, scope);
     }
 
     private async Task<HttpResponseMessage> SendAsync(

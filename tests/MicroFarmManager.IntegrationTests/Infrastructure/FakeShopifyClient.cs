@@ -44,4 +44,37 @@ public sealed class FakeShopifyClient : IShopifyClient
 
     public Task DeleteWebhookAsync(string shopDomain, string accessToken, long webhookId, CancellationToken cancellationToken) =>
         Task.CompletedTask;
+
+    /// <summary>Codes the fake accepts: a normal grant, one that expires within minutes, and one missing read_orders.</summary>
+    public const string ValidCode = "oauth-code";
+    public const string ExpiringCode = "oauth-code-expiring";
+    public const string NarrowCode = "oauth-code-narrow";
+
+    private readonly ConcurrentDictionary<string, int> _refreshes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, bool> _revoked = new(StringComparer.OrdinalIgnoreCase);
+
+    public int RefreshCount(string shopDomain) => _refreshes.GetValueOrDefault(shopDomain);
+
+    public bool WasRevoked(string shopDomain) => _revoked.ContainsKey(shopDomain);
+
+    public Task<ShopifyOAuthToken> ExchangeCodeAsync(string shopDomain, string clientId, string clientSecret, string code, CancellationToken cancellationToken) =>
+        code switch
+        {
+            ValidCode => Task.FromResult(new ShopifyOAuthToken(ValidToken, DateTimeOffset.UtcNow.AddHours(1), "shprt_refresh_1", "read_orders,read_products")),
+            ExpiringCode => Task.FromResult(new ShopifyOAuthToken(ValidToken, DateTimeOffset.UtcNow.AddMinutes(1), "shprt_refresh_1", "read_orders,read_products")),
+            NarrowCode => Task.FromResult(new ShopifyOAuthToken(ValidToken, null, null, "read_products")),
+            _ => throw new ShopifyApiException("Shopify did not accept the sign-in."),
+        };
+
+    public Task<ShopifyOAuthToken> RefreshTokenAsync(string shopDomain, string clientId, string clientSecret, string refreshToken, CancellationToken cancellationToken)
+    {
+        _refreshes.AddOrUpdate(shopDomain, 1, (_, n) => n + 1);
+        return Task.FromResult(new ShopifyOAuthToken(ValidToken, DateTimeOffset.UtcNow.AddHours(1), "shprt_refresh_2", "read_orders,read_products"));
+    }
+
+    public Task RevokeAsync(string shopDomain, string accessToken, CancellationToken cancellationToken)
+    {
+        _revoked[shopDomain] = true;
+        return Task.CompletedTask;
+    }
 }

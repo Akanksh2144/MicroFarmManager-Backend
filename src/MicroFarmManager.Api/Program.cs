@@ -118,6 +118,7 @@ builder.Services.AddHttpClient<IShopifyClient, ShopifyClient>(client => client.T
 builder.Services.AddHttpClient<IInviteEmailSender, SupabaseInviteEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddScoped<ShopifyOrderImporter>();
 builder.Services.AddSingleton<ShopifyAccessTokens>();
+builder.Services.AddSingleton<ShopifyOAuth>();
 builder.Services.AddHttpClient<IWhatsAppClient, WhatsAppClient>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddScoped<WhatsAppInbox>();
 

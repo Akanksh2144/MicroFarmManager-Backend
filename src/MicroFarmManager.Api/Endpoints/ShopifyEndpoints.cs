@@ -38,6 +38,30 @@ public static partial class ShopifyEndpoints
 
     public sealed record UpdateRequest(bool? AutoConfirm, Guid? FacilityId);
 
+    public sealed record OAuthStartRequest(string? ShopDomain, Guid? FacilityId, bool? AutoConfirm);
+
+    /// <param name="Params">Every query parameter Shopify put on the redirect back to the web app.</param>
+    public sealed record OAuthCompleteRequest(Dictionary<string, string>? Params);
+
+    public static class CredentialTypes
+    {
+        public const string OAuth = "oauth";
+        public const string ClientCredentials = "client_credentials";
+        public const string CustomAppToken = "custom_app_token";
+    }
+
+    public const string UninstalledTopic = "app/uninstalled";
+
+    /// <summary>What gets sealed and stored for a new or replaced connection.</summary>
+    private sealed record NewCredentials(
+        string CredentialType,
+        string? ClientId,
+        string? AccessToken,
+        string? ApiSecret,
+        string? RefreshToken,
+        DateTimeOffset? AccessTokenExpiresAt,
+        string? GrantedScopes);
+
     public sealed record MappingInput(string? ExternalKey, string? ExternalTitle, Guid ProductId);
 
     public sealed record MappingsRequest(IReadOnlyList<MappingInput>? Mappings);
@@ -49,9 +73,12 @@ public static partial class ShopifyEndpoints
         string? ShopName,
         Guid FacilityId,
         bool AutoConfirm,
+        string CredentialType,
         string? ClientId,
         byte[]? AccessToken,
-        byte[] ApiSecret,
+        byte[]? ApiSecret,
+        byte[]? RefreshToken,
+        DateTimeOffset? AccessTokenExpiresAt,
         long[] WebhookIds,
         DateTimeOffset? LastSyncedAt,
         string? LastError)
@@ -67,10 +94,11 @@ public static partial class ShopifyEndpoints
             [FromServices] ITenantContext tenant,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
+            [FromServices] ShopifyOAuth oauth,
             CancellationToken cancellationToken) =>
         {
             var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
-            return Results.Ok(await StatusAsync(dataSource, secrets, connection, cancellationToken));
+            return Results.Ok(await StatusAsync(dataSource, secrets, oauth, connection, cancellationToken));
         }).RequirePermission("orders:view", "organization:manage");
 
         group.MapPut("/", async (
@@ -82,6 +110,7 @@ public static partial class ShopifyEndpoints
             [FromServices] SecretBox secrets,
             [FromServices] IShopifyClient shopify,
             [FromServices] ShopifyAccessTokens tokens,
+            [FromServices] ShopifyOAuth oauth,
             [FromServices] IConfiguration configuration,
             [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
@@ -138,90 +167,139 @@ public static partial class ShopifyEndpoints
                 return Results.Problem(exception.Message, statusCode: StatusCodes.Status400BadRequest, title: "Shopify rejected the connection");
             }
 
-            var previous = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
-            if (previous is not null)
+            var credentials = clientId is null
+                ? new NewCredentials(CredentialTypes.CustomAppToken, null, legacyToken, apiSecret, null, null, null)
+                : new NewCredentials(CredentialTypes.ClientCredentials, clientId, null, apiSecret, null, null, null);
+            return await SaveConnectionAsync(
+                http, user, dataSource, secrets, shopify, tokens, oauth, configuration, loggerFactory,
+                orgId, domain, shop, token, facilityId.Value, request.AutoConfirm ?? true, credentials, cancellationToken);
+        }).RequirePermission("organization:manage");
+
+        group.MapPost("/oauth/start", async (
+            ClaimsPrincipal user,
+            [FromBody] OAuthStartRequest request,
+            [FromServices] ITenantContext tenant,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] SecretBox secrets,
+            [FromServices] ShopifyOAuth oauth,
+            CancellationToken cancellationToken) =>
+        {
+            if (!secrets.IsConfigured || !oauth.IsConfigured)
             {
-                await RemoveWebhooksAsync(shopify, secrets, tokens, previous, loggerFactory, cancellationToken);
-                tokens.Forget(previous.Id);
+                return OAuthNotConfigured();
             }
 
-            Guid connectionId;
-            try
+            var orgId = tenant.FarmId.Value;
+            var domain = NormalizeShopDomain(request.ShopDomain);
+            if (domain is null)
             {
-                await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-                await using var cmd = conn.CreateCommand();
-                cmd.CommandText = """
-                    insert into public.integration_connections
-                        (organization_id, provider, shop_domain, shop_name, facility_id, client_id,
-                         access_token_ciphertext, api_secret_ciphertext, auto_confirm, webhook_ids,
-                         last_synced_at, last_error, created_by)
-                    values (@org_id, 'shopify', @domain, @shop_name, @facility_id, @client_id, @token, @secret,
-                            @auto_confirm, '{}', null, null, @created_by)
-                    on conflict (organization_id, provider) do update set
-                        shop_domain = excluded.shop_domain,
-                        shop_name = excluded.shop_name,
-                        facility_id = excluded.facility_id,
-                        client_id = excluded.client_id,
-                        access_token_ciphertext = excluded.access_token_ciphertext,
-                        api_secret_ciphertext = excluded.api_secret_ciphertext,
-                        auto_confirm = excluded.auto_confirm,
-                        webhook_ids = '{}',
-                        last_synced_at = case
-                            when public.integration_connections.shop_domain = excluded.shop_domain
-                            then public.integration_connections.last_synced_at end,
-                        last_error = null
-                    returning id
-                    """;
-                cmd.Parameters.AddWithValue("org_id", orgId);
-                cmd.Parameters.AddWithValue("domain", domain);
-                cmd.Parameters.AddWithValue("shop_name", (object?)Clip(shop.Name, 200) ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("facility_id", facilityId.Value);
-                cmd.Parameters.AddTyped("client_id", NpgsqlDbType.Varchar, clientId);
-                cmd.Parameters.AddTyped("token", NpgsqlDbType.Bytea, legacyToken is null ? null : secrets.Seal(legacyToken, TokenContext(orgId)));
-                cmd.Parameters.AddWithValue("secret", secrets.Seal(apiSecret, SecretContext(orgId)));
-                cmd.Parameters.AddWithValue("auto_confirm", request.AutoConfirm ?? true);
-                cmd.Parameters.AddTyped("created_by", NpgsqlDbType.Uuid, OrganizationAuthorization.CallerId(user));
-                connectionId = (Guid)(await cmd.ExecuteScalarAsync(cancellationToken))!;
+                return EndpointHelpers.Invalid("shopDomain", "Enter your store's .myshopify.com address, for example green-leaf.myshopify.com.");
             }
-            catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+
+            var facilityId = await ResolveFacilityAsync(dataSource, orgId, request.FacilityId, cancellationToken);
+            if (facilityId is null)
+            {
+                return EndpointHelpers.Invalid("facilityId", "Choose an active facility for Shopify orders.");
+            }
+
+            var callerId = OrganizationAuthorization.CallerId(user);
+            if (callerId is null)
+            {
+                return Results.Unauthorized();
+            }
+
+            var state = oauth.SignState(orgId, callerId.Value, domain, facilityId, request.AutoConfirm ?? true, DateTimeOffset.UtcNow);
+            return Results.Ok(new { authorizeUrl = oauth.AuthorizeUrl(domain, state) });
+        }).RequirePermission("organization:manage");
+
+        group.MapPost("/oauth/complete", async (
+            HttpContext http,
+            ClaimsPrincipal user,
+            [FromBody] OAuthCompleteRequest request,
+            [FromServices] ITenantContext tenant,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] SecretBox secrets,
+            [FromServices] IShopifyClient shopify,
+            [FromServices] ShopifyAccessTokens tokens,
+            [FromServices] ShopifyOAuth oauth,
+            [FromServices] IConfiguration configuration,
+            [FromServices] ILoggerFactory loggerFactory,
+            CancellationToken cancellationToken) =>
+        {
+            if (!secrets.IsConfigured || !oauth.IsConfigured)
+            {
+                return OAuthNotConfigured();
+            }
+
+            var query = request.Params ?? [];
+            if (query.Count > 20 || !oauth.IsValidQuerySignature(query))
             {
                 return Results.Problem(
-                    "This Shopify store is already connected to another farm.",
-                    statusCode: StatusCodes.Status409Conflict,
-                    title: "Store already connected");
+                    "Shopify's reply could not be verified. Start connecting again from Settings.",
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "Shopify sign-in not verified");
             }
 
-            var address = $"{PublicBaseUrl(http, configuration)}/api/v1/integrations/shopify/webhooks/{connectionId}";
-            string? webhookError = null;
-            long[] webhookIds = [];
-            if (!address.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            var state = oauth.ReadState(query.GetValueOrDefault("state"), DateTimeOffset.UtcNow);
+            if (state is null)
             {
-                webhookError = "Live order updates need a public HTTPS address; use Sync now to pull orders.";
+                return Results.Problem(
+                    "This Shopify sign-in has expired. Start connecting again from Settings.",
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "Shopify sign-in expired");
             }
-            else
+
+            var orgId = tenant.FarmId.Value;
+            if (state.OrganizationId != orgId || state.UserId != OrganizationAuthorization.CallerId(user))
             {
-                try
+                return Results.Problem(
+                    "This Shopify sign-in was started by someone else or for another farm. Start connecting again.",
+                    statusCode: StatusCodes.Status403Forbidden,
+                    title: "Shopify sign-in belongs to someone else");
+            }
+
+            var domain = NormalizeShopDomain(query.GetValueOrDefault("shop"));
+            var code = EndpointHelpers.TrimOrNull(query.GetValueOrDefault("code"));
+            if (domain is null || domain != state.ShopDomain || code is null)
+            {
+                return Results.Problem(
+                    "Shopify sent back a different store than the one you started with. Start connecting again.",
+                    statusCode: StatusCodes.Status400BadRequest,
+                    title: "Shopify sign-in did not match");
+            }
+
+            var facilityId = await ResolveFacilityAsync(dataSource, orgId, state.FacilityId, cancellationToken);
+            if (facilityId is null)
+            {
+                return EndpointHelpers.Invalid("facilityId", "Choose an active facility for Shopify orders.");
+            }
+
+            ShopifyOAuthToken granted;
+            ShopifyShop shop;
+            try
+            {
+                granted = await shopify.ExchangeCodeAsync(domain, oauth.ClientId!, oauth.ClientSecret!, code, cancellationToken);
+                var missing = oauth.MissingScopes(granted.Scope);
+                if (missing.Count > 0)
                 {
-                    webhookIds = [await shopify.CreateWebhookAsync(domain, token, WebhookTopic, address, cancellationToken)];
+                    return Results.Problem(
+                        $"Shopify did not grant {string.Join(", ", missing)}. Connect again and approve every permission.",
+                        statusCode: StatusCodes.Status400BadRequest,
+                        title: "Shopify permissions missing");
                 }
-                catch (ShopifyApiException exception)
-                {
-                    webhookError = $"Live order updates could not be turned on: {exception.Message} Use Sync now to pull orders.";
-                }
-            }
 
-            await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
-            await using (var cmd = conn.CreateCommand())
+                shop = await shopify.GetShopAsync(domain, granted.AccessToken, cancellationToken);
+            }
+            catch (ShopifyApiException exception)
             {
-                cmd.CommandText = "update public.integration_connections set webhook_ids = @ids, last_error = @error where id = @id";
-                cmd.Parameters.AddWithValue("id", connectionId);
-                cmd.Parameters.AddWithValue("ids", webhookIds);
-                cmd.Parameters.AddWithValue("error", (object?)webhookError ?? DBNull.Value);
-                await cmd.ExecuteNonQueryAsync(cancellationToken);
+                return Results.Problem(exception.Message, statusCode: StatusCodes.Status400BadRequest, title: "Shopify rejected the connection");
             }
 
-            var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
-            return Results.Ok(await StatusAsync(dataSource, secrets, saved, cancellationToken));
+            var credentials = new NewCredentials(
+                CredentialTypes.OAuth, null, granted.AccessToken, null, granted.RefreshToken, granted.ExpiresAt, Clip(granted.Scope, 500));
+            return await SaveConnectionAsync(
+                http, user, dataSource, secrets, shopify, tokens, oauth, configuration, loggerFactory,
+                orgId, domain, shop, granted.AccessToken, facilityId.Value, state.AutoConfirm, credentials, cancellationToken);
         }).RequirePermission("organization:manage");
 
         group.MapPatch("/", async (
@@ -229,6 +307,7 @@ public static partial class ShopifyEndpoints
             [FromServices] ITenantContext tenant,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
+            [FromServices] ShopifyOAuth oauth,
             CancellationToken cancellationToken) =>
         {
             var orgId = tenant.FarmId.Value;
@@ -265,7 +344,7 @@ public static partial class ShopifyEndpoints
             }
 
             var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
-            return Results.Ok(await StatusAsync(dataSource, secrets, saved, cancellationToken));
+            return Results.Ok(await StatusAsync(dataSource, secrets, oauth, saved, cancellationToken));
         }).RequirePermission("organization:manage");
 
         group.MapDelete("/", async (
@@ -274,6 +353,7 @@ public static partial class ShopifyEndpoints
             [FromServices] SecretBox secrets,
             [FromServices] IShopifyClient shopify,
             [FromServices] ShopifyAccessTokens tokens,
+            [FromServices] ShopifyOAuth oauth,
             [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
@@ -283,14 +363,15 @@ public static partial class ShopifyEndpoints
                 return Results.NoContent();
             }
 
-            await RemoveWebhooksAsync(shopify, secrets, tokens, connection, loggerFactory, cancellationToken);
-            tokens.Forget(connection.Id);
+            var credentials = new TokenSource(shopify, secrets, tokens, oauth, dataSource);
+            await RemoveWebhooksAsync(credentials, connection, loggerFactory, cancellationToken);
+            if (connection.CredentialType == CredentialTypes.OAuth)
+            {
+                await RevokeAppAsync(credentials, connection, loggerFactory, cancellationToken);
+            }
 
-            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "delete from public.integration_connections where id = @id";
-            cmd.Parameters.AddWithValue("id", connection.Id);
-            await cmd.ExecuteNonQueryAsync(cancellationToken);
+            tokens.Forget(connection.Id);
+            await DeleteConnectionAsync(dataSource, connection.Id, cancellationToken);
             return Results.NoContent();
         }).RequirePermission("organization:manage");
 
@@ -300,6 +381,7 @@ public static partial class ShopifyEndpoints
             [FromServices] SecretBox secrets,
             [FromServices] IShopifyClient shopify,
             [FromServices] ShopifyAccessTokens tokens,
+            [FromServices] ShopifyOAuth oauth,
             [FromServices] ShopifyOrderImporter importer,
             CancellationToken cancellationToken) =>
         {
@@ -328,7 +410,7 @@ public static partial class ShopifyEndpoints
 
             try
             {
-                var token = await AccessTokenAsync(shopify, secrets, tokens, connection, cancellationToken);
+                var token = await AccessTokenAsync(new TokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken);
                 string? pageInfo = null;
                 for (var page = 0; page < MaxSyncPages; page++)
                 {
@@ -548,6 +630,8 @@ public static partial class ShopifyEndpoints
             HttpContext http,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
+            [FromServices] ShopifyOAuth oauth,
+            [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOrderImporter importer,
             [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
@@ -569,8 +653,11 @@ public static partial class ShopifyEndpoints
                 return Results.StatusCode(StatusCodes.Status410Gone);
             }
 
-            var apiSecret = secrets.Open(connection.ApiSecret, SecretContext(connection.OrganizationId));
-            if (!IsValidSignature(body, http.Request.Headers["X-Shopify-Hmac-Sha256"].ToString(), apiSecret))
+            var signingSecret = connection.CredentialType == CredentialTypes.OAuth
+                ? oauth.ClientSecret
+                : secrets.Open(connection.ApiSecret!, SecretContext(connection.OrganizationId));
+            if (signingSecret is null
+                || !IsValidSignature(body, http.Request.Headers["X-Shopify-Hmac-Sha256"].ToString(), signingSecret))
             {
                 return Results.Unauthorized();
             }
@@ -581,7 +668,15 @@ public static partial class ShopifyEndpoints
                 return Results.Unauthorized();
             }
 
-            if (!string.Equals(http.Request.Headers["X-Shopify-Topic"].ToString(), WebhookTopic, StringComparison.OrdinalIgnoreCase))
+            var topic = http.Request.Headers["X-Shopify-Topic"].ToString();
+            if (string.Equals(topic, UninstalledTopic, StringComparison.OrdinalIgnoreCase))
+            {
+                tokens.Forget(connection.Id);
+                await DeleteConnectionAsync(dataSource, connection.Id, cancellationToken);
+                return Results.Ok();
+            }
+
+            if (!string.Equals(topic, WebhookTopic, StringComparison.OrdinalIgnoreCase))
             {
                 return Results.Ok();
             }
@@ -602,6 +697,107 @@ public static partial class ShopifyEndpoints
             {
                 loggerFactory.CreateLogger(typeof(ShopifyEndpoints)).LogWarning(
                     "Shopify webhook order for connection {ConnectionId} was recorded as failed: {Error}", connection.Id, outcome.Error);
+            }
+
+            return Results.Ok();
+        }).AllowAnonymous().DisableAntiforgery();
+
+        // Shopify's mandatory privacy webhooks for public apps, configured once on
+        // the app (not per store) and signed with the app's client secret.
+        app.MapPost("/api/v1/integrations/shopify/compliance", async (
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ShopifyOAuth oauth,
+            [FromServices] ShopifyAccessTokens tokens,
+            [FromServices] ILoggerFactory loggerFactory,
+            CancellationToken cancellationToken) =>
+        {
+            if (http.Request.ContentLength is > MaxWebhookBytes)
+            {
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+
+            var body = await ReadBodyAsync(http.Request, cancellationToken);
+            if (body is null)
+            {
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+
+            if (oauth.ClientSecret is null
+                || !IsValidSignature(body, http.Request.Headers["X-Shopify-Hmac-Sha256"].ToString(), oauth.ClientSecret))
+            {
+                return Results.Unauthorized();
+            }
+
+            JsonElement payload;
+            try
+            {
+                using var document = JsonDocument.Parse(body);
+                payload = document.RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest();
+            }
+
+            var shopDomain = NormalizeShopDomain(
+                payload.TryGetProperty("shop_domain", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null);
+            var topic = http.Request.Headers["X-Shopify-Topic"].ToString().ToLowerInvariant();
+            var logger = loggerFactory.CreateLogger(typeof(ShopifyEndpoints));
+            if (shopDomain is null)
+            {
+                return Results.Ok();
+            }
+
+            switch (topic)
+            {
+                case "shop/redact":
+                    await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
+                    await using (var cmd = conn.CreateCommand())
+                    {
+                        cmd.CommandText = """
+                            delete from public.integration_connections
+                            where provider = 'shopify' and shop_domain = @domain
+                            returning id
+                            """;
+                        cmd.Parameters.AddWithValue("domain", shopDomain);
+                        if (await cmd.ExecuteScalarAsync(cancellationToken) is Guid removed)
+                        {
+                            tokens.Forget(removed);
+                        }
+                    }
+
+                    break;
+
+                case "customers/redact":
+                    var orderIds = payload.TryGetProperty("orders_to_redact", out var orders) && orders.ValueKind == JsonValueKind.Array
+                        ? orders.EnumerateArray()
+                            .Select(o => o.ValueKind == JsonValueKind.Number ? o.GetRawText() : o.GetString())
+                            .OfType<string>()
+                            .ToArray()
+                        : [];
+                    if (orderIds.Length > 0)
+                    {
+                        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+                        await using var cmd = conn.CreateCommand();
+                        cmd.CommandText = """
+                            update public.integration_order_imports i
+                            set payload = i.payload - 'customer' - 'email' - 'contact_email' - 'phone'
+                                - 'billing_address' - 'shipping_address' - 'note' - 'browser_ip' - 'client_details'
+                            from public.integration_connections c
+                            where c.id = i.connection_id and c.provider = 'shopify' and c.shop_domain = @domain
+                              and i.external_order_id = any(@order_ids)
+                            """;
+                        cmd.Parameters.AddWithValue("domain", shopDomain);
+                        cmd.Parameters.AddWithValue("order_ids", orderIds);
+                        await cmd.ExecuteNonQueryAsync(cancellationToken);
+                    }
+
+                    break;
+
+                case "customers/data_request":
+                    logger.LogInformation("Shopify customer data request received for {ShopDomain}.", shopDomain);
+                    break;
             }
 
             return Results.Ok();
@@ -658,10 +854,181 @@ public static partial class ShopifyEndpoints
 
     private static string SecretContext(Guid organizationId) => $"{organizationId}:shopify:api_secret";
 
+    private static string RefreshContext(Guid organizationId) => $"{organizationId}:shopify:refresh_token";
+
     private static IResult NotConfigured() => Results.Problem(
         "Integrations are not set up on this server yet.",
         statusCode: StatusCodes.Status503ServiceUnavailable,
         title: "Integrations unavailable");
+
+    private static IResult OAuthNotConfigured() => Results.Problem(
+        "Connect with Shopify is not set up on this server yet. Use your own Shopify app under Advanced instead.",
+        statusCode: StatusCodes.Status503ServiceUnavailable,
+        title: "Connect with Shopify unavailable");
+
+    /// <summary>Everything needed to get a working Admin API token for a stored connection.</summary>
+    private sealed record TokenSource(
+        IShopifyClient Shopify,
+        SecretBox Secrets,
+        ShopifyAccessTokens Tokens,
+        ShopifyOAuth OAuth,
+        NpgsqlDataSource DataSource);
+
+    private static async Task<IResult> SaveConnectionAsync(
+        HttpContext http,
+        ClaimsPrincipal user,
+        NpgsqlDataSource dataSource,
+        SecretBox secrets,
+        IShopifyClient shopify,
+        ShopifyAccessTokens tokens,
+        ShopifyOAuth oauth,
+        IConfiguration configuration,
+        ILoggerFactory loggerFactory,
+        Guid orgId,
+        string domain,
+        ShopifyShop shop,
+        string token,
+        Guid facilityId,
+        bool autoConfirm,
+        NewCredentials credentials,
+        CancellationToken cancellationToken)
+    {
+        var source = new TokenSource(shopify, secrets, tokens, oauth, dataSource);
+        var previous = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
+        if (previous is not null)
+        {
+            await RemoveWebhooksAsync(source, previous, loggerFactory, cancellationToken);
+            if (previous.CredentialType == CredentialTypes.OAuth && previous.ShopDomain != domain)
+            {
+                await RevokeAppAsync(source, previous, loggerFactory, cancellationToken);
+            }
+
+            tokens.Forget(previous.Id);
+        }
+
+        Guid connectionId;
+        try
+        {
+            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                insert into public.integration_connections
+                    (organization_id, provider, shop_domain, shop_name, facility_id, credential_type, client_id,
+                     access_token_ciphertext, api_secret_ciphertext, refresh_token_ciphertext, access_token_expires_at,
+                     granted_scopes, auto_confirm, webhook_ids, last_synced_at, last_error, created_by)
+                values (@org_id, 'shopify', @domain, @shop_name, @facility_id, @credential_type, @client_id,
+                        @token, @secret, @refresh, @expires_at, @scopes, @auto_confirm, '{}', null, null, @created_by)
+                on conflict (organization_id, provider) do update set
+                    shop_domain = excluded.shop_domain,
+                    shop_name = excluded.shop_name,
+                    facility_id = excluded.facility_id,
+                    credential_type = excluded.credential_type,
+                    client_id = excluded.client_id,
+                    access_token_ciphertext = excluded.access_token_ciphertext,
+                    api_secret_ciphertext = excluded.api_secret_ciphertext,
+                    refresh_token_ciphertext = excluded.refresh_token_ciphertext,
+                    access_token_expires_at = excluded.access_token_expires_at,
+                    granted_scopes = excluded.granted_scopes,
+                    auto_confirm = excluded.auto_confirm,
+                    webhook_ids = '{}',
+                    last_synced_at = case
+                        when public.integration_connections.shop_domain = excluded.shop_domain
+                        then public.integration_connections.last_synced_at end,
+                    last_error = null
+                returning id
+                """;
+            cmd.Parameters.AddWithValue("org_id", orgId);
+            cmd.Parameters.AddWithValue("domain", domain);
+            cmd.Parameters.AddWithValue("shop_name", (object?)Clip(shop.Name, 200) ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("facility_id", facilityId);
+            cmd.Parameters.AddWithValue("credential_type", credentials.CredentialType);
+            cmd.Parameters.AddTyped("client_id", NpgsqlDbType.Varchar, credentials.ClientId);
+            cmd.Parameters.AddTyped("token", NpgsqlDbType.Bytea,
+                credentials.AccessToken is null ? null : secrets.Seal(credentials.AccessToken, TokenContext(orgId)));
+            cmd.Parameters.AddTyped("secret", NpgsqlDbType.Bytea,
+                credentials.ApiSecret is null ? null : secrets.Seal(credentials.ApiSecret, SecretContext(orgId)));
+            cmd.Parameters.AddTyped("refresh", NpgsqlDbType.Bytea,
+                credentials.RefreshToken is null ? null : secrets.Seal(credentials.RefreshToken, RefreshContext(orgId)));
+            cmd.Parameters.AddTyped("expires_at", NpgsqlDbType.TimestampTz, credentials.AccessTokenExpiresAt);
+            cmd.Parameters.AddTyped("scopes", NpgsqlDbType.Varchar, credentials.GrantedScopes);
+            cmd.Parameters.AddWithValue("auto_confirm", autoConfirm);
+            cmd.Parameters.AddTyped("created_by", NpgsqlDbType.Uuid, OrganizationAuthorization.CallerId(user));
+            connectionId = (Guid)(await cmd.ExecuteScalarAsync(cancellationToken))!;
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            return Results.Problem(
+                "This Shopify store is already connected to another farm.",
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Store already connected");
+        }
+
+        var address = $"{PublicBaseUrl(http, configuration)}/api/v1/integrations/shopify/webhooks/{connectionId}";
+        string? webhookError = null;
+        var webhookIds = new List<long>();
+        if (!address.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            webhookError = "Live order updates need a public HTTPS address; use Sync now to pull orders.";
+        }
+        else
+        {
+            try
+            {
+                webhookIds.Add(await shopify.CreateWebhookAsync(domain, token, WebhookTopic, address, cancellationToken));
+                webhookIds.Add(await shopify.CreateWebhookAsync(domain, token, UninstalledTopic, address, cancellationToken));
+            }
+            catch (ShopifyApiException exception) when (webhookIds.Count == 0)
+            {
+                webhookError = $"Live order updates could not be turned on: {exception.Message} Use Sync now to pull orders.";
+            }
+            catch (ShopifyApiException exception)
+            {
+                loggerFactory.CreateLogger(typeof(ShopifyEndpoints)).LogWarning(
+                    exception, "Could not subscribe connection {ConnectionId} to app/uninstalled.", connectionId);
+            }
+        }
+
+        await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = "update public.integration_connections set webhook_ids = @ids, last_error = @error where id = @id";
+            cmd.Parameters.AddWithValue("id", connectionId);
+            cmd.Parameters.AddWithValue("ids", webhookIds.ToArray());
+            cmd.Parameters.AddWithValue("error", (object?)webhookError ?? DBNull.Value);
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
+        return Results.Ok(await StatusAsync(dataSource, secrets, oauth, saved, cancellationToken));
+    }
+
+    private static async Task DeleteConnectionAsync(NpgsqlDataSource dataSource, Guid connectionId, CancellationToken cancellationToken)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "delete from public.integration_connections where id = @id";
+        cmd.Parameters.AddWithValue("id", connectionId);
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task RevokeAppAsync(
+        TokenSource source,
+        ConnectionRow connection,
+        ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var token = await AccessTokenAsync(source, connection, cancellationToken);
+            await source.Shopify.RevokeAsync(connection.ShopDomain, token, cancellationToken);
+        }
+        catch (Exception exception) when (exception is ShopifyApiException or CryptographicException)
+        {
+            // The farm can still remove the app from Shopify's admin; disconnecting here must not fail.
+            loggerFactory.CreateLogger(typeof(ShopifyEndpoints)).LogWarning(
+                exception, "Could not uninstall the Shopify app for connection {ConnectionId}.", connection.Id);
+        }
+    }
 
     private static IResult NotConnected() => EndpointHelpers.NotFound("Shopify is not connected.");
 
@@ -692,12 +1059,14 @@ public static partial class ShopifyEndpoints
     private static async Task<object> StatusAsync(
         NpgsqlDataSource dataSource,
         SecretBox secrets,
+        ShopifyOAuth oauth,
         ConnectionRow? connection,
         CancellationToken cancellationToken)
     {
+        var oauthAvailable = secrets.IsConfigured && oauth.IsConfigured;
         if (connection is null)
         {
-            return new { configured = secrets.IsConfigured, connected = false };
+            return new { configured = secrets.IsConfigured, oauthAvailable, connected = false };
         }
 
         long needsMapping = 0, failed = 0;
@@ -722,10 +1091,11 @@ public static partial class ShopifyEndpoints
         return new
         {
             configured = secrets.IsConfigured,
+            oauthAvailable,
             connected = true,
             shopDomain = connection.ShopDomain,
             shopName = connection.ShopName,
-            credentialType = connection.ClientId is null ? "custom_app_token" : "client_credentials",
+            credentialType = connection.CredentialType,
             facilityId = connection.FacilityId,
             autoConfirm = connection.AutoConfirm,
             webhookActive = connection.WebhookIds.Length > 0,
@@ -747,8 +1117,9 @@ public static partial class ShopifyEndpoints
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = $"""
-            select id, organization_id, shop_domain, shop_name, facility_id, auto_confirm, client_id,
-                   access_token_ciphertext, api_secret_ciphertext, webhook_ids, last_synced_at, last_error
+            select id, organization_id, shop_domain, shop_name, facility_id, auto_confirm, credential_type, client_id,
+                   access_token_ciphertext, api_secret_ciphertext, refresh_token_ciphertext, access_token_expires_at,
+                   webhook_ids, last_synced_at, last_error
             from public.integration_connections
             where {where}
             """;
@@ -766,12 +1137,15 @@ public static partial class ShopifyEndpoints
             reader.IsDBNull(3) ? null : reader.GetString(3),
             reader.GetGuid(4),
             reader.GetBoolean(5),
-            reader.IsDBNull(6) ? null : reader.GetString(6),
-            reader.IsDBNull(7) ? null : reader.GetFieldValue<byte[]>(7),
-            reader.GetFieldValue<byte[]>(8),
-            reader.GetFieldValue<long[]>(9),
-            reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10),
-            reader.IsDBNull(11) ? null : reader.GetString(11));
+            reader.GetString(6),
+            reader.IsDBNull(7) ? null : reader.GetString(7),
+            reader.IsDBNull(8) ? null : reader.GetFieldValue<byte[]>(8),
+            reader.IsDBNull(9) ? null : reader.GetFieldValue<byte[]>(9),
+            reader.IsDBNull(10) ? null : reader.GetFieldValue<byte[]>(10),
+            reader.IsDBNull(11) ? null : reader.GetFieldValue<DateTimeOffset>(11),
+            reader.GetFieldValue<long[]>(12),
+            reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
+            reader.IsDBNull(14) ? null : reader.GetString(14));
     }
 
     private static async Task<Guid?> ResolveFacilityAsync(
@@ -793,41 +1167,112 @@ public static partial class ShopifyEndpoints
         return await cmd.ExecuteScalarAsync(cancellationToken) as Guid?;
     }
 
-    private static Task<string> AccessTokenAsync(
-        IShopifyClient shopify,
-        SecretBox secrets,
-        ShopifyAccessTokens tokens,
-        ConnectionRow connection,
-        CancellationToken cancellationToken)
+    private static Task<string> AccessTokenAsync(TokenSource source, ConnectionRow connection, CancellationToken cancellationToken)
     {
-        if (connection.ClientId is { } clientId)
+        var secrets = source.Secrets;
+        if (connection.CredentialType == CredentialTypes.ClientCredentials)
         {
-            var clientSecret = secrets.Open(connection.ApiSecret, SecretContext(connection.OrganizationId));
-            return tokens.GetAsync(shopify, connection.Id, connection.ShopDomain, clientId, clientSecret, cancellationToken);
+            var clientSecret = secrets.Open(connection.ApiSecret!, SecretContext(connection.OrganizationId));
+            return source.Tokens.GetAsync(
+                source.Shopify, connection.Id, connection.ShopDomain, connection.ClientId!, clientSecret, cancellationToken);
+        }
+
+        if (connection.CredentialType == CredentialTypes.OAuth && IsExpiring(connection.AccessTokenExpiresAt))
+        {
+            return RefreshOAuthTokenAsync(source, connection, cancellationToken);
         }
 
         return Task.FromResult(secrets.Open(connection.AccessToken!, TokenContext(connection.OrganizationId)));
     }
 
+    private static bool IsExpiring(DateTimeOffset? expiresAt) =>
+        expiresAt is { } at && at - TimeSpan.FromMinutes(5) <= DateTimeOffset.UtcNow;
+
+    /// <summary>
+    /// Refresh tokens are single use, so the row is locked while refreshing:
+    /// a concurrent caller waits, then finds the fresh token already saved.
+    /// </summary>
+    private static async Task<string> RefreshOAuthTokenAsync(TokenSource source, ConnectionRow connection, CancellationToken cancellationToken)
+    {
+        var orgId = connection.OrganizationId;
+        await using var conn = await source.DataSource.OpenConnectionAsync(cancellationToken);
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+        byte[] accessToken;
+        byte[]? refreshToken;
+        DateTimeOffset? expiresAt;
+        await using (var select = EndpointHelpers.Sql(conn, tx, """
+            select access_token_ciphertext, refresh_token_ciphertext, access_token_expires_at
+            from public.integration_connections
+            where id = @id
+            for update
+            """))
+        {
+            select.Parameters.AddWithValue("id", connection.Id);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                throw new ShopifyApiException("Shopify is no longer connected.");
+            }
+
+            accessToken = reader.GetFieldValue<byte[]>(0);
+            refreshToken = reader.IsDBNull(1) ? null : reader.GetFieldValue<byte[]>(1);
+            expiresAt = reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2);
+        }
+
+        if (!IsExpiring(expiresAt))
+        {
+            return source.Secrets.Open(accessToken, TokenContext(orgId));
+        }
+
+        if (refreshToken is null)
+        {
+            throw new ShopifyApiException("Shopify's access has expired. Disconnect and connect Shopify again.");
+        }
+
+        var refreshed = await source.Shopify.RefreshTokenAsync(
+            connection.ShopDomain,
+            source.OAuth.ClientId ?? throw new ShopifyApiException("Connect with Shopify is not set up on this server."),
+            source.OAuth.ClientSecret!,
+            source.Secrets.Open(refreshToken, RefreshContext(orgId)),
+            cancellationToken);
+
+        await using (var update = EndpointHelpers.Sql(conn, tx, """
+            update public.integration_connections
+            set access_token_ciphertext = @token,
+                refresh_token_ciphertext = coalesce(@refresh, refresh_token_ciphertext),
+                access_token_expires_at = @expires_at
+            where id = @id
+            """))
+        {
+            update.Parameters.AddWithValue("id", connection.Id);
+            update.Parameters.AddWithValue("token", source.Secrets.Seal(refreshed.AccessToken, TokenContext(orgId)));
+            update.Parameters.AddTyped("refresh", NpgsqlDbType.Bytea,
+                refreshed.RefreshToken is null ? null : source.Secrets.Seal(refreshed.RefreshToken, RefreshContext(orgId)));
+            update.Parameters.AddTyped("expires_at", NpgsqlDbType.TimestampTz, refreshed.ExpiresAt);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await tx.CommitAsync(cancellationToken);
+        return refreshed.AccessToken;
+    }
+
     private static async Task RemoveWebhooksAsync(
-        IShopifyClient shopify,
-        SecretBox secrets,
-        ShopifyAccessTokens tokens,
+        TokenSource source,
         ConnectionRow connection,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
-        if (connection.WebhookIds.Length == 0 || !secrets.IsConfigured)
+        if (connection.WebhookIds.Length == 0 || !source.Secrets.IsConfigured)
         {
             return;
         }
 
         try
         {
-            var token = await AccessTokenAsync(shopify, secrets, tokens, connection, cancellationToken);
+            var token = await AccessTokenAsync(source, connection, cancellationToken);
             foreach (var webhookId in connection.WebhookIds)
             {
-                await shopify.DeleteWebhookAsync(connection.ShopDomain, token, webhookId, cancellationToken);
+                await source.Shopify.DeleteWebhookAsync(connection.ShopDomain, token, webhookId, cancellationToken);
             }
         }
         catch (Exception exception) when (exception is ShopifyApiException or CryptographicException)
