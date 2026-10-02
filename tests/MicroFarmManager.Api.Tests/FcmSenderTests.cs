@@ -60,6 +60,17 @@ public sealed class FcmSenderTests
     public void AnythingElseIsAFailedSendThatKeepsTheToken(int status, string body) =>
         Assert.Equal(PushResult.Failed, FcmSender.Classify((HttpStatusCode)status, body));
 
+    [Theory]
+    [InlineData(403, """{"error":{"code":403,"message":"SenderId mismatch","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"SENDER_ID_MISMATCH"}]}}""", PushResult.Failed, PushResult.InvalidToken)]
+    [InlineData(403, """{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}""", PushResult.Failed, PushResult.Failed)]
+    [InlineData(404, "", PushResult.Failed, PushResult.Failed)]
+    [InlineData(404, """{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}""", PushResult.InvalidToken, PushResult.InvalidToken)]
+    public void AnotherProjectsTokenIsDeadOnlyOnceOurProjectIsProven(int status, string body, PushResult unproven, PushResult proven)
+    {
+        Assert.Equal(unproven, FcmSender.Classify((HttpStatusCode)status, body, projectConfirmed: false));
+        Assert.Equal(proven, FcmSender.Classify((HttpStatusCode)status, body, projectConfirmed: true));
+    }
+
     [Fact]
     public void AServiceAccountWithAWorkingPrivateKeyParses()
     {

@@ -63,6 +63,7 @@ public sealed class FcmSender(FirebaseServiceAccount account, ILogger<FcmSender>
     private readonly SemaphoreSlim _tokenLock = new(1, 1);
     private string? _accessToken;
     private DateTimeOffset _accessTokenExpiresAt;
+    private int _projectConfirmed;
 
     public async Task<PushResult> SendAsync(
         string deviceToken,
@@ -109,24 +110,34 @@ public sealed class FcmSender(FirebaseServiceAccount account, ILogger<FcmSender>
         using var response = await _http.SendAsync(request, cancellationToken).ConfigureAwait(false);
         if (response.IsSuccessStatusCode)
         {
+            Interlocked.Exchange(ref _projectConfirmed, 1);
             return PushResult.Sent;
         }
 
         var error = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var result = Classify(response.StatusCode, error);
+        var projectConfirmed = Volatile.Read(ref _projectConfirmed) == 1;
+        var result = Classify(response.StatusCode, error, projectConfirmed);
         if (result == PushResult.Failed)
         {
             logger.LogWarning("FCM send failed with {Status}: {Error}", (int)response.StatusCode, error);
+        }
+        else if (projectConfirmed && Classify(response.StatusCode, error, projectConfirmed: false) == PushResult.Failed)
+        {
+            logger.LogInformation("FCM token belongs to another Firebase project; removing it.");
         }
 
         return result;
     }
 
+    internal static PushResult Classify(HttpStatusCode status, string body) => Classify(status, body, projectConfirmed: false);
+
     /// <summary>
     /// Only FCM's own verdict on the token counts as dead: a wrong project or API path also
     /// answers 404 or SENDER_ID_MISMATCH for every token, and must not unregister every device.
+    /// Once a send from this process has succeeded our project is proven, so SENDER_ID_MISMATCH
+    /// then means the token was registered with another Firebase project.
     /// </summary>
-    internal static PushResult Classify(HttpStatusCode status, string body)
+    internal static PushResult Classify(HttpStatusCode status, string body, bool projectConfirmed)
     {
         try
         {
@@ -162,6 +173,11 @@ public sealed class FcmSender(FirebaseServiceAccount account, ILogger<FcmSender>
             if (status == HttpStatusCode.BadRequest
                 && (errorStatus == "INVALID_ARGUMENT" || detailCodes.Contains("INVALID_ARGUMENT"))
                 && message.Contains("registration token", StringComparison.OrdinalIgnoreCase))
+            {
+                return PushResult.InvalidToken;
+            }
+
+            if (projectConfirmed && status == HttpStatusCode.Forbidden && detailCodes.Contains("SENDER_ID_MISMATCH"))
             {
                 return PushResult.InvalidToken;
             }
