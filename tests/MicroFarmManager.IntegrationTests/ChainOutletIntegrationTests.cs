@@ -306,8 +306,13 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
         var otherCustomer = await other.CreateCustomerAsync("Someone else's cafe");
         var otherOutlet = await IntegrationDatabase.ScalarAsync<Guid>(
             "select id from public.customer_locations where customer_id = @id order by is_primary desc limit 1", otherCustomer);
-        await IntegrationDatabase.ExecuteAsync(
-            "update public.buyer_credit_requests set customer_location_id = @outlet where id = @id",
+        // The tenant foreign key now refuses this row, so it is planted with FK triggers off to prove the code check too.
+        await IntegrationDatabase.ExecuteAsync("""
+            begin;
+            set local session_replication_role = replica;
+            update public.buyer_credit_requests set customer_location_id = @outlet where id = @id;
+            commit;
+            """,
             ("outlet", otherOutlet),
             ("id", asked.Id()));
 
