@@ -227,7 +227,9 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasOne<PackagedStockRecord>()
                 .WithMany()
                 .HasForeignKey(record => new { record.PackagedStockId, record.OrganizationId })
-                .HasPrincipalKey(stock => new { stock.Id, stock.OrganizationId });
+                .HasPrincipalKey(stock => new { stock.Id, stock.OrganizationId })
+                .IsRequired()
+                .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<ProductRecord>(entity =>
