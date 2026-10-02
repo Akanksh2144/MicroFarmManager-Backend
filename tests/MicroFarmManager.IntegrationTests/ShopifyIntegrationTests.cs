@@ -87,6 +87,13 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
             select payment_status::text from public.sales_orders
             where organization_id = @id and order_number = 'shopify-1001'
             """, farm.OrganizationId));
+
+        var status = await farm.Client.GetExpectingOkAsync("/api/v1/integrations/shopify");
+        Assert.Equal(1, status.GetProperty("importedCount").GetInt64());
+        var recent = Assert.Single(status.GetProperty("recentOrders").EnumerateArray());
+        Assert.Equal("#1001", recent.Text("name"));
+        Assert.Equal("confirmed", recent.Text("status"));
+        Assert.True(recent.GetProperty("totalAmount").GetDecimal() > 0);
     }
 
     [IntegrationFact]

@@ -1069,22 +1069,56 @@ public static partial class ShopifyEndpoints
             return new { configured = secrets.IsConfigured, oauthAvailable, connected = false };
         }
 
-        long needsMapping = 0, failed = 0;
+        long needsMapping = 0, failed = 0, imported = 0;
+        var recentOrders = new List<object>();
         await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
-        await using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = """
-                select count(*) filter (where status = 'needs_mapping'),
-                       count(*) filter (where status = 'failed')
-                from public.integration_order_imports
-                where connection_id = @id
-                """;
-            cmd.Parameters.AddWithValue("id", connection.Id);
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
+            await using (var cmd = conn.CreateCommand())
             {
-                needsMapping = reader.GetInt64(0);
-                failed = reader.GetInt64(1);
+                cmd.CommandText = """
+                    select count(*) filter (where status = 'needs_mapping'),
+                           count(*) filter (where status = 'failed'),
+                           count(*) filter (where status = 'imported')
+                    from public.integration_order_imports
+                    where connection_id = @id
+                    """;
+                cmd.Parameters.AddWithValue("id", connection.Id);
+                await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    needsMapping = reader.GetInt64(0);
+                    failed = reader.GetInt64(1);
+                    imported = reader.GetInt64(2);
+                }
+            }
+
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = """
+                    select i.external_order_name, s.id, coalesce(c.name, s.delivery_recipient_name),
+                           s.total_amount, s.currency, s.status::text, coalesce(i.imported_at, i.received_at)
+                    from public.integration_order_imports i
+                    join public.sales_orders s on s.id = i.sales_order_id and s.organization_id = i.organization_id
+                    left join public.customers c on c.id = s.customer_id and c.organization_id = s.organization_id
+                    where i.connection_id = @id and i.status = 'imported'
+                    order by coalesce(i.imported_at, i.received_at) desc
+                    limit 5
+                    """;
+                cmd.Parameters.AddWithValue("id", connection.Id);
+                await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    recentOrders.Add(new
+                    {
+                        name = reader.GetString(0),
+                        salesOrderId = reader.GetGuid(1),
+                        customerName = reader.IsDBNull(2) ? null : reader.GetString(2),
+                        totalAmount = reader.GetDecimal(3),
+                        currency = reader.GetString(4).Trim(),
+                        status = reader.GetString(5),
+                        importedAt = reader.GetFieldValue<DateTimeOffset>(6),
+                    });
+                }
             }
         }
 
@@ -1103,6 +1137,8 @@ public static partial class ShopifyEndpoints
             lastError = connection.LastError,
             needsMappingCount = needsMapping,
             failedCount = failed,
+            importedCount = imported,
+            recentOrders,
         };
     }
 
