@@ -366,7 +366,7 @@ public static partial class ShopifyEndpoints
             }
 
             tokens.Forget(connection.Id);
-            await DeleteConnectionAsync(dataSource, connection.Id, cancellationToken);
+            await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
             return Results.NoContent();
         }).RequirePermission("organization:manage");
 
@@ -513,7 +513,7 @@ public static partial class ShopifyEndpoints
             if (string.Equals(topic, UninstalledTopic, StringComparison.OrdinalIgnoreCase))
             {
                 tokens.Forget(connection.Id);
-                await DeleteConnectionAsync(dataSource, connection.Id, cancellationToken);
+                await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
                 return Results.Ok();
             }
 
@@ -832,8 +832,9 @@ public static partial class ShopifyEndpoints
         await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
         await using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "update public.integration_connections set webhook_ids = @ids, last_error = @error where id = @id";
+            cmd.CommandText = "update public.integration_connections set webhook_ids = @ids, last_error = @error where id = @id and organization_id = @org_id";
             cmd.Parameters.AddWithValue("id", connectionId);
+            cmd.Parameters.AddWithValue("org_id", orgId);
             cmd.Parameters.AddWithValue("ids", webhookIds.ToArray());
             cmd.Parameters.AddWithValue("error", (object?)webhookError ?? DBNull.Value);
             await cmd.ExecuteNonQueryAsync(cancellationToken);
@@ -843,12 +844,13 @@ public static partial class ShopifyEndpoints
         return Results.Ok(await StatusAsync(dataSource, secrets, oauth, saved, cancellationToken));
     }
 
-    private static async Task DeleteConnectionAsync(NpgsqlDataSource dataSource, Guid connectionId, CancellationToken cancellationToken)
+    private static async Task DeleteConnectionAsync(NpgsqlDataSource dataSource, Guid connectionId, Guid organizationId, CancellationToken cancellationToken)
     {
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "delete from public.integration_connections where id = @id";
+        cmd.CommandText = "delete from public.integration_connections where id = @id and organization_id = @org_id";
         cmd.Parameters.AddWithValue("id", connectionId);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 

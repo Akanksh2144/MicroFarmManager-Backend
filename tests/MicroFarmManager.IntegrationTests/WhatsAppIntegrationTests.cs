@@ -55,6 +55,10 @@ public sealed class WhatsAppIntegrationTests(ApiFactory factory)
         var reconnected = await ConnectAsync(farm, NewPhoneNumberId());
         Assert.Equal(verifyToken, reconnected.Text("verifyToken"));
 
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, "/api/v1/integrations/whatsapp", new { acknowledgeOrders = false }, HttpStatusCode.OK);
+        Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
+            "select acknowledge_orders from public.whatsapp_connections where organization_id = @id", farm.OrganizationId));
+
         await farm.Client.SendExpectingAsync(HttpMethod.Delete, "/api/v1/integrations/whatsapp", null, HttpStatusCode.NoContent);
         var after = await farm.Client.GetExpectingOkAsync("/api/v1/integrations/whatsapp");
         Assert.False(after.GetProperty("connected").GetBoolean());

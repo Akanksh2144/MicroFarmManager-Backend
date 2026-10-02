@@ -392,9 +392,10 @@ public static partial class BuyerBusinessEndpoints
             }
         }
 
-        await using (var archive = EndpointHelpers.Sql(conn, tx, "update public.buyer_locations set archived_at = now() where id = @id"))
+        await using (var archive = EndpointHelpers.Sql(conn, tx, "update public.buyer_locations set archived_at = now() where id = @id and business_id = @business_id"))
         {
             archive.Parameters.AddWithValue("id", id);
+            archive.Parameters.AddWithValue("business_id", member.BusinessId);
             await archive.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -610,9 +611,10 @@ public static partial class BuyerBusinessEndpoints
             return Results.Problem("Keep at least one admin.", statusCode: StatusCodes.Status409Conflict, title: "Last admin");
         }
 
-        await using (var remove = EndpointHelpers.Sql(conn, tx, "update public.buyer_business_members set status = 'removed' where id = @id"))
+        await using (var remove = EndpointHelpers.Sql(conn, tx, "update public.buyer_business_members set status = 'removed' where id = @id and business_id = @business_id"))
         {
             remove.Parameters.AddWithValue("id", id);
+            remove.Parameters.AddWithValue("business_id", member.BusinessId);
             await remove.ExecuteNonQueryAsync(cancellationToken);
         }
 

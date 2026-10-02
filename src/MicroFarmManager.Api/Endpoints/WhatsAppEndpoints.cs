@@ -193,8 +193,9 @@ public static partial class WhatsAppEndpoints
             await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
             await using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "update public.whatsapp_connections set acknowledge_orders = @acknowledge, facility_id = @facility_id where id = @id";
+                cmd.CommandText = "update public.whatsapp_connections set acknowledge_orders = @acknowledge, facility_id = @facility_id where id = @id and organization_id = @org_id";
                 cmd.Parameters.AddWithValue("id", connection.Id);
+                cmd.Parameters.AddWithValue("org_id", orgId);
                 cmd.Parameters.AddWithValue("acknowledge", request.AcknowledgeOrders ?? connection.AcknowledgeOrders);
                 cmd.Parameters.AddWithValue("facility_id", facilityId);
                 await cmd.ExecuteNonQueryAsync(cancellationToken);

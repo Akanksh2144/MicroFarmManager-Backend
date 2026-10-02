@@ -535,8 +535,9 @@ public static class BuyerRequestEndpoints
         var remaining = await OpenOutletCountAsync(conn, tx, id, cancellationToken);
         if (requestStatus == Statuses.Pending && remaining.Open == 0)
         {
-            await using var cancel = EndpointHelpers.Sql(conn, tx, "update public.buyer_connection_requests set status = 'cancelled' where id = @id");
+            await using var cancel = EndpointHelpers.Sql(conn, tx, "update public.buyer_connection_requests set status = 'cancelled' where id = @id and buyer_business_id = @business_id");
             cancel.Parameters.AddWithValue("id", id);
+            cancel.Parameters.AddWithValue("business_id", member.BusinessId);
             await cancel.ExecuteNonQueryAsync(cancellationToken);
             requestStatus = Statuses.Cancelled;
         }
@@ -1012,8 +1013,9 @@ public static class BuyerRequestEndpoints
         }
         else if (request?.CustomerId is not null && pending.CustomerId is null)
         {
-            await using var relink = EndpointHelpers.Sql(conn, tx, "update public.buyer_connection_requests set customer_id = @customer_id where id = @id");
+            await using var relink = EndpointHelpers.Sql(conn, tx, "update public.buyer_connection_requests set customer_id = @customer_id where id = @id and organization_id = @org_id");
             relink.Parameters.AddWithValue("id", id);
+            relink.Parameters.AddWithValue("org_id", orgId);
             relink.Parameters.AddWithValue("customer_id", customerId);
             await relink.ExecuteNonQueryAsync(cancellationToken);
         }

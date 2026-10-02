@@ -342,6 +342,43 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task BuyersWithdrawOutletsCloseOutletsAndRemovePeople()
+    {
+        var farm = await factory.CreateFarmAsync("buyer-writes");
+        var code = (await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect")).Text("code");
+        var (buyer, _) = await CreateBuyerAsync("writes");
+        using var _buyer = buyer;
+        var business = await buyer.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = "Chain writes",
+            locations = new[] { Outlet("Kondapur", "500084"), Outlet("Madhapur", "500081") },
+        }, HttpStatusCode.Created);
+        var businessId = business.Id();
+        var locations = business.GetProperty("locations").EnumerateArray().Select(l => l.Id()).ToArray();
+
+        var sent = await buyer.PostExpectingAsync("/api/v1/buyer/connections", new { code }, HttpStatusCode.Created);
+        foreach (var locationId in locations)
+        {
+            await buyer.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/buyer/connections/{sent.Id()}/locations/{locationId}", null, HttpStatusCode.NoContent);
+        }
+
+        Assert.Equal("cancelled", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.buyer_connection_requests where id = @id", sent.Id()));
+
+        await buyer.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/buyer/business/locations/{locations[0]}", null, HttpStatusCode.NoContent);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select archived_at is not null from public.buyer_locations where id = @id", locations[0]));
+
+        var (_, helperId) = await CreateBuyerAsync("writes-helper");
+        var memberId = await IntegrationDatabase.ScalarAsync<Guid>(
+            $"insert into public.buyer_business_members (business_id, user_id, name, role, status) values (@id, '{helperId}', 'Helper', 'staff', 'active') returning id",
+            businessId);
+        await buyer.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/buyer/business/members/{memberId}", null, HttpStatusCode.NoContent);
+        Assert.Equal("removed", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.buyer_business_members where id = @id", memberId));
+    }
+
+    [IntegrationFact]
     public async Task RequiredOutletAddressFieldsCannotBeBlanked()
     {
         var farm = await factory.CreateFarmAsync("outlet-required");
