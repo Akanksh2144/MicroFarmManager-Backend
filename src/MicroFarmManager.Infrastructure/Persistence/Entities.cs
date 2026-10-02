@@ -261,6 +261,8 @@ public sealed class SalesOrderRecord
 
     public Guid CustomerId { get; set; }
 
+    public Guid? CustomerLocationId { get; set; }
+
     public string OrderNumber { get; set; } = string.Empty;
 
     public SalesOrderStatus Status { get; set; } = SalesOrderStatus.Draft;

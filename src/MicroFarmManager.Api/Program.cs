@@ -245,6 +245,9 @@ app.MapWhatsAppEndpoints();
 app.MapReferralEndpoints();
 app.MapBuyerConnectEndpoints();
 app.MapBuyerRequestEndpoints();
+app.MapBuyerBusinessEndpoints();
+app.MapDeliveryZoneEndpoints();
+app.MapCustomerLocationEndpoints();
 
 app.Run();
 

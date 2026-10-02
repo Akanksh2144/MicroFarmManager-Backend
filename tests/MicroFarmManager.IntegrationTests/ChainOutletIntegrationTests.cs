@@ -1,0 +1,301 @@
+using System.Net;
+using System.Text.Json;
+using MicroFarmManager.IntegrationTests.Infrastructure;
+using Xunit;
+
+namespace MicroFarmManager.IntegrationTests;
+
+[Collection(ApiCollection.Name)]
+public sealed class ChainOutletIntegrationTests(ApiFactory factory)
+{
+    [IntegrationFact]
+    public async Task FarmApprovesEachOutletAndNewOutletsInsideAnAreaJoinOnTheirOwn()
+    {
+        var farm = await factory.CreateFarmAsync("chain-approve");
+        var zone = await CreateZoneAsync(farm, "West Hyderabad", "500034", "500 081");
+        var code = (await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect")).Text("code");
+        var (buyer, _) = await CreateBuyerAsync("chain");
+        using var _buyer = buyer;
+
+        var business = await buyer.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = "Third Wave",
+            businessType = "Café",
+            yourName = "Asha Rao",
+            locations = new[]
+            {
+                Outlet("Banjara Hills", "500034"),
+                Outlet("Hitech City", "500081"),
+                Outlet("Indiranagar", "560038"),
+            },
+        }, HttpStatusCode.Created);
+        var outlets = business.GetProperty("locations").EnumerateArray().ToDictionary(l => l.Text("name"), l => l.Id());
+
+        var sent = await buyer.PostExpectingAsync("/api/v1/buyer/connections", new { code }, HttpStatusCode.Created);
+        var request = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect/requests")).EnumerateArray());
+        var rows = request.GetProperty("outlets").EnumerateArray().ToDictionary(o => o.Text("name"));
+        Assert.Equal(3, rows.Count);
+        Assert.Equal(zone, rows["Banjara Hills"].GetProperty("zoneId").GetGuid());
+        Assert.Equal(JsonValueKind.Null, rows["Indiranagar"].GetProperty("zoneId").ValueKind);
+
+        var approved = await farm.Client.PostExpectingAsync($"/api/v1/buyer-connect/requests/{sent.Id()}/approve", new
+        {
+            locations = new object[]
+            {
+                new { id = rows["Banjara Hills"].Id(), approve = true },
+                new { id = rows["Hitech City"].Id(), approve = true },
+                new { id = rows["Indiranagar"].Id(), approve = false, reason = "We do not deliver to Bengaluru yet." },
+            },
+        }, HttpStatusCode.OK);
+        var customerId = approved.GetProperty("customerId").GetGuid();
+
+        var locations = (await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}/locations")).EnumerateArray().ToList();
+        Assert.Equal(2, locations.Count(l => l.Text("status") == "active"));
+        Assert.All(locations.Where(l => l.Text("status") == "active"), l => Assert.Equal(zone, l.GetProperty("deliveryZoneId").GetGuid()));
+
+        var mine = Assert.Single((await buyer.GetExpectingOkAsync("/api/v1/buyer/connections")).EnumerateArray());
+        Assert.Equal("approved", mine.Text("status"));
+        var mineOutlets = mine.GetProperty("outlets").EnumerateArray().ToDictionary(o => o.Text("name"));
+        Assert.Equal("declined", mineOutlets["Indiranagar"].Text("decision"));
+        Assert.Equal("We do not deliver to Bengaluru yet.", mineOutlets["Indiranagar"].Text("declineReason"));
+        var terms = mineOutlets["Banjara Hills"].GetProperty("terms");
+        Assert.Equal("West Hyderabad", terms.Text("areaName"));
+        Assert.Equal("18:00", terms.Text("cutoffTime"));
+
+        var gachibowli = (await buyer.PostExpectingAsync("/api/v1/buyer/business/locations", Outlet("Gachibowli", "500 081"), HttpStatusCode.Created)).Id();
+        var kokapet = (await buyer.PostExpectingAsync("/api/v1/buyer/business/locations", Outlet("Kokapet", "500075"), HttpStatusCode.Created)).Id();
+        await buyer.PostExpectingAsync($"/api/v1/buyer/connections/{sent.Id()}/locations", new { locationIds = new[] { gachibowli, kokapet } }, HttpStatusCode.OK);
+
+        mine = Assert.Single((await buyer.GetExpectingOkAsync("/api/v1/buyer/connections")).EnumerateArray());
+        mineOutlets = mine.GetProperty("outlets").EnumerateArray().ToDictionary(o => o.Text("name"));
+        Assert.Equal("approved", mineOutlets["Gachibowli"].Text("decision"));
+        Assert.Equal("pending", mineOutlets["Kokapet"].Text("decision"));
+        Assert.True(mineOutlets["Kokapet"].GetProperty("outsideArea").GetBoolean());
+
+        var waiting = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect/requests")).EnumerateArray());
+        Assert.Equal("Kokapet", Assert.Single(waiting.GetProperty("outlets").EnumerateArray(), o => o.Text("decision") == "pending").Text("name"));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.system_alerts
+            where entity_type = 'buyer_connection_request' and entity_id = @id and not is_dismissed
+            """, sent.Id()));
+        Assert.True(outlets.ContainsKey("Hitech City"));
+    }
+
+    [IntegrationFact]
+    public async Task MovingOutOfEveryAreaSendsTheOutletBackForApproval()
+    {
+        var farm = await factory.CreateFarmAsync("chain-move");
+        await CreateZoneAsync(farm, "Central", "500034");
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "move", ("Banjara Hills", "500034"));
+        using var _buyer = buyer;
+        var locationId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.buyer_locations where business_id = @id", businessId);
+
+        await buyer.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/buyer/business/locations/{locationId}", new { postalCode = "600001" }, HttpStatusCode.OK);
+        Assert.Equal("pending", await IntegrationDatabase.ScalarAsync<string>(
+            "select status from public.customer_locations where buyer_location_id = @id and status <> 'archived'", locationId));
+        var waiting = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect/requests")).EnumerateArray());
+        Assert.Equal("pending", Assert.Single(waiting.GetProperty("outlets").EnumerateArray()).Text("decision"));
+
+        await buyer.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/buyer/business/locations/{locationId}", new { postalCode = "500034" }, HttpStatusCode.OK);
+        var customerLocation = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.customer_locations where buyer_location_id = @id and status <> 'archived'", locationId);
+        var customerId = await IntegrationDatabase.ScalarAsync<Guid>("select customer_id from public.customer_locations where id = @id", customerLocation);
+        await farm.Client.PostExpectingAsync($"/api/v1/customers/{customerId}/locations/{customerLocation}/approve", new { }, HttpStatusCode.OK);
+        Assert.Empty((await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect/requests")).EnumerateArray());
+    }
+
+    [IntegrationFact]
+    public async Task OutletManagersChooseFarmsOnlyWhenTheChainAllowsIt()
+    {
+        var farm = await factory.CreateFarmAsync("chain-roles");
+        var code = (await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect")).Text("code");
+        var (admin, _) = await CreateBuyerAsync("admin");
+        using var _admin = admin;
+        var business = await admin.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = "Chai Point",
+            locations = new[] { Outlet("Koramangala", "560034"), Outlet("HSR Layout", "560102") },
+        }, HttpStatusCode.Created);
+        var outlets = business.GetProperty("locations").EnumerateArray().ToDictionary(l => l.Text("name"), l => l.Id());
+
+        var managerEmail = $"manager-{Guid.NewGuid().ToString("N")[..10]}@integration.test";
+        await admin.PostExpectingAsync("/api/v1/buyer/business/members", new
+        {
+            email = managerEmail,
+            name = "Ravi",
+            role = "outlet_manager",
+            locationIds = new[] { outlets["Koramangala"] },
+        }, HttpStatusCode.OK);
+        var managerId = await IntegrationDatabase.CreateAuthUserAsync(managerEmail);
+        using var manager = factory.CreateClient(TestTokens.Issue(managerId, managerEmail));
+
+        var joined = await manager.GetExpectingOkAsync("/api/v1/buyer/business");
+        Assert.Equal("outlet_manager", joined.GetProperty("me").Text("role"));
+        await manager.PostExpectingAsync("/api/v1/buyer/connections", new { code, locationIds = new[] { outlets["Koramangala"] } }, HttpStatusCode.Forbidden);
+        await manager.SendExpectingAsync(HttpMethod.Patch, "/api/v1/buyer/business", new { supplierChoice = "outlets" }, HttpStatusCode.Forbidden);
+
+        await admin.SendExpectingAsync(HttpMethod.Patch, "/api/v1/buyer/business", new { supplierChoice = "outlets" }, HttpStatusCode.OK);
+        await manager.PostExpectingAsync("/api/v1/buyer/connections", new { code, locationIds = new[] { outlets["HSR Layout"] } }, HttpStatusCode.Forbidden);
+        var sent = await manager.PostExpectingAsync("/api/v1/buyer/connections", new { code, locationIds = new[] { outlets["Koramangala"] } }, HttpStatusCode.Created);
+
+        var request = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect/requests")).EnumerateArray());
+        Assert.Equal(sent.Id(), request.Id());
+        Assert.Equal("Koramangala", Assert.Single(request.GetProperty("outlets").EnumerateArray()).Text("name"));
+    }
+
+    [IntegrationFact]
+    public async Task OrdersUseTheOutletAddressTermsAndWarnings()
+    {
+        var farm = await factory.CreateFarmAsync("chain-orders");
+        var zone = await CreateZoneAsync(farm, "Central", "500034");
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "orders", ("Banjara Hills", "500034"), ("Jubilee Hills", "500034"));
+        using var _buyer = buyer;
+        var customerId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.buyer_connection_requests where buyer_business_id = @id", businessId);
+        var jubilee = (await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}/locations"))
+            .EnumerateArray().Single(l => l.Text("name") == "Jubilee Hills").Id();
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/customers/{customerId}/locations/{jubilee}", new
+        {
+            creditLimit = 100m,
+            standardDiscountPercent = 10m,
+        }, HttpStatusCode.OK);
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/customers/{customerId}/account", new { billingMode = "per_location" }, HttpStatusCode.OK);
+
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: 150m);
+        var tuesday = NextDay(DayOfWeek.Tuesday);
+        var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
+        {
+            customerId,
+            customerLocationId = jubilee,
+            status = "confirmed",
+            targetDeliveryDate = tuesday.ToString("yyyy-MM-dd"),
+            lines = new[] { new { productId, quantityOrdered = 2, unitPrice = 150m, taxRatePercent = 0m } },
+        }, HttpStatusCode.Created);
+
+        Assert.Equal(jubilee, order.GetProperty("customerLocationId").GetGuid());
+        Assert.Equal("500034", order.Text("deliveryPostalCode"));
+        Assert.Equal("Jubilee Hills road", order.Text("deliveryAddressLine1"));
+        Assert.Equal(270m, order.GetProperty("totalAmount").GetDecimal());
+        var warnings = order.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()!).ToList();
+        Assert.Contains(warnings, w => w.Contains("not Tuesday"));
+        Assert.Contains(warnings, w => w.Contains("credit limit"));
+
+        var statement = await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}/statement");
+        Assert.Equal("per_location", statement.Text("billingMode"));
+        var jubileeLine = statement.GetProperty("outlets").EnumerateArray().Single(o => o.GetProperty("locationId").GetGuid() == jubilee);
+        Assert.Equal(270m, jubileeLine.GetProperty("outstanding").GetDecimal());
+        Assert.Equal(zone, (await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}/locations"))
+            .EnumerateArray().Single(l => l.Id() == jubilee).GetProperty("deliveryZoneId").GetGuid());
+    }
+
+    [IntegrationFact]
+    public async Task APincodeBelongsToOneAreaAndRemovingItFlagsOutlets()
+    {
+        var farm = await factory.CreateFarmAsync("chain-zones");
+        var central = await CreateZoneAsync(farm, "Central", "500034", "500033");
+        var clash = await farm.Client.PostExpectingAsync("/api/v1/delivery-zones", new
+        {
+            name = "West",
+            deliveryDays = new[] { 2 },
+            postalCodes = new[] { "500034" },
+        }, HttpStatusCode.BadRequest);
+        Assert.Contains("Central", clash.GetRawText());
+
+        var match = await farm.Client.GetExpectingOkAsync("/api/v1/delivery-zones/match?postalCode=500%20033");
+        Assert.Equal(central, match.GetProperty("zoneId").GetGuid());
+
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "zones", ("Banjara Hills", "500034"));
+        using var _buyer = buyer;
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/delivery-zones/{central}", new { postalCodes = new[] { "500033" } }, HttpStatusCode.OK);
+
+        var zone = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/delivery-zones")).EnumerateArray());
+        Assert.Equal(1, zone.GetProperty("outletsOutsideArea").GetInt64());
+        var customerId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.buyer_connection_requests where buyer_business_id = @id", businessId);
+        var outlet = Assert.Single((await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}/locations")).EnumerateArray());
+        Assert.Equal("active", outlet.Text("status"));
+        Assert.True(outlet.GetProperty("outsideArea").GetBoolean());
+    }
+
+    [IntegrationFact]
+    public async Task GroupsCollectSeparateCustomersUnderOneBrand()
+    {
+        var farm = await factory.CreateFarmAsync("chain-groups");
+        var group = await farm.Client.PostExpectingAsync("/api/v1/customer-groups", new { name = "Third Wave franchise", standardDiscountPercent = 5m }, HttpStatusCode.Created);
+        await farm.Client.PostExpectingAsync("/api/v1/customer-groups", new { name = "third wave FRANCHISE" }, HttpStatusCode.BadRequest);
+        var first = await farm.CreateCustomerAsync("Third Wave Koramangala");
+        var second = await farm.CreateCustomerAsync("Third Wave Indiranagar");
+        foreach (var customerId in new[] { first, second })
+        {
+            await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/customers/{customerId}/account", new { groupId = group.Id() }, HttpStatusCode.OK);
+        }
+
+        var listed = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/customer-groups")).EnumerateArray());
+        Assert.Equal(2, listed.GetProperty("customerIds").GetArrayLength());
+
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: 100m);
+        var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
+        {
+            customerId = first,
+            lines = new[] { new { productId, quantityOrdered = 1, unitPrice = 100m, taxRatePercent = 0m } },
+        }, HttpStatusCode.Created);
+        Assert.Equal(95m, order.GetProperty("totalAmount").GetDecimal());
+    }
+
+    private static object Outlet(string name, string postalCode) => new
+    {
+        name,
+        address = $"{name} road",
+        city = "Hyderabad",
+        postalCode,
+        contactName = "Asha Rao",
+        phone = "+91 98480 11223",
+    };
+
+    private static DateOnly NextDay(DayOfWeek day)
+    {
+        var date = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(2);
+        while (date.DayOfWeek != day)
+        {
+            date = date.AddDays(1);
+        }
+
+        return date;
+    }
+
+    private static async Task<Guid> CreateZoneAsync(TestFarm farm, string name, params string[] postalCodes)
+    {
+        var zone = await farm.Client.PostExpectingAsync("/api/v1/delivery-zones", new
+        {
+            name,
+            deliveryDays = new[] { 1, 4 },
+            minimumOrderAmount = 0m,
+            postalCodes,
+        }, HttpStatusCode.Created);
+        return zone.Id();
+    }
+
+    /// <summary>A chain whose outlets the farm has approved.</summary>
+    private async Task<(HttpClient Buyer, Guid BusinessId)> ConnectedChainAsync(TestFarm farm, string label, params (string Name, string PostalCode)[] outlets)
+    {
+        var code = (await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect")).Text("code");
+        var (buyer, _) = await CreateBuyerAsync(label);
+        var business = await buyer.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = $"Chain {label}",
+            locations = outlets.Select(o => Outlet(o.Name, o.PostalCode)).ToArray(),
+        }, HttpStatusCode.Created);
+        var sent = await buyer.PostExpectingAsync("/api/v1/buyer/connections", new { code }, HttpStatusCode.Created);
+        await farm.Client.PostExpectingAsync($"/api/v1/buyer-connect/requests/{sent.Id()}/approve", new { }, HttpStatusCode.OK);
+        return (buyer, business.Id());
+    }
+
+    private async Task<(HttpClient Client, Guid UserId)> CreateBuyerAsync(string label)
+    {
+        var email = $"buyer-{label}-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        return (factory.CreateClient(TestTokens.Issue(userId, email)), userId);
+    }
+}

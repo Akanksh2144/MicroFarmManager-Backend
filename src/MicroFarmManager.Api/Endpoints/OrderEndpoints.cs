@@ -212,6 +212,7 @@ public static partial class OrderEndpoints
             [FromServices] ITenantContext tenant,
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
+            [FromServices] NpgsqlDataSource dataSource,
             CancellationToken cancellationToken) =>
         {
             if (request.CustomerId == Guid.Empty)
@@ -219,9 +220,19 @@ public static partial class OrderEndpoints
                 return EndpointHelpers.Invalid(nameof(request.CustomerId), "Customer is required.");
             }
 
+            var outlet = await OrderOutlets
+                .LoadAsync(dataSource, tenant.FarmId.Value, request.CustomerId, request.CustomerLocationId, cancellationToken)
+                .ConfigureAwait(false);
+            if (request.CustomerLocationId is not null && outlet is not { Status: "active" or "pending" })
+            {
+                return EndpointHelpers.Invalid(nameof(request.CustomerLocationId), "Pick one of this customer's open outlets.");
+            }
+
             var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+            var requestedFacility = request.FacilityId
+                ?? (outlet?.ZoneFacilityId is { } zoneFacility && scope.Allows(zoneFacility) ? zoneFacility : null);
             var (facilityId, facilityError) = await DefaultFacility
-                .ResolveAsync(db, scope, request.FacilityId, nameof(request.FacilityId), cancellationToken)
+                .ResolveAsync(db, scope, requestedFacility, nameof(request.FacilityId), cancellationToken)
                 .ConfigureAwait(false);
             if (facilityError is not null)
             {
@@ -269,23 +280,24 @@ public static partial class OrderEndpoints
                 return EndpointHelpers.Invalid(nameof(request.Currency), "Currency must be a 3-letter ISO code.");
             }
 
+            var site = outlet is { IsPrimary: false } ? outlet : null;
             var recipientName = string.IsNullOrWhiteSpace(request.DeliveryRecipientName)
-                ? (customer.ContactName ?? customer.Name)
+                ? (site?.ContactName ?? customer.ContactName ?? customer.Name)
                 : request.DeliveryRecipientName.Trim();
 
             var address1 = string.IsNullOrWhiteSpace(request.DeliveryAddressLine1)
-                ? customer.DeliveryAddressLine1
+                ? site?.AddressLine1 ?? customer.DeliveryAddressLine1
                 : request.DeliveryAddressLine1.Trim();
-            var address2 = request.DeliveryAddressLine2 ?? customer.DeliveryAddressLine2;
+            var address2 = request.DeliveryAddressLine2 ?? (site is null ? customer.DeliveryAddressLine2 : site.AddressLine2);
             var city = string.IsNullOrWhiteSpace(request.DeliveryCity)
-                ? customer.DeliveryCity
+                ? site?.City ?? customer.DeliveryCity
                 : request.DeliveryCity.Trim();
-            var state = request.DeliveryStateProvince ?? customer.DeliveryStateProvince;
+            var state = request.DeliveryStateProvince ?? (site is null ? customer.DeliveryStateProvince : site.StateProvince);
             var postal = string.IsNullOrWhiteSpace(request.DeliveryPostalCode)
-                ? customer.DeliveryPostalCode
+                ? site?.PostalCode ?? customer.DeliveryPostalCode
                 : request.DeliveryPostalCode.Trim();
             var country = string.IsNullOrWhiteSpace(request.DeliveryCountry)
-                ? customer.DeliveryCountry
+                ? site?.Country ?? customer.DeliveryCountry
                 : request.DeliveryCountry.Trim().ToUpperInvariant();
 
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
@@ -344,7 +356,8 @@ public static partial class OrderEndpoints
                     return EndpointHelpers.Invalid($"Lines[{i}].ProductId", pricing.Error!);
                 }
 
-                var amounts = OrderAmounts.Line(lineReq.QuantityOrdered, priced.UnitPrice, priced.TaxRatePercent, lineReq.DiscountPercent);
+                var discount = lineReq.DiscountPercent ?? outlet?.DefaultDiscount ?? customer.StandardDiscountPercent;
+                var amounts = OrderAmounts.Line(lineReq.QuantityOrdered, priced.UnitPrice, priced.TaxRatePercent, discount);
                 lineAmounts.Add(amounts);
 
                 lineRecords.Add(new SalesOrderLineRecord
@@ -377,6 +390,7 @@ public static partial class OrderEndpoints
                 OrganizationId = tenant.FarmId.Value,
                 FacilityId = facilityId,
                 CustomerId = request.CustomerId,
+                CustomerLocationId = outlet?.Id,
                 OrderNumber = orderNumber,
                 Status = initialStatus,
                 FulfillmentStatus = OrderFulfillmentStatus.Unfulfilled,
@@ -398,16 +412,27 @@ public static partial class OrderEndpoints
                 DeliveryStateProvince = state,
                 DeliveryPostalCode = postal,
                 DeliveryCountry = country.Length == 2 ? country : "US",
-                DeliveryInstructions = request.DeliveryInstructions ?? customer.DeliveryInstructions,
+                DeliveryInstructions = request.DeliveryInstructions ?? (site is null ? customer.DeliveryInstructions : site.Instructions),
                 CustomerNotes = request.CustomerNotes?.Trim(),
                 InternalNotes = request.InternalNotes?.Trim(),
                 UpdatedByUserId = userId != Guid.Empty ? userId : null,
             };
 
+            List<string>? warnings = null;
+            if (outlet is not null)
+            {
+                var outstanding = outlet.CreditLimit is null
+                    ? 0m
+                    : await OrderOutlets.OutstandingAsync(dataSource, orgId, request.CustomerId, outlet, cancellationToken).ConfigureAwait(false);
+                warnings = OrderOutlets.Warnings(outlet, targetDeliveryDate, header.Total, outstanding, currency);
+            }
+
             db.SalesOrders.Add(order);
             db.SalesOrderLines.AddRange(lineRecords);
 
-            IResult CreatedResult() => Results.Created($"/api/v1/orders/{order.Id}", OrderDetailResponse.From(order, customer.Name, lineRecords));
+            IResult CreatedResult() => Results.Created(
+                $"/api/v1/orders/{order.Id}",
+                OrderDetailResponse.From(order, customer.Name, lineRecords) with { Warnings = warnings is { Count: > 0 } ? warnings : null });
 
             for (var attempt = 1; generatedNumber && attempt < MaxOrderNumberAttempts; attempt++)
             {
@@ -954,7 +979,8 @@ public sealed record CreateOrderLineItem
     public int QuantityOrdered { get; init; }
     public decimal? UnitPrice { get; init; }
     public decimal? TaxRatePercent { get; init; }
-    public decimal DiscountPercent { get; init; }
+    /// <summary>Null uses the outlet's discount, else the customer's, else the customer group's.</summary>
+    public decimal? DiscountPercent { get; init; }
     public string? Notes { get; init; }
 }
 
@@ -1079,6 +1105,8 @@ internal sealed class ProductPricingRow
 public sealed record CreateOrderRequest
 {
     public Guid CustomerId { get; init; }
+    /// <summary>The outlet to deliver to; null is the customer's main address.</summary>
+    public Guid? CustomerLocationId { get; init; }
     public Guid? FacilityId { get; init; }
     public string? OrderNumber { get; init; }
     public string? Status { get; init; }
@@ -1243,8 +1271,12 @@ public sealed record OrderDetailResponse(
     string? InternalNotes,
     IReadOnlyList<OrderLineResponse> Lines,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt)
+    DateTimeOffset UpdatedAt,
+    Guid? CustomerLocationId)
 {
+    /// <summary>Set when an order is created: delivery day, minimum or credit concerns. None of them blocked the order.</summary>
+    public IReadOnlyList<string>? Warnings { get; init; }
+
     public static OrderDetailResponse From(
         SalesOrderRecord record,
         string customerName,
@@ -1280,5 +1312,6 @@ public sealed record OrderDetailResponse(
         record.InternalNotes,
         lines.Select(OrderLineResponse.From).ToList(),
         record.CreatedAt,
-        record.UpdatedAt);
+        record.UpdatedAt,
+        record.CustomerLocationId);
 }
