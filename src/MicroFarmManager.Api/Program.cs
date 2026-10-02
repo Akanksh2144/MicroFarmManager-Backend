@@ -5,6 +5,7 @@ using MicroFarmManager.Api.Errors;
 using MicroFarmManager.Api.Hosting;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Json;
+using MicroFarmManager.Api.Mcp;
 using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Http.Timeouts;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -82,6 +83,7 @@ builder.Services.ConfigureHttpJsonOptions(options =>
     options.SerializerOptions.Converters.Add(new UtcDateTimeOffsetConverter()));
 builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 builder.Services.AddSupabaseAuthentication(builder.Configuration, builder.Environment);
+builder.Services.AddMcpTokenAuthentication();
 
 // Railway terminates TLS and appends the client address; only the hop it adds is trusted.
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
@@ -126,6 +128,7 @@ builder.Services.AddHttpClient<IRazorpayClient, RazorpayClient>(client => client
 builder.Services.AddHttpClient<IStripeClient, StripeClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddHttpClient<IWhatsAppClient, WhatsAppClient>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddScoped<WhatsAppInbox>();
+builder.Services.AddMicroFarmMcp();
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Outside Development the API refuses to start without an
@@ -258,6 +261,8 @@ app.MapBuyerBusinessEndpoints();
 app.MapBuyerCatalogEndpoints();
 app.MapBuyerOrderEndpoints();
 app.MapBuyerCreditEndpoints();
+app.MapMcpTokenEndpoints();
+app.MapMicroFarmMcp();
 app.MapBuyerDeviceEndpoints();
 app.MapDeliveryZoneEndpoints();
 app.MapCustomerLocationEndpoints();

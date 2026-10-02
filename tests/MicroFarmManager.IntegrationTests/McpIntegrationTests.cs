@@ -1,0 +1,246 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
+using MicroFarmManager.Api.Mcp;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Domain.Common;
+using MicroFarmManager.Infrastructure.Tenancy;
+using MicroFarmManager.IntegrationTests.Infrastructure;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using ModelContextProtocol.Client;
+using ModelContextProtocol.Protocol;
+using Npgsql;
+using Xunit;
+
+namespace MicroFarmManager.IntegrationTests;
+
+[Collection(ApiCollection.Name)]
+public sealed class McpIntegrationTests(ApiFactory factory)
+{
+    private const string TokensPath = "/api/v1/mcp-tokens";
+
+    private static readonly string[] AllTools =
+    [
+        "get_customer", "get_order", "harvest_schedule", "list_batches", "list_customers", "list_inventory", "list_orders",
+        "list_tasks", "open_payment_links", "packaged_stock", "sales_summary", "sowing_plan", "unpaid_orders",
+    ];
+
+    [IntegrationFact]
+    public async Task OwnersCreateAndRevokeTokensThatOnlyWorkOnMcp()
+    {
+        var farm = await factory.CreateFarmAsync("mcp-tokens");
+
+        await farm.Client.PostExpectingAsync(TokensPath, new { name = " ", expiresInDays = 90 }, HttpStatusCode.BadRequest);
+        await farm.Client.PostExpectingAsync(TokensPath, new { name = "Cursor", expiresInDays = 7 }, HttpStatusCode.BadRequest);
+
+        var created = await farm.Client.PostExpectingAsync(TokensPath, new { name = "Claude on my laptop", expiresInDays = 90 }, HttpStatusCode.Created);
+        var secret = created.Text("secret");
+        Assert.True(McpTokens.IsWellFormed(secret));
+        var token = created.GetProperty("token");
+        Assert.Equal("Claude on my laptop", token.Text("name"));
+        Assert.Equal("active", token.Text("status"));
+        Assert.Equal(secret[..11], token.Text("prefix"));
+        Assert.InRange(token.GetProperty("expiresAt").GetDateTimeOffset(), DateTimeOffset.UtcNow.AddDays(89), DateTimeOffset.UtcNow.AddDays(91));
+
+        var forever = await farm.Client.PostExpectingAsync(TokensPath, new { name = "Server", expiresInDays = (int?)null }, HttpStatusCode.Created);
+        Assert.Equal(JsonValueKind.Null, forever.GetProperty("token").GetProperty("expiresAt").ValueKind);
+
+        var list = await farm.Client.GetExpectingOkAsync(TokensPath);
+        Assert.Equal(2, list.GetArrayLength());
+        Assert.DoesNotContain(secret, list.GetRawText(), StringComparison.Ordinal);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.mcp_tokens where organization_id = @id and position(convert_to('mfm_ro_', 'UTF8') in token_hash) > 0",
+            farm.OrganizationId));
+
+        // The token reads through /mcp only, and a Supabase session can't use /mcp.
+        using (var rest = factory.CreateClient(secret))
+        {
+            Assert.Equal(HttpStatusCode.Unauthorized, (await rest.GetAsync("/api/v1/orders")).StatusCode);
+        }
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await farm.Client.PostAsync("/mcp", JsonContent("{}"))).StatusCode);
+        await using (var client = await ConnectAsync(secret))
+        {
+            var tools = await client.ListToolsAsync();
+            Assert.Equal(AllTools, tools.Select(t => t.Name).Order(StringComparer.Ordinal).ToArray());
+            Assert.All(tools, t => Assert.True(t.ProtocolTool.Annotations?.ReadOnlyHint));
+            var prompts = await client.ListPromptsAsync();
+            Assert.Contains(prompts, p => p.Name == "plan_tomorrows_harvest");
+        }
+
+        Assert.NotNull(await IntegrationDatabase.ScalarAsync<DateTime?>(
+            "select max(last_used_at) from public.mcp_tokens where organization_id = @id", farm.OrganizationId));
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Delete, $"{TokensPath}/{token.Id()}", null, HttpStatusCode.NoContent);
+        await Assert.ThrowsAnyAsync<Exception>(async () => await ConnectAsync(secret));
+        var after = await farm.Client.GetExpectingOkAsync(TokensPath);
+        Assert.Contains(after.EnumerateArray(), t => t.Id() == token.Id() && t.Text("status") == "revoked");
+
+        // Only owners and managers manage tokens.
+        var (viewer, _) = await InviteAsync(farm, new Dictionary<string, string> { ["orders"] = "view" });
+        using (viewer)
+        {
+            await viewer.PostExpectingAsync(TokensPath, new { name = "Mine", expiresInDays = 30 }, HttpStatusCode.Forbidden);
+            Assert.Equal(HttpStatusCode.Forbidden, (await viewer.GetAsync(TokensPath)).StatusCode);
+        }
+    }
+
+    [IntegrationFact]
+    public async Task ToolsReadTheTokenOwnersFarmAndNothingElse()
+    {
+        var farm = await factory.CreateFarmAsync("mcp-tools");
+        var customerId = await farm.CreateCustomerAsync();
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: 150m);
+        var delivery = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(3));
+        var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
+        {
+            customerId,
+            facilityId = farm.RequireFacility(),
+            targetDeliveryDate = delivery,
+            lines = new[] { new { productId, productName = "Sunflower 100g", quantityOrdered = 3, unitPrice = 150m } },
+        }, HttpStatusCode.Created);
+        var number = order.Text("orderNumber");
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{order.Id()}/status", new { status = "confirmed" }, HttpStatusCode.OK);
+
+        await using var client = await ConnectAsync(await CreateTokenAsync(farm));
+
+        var orders = await CallAsync(client, "list_orders", new() { ["to"] = delivery.AddDays(1).ToString("yyyy-MM-dd") });
+        var listed = Assert.Single(orders.GetProperty("orders").EnumerateArray());
+        Assert.Equal(number, listed.Text("number"));
+        Assert.Equal("Green Bowl Cafe", listed.Text("customer"));
+        Assert.Matches(@"^Sunflower 100g\b.* x3$", listed.Text("items"));
+
+        var detail = await CallAsync(client, "get_order", new() { ["order"] = number.ToUpperInvariant() });
+        Assert.Equal(3, Assert.Single(detail.GetProperty("lines").EnumerateArray()).GetProperty("ordered").GetInt32());
+        Assert.Equal("orders@greenbowl.example", detail.Text("customerEmail"));
+
+        var customers = await CallAsync(client, "list_customers", new() { ["search"] = "green bowl" });
+        var listedCustomer = Assert.Single(customers.GetProperty("customers").EnumerateArray());
+        Assert.Equal(1, listedCustomer.GetProperty("openOrders").GetInt32());
+        var customer = await CallAsync(client, "get_customer", new() { ["customer"] = "Green Bowl" });
+        Assert.Equal(number, Assert.Single(customer.GetProperty("recentOrders").EnumerateArray()).Text("number"));
+
+        var demand = await CallAsync(client, "harvest_schedule", new() { ["to"] = delivery.ToString("yyyy-MM-dd") });
+        Assert.Equal(3, Assert.Single(demand.GetProperty("orderDemand").EnumerateArray()).GetProperty("unitsToFill").GetInt32());
+
+        var unpaid = await CallAsync(client, "unpaid_orders", new());
+        Assert.Equal(1, unpaid.GetProperty("count").GetInt32());
+
+        var sales = await CallAsync(client, "sales_summary", new());
+        Assert.Equal(1, Assert.Single(sales.GetProperty("totals").EnumerateArray()).GetProperty("orders").GetInt32());
+        Assert.StartsWith("Sunflower 100g", Assert.Single(sales.GetProperty("topProducts").EnumerateArray()).Text("name"), StringComparison.Ordinal);
+
+        foreach (var tool in new[] { "sowing_plan", "list_tasks", "list_batches", "list_inventory", "packaged_stock", "open_payment_links" })
+        {
+            await CallAsync(client, tool, new());
+        }
+
+        var bad = await client.CallToolAsync("list_orders", new Dictionary<string, object?> { ["from"] = "next week" });
+        Assert.True(bad.IsError);
+        Assert.Contains("from must be a date", Text(bad), StringComparison.Ordinal);
+
+        var other = await factory.CreateFarmAsync("mcp-other");
+        await using var otherClient = await ConnectAsync(await CreateTokenAsync(other));
+        var none = await CallAsync(otherClient, "list_orders", new() { ["to"] = delivery.AddDays(1).ToString("yyyy-MM-dd") });
+        Assert.Equal(0, none.GetProperty("count").GetInt32());
+        var missing = await otherClient.CallToolAsync("get_order", new Dictionary<string, object?> { ["order"] = number });
+        Assert.True(missing.IsError);
+        Assert.Contains("No order", Text(missing), StringComparison.Ordinal);
+    }
+
+    [IntegrationFact]
+    public async Task ATokenSeesOnlyWhatItsMembersRoleCan()
+    {
+        var farm = await factory.CreateFarmAsync("mcp-role");
+        var (member, membershipId) = await InviteAsync(farm, new Dictionary<string, string> { ["orders"] = "view" });
+        member.Dispose();
+        var secret = McpTokens.Generate();
+        await IntegrationDatabase.ExecuteAsync(
+            """
+            insert into public.mcp_tokens (organization_id, membership_id, name, token_hash, prefix)
+            values (@org, @membership, 'Orders only', @hash, @prefix)
+            """,
+            ("org", farm.OrganizationId), ("membership", membershipId), ("hash", McpTokens.Hash(secret)), ("prefix", McpTokens.DisplayPrefix(secret)));
+
+        await using var client = await ConnectAsync(secret);
+        await CallAsync(client, "list_orders", new());
+        var sales = await client.CallToolAsync("sales_summary", new Dictionary<string, object?>());
+        Assert.True(sales.IsError);
+        Assert.Contains("can't see sales reports", Text(sales), StringComparison.Ordinal);
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.organization_memberships set status = 'suspended' where id = @membership",
+            ("membership", membershipId));
+        await Assert.ThrowsAnyAsync<Exception>(async () => await ConnectAsync(secret));
+    }
+
+    [IntegrationFact]
+    public async Task ToolQueriesCannotWrite()
+    {
+        var farm = await factory.CreateFarmAsync("mcp-readonly");
+        await using var scope = factory.Services.CreateAsyncScope();
+        scope.ServiceProvider.GetRequiredService<AmbientTenantContext>().SetFarm(FarmId.From(farm.OrganizationId));
+        scope.ServiceProvider.GetRequiredService<AmbientCallerContext>().Set(farm.UserId, farm.MembershipId);
+        var mcp = scope.ServiceProvider.GetRequiredService<McpFarm>();
+
+        var error = await Assert.ThrowsAsync<PostgresException>(() => mcp.QueryAsync(
+            "update public.organizations set name = name || '!' where id = @org returning id",
+            _ => { },
+            r => r.GetGuid(0),
+            CancellationToken.None));
+        Assert.Equal(PostgresErrorCodes.ReadOnlySqlTransaction, error.SqlState);
+    }
+
+    private async Task<string> CreateTokenAsync(TestFarm farm)
+    {
+        var created = await farm.Client.PostExpectingAsync(TokensPath, new { name = "Test", expiresInDays = 30 }, HttpStatusCode.Created);
+        return created.Text("secret");
+    }
+
+    private async Task<McpClient> ConnectAsync(string token)
+    {
+        var http = factory.CreateClient();
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        var transport = new HttpClientTransport(
+            new HttpClientTransportOptions { Endpoint = new Uri(http.BaseAddress!, "/mcp"), TransportMode = HttpTransportMode.StreamableHttp },
+            http,
+            NullLoggerFactory.Instance,
+            ownsHttpClient: true);
+        return await McpClient.CreateAsync(transport);
+    }
+
+    private static async Task<JsonElement> CallAsync(McpClient client, string tool, Dictionary<string, object?> arguments)
+    {
+        var result = await client.CallToolAsync(tool, arguments);
+        Assert.False(result.IsError == true, $"{tool} failed: {Text(result)}");
+        return JsonDocument.Parse(Text(result)).RootElement.Clone();
+    }
+
+    private static string Text(CallToolResult result) =>
+        string.Concat(result.Content.OfType<TextContentBlock>().Select(c => c.Text));
+
+    private static StringContent JsonContent(string json) => new(json, System.Text.Encoding.UTF8, "application/json");
+
+    private async Task<(HttpClient Client, Guid MembershipId)> InviteAsync(TestFarm farm, Dictionary<string, string> areas)
+    {
+        var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var invite = await farm.Client.PostExpectingAsync("/api/v1/organization/members", new
+        {
+            email,
+            displayName = "Ravi",
+            areas,
+            owner = false,
+            allFacilities = true,
+        }, HttpStatusCode.Created);
+        var membershipId = invite.Id();
+
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        using (var preTenant = factory.CreateClient(TestTokens.Issue(userId, email)))
+        {
+            await preTenant.PostExpectingAsync($"/api/v1/me/invitations/{membershipId}/accept", new { }, HttpStatusCode.OK);
+        }
+
+        return (factory.CreateClient(TestTokens.Issue(userId, email, farm.OrganizationId, membershipId)), membershipId);
+    }
+}

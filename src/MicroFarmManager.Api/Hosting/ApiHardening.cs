@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Claims;
 using System.Threading.RateLimiting;
+using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.RateLimiting;
 
 namespace MicroFarmManager.Api.Hosting;
@@ -24,6 +25,7 @@ internal static class ApiHardening
         var writesPerMinute = Math.Max(1, section.GetValue("WritesPerMinute", 120));
         var anonymousPerMinute = Math.Max(1, section.GetValue("AnonymousPerMinute", 60));
         var streamsPerUser = Math.Max(1, section.GetValue("StreamsPerUser", 10));
+        var mcpCallsPerMinute = Math.Max(1, section.GetValue("McpCallsPerMinute", 60));
 
         return services.AddRateLimiter(options =>
         {
@@ -54,6 +56,19 @@ internal static class ApiHardening
                 var caller = subject is not null
                     ? $"user:{subject}"
                     : $"ip:{context.Connection.RemoteIpAddress}";
+
+                if (context.Request.Path.StartsWithSegments(McpTokens.Path))
+                {
+                    var token = context.User.FindFirstValue(McpTokens.TokenIdClaim);
+                    return RateLimitPartition.GetTokenBucketLimiter(token is null ? $"mcp:{caller}" : $"mcp:{token}", _ => new TokenBucketRateLimiterOptions
+                    {
+                        TokenLimit = mcpCallsPerMinute,
+                        TokensPerPeriod = Math.Max(1, mcpCallsPerMinute / 6),
+                        ReplenishmentPeriod = TimeSpan.FromSeconds(10),
+                        AutoReplenishment = true,
+                        QueueLimit = 0,
+                    });
+                }
 
                 if (context.Request.Path.StartsWithSegments(StreamPath))
                 {
