@@ -1,0 +1,557 @@
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
+using Microsoft.AspNetCore.Mvc;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// Razorpay connection for one farm. The farm pastes its own Key ID and Key
+/// Secret; we check them, generate a webhook secret and show the webhook URL
+/// for the farm to add in its Razorpay dashboard. Payment links and Tatsoi
+/// checkout orders are then created with the farm's keys, and Razorpay's signed
+/// webhooks record the payments against the farm's sales orders.
+/// </summary>
+public static partial class RazorpayEndpoints
+{
+    public const string CredentialType = "razorpay_keys";
+    public const string PaymentEvent = "order.payment_updated";
+    public static readonly string[] WebhookEvents =
+    [
+        "payment_link.paid",
+        "payment_link.partially_paid",
+        "payment_link.expired",
+        "payment_link.cancelled",
+        "order.paid",
+        "payment.captured",
+    ];
+
+    private const int MaxWebhookBytes = 1_048_576;
+
+    public sealed record ConnectRequest(string? KeyId, string? KeySecret);
+
+    public sealed record ConnectionRow(
+        Guid Id,
+        Guid OrganizationId,
+        string KeyId,
+        string? AccountName,
+        byte[] KeySecret,
+        byte[] WebhookSecret,
+        DateTimeOffset? WebhookVerifiedAt,
+        DateTimeOffset CreatedAt);
+
+    public static IEndpointRouteBuilder MapRazorpayEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/v1/integrations/razorpay").RequireAuthorization().RequireActiveMember();
+
+        group.MapGet("/", async (
+            HttpContext http,
+            [FromServices] ITenantContext tenant,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] SecretBox secrets,
+            [FromServices] IPermissionChecker permissions,
+            [FromServices] IConfiguration configuration,
+            CancellationToken cancellationToken) =>
+        {
+            var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
+            var canManage = await permissions.HasAnyPermissionAsync(["organization:manage"], cancellationToken);
+            return Results.Ok(await StatusAsync(http, configuration, dataSource, secrets, connection, canManage, cancellationToken));
+        }).RequirePermission("orders:view", "organization:manage");
+
+        group.MapPut("/", async (
+            [FromBody] ConnectRequest request,
+            HttpContext http,
+            ClaimsPrincipal user,
+            [FromServices] ITenantContext tenant,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] SecretBox secrets,
+            [FromServices] IRazorpayClient razorpay,
+            [FromServices] IConfiguration configuration,
+            CancellationToken cancellationToken) =>
+        {
+            if (!secrets.IsConfigured)
+            {
+                return NotConfigured();
+            }
+
+            var keyId = EndpointHelpers.TrimOrNull(request.KeyId);
+            var keySecret = EndpointHelpers.TrimOrNull(request.KeySecret);
+            if (keyId is null || !KeyIdPattern().IsMatch(keyId))
+            {
+                return EndpointHelpers.Invalid("keyId", "Paste the Key ID from Razorpay: it starts with rzp_test_ or rzp_live_.");
+            }
+
+            if (keySecret is null || keySecret.Length is < 8 or > 100)
+            {
+                return EndpointHelpers.Invalid("keySecret", "Paste the Key Secret Razorpay showed when the key was generated.");
+            }
+
+            var orgId = tenant.FarmId.Value;
+            try
+            {
+                await razorpay.VerifyKeysAsync(new RazorpayCredentials(keyId, keySecret), cancellationToken);
+            }
+            catch (RazorpayApiException exception)
+            {
+                return EndpointHelpers.Invalid("keySecret", exception.Message);
+            }
+
+            var facilityId = await StorefrontImportEndpoints.ResolveFacilityAsync(dataSource, orgId, null, cancellationToken);
+            if (facilityId is null)
+            {
+                return EndpointHelpers.Invalid("facilityId", "Add an active facility before connecting Razorpay.");
+            }
+
+            // Reconnecting with the same key keeps the webhook secret already
+            // pasted into the Razorpay dashboard working.
+            var previous = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
+            string webhookSecret;
+            DateTimeOffset? verifiedAt = null;
+            if (previous is not null && previous.KeyId == keyId && TryOpen(secrets, previous.WebhookSecret, WebhookSecretContext(orgId)) is { } kept)
+            {
+                webhookSecret = kept;
+                verifiedAt = previous.WebhookVerifiedAt;
+            }
+            else
+            {
+                webhookSecret = NewWebhookSecret();
+            }
+
+            try
+            {
+                await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    insert into public.integration_connections
+                        (organization_id, provider, shop_domain, shop_name, facility_id, credential_type, client_id,
+                         access_token_ciphertext, api_secret_ciphertext, webhook_secret_ciphertext, auto_confirm,
+                         webhook_ids, webhook_verified_at, last_synced_at, last_error, created_by)
+                    values (@org_id, 'razorpay', @key_id, @name, @facility_id, @credential_type, @key_id,
+                            null, @secret, @webhook_secret, false, '{}', @verified_at, null, null, @created_by)
+                    on conflict (organization_id, provider) do update set
+                        shop_domain = excluded.shop_domain,
+                        shop_name = excluded.shop_name,
+                        facility_id = excluded.facility_id,
+                        credential_type = excluded.credential_type,
+                        client_id = excluded.client_id,
+                        access_token_ciphertext = null,
+                        api_secret_ciphertext = excluded.api_secret_ciphertext,
+                        webhook_secret_ciphertext = excluded.webhook_secret_ciphertext,
+                        refresh_token_ciphertext = null,
+                        access_token_expires_at = null,
+                        granted_scopes = null,
+                        webhook_verified_at = excluded.webhook_verified_at,
+                        last_error = null
+                    """;
+                cmd.Parameters.AddWithValue("org_id", orgId);
+                cmd.Parameters.AddWithValue("key_id", keyId);
+                cmd.Parameters.AddWithValue("name", keyId.StartsWith("rzp_live_", StringComparison.Ordinal) ? "Razorpay (live)" : "Razorpay (test)");
+                cmd.Parameters.AddWithValue("facility_id", facilityId.Value);
+                cmd.Parameters.AddWithValue("credential_type", CredentialType);
+                cmd.Parameters.AddWithValue("secret", secrets.Seal(keySecret, KeySecretContext(orgId)));
+                cmd.Parameters.AddWithValue("webhook_secret", secrets.Seal(webhookSecret, WebhookSecretContext(orgId)));
+                cmd.Parameters.AddTyped("verified_at", NpgsqlDbType.TimestampTz, verifiedAt);
+                cmd.Parameters.AddTyped("created_by", NpgsqlDbType.Uuid, OrganizationAuthorization.CallerId(user));
+                await cmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+            catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+            {
+                return Results.Problem(
+                    "This Razorpay key is already connected to another farm.",
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "Key already connected");
+            }
+
+            var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
+            return Results.Ok(await StatusAsync(http, configuration, dataSource, secrets, saved, true, cancellationToken));
+        }).RequirePermission("organization:manage");
+
+        group.MapPost("/webhook-secret/rotate", async (
+            HttpContext http,
+            [FromServices] ITenantContext tenant,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] SecretBox secrets,
+            [FromServices] IConfiguration configuration,
+            CancellationToken cancellationToken) =>
+        {
+            if (!secrets.IsConfigured)
+            {
+                return NotConfigured();
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var connection = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
+            if (connection is null)
+            {
+                return NotConnected();
+            }
+
+            await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = """
+                    update public.integration_connections
+                    set webhook_secret_ciphertext = @webhook_secret, webhook_verified_at = null
+                    where id = @id
+                    """;
+                cmd.Parameters.AddWithValue("id", connection.Id);
+                cmd.Parameters.AddWithValue("webhook_secret", secrets.Seal(NewWebhookSecret(), WebhookSecretContext(orgId)));
+                await cmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
+            return Results.Ok(await StatusAsync(http, configuration, dataSource, secrets, saved, true, cancellationToken));
+        }).RequirePermission("organization:manage");
+
+        group.MapDelete("/", async (
+            [FromServices] ITenantContext tenant,
+            [FromServices] NpgsqlDataSource dataSource,
+            CancellationToken cancellationToken) =>
+        {
+            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "delete from public.integration_connections where organization_id = @org_id and provider = 'razorpay'";
+            cmd.Parameters.AddWithValue("org_id", tenant.FarmId.Value);
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+            return Results.NoContent();
+        }).RequirePermission("organization:manage");
+
+        app.MapPost("/api/v1/integrations/razorpay/webhooks/{connectionId:guid}", async (
+            Guid connectionId,
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] SecretBox secrets,
+            [FromServices] IRealtimeEventService realtime,
+            [FromServices] ILoggerFactory loggerFactory,
+            CancellationToken cancellationToken) =>
+        {
+            if (http.Request.ContentLength is > MaxWebhookBytes)
+            {
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+
+            var body = await StorefrontImportEndpoints.ReadBodyAsync(http.Request, MaxWebhookBytes, cancellationToken);
+            if (body is null)
+            {
+                return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            }
+
+            var connection = secrets.IsConfigured ? await LoadByIdAsync(dataSource, connectionId, cancellationToken) : null;
+            if (connection is null)
+            {
+                return Results.StatusCode(StatusCodes.Status410Gone);
+            }
+
+            var webhookSecret = TryOpen(secrets, connection.WebhookSecret, WebhookSecretContext(connection.OrganizationId));
+            if (webhookSecret is null || !IsValidSignature(body, http.Request.Headers["X-Razorpay-Signature"].ToString(), webhookSecret))
+            {
+                return Results.Unauthorized();
+            }
+
+            JsonElement payload;
+            try
+            {
+                using var document = JsonDocument.Parse(body);
+                payload = document.RootElement.Clone();
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest();
+            }
+
+            var eventType = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("event", out var e) && e.ValueKind == JsonValueKind.String
+                ? e.GetString() ?? ""
+                : "";
+            var eventId = EndpointHelpers.TrimOrNull(http.Request.Headers["X-Razorpay-Event-Id"].ToString());
+
+            RazorpayPayments.Outcome? outcome = null;
+            Guid? orderId = null;
+            await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
+            await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
+            {
+                await using (var verified = new NpgsqlCommand(
+                    "update public.integration_connections set webhook_verified_at = coalesce(webhook_verified_at, now()) where id = @id",
+                    conn, tx))
+                {
+                    verified.Parameters.AddWithValue("id", connection.Id);
+                    await verified.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                var fresh = true;
+                if (eventId is not null)
+                {
+                    await using var seen = new NpgsqlCommand("""
+                        insert into public.payment_webhook_events (provider, event_id, organization_id)
+                        values ('razorpay', @event_id, @org_id)
+                        on conflict do nothing
+                        """, conn, tx);
+                    seen.Parameters.AddWithValue("event_id", eventId.Length > 100 ? eventId[..100] : eventId);
+                    seen.Parameters.AddWithValue("org_id", connection.OrganizationId);
+                    fresh = await seen.ExecuteNonQueryAsync(cancellationToken) > 0;
+                }
+
+                if (fresh && WebhookEvents.Contains(eventType))
+                {
+                    try
+                    {
+                        (outcome, orderId) = await HandleEventAsync(conn, tx, connection.OrganizationId, eventType, payload, cancellationToken);
+                    }
+                    catch (JsonException exception)
+                    {
+                        loggerFactory.CreateLogger(typeof(RazorpayEndpoints)).LogWarning(
+                            exception, "Razorpay {Event} webhook for connection {ConnectionId} could not be read.", eventType, connection.Id);
+                    }
+                }
+
+                await tx.CommitAsync(cancellationToken);
+            }
+
+            if (outcome is not null && orderId is { } id)
+            {
+                realtime.Publish(connection.OrganizationId, PaymentEvent, new
+                {
+                    orderId = id,
+                    linkStatus = outcome.LinkStatus,
+                    paymentStatus = outcome.OrderPaymentStatus,
+                });
+            }
+
+            return Results.Ok();
+        }).AllowAnonymous().DisableAntiforgery();
+
+        return app;
+    }
+
+    /// <summary>Razorpay signs the raw body with HMAC-SHA256 and sends the digest as lower-case hex.</summary>
+    public static bool IsValidSignature(byte[] body, string? signature, string secret)
+    {
+        if (string.IsNullOrWhiteSpace(signature))
+        {
+            return false;
+        }
+
+        byte[] provided;
+        try
+        {
+            provided = Convert.FromHexString(signature.Trim());
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        var expected = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), body);
+        return CryptographicOperations.FixedTimeEquals(expected, provided);
+    }
+
+    /// <summary>The Checkout handler's signature: HMAC-SHA256 of <c>order_id|payment_id</c> with the Key Secret, hex.</summary>
+    public static bool IsValidCheckoutSignature(string orderId, string paymentId, string? signature, string keySecret) =>
+        IsValidSignature(Encoding.UTF8.GetBytes($"{orderId}|{paymentId}"), signature, keySecret);
+
+    private static async Task<(RazorpayPayments.Outcome?, Guid?)> HandleEventAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid organizationId,
+        string eventType,
+        JsonElement payload,
+        CancellationToken cancellationToken)
+    {
+        if (!payload.TryGetProperty("payload", out var inner) || inner.ValueKind != JsonValueKind.Object)
+        {
+            return (null, null);
+        }
+
+        var payment = Entity(inner, "payment") is { } p ? RazorpayJson.ParsePayment(p) : null;
+        RazorpayPayments.LinkRow? link;
+        string status;
+        decimal amountPaid;
+
+        if (eventType.StartsWith("payment_link.", StringComparison.Ordinal))
+        {
+            if (Entity(inner, "payment_link") is not { } entity)
+            {
+                return (null, null);
+            }
+
+            var parsed = RazorpayJson.ParseLink(entity);
+            link = await RazorpayPayments.FindByExternalIdAsync(conn, tx, organizationId, parsed.Id, cancellationToken);
+            status = parsed.Status;
+            amountPaid = parsed.AmountPaid;
+        }
+        else
+        {
+            var order = Entity(inner, "order") is { } o ? RazorpayJson.ParseOrder(o) : null;
+            var razorpayOrderId = order?.Id ?? payment?.OrderId;
+            if (razorpayOrderId is null)
+            {
+                return (null, null);
+            }
+
+            link = await RazorpayPayments.FindByExternalIdAsync(conn, tx, organizationId, razorpayOrderId, cancellationToken);
+            if (link is null || link.Kind != RazorpayPayments.CheckoutKind)
+            {
+                return (null, null);
+            }
+
+            amountPaid = order?.AmountPaid ?? 0;
+            status = eventType == "order.paid" ? "paid" : link.Status;
+        }
+
+        if (link is null)
+        {
+            return (null, null);
+        }
+
+        var outcome = await RazorpayPayments.ApplyAsync(
+            conn, tx, link, status, amountPaid, payment is null ? [] : [payment], cancellationToken);
+        return (outcome, link.SalesOrderId);
+    }
+
+    private static JsonElement? Entity(JsonElement payload, string name) =>
+        payload.TryGetProperty(name, out var wrapper)
+        && wrapper.ValueKind == JsonValueKind.Object
+        && wrapper.TryGetProperty("entity", out var entity)
+        && entity.ValueKind == JsonValueKind.Object
+            ? entity
+            : null;
+
+    private static async Task<object> StatusAsync(
+        HttpContext http,
+        IConfiguration configuration,
+        NpgsqlDataSource dataSource,
+        SecretBox secrets,
+        ConnectionRow? connection,
+        bool canManage,
+        CancellationToken cancellationToken)
+    {
+        if (connection is null)
+        {
+            return new { configured = secrets.IsConfigured, connected = false };
+        }
+
+        int open = 0, paid = 0;
+        await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                select count(*) filter (where status in ('created', 'partially_paid') and (expires_at is null or expires_at > now())),
+                       count(*) filter (where status = 'paid')
+                from public.payment_links
+                where organization_id = @org_id and provider = 'razorpay'
+                """;
+            cmd.Parameters.AddWithValue("org_id", connection.OrganizationId);
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                open = (int)reader.GetInt64(0);
+                paid = (int)reader.GetInt64(1);
+            }
+        }
+
+        return new
+        {
+            configured = secrets.IsConfigured,
+            connected = true,
+            keyId = connection.KeyId,
+            mode = connection.KeyId.StartsWith("rzp_live_", StringComparison.Ordinal) ? "live" : "test",
+            connectedAt = connection.CreatedAt,
+            webhookUrl = $"{StorefrontImportEndpoints.PublicBaseUrl(http, configuration)}/api/v1/integrations/razorpay/webhooks/{connection.Id}",
+            webhookSecret = canManage ? TryOpen(secrets, connection.WebhookSecret, WebhookSecretContext(connection.OrganizationId)) : null,
+            webhookEvents = WebhookEvents,
+            webhookVerifiedAt = connection.WebhookVerifiedAt,
+            openLinkCount = open,
+            paidLinkCount = paid,
+        };
+    }
+
+    /// <summary>The farm's keys, or null when Razorpay is not connected or the secret no longer opens.</summary>
+    public static async Task<(ConnectionRow Connection, RazorpayCredentials Credentials)?> CredentialsAsync(
+        NpgsqlDataSource dataSource,
+        SecretBox secrets,
+        Guid organizationId,
+        CancellationToken cancellationToken)
+    {
+        if (!secrets.IsConfigured)
+        {
+            return null;
+        }
+
+        var connection = await LoadByOrganizationAsync(dataSource, organizationId, cancellationToken);
+        if (connection is null || TryOpen(secrets, connection.KeySecret, KeySecretContext(organizationId)) is not { } keySecret)
+        {
+            return null;
+        }
+
+        return (connection, new RazorpayCredentials(connection.KeyId, keySecret));
+    }
+
+    public static Task<ConnectionRow?> LoadByOrganizationAsync(NpgsqlDataSource dataSource, Guid organizationId, CancellationToken cancellationToken) =>
+        LoadAsync(dataSource, "organization_id = @key and provider = 'razorpay'", organizationId, cancellationToken);
+
+    private static Task<ConnectionRow?> LoadByIdAsync(NpgsqlDataSource dataSource, Guid connectionId, CancellationToken cancellationToken) =>
+        LoadAsync(dataSource, "id = @key and provider = 'razorpay'", connectionId, cancellationToken);
+
+    private static async Task<ConnectionRow?> LoadAsync(NpgsqlDataSource dataSource, string where, Guid key, CancellationToken cancellationToken)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = $"""
+            select id, organization_id, client_id, shop_name, api_secret_ciphertext, webhook_secret_ciphertext,
+                   webhook_verified_at, created_at
+            from public.integration_connections
+            where {where} and credential_type = 'razorpay_keys'
+            """;
+        cmd.Parameters.AddWithValue("key", key);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        return new ConnectionRow(
+            reader.GetGuid(0),
+            reader.GetGuid(1),
+            reader.GetString(2),
+            reader.IsDBNull(3) ? null : reader.GetString(3),
+            reader.GetFieldValue<byte[]>(4),
+            reader.GetFieldValue<byte[]>(5),
+            reader.IsDBNull(6) ? null : reader.GetFieldValue<DateTimeOffset>(6),
+            reader.GetFieldValue<DateTimeOffset>(7));
+    }
+
+    private static string? TryOpen(SecretBox secrets, byte[] ciphertext, string context)
+    {
+        try
+        {
+            return secrets.Open(ciphertext, context);
+        }
+        catch (CryptographicException)
+        {
+            return null;
+        }
+    }
+
+    private static string NewWebhookSecret() =>
+        Convert.ToBase64String(RandomNumberGenerator.GetBytes(24)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static string KeySecretContext(Guid organizationId) => $"{organizationId}:razorpay:key_secret";
+
+    private static string WebhookSecretContext(Guid organizationId) => $"{organizationId}:razorpay:webhook_secret";
+
+    public static IResult NotConfigured() => Results.Problem(
+        "Connecting Razorpay is not set up on this server yet.",
+        statusCode: StatusCodes.Status503ServiceUnavailable,
+        title: "Razorpay unavailable");
+
+    public static IResult NotConnected() => StorefrontImportEndpoints.NotConnected("Razorpay");
+
+    [GeneratedRegex(@"^rzp_(test|live)_[A-Za-z0-9]{6,40}$")]
+    private static partial Regex KeyIdPattern();
+}

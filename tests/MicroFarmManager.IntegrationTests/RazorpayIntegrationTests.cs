@@ -1,0 +1,198 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.IntegrationTests.Infrastructure;
+using Xunit;
+
+namespace MicroFarmManager.IntegrationTests;
+
+[Collection(ApiCollection.Name)]
+public sealed class RazorpayIntegrationTests(ApiFactory factory)
+{
+    private const string Path = "/api/v1/integrations/razorpay";
+
+    [IntegrationFact]
+    public async Task ConnectingChecksKeysAndKeepsTheSecretEncrypted()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-connect");
+        var keyId = FakeRazorpayClient.NewKeyId();
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Put, Path, new { keyId = "key_123", keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.BadRequest);
+        await farm.Client.SendExpectingAsync(HttpMethod.Put, Path, new { keyId, keySecret = "wrong-secret" }, HttpStatusCode.BadRequest);
+
+        var status = await farm.Client.SendExpectingAsync(HttpMethod.Put, Path, new { keyId, keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        Assert.True(status.GetProperty("connected").GetBoolean());
+        Assert.Equal(keyId, status.Text("keyId"));
+        Assert.Equal("test", status.Text("mode"));
+        Assert.DoesNotContain(FakeRazorpayClient.ValidSecret, status.GetRawText(), StringComparison.Ordinal);
+        var connectionId = await ConnectionIdAsync(farm);
+        Assert.Equal($"https://api.integration.test{Path}/webhooks/{connectionId}", status.Text("webhookUrl"));
+        var webhookSecret = status.Text("webhookSecret");
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.integration_connections
+            where organization_id = @id and provider = 'razorpay' and credential_type = 'razorpay_keys'
+              and access_token_ciphertext is null
+              and position(convert_to('rzp_integration', 'UTF8') in api_secret_ciphertext) = 0
+            """, farm.OrganizationId));
+
+        var again = await farm.Client.SendExpectingAsync(HttpMethod.Put, Path, new { keyId, keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        Assert.Equal(webhookSecret, again.Text("webhookSecret"));
+
+        var rotated = await farm.Client.PostExpectingAsync($"{Path}/webhook-secret/rotate", new { }, HttpStatusCode.OK);
+        Assert.NotEqual(webhookSecret, rotated.Text("webhookSecret"));
+
+        var other = await factory.CreateFarmAsync("rzp-other");
+        await other.Client.SendExpectingAsync(HttpMethod.Put, Path, new { keyId, keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.Conflict);
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Delete, Path, null, HttpStatusCode.NoContent);
+        var after = await farm.Client.GetExpectingOkAsync(Path);
+        Assert.False(after.GetProperty("connected").GetBoolean());
+    }
+
+    [IntegrationFact]
+    public async Task PaidLinkWebhookRecordsThePaymentOnceAndMarksTheOrderPaid()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-hook");
+        var (secret, connectionId) = await ConnectAsync(farm);
+        var orderId = await CreateOrderAsync(farm);
+        var linksPath = $"/api/v1/orders/{orderId}/payment-links";
+
+        var link = await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Created);
+        Assert.Equal(450m, link.GetProperty("amount").GetDecimal());
+        Assert.Equal("created", link.Text("status"));
+        var externalId = link.Text("externalId");
+        Assert.Equal($"https://rzp.io/i/{externalId}", link.Text("shortUrl"));
+        var request = factory.Razorpay.LinkRequest(externalId);
+        Assert.Equal("orders@greenbowl.example", request.CustomerEmail);
+        Assert.True(request.ExpiresAt > DateTimeOffset.UtcNow.AddDays(6));
+
+        var reused = await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.OK);
+        Assert.Equal(link.Id(), reused.Id());
+
+        var payment = factory.Razorpay.PayLink(externalId);
+        var body = LinkPaidEvent(externalId, payment);
+        var (firstEvent, secondEvent) = ($"evt_{Guid.NewGuid():N}", $"evt_{Guid.NewGuid():N}");
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, await PostWebhookAsync(anonymous, connectionId, body, firstEvent, "wrong-secret"));
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, body, firstEvent, secret));
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, body, firstEvent, secret));
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, body, secondEvent, secret));
+
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.payments
+            where organization_id = @id and gateway_provider = 'razorpay' and payment_method = 'digital_wallet'
+              and amount = 450 and status = 'succeeded'
+            """, farm.OrganizationId));
+        Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>(
+            "select payment_status::text from public.sales_orders where organization_id = @id", farm.OrganizationId));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.integration_connections where organization_id = @id and webhook_verified_at is not null", farm.OrganizationId));
+
+        var links = await farm.Client.GetExpectingOkAsync(linksPath);
+        var saved = Assert.Single(links.EnumerateArray());
+        Assert.Equal("paid", saved.Text("status"));
+        Assert.Equal(450m, saved.GetProperty("amountPaid").GetDecimal());
+
+        await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Conflict);
+    }
+
+    [IntegrationFact]
+    public async Task FarmCanCancelALinkAndCheckStatusWithoutAWebhook()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-refresh");
+        await ConnectAsync(farm);
+        var orderId = await CreateOrderAsync(farm);
+        var linksPath = $"/api/v1/orders/{orderId}/payment-links";
+
+        var first = await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Created);
+        var cancelled = await farm.Client.PostExpectingAsync($"{linksPath}/{first.Id()}/cancel", new { }, HttpStatusCode.OK);
+        Assert.Equal("cancelled", cancelled.Text("status"));
+        await farm.Client.PostExpectingAsync($"{linksPath}/{first.Id()}/cancel", new { }, HttpStatusCode.Conflict);
+
+        var second = await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Created);
+        Assert.NotEqual(first.Id(), second.Id());
+        factory.Razorpay.PayLink(second.Text("externalId"), method: "card");
+
+        var refreshed = await farm.Client.PostExpectingAsync($"{linksPath}/{second.Id()}/refresh", new { }, HttpStatusCode.OK);
+        Assert.Equal("paid", refreshed.Text("status"));
+        Assert.Equal("credit_card", await IntegrationDatabase.ScalarAsync<string>(
+            "select payment_method::text from public.payments where organization_id = @id and gateway_provider = 'razorpay'", farm.OrganizationId));
+        Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>(
+            "select payment_status::text from public.sales_orders where organization_id = @id", farm.OrganizationId));
+
+        var other = await factory.CreateFarmAsync("rzp-foreign");
+        await other.Client.PostExpectingAsync($"{linksPath}/{second.Id()}/refresh", new { }, HttpStatusCode.NotFound);
+    }
+
+    [IntegrationFact]
+    public async Task PaymentLinksNeedRazorpayConnected()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-none");
+        var orderId = await CreateOrderAsync(farm);
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/payment-links", new { }, HttpStatusCode.NotFound);
+    }
+
+    private static async Task<(string Secret, Guid ConnectionId)> ConnectAsync(TestFarm farm)
+    {
+        var status = await farm.Client.SendExpectingAsync(
+            HttpMethod.Put, Path, new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        return (status.Text("webhookSecret"), await ConnectionIdAsync(farm));
+    }
+
+    private static Task<Guid> ConnectionIdAsync(TestFarm farm) =>
+        IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.integration_connections where organization_id = @id and provider = 'razorpay'", farm.OrganizationId);
+
+    private static async Task<Guid> CreateOrderAsync(TestFarm farm)
+    {
+        var customerId = await farm.CreateCustomerAsync();
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: 150m);
+        var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
+        {
+            customerId,
+            facilityId = farm.RequireFacility(),
+            targetDeliveryDate = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(3)),
+            lines = new[] { new { productId, productName = "Sunflower 100g", quantityOrdered = 3, unitPrice = 150m } },
+        }, HttpStatusCode.Created);
+        return order.Id();
+    }
+
+    private static string LinkPaidEvent(string linkId, RazorpayPayment payment) => JsonSerializer.Serialize(new
+    {
+        entity = "event",
+        @event = "payment_link.paid",
+        payload = new
+        {
+            payment_link = new
+            {
+                entity = new { id = linkId, status = "paid", amount = RazorpayAmounts.ToMinor(payment.Amount), amount_paid = RazorpayAmounts.ToMinor(payment.Amount), currency = "INR" },
+            },
+            payment = new
+            {
+                entity = new
+                {
+                    id = payment.Id,
+                    amount = RazorpayAmounts.ToMinor(payment.Amount),
+                    currency = "INR",
+                    status = "captured",
+                    method = payment.Method,
+                    fee = RazorpayAmounts.ToMinor(payment.Fee),
+                },
+            },
+        },
+    });
+
+    private static async Task<HttpStatusCode> PostWebhookAsync(HttpClient client, Guid connectionId, string json, string eventId, string secret)
+    {
+        var body = Encoding.UTF8.GetBytes(json);
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{Path}/webhooks/{connectionId}") { Content = new ByteArrayContent(body) };
+        request.Content.Headers.ContentType = new("application/json");
+        request.Headers.Add("X-Razorpay-Event-Id", eventId);
+        request.Headers.Add("X-Razorpay-Signature",
+            Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), body)).ToLowerInvariant());
+        using var response = await client.SendAsync(request);
+        return response.StatusCode;
+    }
+}

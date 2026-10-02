@@ -30,6 +30,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public FakeWooCommerceClient WooCommerce { get; } = new();
 
+    public FakeRazorpayClient Razorpay { get; } = new();
+
     public FakeWhatsAppClient WhatsApp { get; } = new();
 
     public FakeInviteEmailSender InviteEmails { get; } = new();
@@ -70,6 +72,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
             services.RemoveAll<IWooCommerceClient>();
             services.AddSingleton<IWooCommerceClient>(WooCommerce);
+
+            services.RemoveAll<IRazorpayClient>();
+            services.AddSingleton<IRazorpayClient>(Razorpay);
 
             services.RemoveAll<IWhatsAppClient>();
             services.AddSingleton<IWhatsAppClient>(WhatsApp);
