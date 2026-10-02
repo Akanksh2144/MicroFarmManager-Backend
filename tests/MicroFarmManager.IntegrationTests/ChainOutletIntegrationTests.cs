@@ -220,6 +220,25 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task OutletsAlreadyApprovedJoinAnAreaDrawnAroundThem()
+    {
+        var farm = await factory.CreateFarmAsync("chain-late-area");
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "late-area", ("Gachibowli", "500032"), ("Uppal", "500039"));
+        using var _buyer = buyer;
+        var customerId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.buyer_connection_requests where buyer_business_id = @id", businessId);
+
+        var west = await CreateZoneAsync(farm, "West", "500 032");
+
+        var outlets = (await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}/locations")).EnumerateArray().ToDictionary(o => o.Text("name"));
+        Assert.Equal(west, outlets["Gachibowli"].GetProperty("deliveryZoneId").GetGuid());
+        Assert.False(outlets["Gachibowli"].GetProperty("outsideArea").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, outlets["Uppal"].GetProperty("deliveryZoneId").ValueKind);
+        var zone = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/delivery-zones")).EnumerateArray());
+        Assert.Equal(1, zone.GetProperty("outletCount").GetInt64());
+    }
+
+    [IntegrationFact]
     public async Task GroupsCollectSeparateCustomersUnderOneBrand()
     {
         var farm = await factory.CreateFarmAsync("chain-groups");

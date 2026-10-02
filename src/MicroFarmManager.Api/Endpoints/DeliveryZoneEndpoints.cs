@@ -202,6 +202,19 @@ public static class DeliveryZoneEndpoints
                 replaceCodes.Parameters.AddWithValue("org_id", orgId);
                 replaceCodes.Parameters.AddWithValue("codes", replace);
                 await replaceCodes.ExecuteNonQueryAsync(cancellationToken);
+
+                await using var join = EndpointHelpers.Sql(conn, tx, """
+                    update public.customer_locations
+                    set delivery_zone_id = @zone_id, updated_at = now()
+                    where organization_id = @org_id
+                      and status = 'active'
+                      and delivery_zone_id is distinct from @zone_id
+                      and upper(regexp_replace(postal_code, '\s', '', 'g')) = any(@codes)
+                    """);
+                join.Parameters.AddWithValue("zone_id", zoneId);
+                join.Parameters.AddWithValue("org_id", orgId);
+                join.Parameters.AddWithValue("codes", replace);
+                await join.ExecuteNonQueryAsync(cancellationToken);
             }
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
