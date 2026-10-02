@@ -106,40 +106,64 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
 
         foreach (var row in rows.OrderBy(r => r.CreatedAt))
         {
-            var tokens = await TokensAsync(row, cancellationToken).ConfigureAwait(false);
-            var data = Payload(row.Data);
-            var sent = tokens.Count == 0;
-            var failed = false;
-            foreach (var token in tokens)
+            Dictionary<string, string> data;
+            try
             {
-                PushResult result;
-                try
-                {
-                    result = await sender.SendAsync(token, row.Title, row.Body, data, cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
-                {
-                    logger.LogWarning(ex, "Buyer push {OutboxId} could not be sent to one device.", row.Id);
-                    result = PushResult.Failed;
-                }
+                data = Payload(row.Data);
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+            {
+                logger.LogWarning(ex, "Buyer push {OutboxId} has a payload that is not a JSON object; it will not be sent.", row.Id);
+                await using var dead = dataSource.CreateCommand(
+                    "update public.buyer_push_outbox set attempts = @max, claimed_until = null where id = @id");
+                dead.Parameters.AddWithValue("max", (short)MaxAttempts);
+                dead.Parameters.AddWithValue("id", row.Id);
+                await dead.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+                continue;
+            }
 
-                switch (result)
+            var sent = false;
+            var failed = false;
+            try
+            {
+                var tokens = await TokensAsync(row, cancellationToken).ConfigureAwait(false);
+                sent = tokens.Count == 0;
+                foreach (var token in tokens)
                 {
-                    case PushResult.Sent:
-                        sent = true;
-                        break;
-                    case PushResult.InvalidToken:
-                        await using (var delete = dataSource.CreateCommand("delete from public.buyer_push_tokens where token = @token"))
-                        {
-                            delete.Parameters.AddWithValue("token", token);
-                            await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                        }
+                    PushResult result;
+                    try
+                    {
+                        result = await sender.SendAsync(token, row.Title, row.Body, data, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        logger.LogWarning(ex, "Buyer push {OutboxId} could not be sent to one device.", row.Id);
+                        result = PushResult.Failed;
+                    }
 
-                        break;
-                    default:
-                        failed = true;
-                        break;
+                    switch (result)
+                    {
+                        case PushResult.Sent:
+                            sent = true;
+                            break;
+                        case PushResult.InvalidToken:
+                            await using (var delete = dataSource.CreateCommand("delete from public.buyer_push_tokens where token = @token"))
+                            {
+                                delete.Parameters.AddWithValue("token", token);
+                                await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                            }
+
+                            break;
+                        default:
+                            failed = true;
+                            break;
+                    }
                 }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                logger.LogWarning(ex, "Buyer push {OutboxId} could not be processed.", row.Id);
+                failed = true;
             }
 
             // Recorded even during shutdown: pushes that already went out must not be sent again.

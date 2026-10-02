@@ -232,7 +232,31 @@ public sealed class BuyerPushIntegrationTests(ApiFactory factory)
             "select attempts = 2 and sent_at is not null and claimed_until is null from public.buyer_push_outbox where id = @id", outboxId));
     }
 
-    private static async Task<(Guid OutboxId, string Token)> SeedOutboxRowAsync(string label)
+    [IntegrationFact]
+    public async Task APoisonPayloadDoesNotStallTheBatch()
+    {
+        var (poisonId, poisonToken) = await SeedOutboxRowAsync("poison", data: "[1,2]", age: TimeSpan.FromMinutes(1));
+        var (goodId, goodToken) = await SeedOutboxRowAsync("good");
+        var sender = new FlakySender(flakyToken: "");
+        await using var dataSource = NpgsqlDataSource.Create(IntegrationDatabase.ApiConnectionString!);
+        var worker = new BuyerPushWorker(dataSource, sender, NullLogger<BuyerPushWorker>.Instance);
+
+        await worker.DrainAsync(CancellationToken.None);
+
+        Assert.Single(sender.Sent, t => t == goodToken);
+        Assert.DoesNotContain(poisonToken, sender.Sent);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select sent_at is not null and claimed_until is null from public.buyer_push_outbox where id = @id", goodId));
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select attempts = 5 and claimed_until is null and sent_at is null from public.buyer_push_outbox where id = @id", poisonId));
+
+        await worker.DrainAsync(CancellationToken.None);
+
+        Assert.Single(sender.Sent, t => t == goodToken);
+        Assert.DoesNotContain(poisonToken, sender.Sent);
+    }
+
+    private static async Task<(Guid OutboxId, string Token)> SeedOutboxRowAsync(string label, string data = "{}", TimeSpan age = default)
     {
         var userId = await IntegrationDatabase.CreateAuthUserAsync($"buyer-lease-{label}-{Guid.NewGuid().ToString("N")[..12]}@integration.test");
         var businessId = await IntegrationDatabase.ScalarAsync<Guid>(
@@ -248,9 +272,11 @@ public sealed class BuyerPushIntegrationTests(ApiFactory factory)
             ("user", userId));
         var outboxId = Guid.NewGuid();
         await IntegrationDatabase.ExecuteAsync(
-            "insert into public.buyer_push_outbox (id, buyer_business_id, kind, audience, title, body) values (@id, @business, 'order', 'owners', 'Lease test', 'Lease test body')",
+            "insert into public.buyer_push_outbox (id, buyer_business_id, kind, audience, title, body, data, created_at) values (@id, @business, 'order', 'owners', 'Lease test', 'Lease test body', @data::jsonb, now() - @age)",
             ("id", outboxId),
-            ("business", businessId));
+            ("business", businessId),
+            ("data", data),
+            ("age", age));
         return (outboxId, token);
     }
 
