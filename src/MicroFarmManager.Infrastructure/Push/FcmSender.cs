@@ -35,11 +35,16 @@ public enum PushResult
     Failed,
 }
 
+public interface IPushSender
+{
+    Task<PushResult> SendAsync(string deviceToken, string title, string body, IReadOnlyDictionary<string, string> data, CancellationToken cancellationToken);
+}
+
 /// <summary>
 /// Sends through the FCM HTTP v1 API, authenticating with a service-account
 /// JWT exchanged for a short-lived OAuth token.
 /// </summary>
-public sealed class FcmSender(FirebaseServiceAccount account, ILogger<FcmSender> logger) : IDisposable
+public sealed class FcmSender(FirebaseServiceAccount account, ILogger<FcmSender> logger) : IPushSender, IDisposable
 {
     private const string Scope = "https://www.googleapis.com/auth/firebase.messaging";
 

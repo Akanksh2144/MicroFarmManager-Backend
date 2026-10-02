@@ -258,6 +258,7 @@ app.MapBuyerBusinessEndpoints();
 app.MapBuyerCatalogEndpoints();
 app.MapBuyerOrderEndpoints();
 app.MapBuyerCreditEndpoints();
+app.MapBuyerDeviceEndpoints();
 app.MapDeliveryZoneEndpoints();
 app.MapCustomerLocationEndpoints();
 

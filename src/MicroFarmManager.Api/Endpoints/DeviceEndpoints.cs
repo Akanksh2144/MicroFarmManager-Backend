@@ -12,7 +12,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class DeviceEndpoints
 {
-    private static readonly HashSet<string> Platforms = ["android", "ios"];
+    internal static readonly HashSet<string> Platforms = ["android", "ios"];
 
     public static IEndpointRouteBuilder MapDeviceEndpoints(this IEndpointRouteBuilder app)
     {
@@ -95,7 +95,7 @@ public static class DeviceEndpoints
         return app;
     }
 
-    private static Dictionary<string, string[]> Validate(string? token)
+    internal static Dictionary<string, string[]> Validate(string? token)
     {
         var errors = new Dictionary<string, string[]>();
         var length = token?.Trim().Length ?? 0;

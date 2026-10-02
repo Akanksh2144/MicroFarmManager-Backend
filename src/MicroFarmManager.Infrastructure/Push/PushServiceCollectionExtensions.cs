@@ -27,6 +27,8 @@ public static class PushServiceCollectionExtensions
 
         services.AddSingleton(FirebaseServiceAccount.Parse(json));
         services.AddSingleton<FcmSender>();
+        services.AddSingleton<IPushSender>(provider => provider.GetRequiredService<FcmSender>());
+        services.AddHostedService<BuyerPushWorker>();
         services.AddSingleton<PushDispatcher>();
         services.AddSingleton<IRealtimeEventObserver>(provider => provider.GetRequiredService<PushDispatcher>());
         services.AddHostedService(provider => provider.GetRequiredService<PushDispatcher>());

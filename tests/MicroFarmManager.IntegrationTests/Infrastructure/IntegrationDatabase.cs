@@ -46,6 +46,18 @@ public static class IntegrationDatabase
         return userId;
     }
 
+    /// <summary>Seeds rows the API has no endpoint for.</summary>
+    public static async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var command = AdminDataSource.Value.CreateCommand(sql);
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
+        await command.ExecuteNonQueryAsync();
+    }
+
     /// <summary>Reads a single value for asserting on rows the API does not expose.</summary>
     public static async Task<T> ScalarAsync<T>(string sql, Guid id)
     {
