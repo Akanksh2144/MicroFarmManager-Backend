@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using MicroFarmManager.Infrastructure.Push;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -69,6 +70,117 @@ public sealed class FcmSenderTests
     {
         Assert.Equal(unproven, FcmSender.Classify((HttpStatusCode)status, body, projectConfirmed: false));
         Assert.Equal(proven, FcmSender.Classify((HttpStatusCode)status, body, projectConfirmed: true));
+    }
+
+    [Fact]
+    public async Task AStagingTokenCannotLicenseDeletingRealTokens()
+    {
+        var logger = new CapturingLogger();
+        using var sender = FakeFcm(logger);
+
+        Assert.Equal(PushResult.Sent, await Send(sender, "ok-1"));
+        var results = new List<PushResult>();
+        for (var i = 1; i <= 50; i++)
+        {
+            results.Add(await Send(sender, $"foreign-{i}"));
+        }
+
+        Assert.All(results, r => Assert.Equal(PushResult.Failed, r));
+        var warning = Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning);
+        Assert.Contains("another Firebase project", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("foreign-", warning.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("SENDER_ID_MISMATCH", warning.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AStrayForeignTokenIsRemovedOnceRealDevicesAreServed()
+    {
+        using var sender = FakeFcm(new CapturingLogger());
+        for (var i = 1; i <= 30; i++)
+        {
+            Assert.Equal(PushResult.Sent, await Send(sender, $"ok-{i}"));
+        }
+
+        Assert.Equal(PushResult.InvalidToken, await Send(sender, "foreign-1"));
+    }
+
+    [Fact]
+    public async Task ForeignTokenDeletionsAreCappedPerHour()
+    {
+        using var sender = FakeFcm(new CapturingLogger());
+        for (var i = 1; i <= 200; i++)
+        {
+            await Send(sender, $"ok-{i}");
+        }
+
+        var results = new List<PushResult>();
+        for (var i = 1; i <= 30; i++)
+        {
+            results.Add(await Send(sender, $"foreign-{i}"));
+        }
+
+        Assert.Equal(ForeignTokenGuard.MaxDeletionsPerHour, results.Count(r => r == PushResult.InvalidToken));
+        Assert.Equal(30 - ForeignTokenGuard.MaxDeletionsPerHour, results.Count(r => r == PushResult.Failed));
+    }
+
+    [Theory]
+    [InlineData(403, SenderIdMismatchBody, true)]
+    [InlineData(400, SenderIdMismatchBody, false)]
+    [InlineData(403, """{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}""", false)]
+    [InlineData(403, "not json", false)]
+    [InlineData(403, """[1,2]""", false)]
+    public void OnlyA403WithTheDetailCodeIsASenderIdMismatch(int status, string body, bool expected) =>
+        Assert.Equal(expected, FcmSender.IsSenderIdMismatch((HttpStatusCode)status, body));
+
+    private const string SenderIdMismatchBody =
+        """{"error":{"code":403,"message":"SenderId mismatch","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"SENDER_ID_MISMATCH"}]}}""";
+
+    private static FcmSender FakeFcm(CapturingLogger logger)
+    {
+        using var rsa = RSA.Create(2048);
+        var account = new FirebaseServiceAccount(
+            "test-project",
+            "push@test-project.iam.gserviceaccount.com",
+            rsa.ExportPkcs8PrivateKeyPem(),
+            "https://oauth2.example.test/token");
+        return new FcmSender(account, logger, new FakeFcmHandler(), new ForeignTokenGuardTests.ManualClock());
+    }
+
+    private static Task<PushResult> Send(FcmSender sender, string token) =>
+        sender.SendAsync(token, "Title", "Body", new Dictionary<string, string>(), CancellationToken.None);
+
+    private sealed class FakeFcmHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.AbsolutePath == "/token")
+            {
+                return Json(HttpStatusCode.OK, """{"access_token":"t","expires_in":3600}""");
+            }
+
+            var payload = await request.Content!.ReadAsStringAsync(cancellationToken);
+            using var document = System.Text.Json.JsonDocument.Parse(payload);
+            var token = document.RootElement.GetProperty("message").GetProperty("token").GetString()!;
+            return token.StartsWith("ok-", StringComparison.Ordinal)
+                ? Json(HttpStatusCode.OK, """{"name":"projects/test-project/messages/1"}""")
+                : Json(HttpStatusCode.Forbidden, SenderIdMismatchBody);
+        }
+
+        private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
+            new(status) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+    }
+
+    private sealed class CapturingLogger : ILogger<FcmSender>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Entries.Add((logLevel, formatter(state, exception)));
     }
 
     [Fact]
