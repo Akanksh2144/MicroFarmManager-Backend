@@ -155,6 +155,21 @@ public static class CustomerLocationEndpoints
             return EndpointHelpers.Invalid("name", "Name the outlet.");
         }
 
+        if (request.AddressLine1 is not null && EndpointHelpers.TrimOrNull(request.AddressLine1) is null)
+        {
+            return EndpointHelpers.Invalid("addressLine1", "Enter the street address.");
+        }
+
+        if (request.City is not null && EndpointHelpers.TrimOrNull(request.City) is null)
+        {
+            return EndpointHelpers.Invalid("city", "Enter the city.");
+        }
+
+        if (request.PostalCode is not null && EndpointHelpers.TrimOrNull(request.PostalCode) is null)
+        {
+            return EndpointHelpers.Invalid("postalCode", "Enter the pincode.");
+        }
+
         if (Validate(request) is { } invalid)
         {
             return invalid;

@@ -342,6 +342,35 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task RequiredOutletAddressFieldsCannotBeBlanked()
+    {
+        var farm = await factory.CreateFarmAsync("outlet-required");
+        var zone = await CreateZoneAsync(farm, "West", "500084");
+        var customerId = await farm.CreateCustomerAsync("Third Wave Kondapur");
+        var outlet = await farm.Client.PostExpectingAsync($"/api/v1/customers/{customerId}/locations", Outlet("Kondapur", "500084"), HttpStatusCode.Created);
+        var path = $"/api/v1/customers/{customerId}/locations/{outlet.Id()}";
+        const string Row = "select address_line1 || '|' || city || '|' || postal_code || '|' || coalesce(delivery_zone_id::text, '') from public.customer_locations where id = @id";
+        var before = await IntegrationDatabase.ScalarAsync<string>(Row, outlet.Id());
+        Assert.EndsWith($"|{zone}", before, StringComparison.Ordinal);
+
+        foreach (var (field, body) in new (string, object)[]
+        {
+            ("addressLine1", new { addressLine1 = "" }),
+            ("city", new { city = "  " }),
+            ("postalCode", new { postalCode = "" }),
+        })
+        {
+            var problem = await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, body, HttpStatusCode.BadRequest);
+            Assert.True(problem.GetProperty("errors").TryGetProperty(field, out _), $"No {field} error: {problem}");
+        }
+
+        Assert.Equal(before, await IntegrationDatabase.ScalarAsync<string>(Row, outlet.Id()));
+
+        var moved = await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { city = "Pune" }, HttpStatusCode.OK);
+        Assert.Equal("Pune", moved.Text("city"));
+    }
+
+    [IntegrationFact]
     public async Task OutletsAlreadyApprovedJoinAnAreaDrawnAroundThem()
     {
         var farm = await factory.CreateFarmAsync("chain-late-area");
