@@ -271,6 +271,44 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
         Assert.Equal(syncedBefore, await LastSyncedAsync(connectionId));
     }
 
+    [IntegrationFact]
+    public async Task AShopOutsideUtcSavesItsProgressAndFinishesItsBacklog()
+    {
+        const int pageSize = 10;
+        const int backlog = 120;
+        var farm = await factory.CreateFarmAsync("shopify-offset");
+        await CreateProductWithSkuAsync(farm, "sunflower");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        var firstCreated = TruncatedNow().AddDays(-6);
+        for (var i = 0; i < backlog; i++)
+        {
+            var offset = i % 2 == 0 ? TimeSpan.FromMinutes(330) : TimeSpan.FromHours(-4);
+            factory.Shopify.AddOrder(domain, Order(7001 + i, "sunflower", createdAt: firstCreated.AddMinutes(10 * i).ToOffset(offset)));
+        }
+
+        factory.Shopify.SetPaging(domain, pageSize, TimeSpan.Zero);
+
+        var first = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.False(first.GetProperty("complete").GetBoolean());
+        Assert.Equal(MaxSyncPages * pageSize, first.GetProperty("imported").GetInt32());
+        Assert.Equal("More orders are waiting in Shopify; run Sync now again.", await IntegrationDatabase.ScalarAsync<string>(
+            "select last_error from public.integration_connections where id = @id", connectionId));
+        Assert.Equal(firstCreated.AddMinutes(10 * (MaxSyncPages * pageSize - 1)).UtcDateTime, await LastSyncedAtAsync(connectionId));
+
+        var second = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.True(second.GetProperty("complete").GetBoolean());
+        Assert.Equal(backlog - MaxSyncPages * pageSize, second.GetProperty("imported").GetInt32());
+        Assert.Equal(7, second.GetProperty("alreadyImported").GetInt32());
+
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(distinct external_order_id) from public.integration_order_imports where connection_id = @id", connectionId));
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.integration_order_imports where connection_id = @id", connectionId));
+    }
+
     private const int MaxSyncPages = 10;
 
     private static readonly DateTimeOffset RecentlyCreated = TruncatedNow().AddMinutes(-30);

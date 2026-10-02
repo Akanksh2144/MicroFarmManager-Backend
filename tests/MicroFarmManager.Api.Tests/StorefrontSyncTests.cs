@@ -41,4 +41,43 @@ public sealed class StorefrontSyncTests
         point.Finished(startedAt.AddHours(-1));
         Assert.Equal(startedAt, point.Value);
     }
+
+    [Fact]
+    public void TheResumePointIsSavedInUtcWhateverOffsetTheStoreSends()
+    {
+        var startedAt = new DateTimeOffset(2026, 10, 3, 12, 0, 0, TimeSpan.Zero);
+        var point = new SyncResumePoint(startedAt);
+
+        point.Finished(new DateTimeOffset(2026, 10, 3, 10, 0, 0, TimeSpan.FromMinutes(330)));
+        Assert.Equal(new DateTimeOffset(2026, 10, 3, 4, 30, 0, TimeSpan.Zero), point.Value);
+        Assert.Equal(TimeSpan.Zero, point.Value!.Value.Offset);
+
+        point.Finished(new DateTimeOffset(2026, 10, 3, 5, 0, 0, TimeSpan.FromHours(-4)));
+        Assert.Equal(new DateTimeOffset(2026, 10, 3, 9, 0, 0, TimeSpan.Zero), point.Value);
+        Assert.Equal(TimeSpan.Zero, point.Value!.Value.Offset);
+    }
+
+    [Fact]
+    public void ShopifyCreatedTimesAreReadInUtc()
+    {
+        using var document = System.Text.Json.JsonDocument.Parse("""{"id":1,"created_at":"2026-10-03T10:00:00+05:30"}""");
+
+        var order = ShopifyOrder.Parse(document.RootElement);
+
+        Assert.Equal(new DateTimeOffset(2026, 10, 3, 4, 30, 0, TimeSpan.Zero), order.CreatedAt);
+        Assert.Equal(TimeSpan.Zero, order.CreatedAt.Offset);
+    }
+
+    [Theory]
+    [InlineData("2026-10-03T04:30:00")]
+    [InlineData("2026-10-03T10:00:00+05:30")]
+    public void WooCommerceCreatedTimesAreReadInUtc(string dateCreatedGmt)
+    {
+        using var document = System.Text.Json.JsonDocument.Parse($$"""{"date_created_gmt":"{{dateCreatedGmt}}"}""");
+
+        var createdAt = WooCommerceOrder.ProviderCreatedAt(document.RootElement);
+
+        Assert.Equal(new DateTimeOffset(2026, 10, 3, 4, 30, 0, TimeSpan.Zero), createdAt);
+        Assert.Equal(TimeSpan.Zero, createdAt!.Value.Offset);
+    }
 }

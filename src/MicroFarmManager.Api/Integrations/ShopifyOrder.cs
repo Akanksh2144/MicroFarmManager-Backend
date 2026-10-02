@@ -46,7 +46,7 @@ public static class ShopifyOrder
             id,
             name,
             EndpointHelpers.ToCode($"shopify-{orderNumber}"),
-            order.TryGetProperty("created_at", out var created) && created.TryGetDateTimeOffset(out var at) ? at : DateTimeOffset.UtcNow,
+            order.TryGetProperty("created_at", out var created) && created.TryGetDateTimeOffset(out var at) ? at.ToUniversalTime() : DateTimeOffset.UtcNow,
             (Text(order, "currency") ?? "USD").ToUpperInvariant(),
             PaymentStatus(Text(order, "financial_status")),
             order.TryGetProperty("cancelled_at", out var cancelled) && cancelled.ValueKind == JsonValueKind.String,

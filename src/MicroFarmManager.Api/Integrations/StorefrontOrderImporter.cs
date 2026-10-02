@@ -69,7 +69,7 @@ public sealed class SyncResumePoint(DateTimeOffset startedAt)
             return;
         }
 
-        var at = createdAt > startedAt ? startedAt : createdAt;
+        var at = (createdAt > startedAt ? startedAt : createdAt).ToUniversalTime();
         if (Value is null || at > Value)
         {
             Value = at;
