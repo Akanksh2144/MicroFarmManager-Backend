@@ -485,9 +485,18 @@ public static partial class ShopifyEndpoints
                 return Results.StatusCode(StatusCodes.Status410Gone);
             }
 
-            var signingSecret = connection.CredentialType == CredentialTypes.OAuth
-                ? oauth.ClientSecret
-                : secrets.Open(connection.ApiSecret!, SecretContext(connection.OrganizationId));
+            string? signingSecret;
+            try
+            {
+                signingSecret = connection.CredentialType == CredentialTypes.OAuth
+                    ? oauth.ClientSecret
+                    : secrets.Open(connection.ApiSecret!, SecretContext(connection.OrganizationId));
+            }
+            catch (CryptographicException)
+            {
+                return Results.Unauthorized();
+            }
+
             if (signingSecret is null
                 || !IsValidSignature(body, http.Request.Headers["X-Shopify-Hmac-Sha256"].ToString(), signingSecret))
             {

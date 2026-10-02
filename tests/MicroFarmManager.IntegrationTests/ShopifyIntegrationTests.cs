@@ -97,6 +97,21 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AWebhookSecretThatNoLongerDecryptsIsUnauthorizedNotAServerError()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-hook-key");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true, legacyToken: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.integration_connections set api_secret_ciphertext = '\\x00010203040506070809'::bytea where id = @id",
+            ("id", connectionId));
+
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, await PostWebhookAsync(anonymous, connectionId, domain, Order(1501, "micro-mix"), ApiSecret));
+    }
+
+    [IntegrationFact]
     public async Task UnmatchedItemsWaitForMappingThenImportAsDraftsWhenAutoConfirmIsOff()
     {
         var farm = await factory.CreateFarmAsync("shopify-map");
