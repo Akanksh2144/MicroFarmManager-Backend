@@ -290,6 +290,36 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AcceptingCreditNeverWritesToAnotherFarmsOutlet()
+    {
+        var farm = await factory.CreateFarmAsync("credit-tenant");
+        var other = await factory.CreateFarmAsync("credit-tenant-other");
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "credit-tenant", ("Banjara Hills", "500034"));
+        using var _buyer = buyer;
+        var customerId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.buyer_connection_requests where buyer_business_id = @id", businessId);
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/customers/{customerId}/account", new { billingMode = "per_location" }, HttpStatusCode.OK);
+        var banjara = await IntegrationDatabase.ScalarAsync<Guid>("select id from public.buyer_locations where business_id = @id", businessId);
+        var asked = await buyer.PostExpectingAsync("/api/v1/buyer/credit-requests", new { farmId = farm.OrganizationId, locationId = banjara, netDays = 15 }, HttpStatusCode.OK);
+        await farm.Client.PostExpectingAsync($"/api/v1/credit-requests/{asked.Id()}/offer", new { netDays = 30, creditLimit = 9000m }, HttpStatusCode.OK);
+
+        var otherCustomer = await other.CreateCustomerAsync("Someone else's cafe");
+        var otherOutlet = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.customer_locations where customer_id = @id order by is_primary desc limit 1", otherCustomer);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.buyer_credit_requests set customer_location_id = @outlet where id = @id",
+            ("outlet", otherOutlet),
+            ("id", asked.Id()));
+
+        await buyer.SendExpectingAsync(HttpMethod.Post, $"/api/v1/buyer/credit-requests/{asked.Id()}/accept", new { }, HttpStatusCode.NotFound);
+
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select credit_limit is null and payment_terms_days is null from public.customer_locations where id = @id", otherOutlet));
+        Assert.Equal("offered", await IntegrationDatabase.ScalarAsync<string>(
+            "select status from public.buyer_credit_requests where id = @id", asked.Id()));
+    }
+
+    [IntegrationFact]
     public async Task OutletsAlreadyApprovedJoinAnAreaDrawnAroundThem()
     {
         var farm = await factory.CreateFarmAsync("chain-late-area");

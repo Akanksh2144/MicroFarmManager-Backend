@@ -200,19 +200,23 @@ public static class BuyerCreditEndpoints
             ? """
               update public.customers
               set payment_terms = 'net', payment_terms_days = @days, credit_limit = @limit, updated_at = now()
-              where id = @customer_id
+              where id = @customer_id and organization_id = @org_id
               """
             : """
               update public.customer_locations
               set payment_terms = 'net', payment_terms_days = @days, credit_limit = @limit, updated_at = now()
-              where id = @customer_location_id
+              where id = @customer_location_id and organization_id = @org_id
               """))
         {
             apply.Parameters.AddWithValue("days", (short)row.OfferedDays!.Value);
             apply.Parameters.AddWithValue("limit", row.OfferedLimit!.Value);
             apply.Parameters.AddWithValue("customer_id", row.CustomerId);
             apply.Parameters.AddTyped("customer_location_id", NpgsqlDbType.Uuid, row.CustomerLocationId);
-            await apply.ExecuteNonQueryAsync(cancellationToken);
+            apply.Parameters.AddWithValue("org_id", row.OrgId);
+            if (await apply.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                return EndpointHelpers.NotFound("The farm no longer has this customer.");
+            }
         }
 
         await AnswerAsync(conn, tx, id, Statuses.Accepted, OrganizationAuthorization.CallerId(user), cancellationToken);

@@ -255,10 +255,12 @@ public static class CustomerLocationEndpoints
             ?? current.Value.ZoneId
             ?? await BuyerAccess.MatchZoneAsync(conn, tx, orgId, current.Value.PostalCode, cancellationToken);
         await using (var update = EndpointHelpers.Sql(conn, tx, """
-            update public.customer_locations set status = 'active', decline_reason = null, delivery_zone_id = @zone_id where id = @id
+            update public.customer_locations set status = 'active', decline_reason = null, delivery_zone_id = @zone_id
+            where id = @id and organization_id = @org_id
             """))
         {
             update.Parameters.AddWithValue("id", locationId);
+            update.Parameters.AddWithValue("org_id", orgId);
             update.Parameters.AddTyped("zone_id", NpgsqlDbType.Uuid, zoneId);
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -300,9 +302,10 @@ public static class CustomerLocationEndpoints
                 statusCode: StatusCodes.Status409Conflict, title: "Main outlet");
         }
 
-        await using (var update = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = 'declined', decline_reason = @reason where id = @id"))
+        await using (var update = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = 'declined', decline_reason = @reason where id = @id and organization_id = @org_id"))
         {
             update.Parameters.AddWithValue("id", locationId);
+            update.Parameters.AddWithValue("org_id", orgId);
             update.Parameters.AddText("reason", reason);
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -336,9 +339,10 @@ public static class CustomerLocationEndpoints
                 statusCode: StatusCodes.Status409Conflict, title: "Main outlet");
         }
 
-        await using (var update = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = 'archived' where id = @id"))
+        await using (var update = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = 'archived' where id = @id and organization_id = @org_id"))
         {
             update.Parameters.AddWithValue("id", locationId);
+            update.Parameters.AddWithValue("org_id", orgId);
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
 
