@@ -70,6 +70,111 @@ public sealed class FarmLocalDateTests(ApiFactory factory)
         }
     }
 
+    [IntegrationFact]
+    public async Task PackagingRunsAreDatedOnTheFarmsDate()
+    {
+        foreach (var (organizationZone, facilityZone) in new[] { ("UTC", Ahead), (Behind, Behind) })
+        {
+            var farm = await FarmInZoneAsync("pack-date", organizationZone, facilityZone);
+            var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
+            var productId = await farm.CreateProductAsync(varietyId);
+            var shelfLifeDays = await IntegrationDatabase.ScalarAsync<int>(
+                "select expected_shelf_life_days::int from public.products where id = @id", productId);
+            var harvestId = await farm.CreateHarvestLogAsync(varietyId);
+
+            await OnOneFarmDateAsync(facilityZone, async today =>
+            {
+                var run = await farm.Client.PostExpectingAsync("/api/v1/packaged-stock", new
+                {
+                    facilityId = farm.RequireFacility(),
+                    productId,
+                    primaryHarvestLogId = harvestId,
+                    unitsPackaged = 2,
+                }, HttpStatusCode.Created);
+
+                return () =>
+                {
+                    Assert.Equal(today, DateOnly.Parse(run.Text("packDate")));
+                    Assert.Equal(today.AddDays(shelfLifeDays), DateOnly.Parse(run.Text("bestByDate")));
+                    Assert.Contains(today.ToString("yyyyMMdd"), run.Text("packageLotNumber"));
+                    return AssertStoredPackDateAsync(run.Id(), today);
+                };
+            });
+        }
+    }
+
+    [IntegrationFact]
+    public async Task SeedLotsReceivedWithoutADateUseTheFarmsDate()
+    {
+        foreach (var (organizationZone, facilityZone) in new[] { ("UTC", Ahead), (Behind, Behind) })
+        {
+            var farm = await FarmInZoneAsync("seed-date", organizationZone, facilityZone);
+            var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
+
+            await OnOneFarmDateAsync(facilityZone, async today =>
+            {
+                var lot = await farm.Client.PostExpectingAsync("/api/v1/inventory/seed-lots", new
+                {
+                    facilityId = farm.RequireFacility(),
+                    cropVarietyId = varietyId,
+                    lotNumber = $"SEED-{Guid.NewGuid():N}"[..20],
+                    quantityGrams = 500m,
+                }, HttpStatusCode.Created);
+
+                return () => AssertReceivedDateAsync(lot.Id(), today);
+            });
+
+            var explicitDate = new DateOnly(2026, 1, 15);
+            var dated = await farm.Client.PostExpectingAsync("/api/v1/inventory/seed-lots", new
+            {
+                facilityId = farm.RequireFacility(),
+                cropVarietyId = varietyId,
+                lotNumber = $"SEED-{Guid.NewGuid():N}"[..20],
+                quantityGrams = 500m,
+                receivedDate = explicitDate,
+            }, HttpStatusCode.Created);
+            await AssertReceivedDateAsync(dated.Id(), explicitDate);
+        }
+    }
+
+    /// <summary>
+    /// Runs the request and its assertions against the farm date, retrying once if the
+    /// farm's midnight passed while the request was in flight.
+    /// </summary>
+    private static async Task OnOneFarmDateAsync(string zone, Func<DateOnly, Task<Func<Task>>> act)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var before = FarmClock.TodayInZone(zone, DateTimeOffset.UtcNow);
+            var assertions = await act(before);
+            if (attempt == 0 && FarmClock.TodayInZone(zone, DateTimeOffset.UtcNow) != before)
+            {
+                continue;
+            }
+
+            await assertions();
+            return;
+        }
+    }
+
+    private static async Task AssertStoredPackDateAsync(Guid stockId, DateOnly expected) =>
+        Assert.Equal(expected.ToDateTime(TimeOnly.MinValue), await IntegrationDatabase.ScalarAsync<DateTime>(
+            "select pack_date::timestamp from public.packaged_stock where id = @id", stockId));
+
+    private static async Task AssertReceivedDateAsync(Guid seedLotId, DateOnly expected) =>
+        Assert.Equal(expected.ToDateTime(TimeOnly.MinValue), await IntegrationDatabase.ScalarAsync<DateTime>(
+            "select received_date::timestamp from public.seed_lots where id = @id", seedLotId));
+
+    private async Task<TestFarm> FarmInZoneAsync(string label, string organizationZone, string facilityZone)
+    {
+        var farm = await FarmInZoneAsync(label, organizationZone);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.facilities set timezone = @zone where organization_id = @id",
+            ("zone", facilityZone),
+            ("id", farm.OrganizationId));
+        return farm;
+    }
+
     private async Task<TestFarm> FarmInZoneAsync(string label, string zone)
     {
         var farm = await factory.CreateFarmAsync(label);
