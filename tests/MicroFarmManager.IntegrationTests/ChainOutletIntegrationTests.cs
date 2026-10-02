@@ -451,6 +451,39 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
         Assert.Equal(95m, order.GetProperty("totalAmount").GetDecimal());
     }
 
+    [IntegrationFact]
+    public async Task ApprovingAnAlreadyApprovedRequestWithACustomerRelinksIt()
+    {
+        var farm = await factory.CreateFarmAsync("chain-relink");
+        await CreateZoneAsync(farm, "Central", "500034");
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "relink", ("Banjara Hills", "500034"));
+        using var _buyer = buyer;
+        var requestId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.buyer_connection_requests where buyer_business_id = @id", businessId);
+        var kokapet = (await buyer.PostExpectingAsync("/api/v1/buyer/business/locations", Outlet("Kokapet", "500075"), HttpStatusCode.Created)).Id();
+        await buyer.PostExpectingAsync($"/api/v1/buyer/connections/{requestId}/locations", new { locationIds = new[] { kokapet } }, HttpStatusCode.OK);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.buyer_connection_requests set customer_id = null where id = @id",
+            ("id", requestId));
+        var customerId = await farm.CreateCustomerAsync("Chain relink account");
+
+        var other = await factory.CreateFarmAsync("chain-relink-other");
+        var otherCustomer = await other.CreateCustomerAsync("Someone else's cafe");
+        await other.Client.PostExpectingAsync(
+            $"/api/v1/buyer-connect/requests/{requestId}/approve", new { customerId = otherCustomer }, HttpStatusCode.NotFound);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select customer_id is null and status::text = 'approved' from public.buyer_connection_requests where id = @id", requestId));
+
+        var relinked = await farm.Client.PostExpectingAsync(
+            $"/api/v1/buyer-connect/requests/{requestId}/approve", new { customerId }, HttpStatusCode.OK);
+
+        Assert.Equal(customerId, relinked.GetProperty("customerId").GetGuid());
+        Assert.Equal(customerId, await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.buyer_connection_requests where id = @id", requestId));
+        Assert.Equal(customerId, await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.customer_locations where buyer_location_id = @id and status = 'active'", kokapet));
+    }
+
     private static object Outlet(string name, string postalCode) => new
     {
         name,

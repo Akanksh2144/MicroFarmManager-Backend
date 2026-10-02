@@ -256,6 +256,44 @@ public sealed class BuyerPushIntegrationTests(ApiFactory factory)
         Assert.DoesNotContain(poisonToken, sender.Sent);
     }
 
+    [IntegrationFact]
+    public async Task ARowWhoseTokenCleanupFailsBacksOffAndTheNextRowStillSends()
+    {
+        var (failingId, failingToken) = await SeedOutboxRowAsync("cleanup-fails", age: TimeSpan.FromMinutes(1));
+        var (nextId, nextToken) = await SeedOutboxRowAsync("cleanup-next");
+        var sender = new FakeSender();
+        sender.Invalid.Add(failingToken);
+        await using var dataSource = NpgsqlDataSource.Create(IntegrationDatabase.ApiConnectionString + ";Options=-c lock_timeout=1500");
+        var worker = new BuyerPushWorker(dataSource, sender, NullLogger<BuyerPushWorker>.Instance);
+
+        await using var blocker = new NpgsqlConnection(IntegrationDatabase.ConnectionString);
+        await blocker.OpenAsync();
+        await using var transaction = await blocker.BeginTransactionAsync();
+        try
+        {
+            await using (var lockToken = new NpgsqlCommand("select 1 from public.buyer_push_tokens where token = @token for update", blocker, transaction))
+            {
+                lockToken.Parameters.AddWithValue("token", failingToken);
+                await lockToken.ExecuteScalarAsync();
+            }
+
+            await worker.DrainAsync(CancellationToken.None);
+        }
+        finally
+        {
+            await transaction.RollbackAsync();
+        }
+
+        Assert.Single(sender.To(nextToken));
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select sent_at is not null and claimed_until is null from public.buyer_push_outbox where id = @id", nextId));
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select attempts = 1 and sent_at is null and claimed_until > now() from public.buyer_push_outbox where id = @id", failingId));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.buyer_push_tokens where user_id = (select created_by from public.buyer_businesses where id = (select buyer_business_id from public.buyer_push_outbox where id = @id))",
+            failingId));
+    }
+
     private static async Task<(Guid OutboxId, string Token)> SeedOutboxRowAsync(string label, string data = "{}", TimeSpan age = default)
     {
         var userId = await IntegrationDatabase.CreateAuthUserAsync($"buyer-lease-{label}-{Guid.NewGuid().ToString("N")[..12]}@integration.test");

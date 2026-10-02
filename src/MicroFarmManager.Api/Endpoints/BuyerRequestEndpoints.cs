@@ -948,8 +948,9 @@ public static class BuyerRequestEndpoints
         else if (pending.CustomerId is { } existing)
         {
             customerId = existing;
-            await using var name = EndpointHelpers.Sql(conn, tx, "select name from public.customers where id = @id");
+            await using var name = EndpointHelpers.Sql(conn, tx, "select name from public.customers where id = @id and organization_id = @org_id");
             name.Parameters.AddWithValue("id", existing);
+            name.Parameters.AddWithValue("org_id", orgId);
             customerName = (string)(await name.ExecuteScalarAsync(cancellationToken))!;
         }
         else
