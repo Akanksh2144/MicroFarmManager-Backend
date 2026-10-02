@@ -171,6 +171,20 @@ app.Lifetime.ApplicationStopping.Register(() =>
     }
 });
 
+var startupLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MicroFarmManager.Api.Startup");
+if (app.Services.GetService<FcmSender>() is not null)
+{
+    startupLogger.LogInformation("Staff and buyer push notifications are enabled.");
+}
+else if (app.Environment.IsDevelopment())
+{
+    startupLogger.LogInformation("Push notifications are disabled; no Firebase service account is configured.");
+}
+else
+{
+    startupLogger.LogWarning("Push notifications are disabled; no Firebase service account is configured.");
+}
+
 app.UseForwardedHeaders();
 app.UseExceptionHandler();
 app.UseSecurityHeaders(app.Environment);

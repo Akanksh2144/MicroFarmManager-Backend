@@ -15,8 +15,13 @@ public static class PushServiceCollectionExtensions
     {
         var json = configuration["Push:FirebaseServiceAccountJson"];
         var path = configuration["Push:FirebaseServiceAccountPath"];
-        if (string.IsNullOrWhiteSpace(json) && !string.IsNullOrWhiteSpace(path) && File.Exists(path))
+        if (string.IsNullOrWhiteSpace(json) && !string.IsNullOrWhiteSpace(path))
         {
+            if (!File.Exists(path))
+            {
+                throw new InvalidOperationException($"Push:FirebaseServiceAccountPath points at '{path}', which does not exist.");
+            }
+
             json = File.ReadAllText(path);
         }
 

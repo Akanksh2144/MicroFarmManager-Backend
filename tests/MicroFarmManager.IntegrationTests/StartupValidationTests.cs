@@ -37,6 +37,33 @@ public sealed class StartupValidationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public void AFirebaseFilePathThatDoesNotExistStopsTheApiStarting()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"missing-firebase-{Guid.NewGuid():N}.json");
+        using var misconfigured = factory.WithWebHostBuilder(builder => builder
+            .UseSetting("Push:FirebaseServiceAccountJson", "")
+            .UseSetting("Push:FirebaseServiceAccountPath", path));
+
+        var ex = Record.Exception(() => misconfigured.CreateClient());
+
+        Assert.NotNull(ex);
+        Assert.Contains($"Push:FirebaseServiceAccountPath points at '{path}', which does not exist.", Messages(ex), StringComparison.Ordinal);
+    }
+
+    [IntegrationFact]
+    public async Task WithoutAFirebaseFilePathTheApiStillStarts()
+    {
+        await using var unconfigured = factory.WithWebHostBuilder(builder => builder
+            .UseSetting("Push:FirebaseServiceAccountJson", "")
+            .UseSetting("Push:FirebaseServiceAccountPath", ""));
+        using var client = unconfigured.CreateClient();
+
+        using var health = await client.GetAsync("/health");
+
+        Assert.Equal(HttpStatusCode.OK, health.StatusCode);
+    }
+
+    [IntegrationFact]
     public async Task WithoutAnEncryptionKeyTheApiStillStarts()
     {
         await using var unconfigured = factory.WithWebHostBuilder(builder => builder.UseSetting(SecretBox.ConfigurationKey, ""));
