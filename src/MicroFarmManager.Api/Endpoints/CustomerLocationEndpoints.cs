@@ -188,24 +188,32 @@ public static class CustomerLocationEndpoints
             update public.customer_locations
             set name = coalesce(@name, name),
                 address_line1 = coalesce(@address_line1, address_line1),
-                address_line2 = coalesce(@address_line2, address_line2),
+                address_line2 = case when @address_line2_set then @address_line2 else address_line2 end,
                 city = coalesce(@city, city),
-                state_province = coalesce(@state_province, state_province),
+                state_province = case when @state_province_set then @state_province else state_province end,
                 postal_code = coalesce(@postal_code, postal_code),
-                contact_name = coalesce(@contact_name, contact_name),
-                phone = coalesce(@phone, phone),
-                gstin = coalesce(@gstin, gstin),
-                receiving_hours = coalesce(@receiving_hours, receiving_hours),
-                instructions = coalesce(@instructions, instructions),
+                contact_name = case when @contact_name_set then @contact_name else contact_name end,
+                phone = case when @phone_set then @phone else phone end,
+                gstin = case when @gstin_set then @gstin else gstin end,
+                receiving_hours = case when @receiving_hours_set then @receiving_hours else receiving_hours end,
+                instructions = case when @instructions_set then @instructions else instructions end,
                 delivery_zone_id = case when @set_zone then @zone_id else delivery_zone_id end,
                 payment_terms = case when @clear_terms then null else coalesce(@payment_terms::public.payment_terms_type, payment_terms) end,
                 payment_terms_days = case when @clear_terms then null else coalesce(@payment_terms_days, payment_terms_days) end,
                 credit_limit = case when @clear_terms then null else coalesce(@credit_limit, credit_limit) end,
                 standard_discount_percent = case when @clear_terms then null else coalesce(@discount, standard_discount_percent) end
-            where id = @id
+            where id = @id and organization_id = @org_id
             """);
         BindLocation(update.Parameters, request);
+        update.Parameters.AddWithValue("address_line2_set", request.AddressLine2 is not null);
+        update.Parameters.AddWithValue("state_province_set", request.StateProvince is not null);
+        update.Parameters.AddWithValue("contact_name_set", request.ContactName is not null);
+        update.Parameters.AddWithValue("phone_set", request.Phone is not null);
+        update.Parameters.AddWithValue("gstin_set", request.Gstin is not null);
+        update.Parameters.AddWithValue("receiving_hours_set", request.ReceivingHours is not null);
+        update.Parameters.AddWithValue("instructions_set", request.Instructions is not null);
         update.Parameters.AddWithValue("id", locationId);
+        update.Parameters.AddWithValue("org_id", orgId);
         update.Parameters.AddWithValue("set_zone", setZone);
         update.Parameters.AddTyped("zone_id", NpgsqlDbType.Uuid, zoneId);
         update.Parameters.AddWithValue("clear_terms", request.ClearTerms == true);

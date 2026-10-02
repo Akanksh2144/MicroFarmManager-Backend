@@ -320,6 +320,28 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task OptionalOutletFieldsCanBeCleared()
+    {
+        var farm = await factory.CreateFarmAsync("outlet-clear");
+        var customerId = await farm.CreateCustomerAsync("Third Wave Kondapur");
+        var outlet = await farm.Client.PostExpectingAsync($"/api/v1/customers/{customerId}/locations", Outlet("Kondapur", "500084"), HttpStatusCode.Created);
+        var path = $"/api/v1/customers/{customerId}/locations/{outlet.Id()}";
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { addressLine2 = "Floor 2", instructions = "Back door" }, HttpStatusCode.OK);
+
+        var cleared = await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { addressLine2 = "", instructions = "  " }, HttpStatusCode.OK);
+        Assert.Equal(JsonValueKind.Null, cleared.GetProperty("addressLine2").ValueKind);
+        Assert.Equal(JsonValueKind.Null, cleared.GetProperty("instructions").ValueKind);
+        Assert.Equal("Asha Rao", cleared.Text("contactName"));
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { addressLine2 = "Floor 3" }, HttpStatusCode.OK);
+        var renamed = await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { name = "Kondapur X" }, HttpStatusCode.OK);
+        Assert.Equal("Kondapur X", renamed.Text("name"));
+        Assert.Equal("Floor 3", renamed.Text("addressLine2"));
+        Assert.Equal("Asha Rao", renamed.Text("contactName"));
+        Assert.Equal("+91 98480 11223", renamed.Text("phone"));
+    }
+
+    [IntegrationFact]
     public async Task OutletsAlreadyApprovedJoinAnAreaDrawnAroundThem()
     {
         var farm = await factory.CreateFarmAsync("chain-late-area");
