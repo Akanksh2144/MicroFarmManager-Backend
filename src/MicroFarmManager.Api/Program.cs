@@ -243,6 +243,7 @@ app.MapShopifyEndpoints();
 app.MapWhatsAppEndpoints();
 app.MapReferralEndpoints();
 app.MapBuyerConnectEndpoints();
+app.MapBuyerRequestEndpoints();
 
 app.Run();
 

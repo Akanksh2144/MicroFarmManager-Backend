@@ -72,11 +72,14 @@ public sealed class TenantResolutionMiddleware
     /// active organization, and listing or accepting invitations. The database RPCs and queries behind these routes
     /// scope everything to the verified sub claim instead of a tenant. Checking a referral code on the
     /// signup screen and the platform-admin referral review are not farm-scoped either, and neither is
-    /// a Tatsoi buyer looking up which farm a connect code belongs to.
+    /// a Tatsoi buyer looking up which farm a connect code belongs to or asking to buy from it.
     /// </summary>
     public static bool IsPreTenantRequest(HttpRequest request) =>
         IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request) || IsReferralPlatformRequest(request)
-        || IsBuyerConnectLookupRequest(request);
+        || IsBuyerConnectLookupRequest(request) || IsBuyerRequest(request);
+
+    public static bool IsBuyerRequest(HttpRequest request) =>
+        request.Path.StartsWithSegments("/api/v1/buyer", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsBuyerConnectLookupRequest(HttpRequest request) =>
         HttpMethods.IsGet(request.Method)

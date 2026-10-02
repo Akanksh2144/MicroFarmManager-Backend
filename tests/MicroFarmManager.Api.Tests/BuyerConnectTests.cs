@@ -35,10 +35,25 @@ public sealed class BuyerConnectTests
     [InlineData("GET", "/api/v1/buyer-connect", false)]
     [InlineData("POST", "/api/v1/buyer-connect/rotate", false)]
     [InlineData("POST", "/api/v1/buyer-connect/lookup/PA2ZSTM3", false)]
-    public void OnlyTheLookupRunsWithoutAFarm(string method, string path, bool expected)
+    [InlineData("GET", "/api/v1/buyer-connect/requests", false)]
+    [InlineData("GET", "/api/v1/buyer/connections", true)]
+    [InlineData("POST", "/api/v1/buyer/connections", true)]
+    [InlineData("DELETE", "/api/v1/buyer/connections/5f0c2a59-7d7a-4d43-a5a4-0f8f1b4a9e10", true)]
+    [InlineData("GET", "/api/v1/buyers", false)]
+    public void OnlyBuyerRoutesAndTheLookupRunWithoutAFarm(string method, string path, bool expected)
     {
         var request = new DefaultHttpContext { Request = { Method = method, Path = path } }.Request;
 
         Assert.Equal(expected, TenantResolutionMiddleware.IsPreTenantRequest(request));
     }
+
+    [Theory]
+    [InlineData("Restaurant", "restaurant")]
+    [InlineData("Café", "restaurant")]
+    [InlineData("Cloud kitchen", "restaurant")]
+    [InlineData("Retail or grocery", "grocery_retail")]
+    [InlineData("Hotel", "caterer_institutional")]
+    [InlineData(null, "restaurant")]
+    public void TatsoiBusinessTypesMapToCustomerTypes(string? businessType, string expected) =>
+        Assert.Equal(expected, BuyerRequestEndpoints.CustomerTypeFor(businessType));
 }
