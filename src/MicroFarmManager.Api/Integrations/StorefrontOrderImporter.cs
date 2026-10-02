@@ -46,13 +46,16 @@ public static class StorefrontProviders
 
 /// <summary>
 /// Where an unfinished "Sync now" saves its progress: the store's created time of the last
-/// order it finished. Both stores list oldest first, so every order not yet seen was created
-/// at or after it. An order without a created time from the store stops it moving, because
-/// guessing would skip orders.
+/// order it finished. Both stores are asked to list oldest first, so every order not yet seen
+/// was created at or after it. An order without a created time from the store stops it moving,
+/// because guessing would skip orders. If the store lists an order older than one already
+/// finished, its ordering cannot be trusted: the point drops to that order and never moves
+/// forward again in this run.
 /// </summary>
 public sealed class SyncResumePoint(DateTimeOffset startedAt)
 {
     private bool _stopped;
+    private bool _outOfOrder;
 
     public DateTimeOffset? Value { get; private set; }
 
@@ -69,12 +72,49 @@ public sealed class SyncResumePoint(DateTimeOffset startedAt)
             return;
         }
 
-        var at = (createdAt > startedAt ? startedAt : createdAt).ToUniversalTime();
-        if (Value is null || at > Value)
+        var at = Clamp(createdAt);
+        if (Value is null)
+        {
+            Value = at;
+        }
+        else if (at < Value)
+        {
+            _outOfOrder = true;
+            Value = at;
+        }
+        else if (!_outOfOrder)
         {
             Value = at;
         }
     }
+
+    /// <summary>Orders the run listed but stopped before; the point never passes any of them.</summary>
+    public void Unfinished(IEnumerable<DateTimeOffset?> providerCreatedAts)
+    {
+        _stopped = true;
+        foreach (var providerCreatedAt in providerCreatedAts)
+        {
+            if (Value is null)
+            {
+                return;
+            }
+
+            if (providerCreatedAt is not { } createdAt)
+            {
+                Value = null;
+                return;
+            }
+
+            var at = Clamp(createdAt);
+            if (at < Value)
+            {
+                Value = at;
+            }
+        }
+    }
+
+    private DateTimeOffset Clamp(DateTimeOffset createdAt) =>
+        (createdAt > startedAt ? startedAt : createdAt).ToUniversalTime();
 }
 
 public sealed record ImportOutcome(string Status, Guid? SalesOrderId, string[] UnmatchedKeys, string? Error, bool AlreadyRecorded = false);

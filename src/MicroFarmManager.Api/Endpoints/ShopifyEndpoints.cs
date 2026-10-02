@@ -416,11 +416,13 @@ public static partial class ShopifyEndpoints
                 {
                     var result = await shopify.ListOrdersAsync(connection.ShopDomain, token, since, pageInfo, cancellationToken);
                     var outOfTime = false;
-                    foreach (var order in result.Orders)
+                    for (var i = 0; i < result.Orders.Count; i++)
                     {
+                        var order = result.Orders[i];
                         if (time.GetElapsedTime(started) > budget)
                         {
                             outOfTime = true;
+                            resumePoint.Unfinished(result.Orders.Skip(i).Select(ShopifyOrder.ProviderCreatedAt));
                             break;
                         }
 

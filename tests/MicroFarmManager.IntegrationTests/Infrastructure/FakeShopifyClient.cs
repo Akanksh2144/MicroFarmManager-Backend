@@ -36,6 +36,11 @@ public sealed class FakeShopifyClient : IShopifyClient
     /// <summary>Serves the shop's orders <paramref name="pageSize"/> at a time, each page taking <paramref name="delay"/>.</summary>
     public void SetPaging(string shopDomain, int pageSize, TimeSpan delay) => _paging[shopDomain] = (pageSize, delay);
 
+    private readonly ConcurrentDictionary<string, bool> _unsorted = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Lists the shop's orders in the order they were added instead of oldest first.</summary>
+    public void ServeAsAdded(string shopDomain) => _unsorted[shopDomain] = true;
+
     public async Task<ShopifyOrderPage> ListOrdersAsync(
         string shopDomain,
         string accessToken,
@@ -43,10 +48,12 @@ public sealed class FakeShopifyClient : IShopifyClient
         string? pageInfo,
         CancellationToken cancellationToken)
     {
-        List<JsonElement> orders = _orders.TryGetValue(shopDomain, out var stored)
-            ? [.. stored.Where(o => (ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MaxValue) >= createdAtMin)
-                .OrderBy(o => ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MinValue)]
+        var listed = _orders.TryGetValue(shopDomain, out var stored)
+            ? stored.Where(o => (ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MaxValue) >= createdAtMin)
             : [];
+        List<JsonElement> orders = _unsorted.ContainsKey(shopDomain)
+            ? [.. listed]
+            : [.. listed.OrderBy(o => ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MinValue)];
         if (!_paging.TryGetValue(shopDomain, out var paging))
         {
             return new ShopifyOrderPage(orders, null);

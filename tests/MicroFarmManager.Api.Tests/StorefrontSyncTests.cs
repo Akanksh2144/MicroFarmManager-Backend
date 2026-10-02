@@ -25,21 +25,73 @@ public sealed class StorefrontSyncTests
     }
 
     [Fact]
-    public void TheResumePointOnlyMovesForwardNeverPassesTheStartAndStopsAtAMissingTime()
+    public void TheResumePointMovesForwardNeverPassesTheStartAndStopsAtAMissingTime()
+    {
+        var startedAt = new DateTimeOffset(2026, 10, 3, 12, 0, 0, TimeSpan.Zero);
+        var point = new SyncResumePoint(startedAt);
+
+        point.Finished(startedAt.AddHours(-4));
+        point.Finished(startedAt.AddHours(-3));
+        Assert.Equal(startedAt.AddHours(-3), point.Value);
+
+        point.Finished(null);
+        point.Finished(startedAt.AddHours(-1));
+        Assert.Equal(startedAt.AddHours(-3), point.Value);
+
+        var clamped = new SyncResumePoint(startedAt);
+        clamped.Finished(startedAt.AddHours(-3));
+        clamped.Finished(startedAt.AddHours(5));
+        Assert.Equal(startedAt, clamped.Value);
+
+        clamped.Finished(null);
+        clamped.Finished(startedAt.AddHours(6));
+        Assert.Equal(startedAt, clamped.Value);
+    }
+
+    [Fact]
+    public void AnOlderOrderPullsTheResumePointBackAndItNeverMovesForwardAgain()
     {
         var startedAt = new DateTimeOffset(2026, 10, 3, 12, 0, 0, TimeSpan.Zero);
         var point = new SyncResumePoint(startedAt);
 
         point.Finished(startedAt.AddHours(-3));
         point.Finished(startedAt.AddHours(-4));
-        Assert.Equal(startedAt.AddHours(-3), point.Value);
+        Assert.Equal(startedAt.AddHours(-4), point.Value);
 
-        point.Finished(startedAt.AddHours(5));
-        Assert.Equal(startedAt, point.Value);
+        point.Finished(startedAt.AddHours(-2));
+        Assert.Equal(startedAt.AddHours(-4), point.Value);
 
-        point.Finished(null);
+        point.Finished(startedAt.AddHours(-5));
+        Assert.Equal(startedAt.AddHours(-5), point.Value);
+    }
+
+    [Fact]
+    public void OrdersLeftOnThePageHoldTheResumePointBelowThem()
+    {
+        var startedAt = new DateTimeOffset(2026, 10, 3, 12, 0, 0, TimeSpan.Zero);
+
+        var point = new SyncResumePoint(startedAt);
+        point.Finished(startedAt.AddHours(-3));
+        point.Unfinished([startedAt.AddHours(-2), startedAt.AddHours(-5), startedAt.AddHours(-1)]);
+        Assert.Equal(startedAt.AddHours(-5), point.Value);
         point.Finished(startedAt.AddHours(-1));
-        Assert.Equal(startedAt, point.Value);
+        Assert.Equal(startedAt.AddHours(-5), point.Value);
+
+        var inOrder = new SyncResumePoint(startedAt);
+        inOrder.Finished(startedAt.AddHours(-3));
+        inOrder.Unfinished([startedAt.AddHours(-3), startedAt.AddHours(-2)]);
+        Assert.Equal(startedAt.AddHours(-3), inOrder.Value);
+
+        var missing = new SyncResumePoint(startedAt);
+        missing.Finished(startedAt.AddHours(-3));
+        missing.Unfinished([startedAt.AddHours(-2), null]);
+        Assert.Null(missing.Value);
+        missing.Finished(startedAt.AddHours(-1));
+        Assert.Null(missing.Value);
+
+        var nothingFinished = new SyncResumePoint(startedAt);
+        nothingFinished.Unfinished([startedAt.AddHours(-5)]);
+        Assert.Null(nothingFinished.Value);
     }
 
     [Fact]

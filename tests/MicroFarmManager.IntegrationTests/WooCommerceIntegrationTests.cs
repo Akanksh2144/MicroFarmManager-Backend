@@ -228,6 +228,42 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
             "select count(*) from public.integration_order_imports where connection_id = @id", connectionId));
     }
 
+    [IntegrationFact]
+    public async Task AnOutOfOrderPageNeverMovesTheResumePointPastOlderOrders()
+    {
+        var farm = await factory.CreateFarmAsync("woo-unordered");
+        await CreateProductWithSkuAsync(farm, "pea-shoots");
+        var store = NewStore();
+        await ConnectAsync(farm, store);
+        var connectionId = await ConnectionIdAsync(farm);
+        var firstCreated = TruncatedNow().AddDays(-6);
+        DateTimeOffset CreatedAt(int n) => firstCreated.AddHours(2 * n);
+
+        // The tenth page lists order 50 before 47 and 48, and order 49 only comes on the eleventh.
+        int[] listed = [.. Enumerable.Range(0, 47), 50, 47, 48, 49, .. Enumerable.Range(51, 4)];
+        foreach (var n in listed)
+        {
+            factory.WooCommerce.AddOrder(store, Order(8401 + n, "pea-shoots", "processing", createdAt: CreatedAt(n)));
+        }
+
+        factory.WooCommerce.ServeAsAdded(store);
+        factory.WooCommerce.SetPaging(store, pageSize: 5, TimeSpan.Zero);
+
+        var first = await farm.Client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+        Assert.False(first.GetProperty("complete").GetBoolean());
+        Assert.Equal(50, first.GetProperty("imported").GetInt32());
+        Assert.Equal(CreatedAt(47).UtcDateTime, await LastSyncedAtAsync(connectionId));
+
+        var second = await farm.Client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+        Assert.True(second.GetProperty("complete").GetBoolean());
+        Assert.Equal(5, second.GetProperty("imported").GetInt32());
+        Assert.Equal(3, second.GetProperty("alreadyImported").GetInt32());
+
+        Assert.Equal((long)listed.Length, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
+        Assert.Equal((long)listed.Length, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(distinct external_order_id) from public.integration_order_imports where connection_id = @id", connectionId));
+    }
+
     private const int MaxSyncPages = 10;
 
     private static readonly DateTimeOffset RecentlyCreated = TruncatedNow().AddMinutes(-30);

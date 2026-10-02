@@ -394,11 +394,13 @@ public static partial class WooCommerceEndpoints
                 {
                     var result = await woo.ListOrdersAsync(connection.StoreAddress, credentials, since, page, cancellationToken);
                     var outOfTime = false;
-                    foreach (var order in result.Orders)
+                    for (var i = 0; i < result.Orders.Count; i++)
                     {
+                        var order = result.Orders[i];
                         if (time.GetElapsedTime(started) > budget)
                         {
                             outOfTime = true;
+                            resumePoint.Unfinished(result.Orders.Skip(i).Select(WooCommerceOrder.ProviderCreatedAt));
                             break;
                         }
 
