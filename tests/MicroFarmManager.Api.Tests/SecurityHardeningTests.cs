@@ -50,6 +50,9 @@ public sealed class TelemetryRedactionTests
     [InlineData("a=1&ACCESS_TOKEN=secret#frag", "a=1&ACCESS_TOKEN=[Filtered]#frag")]
     [InlineData("?search=ticket", "?search=ticket")]
     [InlineData("?myticket=keep", "?myticket=keep")]
+    [InlineData("?hub.mode=subscribe&hub.verify_token=abc&hub.challenge=1", "?hub.mode=subscribe&hub.verify_token=[Filtered]&hub.challenge=1")]
+    [InlineData("/api/v1/whatsapp/webhook?hub%2Everify_token=abc", "/api/v1/whatsapp/webhook?hub%2Everify_token=[Filtered]")]
+    [InlineData("?hubXverify_token=keep", "?hubXverify_token=keep")]
     public void SecretQueryValuesAreRedacted(string input, string expected)
     {
         Assert.Equal(expected, TelemetryRedaction.Redact(input));
