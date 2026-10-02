@@ -26,6 +26,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public FakeShopifyClient Shopify { get; } = new();
 
+    public FakeWhatsAppClient WhatsApp { get; } = new();
+
     public FakeInviteEmailSender InviteEmails { get; } = new();
 
     private readonly Lazy<Task<TestFarm>> _sharedFarm;
@@ -58,6 +60,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
             services.RemoveAll<IShopifyClient>();
             services.AddSingleton<IShopifyClient>(Shopify);
+
+            services.RemoveAll<IWhatsAppClient>();
+            services.AddSingleton<IWhatsAppClient>(WhatsApp);
 
             services.RemoveAll<IInviteEmailSender>();
             services.AddSingleton<IInviteEmailSender>(InviteEmails);

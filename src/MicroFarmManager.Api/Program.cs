@@ -118,6 +118,8 @@ builder.Services.AddHttpClient<IShopifyClient, ShopifyClient>(client => client.T
 builder.Services.AddHttpClient<IInviteEmailSender, SupabaseInviteEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddScoped<ShopifyOrderImporter>();
 builder.Services.AddSingleton<ShopifyAccessTokens>();
+builder.Services.AddHttpClient<IWhatsAppClient, WhatsAppClient>(client => client.Timeout = TimeSpan.FromSeconds(10));
+builder.Services.AddScoped<WhatsAppInbox>();
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Outside Development the API refuses to start without an
@@ -238,6 +240,7 @@ app.MapRealtimeEndpoints();
 app.MapDeviceEndpoints();
 app.MapDeliveryEndpoints();
 app.MapShopifyEndpoints();
+app.MapWhatsAppEndpoints();
 app.MapReferralEndpoints();
 app.MapBuyerConnectEndpoints();
 
