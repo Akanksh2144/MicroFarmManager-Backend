@@ -177,10 +177,10 @@ public static class GatewayPayments
             capturedTotal += payment.Amount;
             await using var insert = new NpgsqlCommand("""
                 insert into public.payments
-                    (organization_id, customer_id, payment_number, payment_method, status, currency, amount,
+                    (organization_id, customer_id, sales_order_id, payment_number, payment_method, status, currency, amount,
                      amount_allocated, payment_date, gateway_provider, gateway_transaction_id, gateway_fee,
                      reference_number, notes)
-                select so.organization_id, so.customer_id, @number, @method::public.payment_method_type, 'succeeded',
+                select so.organization_id, so.customer_id, so.id, @number, @method::public.payment_method_type, 'succeeded',
                        @currency, @amount, 0, (now() at time zone coalesce(nullif(org.timezone, ''), 'UTC'))::date, @provider, @transaction_id, @fee,
                        so.order_number, @notes
                 from public.sales_orders so

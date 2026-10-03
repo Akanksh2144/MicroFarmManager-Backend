@@ -204,23 +204,31 @@ public static class BuyerOrderEndpoints
         var feeLine = deliveryFee > 0 ? OrderAmounts.DeliveryFee(deliveryFee) : null;
         var header = OrderAmounts.Header(feeLine is null ? amounts : [.. amounts, feeLine]);
         var total = header.Total;
-        if (outlet.PaymentMode == BuyerCatalogEndpoints.PaymentModes.Credit && outlet.CreditLimit is { } limit)
+        var payOnDelivery = false;
+        if (outlet.PaymentMode == BuyerCatalogEndpoints.PaymentModes.Credit)
         {
-            // Held to commit, so a concurrent order for the same customer sees this one before checking its own limit.
-            await using (var lockCmd = EndpointHelpers.Sql(conn, tx, "select pg_advisory_xact_lock(hashtextextended(@key, 0))"))
+            if (outlet.CreditLimit is not null)
             {
-                lockCmd.Parameters.AddWithValue("key", $"buyer_credit:{outlet.CustomerId}");
-                await lockCmd.ExecuteNonQueryAsync(cancellationToken);
+                // Held to commit, so a concurrent order for the same customer sees this one before checking its own limit.
+                await using (var lockCmd = EndpointHelpers.Sql(conn, tx, "select pg_advisory_xact_lock(hashtextextended(@key, 0))"))
+                {
+                    lockCmd.Parameters.AddWithValue("key", $"buyer_credit:{outlet.CustomerId}");
+                    await lockCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                // A same-key retry that waited on the lock must see the order it is retrying, not count it against the limit.
+                if (await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, cancellationToken) is { } lockedReplay)
+                {
+                    return lockedReplay;
+                }
             }
 
-            // A same-key retry that waited on the lock must see the order it is retrying, not count it against the limit.
-            if (await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, cancellationToken) is { } lockedReplay)
+            var (outstanding, overdue) = await BuyerCatalogEndpoints.BalanceAsync(conn, tx, outlet, cancellationToken);
+            if (overdue > 0)
             {
-                return lockedReplay;
+                payOnDelivery = true;
             }
-
-            var outstanding = await BuyerCatalogEndpoints.OutstandingAsync(conn, tx, outlet, cancellationToken);
-            if (outstanding + total > limit)
+            else if (outlet.CreditLimit is { } limit && outstanding + total > limit)
             {
                 return Results.Problem(
                     $"This order would take what you owe {outlet.FarmName} to {Money(outstanding + total, outlet.Currency)}, over your {Money(limit, outlet.Currency)} credit limit. Pay an invoice first, or order less.",
@@ -279,10 +287,11 @@ public static class BuyerOrderEndpoints
             await using var link = EndpointHelpers.Sql(conn, tx, """
                 insert into public.buyer_orders (
                     sales_order_id, organization_id, buyer_business_id, buyer_location_id, placed_by, placed_by_name,
-                    idempotency_key, request_hash, po_number, allow_substitutes, delivery_fee)
+                    idempotency_key, request_hash, po_number, allow_substitutes, delivery_fee, pay_on_delivery)
                 values (@order_id, @org_id, @business_id, @location_id, @user_id, @placed_by_name,
-                        @key, @hash, @po_number, @allow_substitutes, @delivery_fee)
+                        @key, @hash, @po_number, @allow_substitutes, @delivery_fee, @pay_on_delivery)
                 """);
+            link.Parameters.AddWithValue("pay_on_delivery", payOnDelivery);
             link.Parameters.AddWithValue("order_id", orderId);
             link.Parameters.AddWithValue("org_id", outlet.OrganizationId);
             link.Parameters.AddWithValue("business_id", member.BusinessId);
@@ -470,7 +479,7 @@ public static class BuyerOrderEndpoints
             return PaymentConflict("This order is cancelled, so there is nothing to pay.");
         }
 
-        var due = order.Total - order.AmountPaid;
+        var due = order.AmountDue;
         if (order.PaymentStatus is "paid" or "refunded" or "voided" || due < 1m)
         {
             return PaymentConflict("This order is already paid.");
@@ -949,13 +958,21 @@ public static class BuyerOrderEndpoints
                                                     and fl.line_kind = 'delivery_fee'), 0),
                    so.discount_amount,
                    so.tax_amount, bo.delivery_fee, so.total_amount, so.customer_notes, bo.po_number, bo.allow_substitutes,
-                   so.confirmed_at, so.in_preparation_at, so.packed_at, so.delivery_started_at, so.delivered_at
+                   so.confirmed_at, so.in_preparation_at, so.packed_at, so.delivery_started_at, so.delivered_at,
+                   bo.pay_on_delivery, inv.id, inv.balance_due
             from public.buyer_orders bo
             join public.sales_orders so on so.id = bo.sales_order_id and so.organization_id = bo.organization_id
             join public.organizations o on o.id = so.organization_id
             join public.customers c on c.id = so.customer_id
             left join public.customer_locations cl on cl.id = so.customer_location_id
             left join public.buyer_locations bl on bl.id = bo.buyer_location_id
+            left join lateral (
+                select i.id, i.balance_due from public.invoices i
+                where i.sales_order_id = so.id and i.organization_id = so.organization_id
+                  and i.status in ('issued', 'partially_paid', 'overdue', 'paid')
+                order by i.created_at desc
+                limit 1
+            ) inv on true
             where bo.buyer_business_id = @business_id
               and (cardinality(@locations) = 0 or bo.buyer_location_id = any(@locations))
               and (@order_id::uuid is null or so.id = @order_id)
@@ -982,8 +999,10 @@ public static class BuyerOrderEndpoints
                 var paymentStatus = reader.GetString(8);
                 var paid = reader.GetDecimal(9);
                 var total = reader.GetDecimal(21);
-                var mode = BuyerCatalogEndpoints.PaymentModeFor(reader.GetString(10));
+                var mode = reader.GetBoolean(30) ? BuyerCatalogEndpoints.PaymentModes.OnDelivery : BuyerCatalogEndpoints.PaymentModeFor(reader.GetString(10));
                 var providers = reader.GetFieldValue<string[]>(12);
+                Guid? invoiceId = reader.IsDBNull(31) ? null : reader.GetGuid(31);
+                var due = invoiceId is null ? total - paid : reader.GetDecimal(32);
                 orders.Add(new BuyerOrderResponse(
                     reader.GetGuid(0),
                     reader.GetString(1),
@@ -997,7 +1016,7 @@ public static class BuyerOrderEndpoints
                     paid,
                     mode,
                     mode == BuyerCatalogEndpoints.PaymentModes.Credit ? (reader.IsDBNull(11) ? 0 : reader.GetInt32(11)) : null,
-                    providers.Length > 0 && status != "cancelled" && paymentStatus is "pending" or "partially_paid" && total - paid >= 1m,
+                    providers.Length > 0 && status != "cancelled" && paymentStatus is "pending" or "partially_paid" && due >= 1m,
                     providers,
                     reader.GetFieldValue<DateOnly>(13),
                     reader.GetFieldValue<DateTimeOffset>(14),
@@ -1013,7 +1032,9 @@ public static class BuyerOrderEndpoints
                     reader.GetBoolean(24),
                     status == "draft" && paid == 0 && member.Role != BuyerAccess.Roles.Accounts,
                     [],
-                    Progress(reader, status)));
+                    Progress(reader, status),
+                    invoiceId,
+                    due));
             }
         }
 
@@ -1123,6 +1144,8 @@ public sealed record BuyerOrderLineResponse(
 /// <param name="Total">Including tax and the delivery fee.</param>
 /// <param name="Lines">The products ordered.</param>
 /// <param name="Progress">When the farm moved it to each stage it has reached, oldest first.</param>
+/// <param name="InvoiceId">The invoice the farm issued once it was delivered.</param>
+/// <param name="AmountDue">What is left to pay: the invoice's balance once there is one, else the total less checkout payments.</param>
 public sealed record BuyerOrderResponse(
     Guid Id,
     string Number,
@@ -1152,7 +1175,9 @@ public sealed record BuyerOrderResponse(
     bool AllowSubstitutes,
     bool CanCancel,
     IReadOnlyList<BuyerOrderLineResponse> Lines,
-    IReadOnlyList<BuyerOrderStage> Progress);
+    IReadOnlyList<BuyerOrderStage> Progress,
+    Guid? InvoiceId = null,
+    decimal AmountDue = 0);
 
 /// <param name="Status">confirmed, in_preparation, packed, out_for_delivery or delivered.</param>
 public sealed record BuyerOrderStage(string Status, DateTimeOffset At);

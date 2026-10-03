@@ -146,7 +146,7 @@ public static class BuyerCatalogEndpoints
         }
 
         var products = await LoadProductsAsync(conn, null, outlet, null, cancellationToken);
-        var outstanding = outlet.CreditLimit is null ? 0m : await OutstandingAsync(conn, null, outlet, cancellationToken);
+        var (outstanding, overdue) = await BalanceAsync(conn, null, outlet, cancellationToken);
         return Results.Ok(new BuyerCatalogResponse(
             outlet.OrganizationId,
             outlet.FarmName,
@@ -165,18 +165,20 @@ public static class BuyerCatalogEndpoints
                     zone.FreeDeliveryAbove)
                 : null,
             outlet.OpenDates().Select(d => new BuyerDeliveryDate(d, outlet.CutoffFor(d))).ToList(),
-            PaymentFor(outlet, outstanding),
+            PaymentFor(outlet, outstanding, overdue),
             products.Values.OrderBy(p => p.Category).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList()));
     }
 
-    public static BuyerPaymentTerms PaymentFor(FarmOutlet outlet, decimal outstanding) => new(
+    public static BuyerPaymentTerms PaymentFor(FarmOutlet outlet, decimal outstanding, decimal overdue) => new(
         outlet.PaymentMode,
         outlet.PaymentMode == PaymentModes.Credit ? outlet.PaymentTermsDays ?? 0 : null,
         outlet.CreditLimit,
         outlet.CreditLimit is null ? 0m : outstanding,
         outlet.CreditLimit is { } limit ? Math.Max(0m, limit - outstanding) : null,
         outlet.PaymentProviders.Count > 0,
-        outlet.PaymentProviders);
+        outlet.PaymentProviders,
+        overdue,
+        outlet.PaymentMode == PaymentModes.Credit && overdue > 0);
 
     /// <summary>A select expression: the farm's connected payment gateways, as a sorted text[].</summary>
     public static string PaymentProvidersSql(string organizationIdColumn) => $"""
@@ -338,13 +340,21 @@ public static class BuyerCatalogEndpoints
     /// What the outlet (or, under one account, the whole customer) already owes the farm,
     /// counting orders still waiting for the farm to confirm them.
     /// </summary>
-    public static async Task<decimal> OutstandingAsync(NpgsqlConnection conn, NpgsqlTransaction? tx, FarmOutlet outlet, CancellationToken cancellationToken)
+    public static async Task<decimal> OutstandingAsync(NpgsqlConnection conn, NpgsqlTransaction? tx, FarmOutlet outlet, CancellationToken cancellationToken) =>
+        (await BalanceAsync(conn, tx, outlet, cancellationToken)).Outstanding;
+
+    /// <summary>
+    /// What the outlet (or the whole customer, under one account) owes, as <see cref="OutstandingAsync"/>,
+    /// and how much of it is on invoices past their due date.
+    /// </summary>
+    public static async Task<(decimal Outstanding, decimal Overdue)> BalanceAsync(
+        NpgsqlConnection conn, NpgsqlTransaction? tx, FarmOutlet outlet, CancellationToken cancellationToken)
     {
         var perOutlet = outlet.BillingMode == "per_location";
         var balances = await CustomerLocationEndpoints.OutletBalancesAsync(conn, tx, outlet.OrganizationId, outlet.CustomerId, cancellationToken);
-        var owed = perOutlet
-            ? balances.Where(b => b.LocationId == outlet.CustomerLocationId).Sum(b => b.Outstanding)
-            : balances.Sum(b => b.Outstanding);
+        var mine = perOutlet ? balances.Where(b => b.LocationId == outlet.CustomerLocationId).ToList() : balances;
+        var owed = mine.Sum(b => b.Outstanding);
+        var overdue = mine.Sum(b => b.Overdue);
 
         await using var drafts = new NpgsqlCommand("""
             select coalesce(sum(total_amount), 0) from public.sales_orders
@@ -356,7 +366,7 @@ public static class BuyerCatalogEndpoints
         drafts.Parameters.AddWithValue("customer_id", outlet.CustomerId);
         drafts.Parameters.AddWithValue("per_outlet", perOutlet);
         drafts.Parameters.AddWithValue("location_id", outlet.CustomerLocationId);
-        return owed + (decimal)(await drafts.ExecuteScalarAsync(cancellationToken))!;
+        return (owed + (decimal)(await drafts.ExecuteScalarAsync(cancellationToken))!, overdue);
     }
 
     private static string CategoryFor(string productType) => productType switch
@@ -401,6 +411,8 @@ public sealed record BuyerDeliveryDate(DateOnly Date, DateTime CutoffAt);
 /// <param name="Mode">prepay, on_delivery or credit.</param>
 /// <param name="OnlinePayment">The farm takes payment in the app (Razorpay or Stripe is connected).</param>
 /// <param name="PaymentProviders">razorpay and/or stripe.</param>
+/// <param name="Overdue">What the outlet owes on invoices past their due date.</param>
+/// <param name="CreditPaused">Credit terms are paused by an overdue invoice: new orders are billed on delivery until it is paid.</param>
 public sealed record BuyerPaymentTerms(
     string Mode,
     int? NetDays,
@@ -408,7 +420,9 @@ public sealed record BuyerPaymentTerms(
     decimal Outstanding,
     decimal? Available,
     bool OnlinePayment,
-    IReadOnlyList<string> PaymentProviders);
+    IReadOnlyList<string> PaymentProviders,
+    decimal Overdue = 0,
+    bool CreditPaused = false);
 
 public sealed record BuyerCatalogResponse(
     Guid FarmId,

@@ -289,6 +289,7 @@ app.MapBuyerBusinessEndpoints();
 app.MapBuyerCatalogEndpoints();
 app.MapBuyerOrderEndpoints();
 app.MapBuyerCreditEndpoints();
+app.MapBuyerInvoiceEndpoints();
 app.MapMcpTokenEndpoints();
 app.MapCalendarFeedEndpoints();
 app.MapQuickBooksEndpoints();
