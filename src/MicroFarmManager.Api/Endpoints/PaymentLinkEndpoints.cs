@@ -26,6 +26,7 @@ public static class PaymentLinkEndpoints
 
     private sealed record OrderRow(
         Guid Id,
+        Guid FacilityId,
         string OrderNumber,
         string Status,
         string PaymentStatus,
@@ -43,11 +44,17 @@ public static class PaymentLinkEndpoints
 
         group.MapGet("/", async (
             Guid orderId,
+            HttpContext http,
             [FromServices] ITenantContext tenant,
             [FromServices] NpgsqlDataSource dataSource,
             CancellationToken cancellationToken) =>
         {
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            if (!await OrderInScopeAsync(conn, http, tenant.FarmId.Value, orderId, cancellationToken))
+            {
+                return EndpointHelpers.NotFound("Order not found.");
+            }
+
             await using var cmd = new NpgsqlCommand($"""
                 select {GatewayPayments.LinkColumns}
                 from public.payment_links
@@ -88,7 +95,7 @@ public static class PaymentLinkEndpoints
 
             var orgId = tenant.FarmId.Value;
             var order = await LoadOrderAsync(dataSource, orgId, orderId, cancellationToken);
-            if (order is null)
+            if (order is null || !(await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false)).Allows(order.FacilityId))
             {
                 return EndpointHelpers.NotFound("Order not found.");
             }
@@ -207,6 +214,7 @@ public static class PaymentLinkEndpoints
         group.MapPost("/{linkId:guid}/refresh", async (
             Guid orderId,
             Guid linkId,
+            HttpContext http,
             [FromServices] ITenantContext tenant,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
@@ -217,7 +225,9 @@ public static class PaymentLinkEndpoints
         {
             var orgId = tenant.FarmId.Value;
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            var link = await GatewayPayments.FindAsync(conn, null, orgId, orderId, linkId, cancellationToken);
+            var link = await OrderInScopeAsync(conn, http, orgId, orderId, cancellationToken)
+                ? await GatewayPayments.FindAsync(conn, null, orgId, orderId, linkId, cancellationToken)
+                : null;
             if (link is null)
             {
                 return EndpointHelpers.NotFound("Payment link not found.");
@@ -276,6 +286,7 @@ public static class PaymentLinkEndpoints
         group.MapPost("/{linkId:guid}/cancel", async (
             Guid orderId,
             Guid linkId,
+            HttpContext http,
             [FromServices] ITenantContext tenant,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
@@ -286,7 +297,9 @@ public static class PaymentLinkEndpoints
         {
             var orgId = tenant.FarmId.Value;
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            var link = await GatewayPayments.FindAsync(conn, null, orgId, orderId, linkId, cancellationToken);
+            var link = await OrderInScopeAsync(conn, http, orgId, orderId, cancellationToken)
+                ? await GatewayPayments.FindAsync(conn, null, orgId, orderId, linkId, cancellationToken)
+                : null;
             if (link is null)
             {
                 return EndpointHelpers.NotFound("Payment link not found.");
@@ -374,11 +387,27 @@ public static class PaymentLinkEndpoints
         return (decimal)(await cmd.ExecuteScalarAsync(cancellationToken))!;
     }
 
+    /// <summary>The order is this farm's and sits in a facility the caller can see.</summary>
+    private static async Task<bool> OrderInScopeAsync(
+        NpgsqlConnection conn,
+        HttpContext http,
+        Guid organizationId,
+        Guid orderId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand(
+            "select facility_id from public.sales_orders where id = @order_id and organization_id = @org_id", conn);
+        cmd.Parameters.AddWithValue("order_id", orderId);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        return await cmd.ExecuteScalarAsync(cancellationToken) is Guid facilityId
+            && (await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false)).Allows(facilityId);
+    }
+
     private static async Task<OrderRow?> LoadOrderAsync(NpgsqlDataSource dataSource, Guid organizationId, Guid orderId, CancellationToken cancellationToken)
     {
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = new NpgsqlCommand("""
-            select so.id, so.order_number, so.status::text, so.payment_status::text, so.total_amount, so.currency,
+            select so.id, so.facility_id, so.order_number, so.status::text, so.payment_status::text, so.total_amount, so.currency,
                    coalesce(nullif(btrim(c.contact_name), ''), c.name),
                    coalesce(nullif(btrim(so.delivery_email), ''), nullif(btrim(c.email), ''), nullif(btrim(c.billing_email), '')),
                    coalesce(nullif(btrim(so.delivery_phone), ''), nullif(btrim(c.phone), ''))
@@ -396,14 +425,15 @@ public static class PaymentLinkEndpoints
 
         return new OrderRow(
             reader.GetGuid(0),
-            reader.GetString(1),
+            reader.GetGuid(1),
             reader.GetString(2),
             reader.GetString(3),
-            reader.GetDecimal(4),
-            reader.GetString(5).Trim(),
-            reader.IsDBNull(6) ? null : reader.GetString(6),
+            reader.GetString(4),
+            reader.GetDecimal(5),
+            reader.GetString(6).Trim(),
             reader.IsDBNull(7) ? null : reader.GetString(7),
-            reader.IsDBNull(8) ? null : reader.GetString(8));
+            reader.IsDBNull(8) ? null : reader.GetString(8),
+            reader.IsDBNull(9) ? null : reader.GetString(9));
     }
 
     public static IResult GatewayError(string provider, string detail) =>
