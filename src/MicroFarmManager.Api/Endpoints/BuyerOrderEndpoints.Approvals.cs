@@ -47,6 +47,7 @@ public static partial class BuyerOrderEndpoints
         string FarmName,
         Guid LocationId,
         string Number,
+        // Empty once the placer deleted their account; their pending holds were withdrawn then.
         Guid PlacedBy,
         string? PlacedByName,
         Guid Key,
@@ -359,7 +360,7 @@ public static partial class BuyerOrderEndpoints
             reader.GetString(2),
             reader.GetGuid(3),
             reader.GetString(4),
-            reader.GetGuid(5),
+            reader.IsDBNull(5) ? Guid.Empty : reader.GetGuid(5),
             reader.IsDBNull(6) ? null : reader.GetString(6),
             reader.GetGuid(7),
             reader.GetString(8),

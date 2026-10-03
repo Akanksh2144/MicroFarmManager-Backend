@@ -120,6 +120,7 @@ builder.Services.AddMicroFarmPush(builder.Configuration);
 builder.Services.AddSingleton<SecretBox>();
 builder.Services.AddHttpClient<IShopifyClient, ShopifyClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHttpClient<IInviteEmailSender, SupabaseInviteEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(10));
+builder.Services.AddHttpClient<IAuthUserAdmin, SupabaseAuthUserAdmin>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddScoped<StorefrontOrderImporter>();
 builder.Services.AddSingleton<ShopifyAccessTokens>();
 builder.Services.AddSingleton<ShopifyOAuth>();
@@ -299,6 +300,7 @@ app.MapQuickBooksEndpoints();
 app.MapZohoBooksEndpoints();
 app.MapMicroFarmMcp();
 app.MapBuyerDeviceEndpoints();
+app.MapBuyerAccountEndpoints();
 app.MapDeliveryZoneEndpoints();
 app.MapCustomerLocationEndpoints();
 

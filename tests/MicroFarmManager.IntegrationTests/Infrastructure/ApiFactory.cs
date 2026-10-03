@@ -42,6 +42,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public FakeInviteEmailSender InviteEmails { get; } = new();
 
+    public FakeAuthUserAdmin AuthUsers { get; } = new();
+
     private readonly Lazy<Task<TestFarm>> _sharedFarm;
 
     public ApiFactory() => _sharedFarm = new(() => CreateFarmAsync("shared"));
@@ -115,6 +117,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
             services.RemoveAll<IInviteEmailSender>();
             services.AddSingleton<IInviteEmailSender>(InviteEmails);
+
+            services.RemoveAll<IAuthUserAdmin>();
+            services.AddSingleton<IAuthUserAdmin>(AuthUsers);
         });
     }
 
