@@ -395,7 +395,7 @@ public static partial class StripeEndpoints
             return false;
         }
 
-        if ((now - DateTimeOffset.FromUnixTimeSeconds(seconds)).Duration() > SignatureTolerance)
+        if (Math.Abs(now.ToUnixTimeSeconds() - seconds) > (long)SignatureTolerance.TotalSeconds)
         {
             return false;
         }

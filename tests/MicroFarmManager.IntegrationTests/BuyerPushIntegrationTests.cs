@@ -142,6 +142,182 @@ public sealed class BuyerPushIntegrationTests(ApiFactory factory)
             "select count(*) from public.buyer_push_outbox where buyer_business_id = @id and sent_at is null", business.Id()));
     }
 
+    private sealed class LockProbeSender(Guid outboxId, string probeToken) : IPushSender
+    {
+        public bool Probed { get; private set; }
+
+        public PostgresException? LockError { get; private set; }
+
+        public async Task<PushResult> SendAsync(string deviceToken, string title, string body, IReadOnlyDictionary<string, string> data, CancellationToken cancellationToken)
+        {
+            if (deviceToken == probeToken)
+            {
+                Probed = true;
+                await using var connection = new NpgsqlConnection(IntegrationDatabase.ConnectionString);
+                await connection.OpenAsync(cancellationToken);
+                await using var command = new NpgsqlCommand("select 1 from public.buyer_push_outbox where id = @id for update nowait", connection);
+                command.Parameters.AddWithValue("id", outboxId);
+                try
+                {
+                    await command.ExecuteScalarAsync(cancellationToken);
+                }
+                catch (PostgresException ex)
+                {
+                    LockError = ex;
+                }
+            }
+
+            return PushResult.Sent;
+        }
+    }
+
+    private sealed class FlakySender(string flakyToken) : IPushSender
+    {
+        private bool _thrown;
+
+        public ConcurrentBag<string> Sent { get; } = [];
+
+        public Task<PushResult> SendAsync(string deviceToken, string title, string body, IReadOnlyDictionary<string, string> data, CancellationToken cancellationToken)
+        {
+            if (deviceToken == flakyToken && !_thrown)
+            {
+                _thrown = true;
+                throw new HttpRequestException("FCM unreachable");
+            }
+
+            Sent.Add(deviceToken);
+            return Task.FromResult(PushResult.Sent);
+        }
+    }
+
+    [IntegrationFact]
+    public async Task PushesAreSentWithoutHoldingTheOutboxRowLocked()
+    {
+        var (outboxId, token) = await SeedOutboxRowAsync("lock");
+        var sender = new LockProbeSender(outboxId, token);
+        await using var dataSource = NpgsqlDataSource.Create(IntegrationDatabase.ApiConnectionString!);
+        var worker = new BuyerPushWorker(dataSource, sender, NullLogger<BuyerPushWorker>.Instance);
+
+        await worker.DrainAsync(CancellationToken.None);
+
+        Assert.True(sender.Probed);
+        Assert.Null(sender.LockError);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select sent_at is not null and claimed_until is null from public.buyer_push_outbox where id = @id", outboxId));
+    }
+
+    [IntegrationFact]
+    public async Task ASenderFailureIsRetriedOnceLaterNotResentForever()
+    {
+        var (outboxId, token) = await SeedOutboxRowAsync("flaky");
+        var sender = new FlakySender(token);
+        await using var dataSource = NpgsqlDataSource.Create(IntegrationDatabase.ApiConnectionString!);
+        var worker = new BuyerPushWorker(dataSource, sender, NullLogger<BuyerPushWorker>.Instance);
+
+        await worker.DrainAsync(CancellationToken.None);
+        await worker.DrainAsync(CancellationToken.None);
+
+        Assert.DoesNotContain(token, sender.Sent);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select attempts = 1 and sent_at is null and claimed_until > now() from public.buyer_push_outbox where id = @id", outboxId));
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.buyer_push_outbox set claimed_until = now() - interval '1 second' where id = @id",
+            ("id", outboxId));
+        await worker.DrainAsync(CancellationToken.None);
+        await worker.DrainAsync(CancellationToken.None);
+
+        Assert.Single(sender.Sent, t => t == token);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select attempts = 2 and sent_at is not null and claimed_until is null from public.buyer_push_outbox where id = @id", outboxId));
+    }
+
+    [IntegrationFact]
+    public async Task APoisonPayloadDoesNotStallTheBatch()
+    {
+        var (poisonId, poisonToken) = await SeedOutboxRowAsync("poison", data: "[1,2]", age: TimeSpan.FromMinutes(1));
+        var (goodId, goodToken) = await SeedOutboxRowAsync("good");
+        var sender = new FlakySender(flakyToken: "");
+        await using var dataSource = NpgsqlDataSource.Create(IntegrationDatabase.ApiConnectionString!);
+        var worker = new BuyerPushWorker(dataSource, sender, NullLogger<BuyerPushWorker>.Instance);
+
+        await worker.DrainAsync(CancellationToken.None);
+
+        Assert.Single(sender.Sent, t => t == goodToken);
+        Assert.DoesNotContain(poisonToken, sender.Sent);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select sent_at is not null and claimed_until is null from public.buyer_push_outbox where id = @id", goodId));
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select attempts = 5 and claimed_until is null and sent_at is null from public.buyer_push_outbox where id = @id", poisonId));
+
+        await worker.DrainAsync(CancellationToken.None);
+
+        Assert.Single(sender.Sent, t => t == goodToken);
+        Assert.DoesNotContain(poisonToken, sender.Sent);
+    }
+
+    [IntegrationFact]
+    public async Task ARowWhoseTokenCleanupFailsBacksOffAndTheNextRowStillSends()
+    {
+        var (failingId, failingToken) = await SeedOutboxRowAsync("cleanup-fails", age: TimeSpan.FromMinutes(1));
+        var (nextId, nextToken) = await SeedOutboxRowAsync("cleanup-next");
+        var sender = new FakeSender();
+        sender.Invalid.Add(failingToken);
+        await using var dataSource = NpgsqlDataSource.Create(IntegrationDatabase.ApiConnectionString + ";Options=-c lock_timeout=1500");
+        var worker = new BuyerPushWorker(dataSource, sender, NullLogger<BuyerPushWorker>.Instance);
+
+        await using var blocker = new NpgsqlConnection(IntegrationDatabase.ConnectionString);
+        await blocker.OpenAsync();
+        await using var transaction = await blocker.BeginTransactionAsync();
+        try
+        {
+            await using (var lockToken = new NpgsqlCommand("select 1 from public.buyer_push_tokens where token = @token for update", blocker, transaction))
+            {
+                lockToken.Parameters.AddWithValue("token", failingToken);
+                await lockToken.ExecuteScalarAsync();
+            }
+
+            await worker.DrainAsync(CancellationToken.None);
+        }
+        finally
+        {
+            await transaction.RollbackAsync();
+        }
+
+        Assert.Single(sender.To(nextToken));
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select sent_at is not null and claimed_until is null from public.buyer_push_outbox where id = @id", nextId));
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select attempts = 1 and sent_at is null and claimed_until > now() from public.buyer_push_outbox where id = @id", failingId));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.buyer_push_tokens where user_id = (select created_by from public.buyer_businesses where id = (select buyer_business_id from public.buyer_push_outbox where id = @id))",
+            failingId));
+    }
+
+    private static async Task<(Guid OutboxId, string Token)> SeedOutboxRowAsync(string label, string data = "{}", TimeSpan age = default)
+    {
+        var userId = await IntegrationDatabase.CreateAuthUserAsync($"buyer-lease-{label}-{Guid.NewGuid().ToString("N")[..12]}@integration.test");
+        var businessId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "insert into public.buyer_businesses (name, created_by) values ('Lease test', @id) returning id", userId);
+        await IntegrationDatabase.ExecuteAsync(
+            "insert into public.buyer_business_members (business_id, user_id, name, role, status) values (@business, @user, 'Lease', 'admin', 'active')",
+            ("business", businessId),
+            ("user", userId));
+        var token = $"fcm-lease-{label}-{Guid.NewGuid():N}";
+        await IntegrationDatabase.ExecuteAsync(
+            "insert into public.buyer_push_tokens (token, user_id, platform) values (@token, @user, 'android')",
+            ("token", token),
+            ("user", userId));
+        var outboxId = Guid.NewGuid();
+        await IntegrationDatabase.ExecuteAsync(
+            "insert into public.buyer_push_outbox (id, buyer_business_id, kind, audience, title, body, data, created_at) values (@id, @business, 'order', 'owners', 'Lease test', 'Lease test body', @data::jsonb, now() - @age)",
+            ("id", outboxId),
+            ("business", businessId),
+            ("data", data),
+            ("age", age));
+        return (outboxId, token);
+    }
+
     private async Task<(HttpClient Client, Guid UserId)> BuyerAsync(string label)
     {
         var email = $"buyer-{label}-{Guid.NewGuid().ToString("N")[..12]}@integration.test";

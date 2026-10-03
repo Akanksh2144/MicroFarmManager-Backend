@@ -36,6 +36,12 @@ public sealed class StripeTests
     }
 
     [Theory]
+    [InlineData("t=99999999999999,v1=00")]
+    [InlineData("t=9223372036854775807,v1=00")]
+    public void TimestampsBeyondTheCalendarAreRejectedNotThrown(string header) =>
+        Assert.False(StripeEndpoints.IsValidSignature(Encoding.UTF8.GetBytes("{}"), header, "whsec_test", Now));
+
+    [Theory]
     [InlineData("INR", 123.455, 12346)]
     [InlineData("usd", 10, 1000)]
     [InlineData("JPY", 1500.4, 1500)]

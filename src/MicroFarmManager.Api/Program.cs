@@ -166,6 +166,9 @@ builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 
 var app = builder.Build();
 
+// A malformed key must stop the deploy, not turn every integration request into a 500 later.
+app.Services.GetRequiredService<SecretBox>();
+
 var databaseLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MicroFarmManager.Api.Database");
 EndpointHelpers.Logger = databaseLogger;
 // The logger dies with this host; a static reference outliving it would make
@@ -177,6 +180,20 @@ app.Lifetime.ApplicationStopping.Register(() =>
         EndpointHelpers.Logger = null;
     }
 });
+
+var startupLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MicroFarmManager.Api.Startup");
+if (app.Services.GetService<FcmSender>() is not null)
+{
+    startupLogger.LogInformation("Staff and buyer push notifications are enabled.");
+}
+else if (app.Environment.IsDevelopment())
+{
+    startupLogger.LogInformation("Push notifications are disabled; no Firebase service account is configured.");
+}
+else
+{
+    startupLogger.LogWarning("Push notifications are disabled; no Firebase service account is configured.");
+}
 
 app.UseForwardedHeaders();
 app.UseExceptionHandler();

@@ -31,13 +31,39 @@ public sealed class FakeShopifyClient : IShopifyClient
             ? Task.FromResult(new ShopifyShop($"Shop {shopDomain}", "INR"))
             : throw new ShopifyApiException("Shopify did not accept the access token.");
 
-    public Task<ShopifyOrderPage> ListOrdersAsync(
+    private readonly ConcurrentDictionary<string, (int PageSize, TimeSpan Delay)> _paging = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Serves the shop's orders <paramref name="pageSize"/> at a time, each page taking <paramref name="delay"/>.</summary>
+    public void SetPaging(string shopDomain, int pageSize, TimeSpan delay) => _paging[shopDomain] = (pageSize, delay);
+
+    private readonly ConcurrentDictionary<string, bool> _unsorted = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Lists the shop's orders in the order they were added instead of oldest first.</summary>
+    public void ServeAsAdded(string shopDomain) => _unsorted[shopDomain] = true;
+
+    public async Task<ShopifyOrderPage> ListOrdersAsync(
         string shopDomain,
         string accessToken,
         DateTimeOffset createdAtMin,
         string? pageInfo,
-        CancellationToken cancellationToken) =>
-        Task.FromResult(new ShopifyOrderPage(_orders.TryGetValue(shopDomain, out var orders) ? [.. orders] : [], null));
+        CancellationToken cancellationToken)
+    {
+        var listed = _orders.TryGetValue(shopDomain, out var stored)
+            ? stored.Where(o => (ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MaxValue) >= createdAtMin)
+            : [];
+        List<JsonElement> orders = _unsorted.ContainsKey(shopDomain)
+            ? [.. listed]
+            : [.. listed.OrderBy(o => ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MinValue)];
+        if (!_paging.TryGetValue(shopDomain, out var paging))
+        {
+            return new ShopifyOrderPage(orders, null);
+        }
+
+        await Task.Delay(paging.Delay, cancellationToken);
+        var page = pageInfo is null ? 0 : int.Parse(pageInfo, System.Globalization.CultureInfo.InvariantCulture);
+        var next = (page + 1) * paging.PageSize < orders.Count ? (page + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
+        return new ShopifyOrderPage([.. orders.Skip(page * paging.PageSize).Take(paging.PageSize)], next);
+    }
 
     public Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken) =>
         Task.FromResult(42L);

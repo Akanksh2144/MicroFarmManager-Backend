@@ -535,8 +535,9 @@ public static class BuyerRequestEndpoints
         var remaining = await OpenOutletCountAsync(conn, tx, id, cancellationToken);
         if (requestStatus == Statuses.Pending && remaining.Open == 0)
         {
-            await using var cancel = EndpointHelpers.Sql(conn, tx, "update public.buyer_connection_requests set status = 'cancelled' where id = @id");
+            await using var cancel = EndpointHelpers.Sql(conn, tx, "update public.buyer_connection_requests set status = 'cancelled' where id = @id and buyer_business_id = @business_id");
             cancel.Parameters.AddWithValue("id", id);
+            cancel.Parameters.AddWithValue("business_id", member.BusinessId);
             await cancel.ExecuteNonQueryAsync(cancellationToken);
             requestStatus = Statuses.Cancelled;
         }
@@ -947,8 +948,9 @@ public static class BuyerRequestEndpoints
         else if (pending.CustomerId is { } existing)
         {
             customerId = existing;
-            await using var name = EndpointHelpers.Sql(conn, tx, "select name from public.customers where id = @id");
+            await using var name = EndpointHelpers.Sql(conn, tx, "select name from public.customers where id = @id and organization_id = @org_id");
             name.Parameters.AddWithValue("id", existing);
+            name.Parameters.AddWithValue("org_id", orgId);
             customerName = (string)(await name.ExecuteScalarAsync(cancellationToken))!;
         }
         else
@@ -969,8 +971,9 @@ public static class BuyerRequestEndpoints
 
         if (request?.GroupId is { } group)
         {
-            await using var setGroup = EndpointHelpers.Sql(conn, tx, "update public.customers set group_id = @group_id where id = @id");
+            await using var setGroup = EndpointHelpers.Sql(conn, tx, "update public.customers set group_id = @group_id where id = @id and organization_id = @org_id");
             setGroup.Parameters.AddWithValue("group_id", group);
+            setGroup.Parameters.AddWithValue("org_id", orgId);
             setGroup.Parameters.AddWithValue("id", customerId);
             await setGroup.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -985,14 +988,14 @@ public static class BuyerRequestEndpoints
                 var customerLocationId = await BuyerOutlets.AttachAsync(
                     conn, tx, orgId, customerId, outlet.Location, zoneId, "active", takePrimary, cancellationToken);
                 takePrimary = false;
-                await DecideOutletAsync(conn, tx, outlet.Id, Decisions.Approved, null, customerLocationId, callerId, cancellationToken);
+                await DecideOutletAsync(conn, tx, orgId, outlet.Id, Decisions.Approved, null, customerLocationId, callerId, cancellationToken);
             }
             else
             {
-                await DecideOutletAsync(conn, tx, outlet.Id, Decisions.Declined, EndpointHelpers.TrimOrNull(decision.Reason), outlet.CustomerLocationId, callerId, cancellationToken);
+                await DecideOutletAsync(conn, tx, orgId, outlet.Id, Decisions.Declined, EndpointHelpers.TrimOrNull(decision.Reason), outlet.CustomerLocationId, callerId, cancellationToken);
                 if (outlet.CustomerLocationId is { } stale)
                 {
-                    await SetCustomerLocationStatusAsync(conn, tx, stale, "declined", EndpointHelpers.TrimOrNull(decision.Reason), cancellationToken);
+                    await SetCustomerLocationStatusAsync(conn, tx, orgId, stale, "declined", EndpointHelpers.TrimOrNull(decision.Reason), cancellationToken);
                 }
             }
         }
@@ -1011,8 +1014,9 @@ public static class BuyerRequestEndpoints
         }
         else if (request?.CustomerId is not null && pending.CustomerId is null)
         {
-            await using var relink = EndpointHelpers.Sql(conn, tx, "update public.buyer_connection_requests set customer_id = @customer_id where id = @id");
+            await using var relink = EndpointHelpers.Sql(conn, tx, "update public.buyer_connection_requests set customer_id = @customer_id where id = @id and organization_id = @org_id");
             relink.Parameters.AddWithValue("id", id);
+            relink.Parameters.AddWithValue("org_id", orgId);
             relink.Parameters.AddWithValue("customer_id", customerId);
             await relink.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -1070,10 +1074,10 @@ public static class BuyerRequestEndpoints
 
         foreach (var outlet in waiting)
         {
-            await DecideOutletAsync(conn, tx, outlet.Id, Decisions.Declined, reason, outlet.CustomerLocationId, callerId, cancellationToken);
+            await DecideOutletAsync(conn, tx, orgId, outlet.Id, Decisions.Declined, reason, outlet.CustomerLocationId, callerId, cancellationToken);
             if (outlet.CustomerLocationId is { } stale)
             {
-                await SetCustomerLocationStatusAsync(conn, tx, stale, "declined", reason, cancellationToken);
+                await SetCustomerLocationStatusAsync(conn, tx, orgId, stale, "declined", reason, cancellationToken);
             }
         }
 
@@ -1138,15 +1142,16 @@ public static class BuyerRequestEndpoints
     }
 
     private static async Task DecideOutletAsync(
-        NpgsqlConnection conn, NpgsqlTransaction tx, Guid id, string decision, string? reason, Guid? customerLocationId, Guid? callerId, CancellationToken cancellationToken)
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid orgId, Guid id, string decision, string? reason, Guid? customerLocationId, Guid? callerId, CancellationToken cancellationToken)
     {
         await using var cmd = EndpointHelpers.Sql(conn, tx, """
             update public.buyer_connection_request_locations
             set decision = @decision, decline_reason = @reason, customer_location_id = @customer_location_id,
                 decided_by = @decided_by, decided_at = now()
-            where id = @id
+            where id = @id and organization_id = @org_id
             """);
         cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("org_id", orgId);
         cmd.Parameters.AddWithValue("decision", decision);
         cmd.Parameters.AddTyped("reason", NpgsqlDbType.Text, reason);
         cmd.Parameters.AddTyped("customer_location_id", NpgsqlDbType.Uuid, customerLocationId);
@@ -1155,10 +1160,11 @@ public static class BuyerRequestEndpoints
     }
 
     private static async Task SetCustomerLocationStatusAsync(
-        NpgsqlConnection conn, NpgsqlTransaction tx, Guid id, string status, string? reason, CancellationToken cancellationToken)
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid orgId, Guid id, string status, string? reason, CancellationToken cancellationToken)
     {
-        await using var cmd = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = @status, decline_reason = @reason where id = @id");
+        await using var cmd = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = @status, decline_reason = @reason where id = @id and organization_id = @org_id");
         cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("org_id", orgId);
         cmd.Parameters.AddWithValue("status", status);
         cmd.Parameters.AddTyped("reason", NpgsqlDbType.Text, reason);
         await cmd.ExecuteNonQueryAsync(cancellationToken);

@@ -32,7 +32,17 @@ public sealed class FakeWooCommerceClient : IWooCommerceClient
         return Task.CompletedTask;
     }
 
-    public Task<WooCommerceOrderPage> ListOrdersAsync(
+    private readonly ConcurrentDictionary<string, (int PageSize, TimeSpan Delay)> _paging = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Serves the store's orders <paramref name="pageSize"/> at a time, each page taking <paramref name="delay"/>.</summary>
+    public void SetPaging(string storeAddress, int pageSize, TimeSpan delay) => _paging[storeAddress] = (pageSize, delay);
+
+    private readonly ConcurrentDictionary<string, bool> _unsorted = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Lists the store's orders in the order they were added instead of oldest first.</summary>
+    public void ServeAsAdded(string storeAddress) => _unsorted[storeAddress] = true;
+
+    public async Task<WooCommerceOrderPage> ListOrdersAsync(
         string storeAddress,
         WooCommerceCredentials credentials,
         DateTimeOffset modifiedAfter,
@@ -40,9 +50,31 @@ public sealed class FakeWooCommerceClient : IWooCommerceClient
         CancellationToken cancellationToken)
     {
         Check(credentials);
-        var orders = page == 1 && _orders.TryGetValue(storeAddress, out var stored) ? [.. stored] : new List<JsonElement>();
-        return Task.FromResult(new WooCommerceOrderPage(orders, false));
+        var listed = _orders.TryGetValue(storeAddress, out var stored)
+            ? stored.Where(o => (ModifiedAt(o) ?? DateTimeOffset.MaxValue) >= modifiedAfter)
+            : [];
+        List<JsonElement> all = _unsorted.ContainsKey(storeAddress)
+            ? [.. listed]
+            : [.. listed.OrderBy(o => WooCommerceOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MinValue)];
+        if (!_paging.TryGetValue(storeAddress, out var paging))
+        {
+            return new WooCommerceOrderPage(page == 1 ? all : [], false);
+        }
+
+        await Task.Delay(paging.Delay, cancellationToken);
+        return new WooCommerceOrderPage([.. all.Skip((page - 1) * paging.PageSize).Take(paging.PageSize)], page * paging.PageSize < all.Count);
     }
+
+    private static DateTimeOffset? ModifiedAt(JsonElement order) =>
+        order.TryGetProperty("date_modified_gmt", out var modified)
+            && modified.ValueKind == JsonValueKind.String
+            && DateTime.TryParse(
+                modified.GetString(),
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal,
+                out var utc)
+            ? new DateTimeOffset(utc, TimeSpan.Zero)
+            : WooCommerceOrder.ProviderCreatedAt(order);
 
     public Task<long> CreateWebhookAsync(
         string storeAddress,

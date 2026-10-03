@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
+using Microsoft.AspNetCore.Hosting;
 using Xunit;
 
 namespace MicroFarmManager.IntegrationTests;
@@ -97,6 +98,21 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AWebhookSecretThatNoLongerDecryptsIsUnauthorizedNotAServerError()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-hook-key");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true, legacyToken: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.integration_connections set api_secret_ciphertext = '\\x00010203040506070809'::bytea where id = @id",
+            ("id", connectionId));
+
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, await PostWebhookAsync(anonymous, connectionId, domain, Order(1501, "micro-mix"), ApiSecret));
+    }
+
+    [IntegrationFact]
     public async Task UnmatchedItemsWaitForMappingThenImportAsDraftsWhenAutoConfirmIsOff()
     {
         var farm = await factory.CreateFarmAsync("shopify-map");
@@ -155,6 +171,200 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
         Assert.False(status.GetProperty("connected").GetBoolean());
     }
 
+    [IntegrationFact]
+    public async Task SyncStopsAtItsTimeBudgetAndSaysMoreIsWaiting()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-budget");
+        await CreateProductWithSkuAsync(farm, "sunflower");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        for (var number = 4001; number <= 4005; number++)
+        {
+            factory.Shopify.AddOrder(domain, Order(number, "sunflower", createdAt: BudgetOrderCreatedAt(number)));
+        }
+
+        factory.Shopify.SetPaging(domain, pageSize: 1, delay: TimeSpan.FromMilliseconds(400));
+        var syncedBefore = await LastSyncedAsync(connectionId);
+
+        int importedInPartial;
+        await using (var budgeted = factory.WithWebHostBuilder(builder => builder.UseSetting("Integrations:SyncBudgetSeconds", "1")))
+        {
+            using var client = budgeted.CreateClient();
+            client.DefaultRequestHeaders.Authorization = farm.Client.DefaultRequestHeaders.Authorization;
+            var partial = await client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+            Assert.False(partial.GetProperty("complete").GetBoolean());
+            importedInPartial = partial.GetProperty("imported").GetInt32();
+            Assert.InRange(importedInPartial, 1, 4);
+        }
+
+        Assert.Equal("More orders are waiting in Shopify; run Sync now again.", await IntegrationDatabase.ScalarAsync<string>(
+            "select last_error from public.integration_connections where id = @id", connectionId));
+        Assert.Equal(BudgetOrderCreatedAt(4000 + importedInPartial).UtcDateTime, await LastSyncedAtAsync(connectionId));
+        var importedFirst = await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId);
+
+        factory.Shopify.SetPaging(domain, pageSize: 1, delay: TimeSpan.Zero);
+        var rest = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.True(rest.GetProperty("complete").GetBoolean());
+        Assert.Equal(5 - importedFirst, rest.GetProperty("imported").GetInt32());
+        Assert.Equal(importedFirst, rest.GetProperty("alreadyImported").GetInt32());
+        Assert.Equal(5L, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+        Assert.NotEqual(syncedBefore, await LastSyncedAsync(connectionId));
+    }
+
+    [IntegrationFact]
+    public async Task ABacklogOverFiveHundredOrdersFinishesAcrossRuns()
+    {
+        const int pageSize = 10;
+        const int backlog = 120;
+        var farm = await factory.CreateFarmAsync("shopify-backlog");
+        await CreateProductWithSkuAsync(farm, "sunflower");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        var firstCreated = TruncatedNow().AddDays(-6);
+        for (var i = 0; i < backlog; i++)
+        {
+            factory.Shopify.AddOrder(domain, Order(5001 + i, "sunflower", createdAt: firstCreated.AddMinutes(10 * i)));
+        }
+
+        factory.Shopify.SetPaging(domain, pageSize, TimeSpan.Zero);
+
+        var first = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.False(first.GetProperty("complete").GetBoolean());
+        Assert.Equal(MaxSyncPages * pageSize, first.GetProperty("imported").GetInt32());
+        Assert.Equal(firstCreated.AddMinutes(10 * (MaxSyncPages * pageSize - 1)).UtcDateTime, await LastSyncedAtAsync(connectionId));
+
+        var second = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.True(second.GetProperty("complete").GetBoolean());
+        Assert.Equal(backlog - MaxSyncPages * pageSize, second.GetProperty("imported").GetInt32());
+        Assert.Equal(7, second.GetProperty("alreadyImported").GetInt32());
+
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(distinct external_order_id) from public.integration_order_imports where connection_id = @id", connectionId));
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.integration_order_imports where connection_id = @id", connectionId));
+    }
+
+    [IntegrationFact]
+    public async Task AMissingCreatedTimeNeverMovesTheResumePoint()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-no-created");
+        await CreateProductWithSkuAsync(farm, "sunflower");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        factory.Shopify.AddOrder(domain, Order(6001, "sunflower", createdAt: null));
+        for (var number = 6002; number <= 6015; number++)
+        {
+            factory.Shopify.AddOrder(domain, Order(number, "sunflower", createdAt: BudgetOrderCreatedAt(number - 2000)));
+        }
+
+        factory.Shopify.SetPaging(domain, pageSize: 1, TimeSpan.Zero);
+        var syncedBefore = await LastSyncedAsync(connectionId);
+
+        var partial = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+
+        Assert.False(partial.GetProperty("complete").GetBoolean());
+        Assert.Equal(MaxSyncPages, partial.GetProperty("imported").GetInt32());
+        Assert.Equal(syncedBefore, await LastSyncedAsync(connectionId));
+    }
+
+    [IntegrationFact]
+    public async Task AShopOutsideUtcSavesItsProgressAndFinishesItsBacklog()
+    {
+        const int pageSize = 10;
+        const int backlog = 120;
+        var farm = await factory.CreateFarmAsync("shopify-offset");
+        await CreateProductWithSkuAsync(farm, "sunflower");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        var firstCreated = TruncatedNow().AddDays(-6);
+        for (var i = 0; i < backlog; i++)
+        {
+            var offset = i % 2 == 0 ? TimeSpan.FromMinutes(330) : TimeSpan.FromHours(-4);
+            factory.Shopify.AddOrder(domain, Order(7001 + i, "sunflower", createdAt: firstCreated.AddMinutes(10 * i).ToOffset(offset)));
+        }
+
+        factory.Shopify.SetPaging(domain, pageSize, TimeSpan.Zero);
+
+        var first = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.False(first.GetProperty("complete").GetBoolean());
+        Assert.Equal(MaxSyncPages * pageSize, first.GetProperty("imported").GetInt32());
+        Assert.Equal("More orders are waiting in Shopify; run Sync now again.", await IntegrationDatabase.ScalarAsync<string>(
+            "select last_error from public.integration_connections where id = @id", connectionId));
+        Assert.Equal(firstCreated.AddMinutes(10 * (MaxSyncPages * pageSize - 1)).UtcDateTime, await LastSyncedAtAsync(connectionId));
+
+        var second = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.True(second.GetProperty("complete").GetBoolean());
+        Assert.Equal(backlog - MaxSyncPages * pageSize, second.GetProperty("imported").GetInt32());
+        Assert.Equal(7, second.GetProperty("alreadyImported").GetInt32());
+
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(distinct external_order_id) from public.integration_order_imports where connection_id = @id", connectionId));
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.integration_order_imports where connection_id = @id", connectionId));
+    }
+
+    [IntegrationFact]
+    public async Task AnOutOfOrderPageNeverMovesTheResumePointPastOlderOrders()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-unordered");
+        await CreateProductWithSkuAsync(farm, "sunflower");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        var firstCreated = TruncatedNow().AddDays(-6);
+        DateTimeOffset CreatedAt(int n) => firstCreated.AddHours(2 * n);
+
+        // The tenth page lists order 50 before 47 and 48, and order 49 only comes on the eleventh.
+        int[] listed = [.. Enumerable.Range(0, 47), 50, 47, 48, 49, .. Enumerable.Range(51, 4)];
+        foreach (var n in listed)
+        {
+            factory.Shopify.AddOrder(domain, Order(8001 + n, "sunflower", createdAt: CreatedAt(n)));
+        }
+
+        factory.Shopify.ServeAsAdded(domain);
+        factory.Shopify.SetPaging(domain, pageSize: 5, TimeSpan.Zero);
+
+        var first = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.False(first.GetProperty("complete").GetBoolean());
+        Assert.Equal(50, first.GetProperty("imported").GetInt32());
+        Assert.Equal(CreatedAt(47).UtcDateTime, await LastSyncedAtAsync(connectionId));
+
+        var second = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/sync", new { }, HttpStatusCode.OK);
+        Assert.True(second.GetProperty("complete").GetBoolean());
+        Assert.Equal(5, second.GetProperty("imported").GetInt32());
+        Assert.Equal(3, second.GetProperty("alreadyImported").GetInt32());
+
+        Assert.Equal((long)listed.Length, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
+        Assert.Equal((long)listed.Length, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(distinct external_order_id) from public.integration_order_imports where connection_id = @id", connectionId));
+    }
+
+    private const int MaxSyncPages = 10;
+
+    private static readonly DateTimeOffset RecentlyCreated = TruncatedNow().AddMinutes(-30);
+
+    private static DateTimeOffset TruncatedNow()
+    {
+        var now = DateTimeOffset.UtcNow;
+        return now.AddTicks(-(now.Ticks % TimeSpan.TicksPerSecond));
+    }
+
+    private static DateTimeOffset BudgetOrderCreatedAt(int number) => RecentlyCreated.AddMinutes(number - 4000);
+
+    private static Task<string> LastSyncedAsync(Guid connectionId) =>
+        IntegrationDatabase.ScalarAsync<string>(
+            "select coalesce(last_synced_at::text, '') from public.integration_connections where id = @id", connectionId);
+
+    private static Task<DateTime> LastSyncedAtAsync(Guid connectionId) =>
+        IntegrationDatabase.ScalarAsync<DateTime>(
+            "select last_synced_at from public.integration_connections where id = @id", connectionId);
+
     private static string NewDomain() => $"farm-{Guid.NewGuid():N}"[..20] + ".myshopify.com";
 
     /// <param name="legacyToken">Admin-created custom app instead of a Dev Dashboard app.</param>
@@ -187,9 +397,24 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
         return product.Id();
     }
 
-    private static JsonElement Order(long number, string sku, bool cancelled = false)
+    private static JsonElement Order(long number, string sku, bool cancelled = false) =>
+        Order(number, sku, RecentlyCreated, cancelled);
+
+    /// <param name="createdAt">Null leaves out <c>created_at</c>.</param>
+    private static JsonElement Order(long number, string sku, DateTimeOffset? createdAt, bool cancelled = false)
     {
-        var json = JsonSerializer.Serialize(new
+        var node = System.Text.Json.Nodes.JsonNode.Parse(OrderJson(number, sku, cancelled))!.AsObject();
+        if (createdAt is { } at)
+        {
+            node["created_at"] = at.ToString("yyyy-MM-ddTHH:mm:sszzz", System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        using var document = JsonDocument.Parse(node.ToJsonString());
+        return document.RootElement.Clone();
+    }
+
+    private static string OrderJson(long number, string sku, bool cancelled) =>
+        JsonSerializer.Serialize(new
         {
             id = 9_000_000_000L + number,
             name = $"#{number}",
@@ -206,9 +431,6 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
                 new { id = number * 10, variant_id = number * 100, sku, title = "Shopify item", quantity = 2, price = "150.00" },
             },
         });
-        using var document = JsonDocument.Parse(json);
-        return document.RootElement.Clone();
-    }
 
     private static async Task<HttpStatusCode> PostWebhookAsync(
         HttpClient client,

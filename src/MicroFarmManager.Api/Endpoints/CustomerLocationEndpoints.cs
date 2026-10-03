@@ -155,6 +155,21 @@ public static class CustomerLocationEndpoints
             return EndpointHelpers.Invalid("name", "Name the outlet.");
         }
 
+        if (request.AddressLine1 is not null && EndpointHelpers.TrimOrNull(request.AddressLine1) is null)
+        {
+            return EndpointHelpers.Invalid("addressLine1", "Enter the street address.");
+        }
+
+        if (request.City is not null && EndpointHelpers.TrimOrNull(request.City) is null)
+        {
+            return EndpointHelpers.Invalid("city", "Enter the city.");
+        }
+
+        if (request.PostalCode is not null && EndpointHelpers.TrimOrNull(request.PostalCode) is null)
+        {
+            return EndpointHelpers.Invalid("postalCode", "Enter the pincode.");
+        }
+
         if (Validate(request) is { } invalid)
         {
             return invalid;
@@ -188,24 +203,32 @@ public static class CustomerLocationEndpoints
             update public.customer_locations
             set name = coalesce(@name, name),
                 address_line1 = coalesce(@address_line1, address_line1),
-                address_line2 = coalesce(@address_line2, address_line2),
+                address_line2 = case when @address_line2_set then @address_line2 else address_line2 end,
                 city = coalesce(@city, city),
-                state_province = coalesce(@state_province, state_province),
+                state_province = case when @state_province_set then @state_province else state_province end,
                 postal_code = coalesce(@postal_code, postal_code),
-                contact_name = coalesce(@contact_name, contact_name),
-                phone = coalesce(@phone, phone),
-                gstin = coalesce(@gstin, gstin),
-                receiving_hours = coalesce(@receiving_hours, receiving_hours),
-                instructions = coalesce(@instructions, instructions),
+                contact_name = case when @contact_name_set then @contact_name else contact_name end,
+                phone = case when @phone_set then @phone else phone end,
+                gstin = case when @gstin_set then @gstin else gstin end,
+                receiving_hours = case when @receiving_hours_set then @receiving_hours else receiving_hours end,
+                instructions = case when @instructions_set then @instructions else instructions end,
                 delivery_zone_id = case when @set_zone then @zone_id else delivery_zone_id end,
                 payment_terms = case when @clear_terms then null else coalesce(@payment_terms::public.payment_terms_type, payment_terms) end,
                 payment_terms_days = case when @clear_terms then null else coalesce(@payment_terms_days, payment_terms_days) end,
                 credit_limit = case when @clear_terms then null else coalesce(@credit_limit, credit_limit) end,
                 standard_discount_percent = case when @clear_terms then null else coalesce(@discount, standard_discount_percent) end
-            where id = @id
+            where id = @id and organization_id = @org_id
             """);
         BindLocation(update.Parameters, request);
+        update.Parameters.AddWithValue("address_line2_set", request.AddressLine2 is not null);
+        update.Parameters.AddWithValue("state_province_set", request.StateProvince is not null);
+        update.Parameters.AddWithValue("contact_name_set", request.ContactName is not null);
+        update.Parameters.AddWithValue("phone_set", request.Phone is not null);
+        update.Parameters.AddWithValue("gstin_set", request.Gstin is not null);
+        update.Parameters.AddWithValue("receiving_hours_set", request.ReceivingHours is not null);
+        update.Parameters.AddWithValue("instructions_set", request.Instructions is not null);
         update.Parameters.AddWithValue("id", locationId);
+        update.Parameters.AddWithValue("org_id", orgId);
         update.Parameters.AddWithValue("set_zone", setZone);
         update.Parameters.AddTyped("zone_id", NpgsqlDbType.Uuid, zoneId);
         update.Parameters.AddWithValue("clear_terms", request.ClearTerms == true);
@@ -255,10 +278,12 @@ public static class CustomerLocationEndpoints
             ?? current.Value.ZoneId
             ?? await BuyerAccess.MatchZoneAsync(conn, tx, orgId, current.Value.PostalCode, cancellationToken);
         await using (var update = EndpointHelpers.Sql(conn, tx, """
-            update public.customer_locations set status = 'active', decline_reason = null, delivery_zone_id = @zone_id where id = @id
+            update public.customer_locations set status = 'active', decline_reason = null, delivery_zone_id = @zone_id
+            where id = @id and organization_id = @org_id
             """))
         {
             update.Parameters.AddWithValue("id", locationId);
+            update.Parameters.AddWithValue("org_id", orgId);
             update.Parameters.AddTyped("zone_id", NpgsqlDbType.Uuid, zoneId);
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -300,9 +325,10 @@ public static class CustomerLocationEndpoints
                 statusCode: StatusCodes.Status409Conflict, title: "Main outlet");
         }
 
-        await using (var update = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = 'declined', decline_reason = @reason where id = @id"))
+        await using (var update = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = 'declined', decline_reason = @reason where id = @id and organization_id = @org_id"))
         {
             update.Parameters.AddWithValue("id", locationId);
+            update.Parameters.AddWithValue("org_id", orgId);
             update.Parameters.AddText("reason", reason);
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -336,9 +362,10 @@ public static class CustomerLocationEndpoints
                 statusCode: StatusCodes.Status409Conflict, title: "Main outlet");
         }
 
-        await using (var update = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = 'archived' where id = @id"))
+        await using (var update = EndpointHelpers.Sql(conn, tx, "update public.customer_locations set status = 'archived' where id = @id and organization_id = @org_id"))
         {
             update.Parameters.AddWithValue("id", locationId);
+            update.Parameters.AddWithValue("org_id", orgId);
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -486,7 +513,11 @@ public static class CustomerLocationEndpoints
         NpgsqlConnection conn, NpgsqlTransaction? tx, Guid orgId, Guid customerId, CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand("""
-            with outlet as (
+            with farm_today as (
+                select (now() at time zone coalesce(nullif(timezone, ''), 'UTC'))::date as today
+                from public.organizations where id = @org_id
+            ),
+            outlet as (
                 select l.id, l.name, l.status, l.is_primary, l.credit_limit
                 from public.customer_locations l
                 where l.customer_id = @customer_id and l.organization_id = @org_id
@@ -503,7 +534,7 @@ public static class CustomerLocationEndpoints
             invoiced as (
                 select coalesce(i.customer_location_id, so.customer_location_id, (select id from primary_outlet)) as location_id,
                        sum(i.balance_due) as due,
-                       sum(i.balance_due) filter (where i.due_date < current_date) as overdue
+                       sum(i.balance_due) filter (where i.due_date < (select today from farm_today)) as overdue
                 from public.invoices i
                 left join public.sales_orders so on so.id = i.sales_order_id
                 where i.customer_id = @customer_id and i.organization_id = @org_id
@@ -663,7 +694,7 @@ public static class CustomerLocationEndpoints
                     where c.group_id = g.id and c.is_active and l.status = 'active'),
                    coalesce((select sum(o.total_amount) from public.sales_orders o join public.customers c on c.id = o.customer_id
                              where c.group_id = g.id and o.status not in ('draft', 'cancelled')
-                               and o.order_date >= date_trunc('month', current_date)), 0)
+                               and o.order_date >= date_trunc('month', (select (now() at time zone coalesce(nullif(timezone, ''), 'UTC'))::date from public.organizations where id = @org_id))), 0)
             from public.customer_groups g
             where g.organization_id = @org_id and (@id::uuid is null or g.id = @id)
             order by g.name

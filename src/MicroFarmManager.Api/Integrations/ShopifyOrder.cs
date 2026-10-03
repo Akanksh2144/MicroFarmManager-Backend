@@ -46,7 +46,7 @@ public static class ShopifyOrder
             id,
             name,
             EndpointHelpers.ToCode($"shopify-{orderNumber}"),
-            order.TryGetProperty("created_at", out var created) && created.TryGetDateTimeOffset(out var at) ? at : DateTimeOffset.UtcNow,
+            order.TryGetProperty("created_at", out var created) && created.TryGetDateTimeOffset(out var at) ? at.ToUniversalTime() : DateTimeOffset.UtcNow,
             (Text(order, "currency") ?? "USD").ToUpperInvariant(),
             PaymentStatus(Text(order, "financial_status")),
             order.TryGetProperty("cancelled_at", out var cancelled) && cancelled.ValueKind == JsonValueKind.String,
@@ -57,6 +57,15 @@ public static class ShopifyOrder
             address,
             lines);
     }
+
+    /// <summary>The order's created time as Shopify sent it, or null when it has none.</summary>
+    public static DateTimeOffset? ProviderCreatedAt(JsonElement order) =>
+        order.ValueKind == JsonValueKind.Object
+            && order.TryGetProperty("created_at", out var created)
+            && created.ValueKind == JsonValueKind.String
+            && created.TryGetDateTimeOffset(out var at)
+            ? at
+            : null;
 
     private static string PaymentStatus(string? financialStatus) => financialStatus switch
     {

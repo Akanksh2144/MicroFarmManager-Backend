@@ -334,7 +334,7 @@ public static class HarvestAllocationEndpoints
                 .ToDictionaryAsync(l => l.Id, l => l.ProductName, cancellationToken)
                 .ConfigureAwait(false);
 
-            var stockIds = allocations.Where(a => a.PackagedStockId.HasValue).Select(a => a.PackagedStockId!.Value).Distinct().ToList();
+            var stockIds = allocations.Select(a => a.PackagedStockId).Distinct().ToList();
             var stocks = await db.PackagedStock
                 .AsNoTracking()
                 .Where(s => stockIds.Contains(s.Id))
@@ -345,7 +345,7 @@ public static class HarvestAllocationEndpoints
             {
                 var orderNum = orders.GetValueOrDefault(a.SalesOrderId, "Unknown Order");
                 var prodName = lines.GetValueOrDefault(a.SalesOrderLineId, "Unknown Product");
-                var lotNum = a.PackagedStockId.HasValue ? stocks.GetValueOrDefault(a.PackagedStockId.Value, "Unknown Lot") : "N/A";
+                var lotNum = stocks.GetValueOrDefault(a.PackagedStockId, "Unknown Lot");
 
                 return new SalesOrderAllocationResponse(
                     a.Id,
@@ -353,7 +353,7 @@ public static class HarvestAllocationEndpoints
                     orderNum,
                     a.SalesOrderLineId,
                     prodName,
-                    a.PackagedStockId ?? Guid.Empty,
+                    a.PackagedStockId,
                     lotNum,
                     a.QuantityAllocated,
                     a.QuantityFulfilled,

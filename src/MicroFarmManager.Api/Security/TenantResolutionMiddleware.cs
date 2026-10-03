@@ -49,6 +49,7 @@ public sealed class TenantResolutionMiddleware
             }
 
             if (!tenantContext.HasFarm
+                && !MatchedNoRoute(context)
                 && context.Request.Path.StartsWithSegments("/api")
                 && !IsPreTenantRequest(context.Request))
             {
@@ -64,6 +65,13 @@ public sealed class TenantResolutionMiddleware
 
         await _next(context);
     }
+
+    /// <summary>
+    /// Endpoint routing ran and found nothing, so the request ends as the app's
+    /// 404 rather than a "no farm" 403 that hides the typo.
+    /// </summary>
+    private static bool MatchedNoRoute(HttpContext context) =>
+        context.GetEndpoint() is null && context.RequestServices?.GetService<EndpointDataSource>() is not null;
 
     /// <summary>
     /// The small set of API operations that legitimately run before the caller

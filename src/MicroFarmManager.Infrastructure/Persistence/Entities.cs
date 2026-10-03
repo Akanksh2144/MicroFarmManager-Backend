@@ -504,7 +504,7 @@ public sealed class SalesOrderAllocationRecord
 
     public Guid SalesOrderLineId { get; set; }
 
-    public Guid? PackagedStockId { get; set; }
+    public Guid PackagedStockId { get; set; }
 
     public int QuantityAllocated { get; set; }
 

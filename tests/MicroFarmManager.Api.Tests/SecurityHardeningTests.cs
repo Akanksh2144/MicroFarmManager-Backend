@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Text;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Errors;
+using MicroFarmManager.Api.Hosting;
 using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Http;
 using Xunit;
@@ -50,6 +51,9 @@ public sealed class TelemetryRedactionTests
     [InlineData("a=1&ACCESS_TOKEN=secret#frag", "a=1&ACCESS_TOKEN=[Filtered]#frag")]
     [InlineData("?search=ticket", "?search=ticket")]
     [InlineData("?myticket=keep", "?myticket=keep")]
+    [InlineData("?hub.mode=subscribe&hub.verify_token=abc&hub.challenge=1", "?hub.mode=subscribe&hub.verify_token=[Filtered]&hub.challenge=1")]
+    [InlineData("/api/v1/whatsapp/webhook?hub%2Everify_token=abc", "/api/v1/whatsapp/webhook?hub%2Everify_token=[Filtered]")]
+    [InlineData("?hubXverify_token=keep", "?hubXverify_token=keep")]
     public void SecretQueryValuesAreRedacted(string input, string expected)
     {
         Assert.Equal(expected, TelemetryRedaction.Redact(input));
@@ -255,4 +259,21 @@ public sealed class IdempotencyBodyHashTests
     {
         public override bool CanSeek => false;
     }
+}
+
+public sealed class ProviderWebhookPathTests
+{
+    [Theory]
+    [InlineData("/api/v1/integrations/stripe/webhooks/6f1c3d1e-0b5a-4c55-9a7e-3a2c1d9e8f70", true)]
+    [InlineData("/api/v1/integrations/woocommerce/webhooks/6f1c3d1e-0b5a-4c55-9a7e-3a2c1d9e8f70", true)]
+    [InlineData("/api/v1/integrations/whatsapp/webhooks/6f1c3d1e-0b5a-4c55-9a7e-3a2c1d9e8f70", true)]
+    [InlineData("/api/v1/integrations/shopify/compliance", true)]
+    [InlineData("/api/v1/integrations/stripe/return", false)]
+    [InlineData("/api/v1/integrations/shopify/webhooks", false)]
+    [InlineData("/api/v1/integrations/shopify/webhooksx/6f1c3d1e-0b5a-4c55-9a7e-3a2c1d9e8f70", false)]
+    [InlineData("/api/v1/integrations/shopify/compliancex", false)]
+    [InlineData("/api/v1/referrals/validate/x", false)]
+    [InlineData("/api/v1/orders", false)]
+    public void OnlySignedProviderCallbacksAreWebhooks(string path, bool expected) =>
+        Assert.Equal(expected, ApiHardening.IsProviderWebhook(new PathString(path)));
 }

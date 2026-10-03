@@ -242,6 +242,7 @@ public static class DeliveryEndpoints
                 orderId = id,
                 orderNumber = stop.OrderNumber,
                 facilityId = stop.FacilityId,
+                deliveryDate = stop.TargetDeliveryDate,
                 assignedDriverUserId = request.DriverUserId,
                 assignedByUserId = userId,
             });
@@ -320,6 +321,7 @@ public static class DeliveryEndpoints
                 orderId = id,
                 orderNumber = stop.OrderNumber,
                 facilityId = stop.FacilityId,
+                deliveryDate = stop.TargetDeliveryDate,
                 driverUserId = userId,
                 reason,
             });
@@ -550,7 +552,7 @@ public static class DeliveryEndpoints
     private static async Task<StopState?> LoadStopAsync(NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
     {
         await using var command = dataSource.CreateCommand("""
-            select facility_id, status::text, order_number, assigned_driver_user_id
+            select facility_id, status::text, order_number, assigned_driver_user_id, target_delivery_date
             from public.sales_orders
             where id = @id and organization_id = @org_id
             """);
@@ -558,7 +560,12 @@ public static class DeliveryEndpoints
         command.Parameters.AddWithValue("org_id", orgId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            ? new StopState(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetGuid(3))
+            ? new StopState(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetGuid(3),
+                reader.GetFieldValue<DateOnly>(4))
             : null;
     }
 
@@ -576,7 +583,7 @@ public static class DeliveryEndpoints
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
 
-    private sealed record StopState(Guid FacilityId, string Status, string OrderNumber, Guid? DriverUserId);
+    private sealed record StopState(Guid FacilityId, string Status, string OrderNumber, Guid? DriverUserId, DateOnly TargetDeliveryDate);
 }
 
 public sealed record DeliveryStopResponse(

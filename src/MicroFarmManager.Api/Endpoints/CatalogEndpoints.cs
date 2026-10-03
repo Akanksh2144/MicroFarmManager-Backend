@@ -645,7 +645,7 @@ public static class CatalogEndpoints
     public static readonly string[] EnvironmentTypes = ["indoor_controlled", "greenhouse", "ambient_indoor", "outdoor"];
 
     private static readonly string[] FacilityViewPermissions =
-        ["facilities:view", "facilities:manage", "production:batch_view", "inventory:view", "orders:view", "tasks:view"];
+        ["facilities:view", "facilities:manage", "production:batch_view", "inventory:view", "orders:view", "tasks:view", "deliveries:view"];
 
     private static readonly string[] CropViewPermissions =
         ["crops:view", "crops:manage", "recipes:view", "production:batch_view", "inventory:view", "orders:view"];

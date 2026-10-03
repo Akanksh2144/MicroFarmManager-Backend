@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
+using Microsoft.AspNetCore.Hosting;
 using Xunit;
 
 namespace MicroFarmManager.IntegrationTests;
@@ -151,6 +152,138 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
     }
 
+    [IntegrationFact]
+    public async Task SyncStopsAtItsTimeBudgetAndSaysMoreIsWaiting()
+    {
+        var farm = await factory.CreateFarmAsync("woo-budget");
+        await CreateProductWithSkuAsync(farm, "pea-shoots");
+        var store = NewStore();
+        await ConnectAsync(farm, store);
+        var connectionId = await ConnectionIdAsync(farm);
+        for (var number = 8101; number <= 8105; number++)
+        {
+            factory.WooCommerce.AddOrder(store, Order(number, "pea-shoots", "processing", createdAt: BudgetOrderCreatedAt(number)));
+        }
+
+        factory.WooCommerce.SetPaging(store, pageSize: 1, delay: TimeSpan.FromMilliseconds(400));
+        var syncedBefore = await LastSyncedAsync(connectionId);
+
+        int importedInPartial;
+        await using (var budgeted = factory.WithWebHostBuilder(builder => builder.UseSetting("Integrations:SyncBudgetSeconds", "1")))
+        {
+            using var client = budgeted.CreateClient();
+            client.DefaultRequestHeaders.Authorization = farm.Client.DefaultRequestHeaders.Authorization;
+            var partial = await client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+            Assert.False(partial.GetProperty("complete").GetBoolean());
+            importedInPartial = partial.GetProperty("imported").GetInt32();
+            Assert.InRange(importedInPartial, 1, 4);
+        }
+
+        Assert.Equal("More orders are waiting in WooCommerce; run Sync now again.", await IntegrationDatabase.ScalarAsync<string>(
+            "select last_error from public.integration_connections where id = @id", connectionId));
+        Assert.Equal(BudgetOrderCreatedAt(8100 + importedInPartial).UtcDateTime, await LastSyncedAtAsync(connectionId));
+        var importedFirst = await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId);
+
+        factory.WooCommerce.SetPaging(store, pageSize: 1, delay: TimeSpan.Zero);
+        var rest = await farm.Client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+        Assert.True(rest.GetProperty("complete").GetBoolean());
+        Assert.Equal(5 - importedFirst, rest.GetProperty("imported").GetInt32());
+        Assert.Equal(importedFirst, rest.GetProperty("alreadyImported").GetInt32());
+        Assert.Equal(5L, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
+        Assert.NotEqual(syncedBefore, await LastSyncedAsync(connectionId));
+    }
+
+    [IntegrationFact]
+    public async Task ABacklogOverFiveHundredOrdersFinishesAcrossRuns()
+    {
+        const int pageSize = 10;
+        const int backlog = 120;
+        var farm = await factory.CreateFarmAsync("woo-backlog");
+        await CreateProductWithSkuAsync(farm, "pea-shoots");
+        var store = NewStore();
+        await ConnectAsync(farm, store);
+        var connectionId = await ConnectionIdAsync(farm);
+        var firstCreated = TruncatedNow().AddDays(-6);
+        for (var i = 0; i < backlog; i++)
+        {
+            factory.WooCommerce.AddOrder(store, Order(8201 + i, "pea-shoots", "processing", createdAt: firstCreated.AddMinutes(10 * i)));
+        }
+
+        factory.WooCommerce.SetPaging(store, pageSize, TimeSpan.Zero);
+
+        var first = await farm.Client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+        Assert.False(first.GetProperty("complete").GetBoolean());
+        Assert.Equal(MaxSyncPages * pageSize, first.GetProperty("imported").GetInt32());
+        Assert.Equal(firstCreated.AddMinutes(10 * (MaxSyncPages * pageSize - 1)).UtcDateTime, await LastSyncedAtAsync(connectionId));
+
+        var second = await farm.Client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+        Assert.True(second.GetProperty("complete").GetBoolean());
+        Assert.Equal(backlog - MaxSyncPages * pageSize, second.GetProperty("imported").GetInt32());
+        Assert.Equal(7, second.GetProperty("alreadyImported").GetInt32());
+
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(distinct external_order_id) from public.integration_order_imports where connection_id = @id", connectionId));
+        Assert.Equal((long)backlog, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.integration_order_imports where connection_id = @id", connectionId));
+    }
+
+    [IntegrationFact]
+    public async Task AnOutOfOrderPageNeverMovesTheResumePointPastOlderOrders()
+    {
+        var farm = await factory.CreateFarmAsync("woo-unordered");
+        await CreateProductWithSkuAsync(farm, "pea-shoots");
+        var store = NewStore();
+        await ConnectAsync(farm, store);
+        var connectionId = await ConnectionIdAsync(farm);
+        var firstCreated = TruncatedNow().AddDays(-6);
+        DateTimeOffset CreatedAt(int n) => firstCreated.AddHours(2 * n);
+
+        // The tenth page lists order 50 before 47 and 48, and order 49 only comes on the eleventh.
+        int[] listed = [.. Enumerable.Range(0, 47), 50, 47, 48, 49, .. Enumerable.Range(51, 4)];
+        foreach (var n in listed)
+        {
+            factory.WooCommerce.AddOrder(store, Order(8401 + n, "pea-shoots", "processing", createdAt: CreatedAt(n)));
+        }
+
+        factory.WooCommerce.ServeAsAdded(store);
+        factory.WooCommerce.SetPaging(store, pageSize: 5, TimeSpan.Zero);
+
+        var first = await farm.Client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+        Assert.False(first.GetProperty("complete").GetBoolean());
+        Assert.Equal(50, first.GetProperty("imported").GetInt32());
+        Assert.Equal(CreatedAt(47).UtcDateTime, await LastSyncedAtAsync(connectionId));
+
+        var second = await farm.Client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+        Assert.True(second.GetProperty("complete").GetBoolean());
+        Assert.Equal(5, second.GetProperty("imported").GetInt32());
+        Assert.Equal(3, second.GetProperty("alreadyImported").GetInt32());
+
+        Assert.Equal((long)listed.Length, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
+        Assert.Equal((long)listed.Length, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(distinct external_order_id) from public.integration_order_imports where connection_id = @id", connectionId));
+    }
+
+    private const int MaxSyncPages = 10;
+
+    private static readonly DateTimeOffset RecentlyCreated = TruncatedNow().AddMinutes(-30);
+
+    private static DateTimeOffset TruncatedNow()
+    {
+        var now = DateTimeOffset.UtcNow;
+        return now.AddTicks(-(now.Ticks % TimeSpan.TicksPerSecond));
+    }
+
+    private static DateTimeOffset BudgetOrderCreatedAt(int number) => RecentlyCreated.AddMinutes(number - 8100);
+
+    private static Task<string> LastSyncedAsync(Guid connectionId) =>
+        IntegrationDatabase.ScalarAsync<string>(
+            "select coalesce(last_synced_at::text, '') from public.integration_connections where id = @id", connectionId);
+
+    private static Task<DateTime> LastSyncedAtAsync(Guid connectionId) =>
+        IntegrationDatabase.ScalarAsync<DateTime>(
+            "select last_synced_at from public.integration_connections where id = @id", connectionId);
+
     private static string NewStore() => $"woo-{Guid.NewGuid():N}"[..16] + ".example.com";
 
     private static async Task<Uri> StartAsync(TestFarm farm, string storeUrl)
@@ -215,7 +348,7 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
         return product.Id();
     }
 
-    private static JsonElement Order(long number, string sku, string status, long productId = 0)
+    private static JsonElement Order(long number, string sku, string status, long productId = 0, DateTimeOffset? createdAt = null)
     {
         using var document = JsonDocument.Parse(JsonSerializer.Serialize(new
         {
@@ -223,7 +356,7 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
             number = number.ToString(System.Globalization.CultureInfo.InvariantCulture),
             status,
             currency = "INR",
-            date_created_gmt = "2026-10-01T09:30:00",
+            date_created_gmt = (createdAt ?? RecentlyCreated).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
             date_paid_gmt = status == "pending" ? null : "2026-10-01T09:31:00",
             customer_note = "",
             billing = new { first_name = "Asha", last_name = "Rao", email = $"buyer-{number}@integration.test", phone = "9800000000" },

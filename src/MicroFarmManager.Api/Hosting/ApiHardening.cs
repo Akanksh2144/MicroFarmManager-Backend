@@ -10,6 +10,8 @@ internal static class ApiHardening
 {
     private static readonly PathString HealthPath = new("/health");
     private static readonly PathString StreamPath = new("/api/v1/realtime/stream");
+    private static readonly PathString IntegrationsPath = new("/api/v1/integrations");
+    private static readonly PathString ShopifyCompliancePath = new("/api/v1/integrations/shopify/compliance");
 
     /// <summary>
     /// Per-caller token buckets: signed-in users by subject, anonymous traffic by
@@ -25,6 +27,7 @@ internal static class ApiHardening
         var writesPerMinute = Math.Max(1, section.GetValue("WritesPerMinute", 120));
         var anonymousPerMinute = Math.Max(1, section.GetValue("AnonymousPerMinute", 60));
         var streamsPerUser = Math.Max(1, section.GetValue("StreamsPerUser", 10));
+        var webhooksPerMinute = Math.Max(1, section.GetValue("WebhooksPerMinute", 600));
         var mcpCallsPerMinute = Math.Max(1, section.GetValue("McpCallsPerMinute", 60));
         var calendarFetchesPerMinute = Math.Max(1, section.GetValue("CalendarFetchesPerMinute", 12));
 
@@ -93,6 +96,18 @@ internal static class ApiHardening
                     });
                 }
 
+                if (IsProviderWebhook(context.Request.Path))
+                {
+                    return RateLimitPartition.GetTokenBucketLimiter($"webhook:ip:{context.Connection.RemoteIpAddress}", _ => new TokenBucketRateLimiterOptions
+                    {
+                        TokenLimit = webhooksPerMinute,
+                        TokensPerPeriod = Math.Max(1, webhooksPerMinute / 6),
+                        ReplenishmentPeriod = TimeSpan.FromSeconds(10),
+                        AutoReplenishment = true,
+                        QueueLimit = 0,
+                    });
+                }
+
                 var isRead = HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method);
                 var perMinute = subject is null ? anonymousPerMinute : isRead ? readsPerMinute : writesPerMinute;
 
@@ -106,6 +121,26 @@ internal static class ApiHardening
                 });
             });
         });
+    }
+
+    /// <summary>
+    /// Signed callbacks from Shopify, WooCommerce, Stripe, Razorpay and WhatsApp, which arrive
+    /// in bursts from a few provider addresses and are disabled by the provider after repeated failures.
+    /// </summary>
+    internal static bool IsProviderWebhook(PathString path)
+    {
+        if (path.StartsWithSegments(ShopifyCompliancePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!path.StartsWithSegments(IntegrationsPath, StringComparison.OrdinalIgnoreCase, out var rest))
+        {
+            return false;
+        }
+
+        var segments = (rest.Value ?? "").Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return segments.Length >= 3 && string.Equals(segments[1], "webhooks", StringComparison.OrdinalIgnoreCase);
     }
 
     public static IApplicationBuilder UseSecurityHeaders(this IApplicationBuilder app, IWebHostEnvironment environment)

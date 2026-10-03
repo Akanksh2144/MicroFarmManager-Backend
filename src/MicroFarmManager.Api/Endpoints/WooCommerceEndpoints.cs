@@ -347,7 +347,7 @@ public static partial class WooCommerceEndpoints
             }
 
             await RemoveWebhooksAsync(woo, secrets, connection, loggerFactory, cancellationToken);
-            await DeleteConnectionAsync(dataSource, connection.Id, cancellationToken);
+            await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
             return Results.NoContent();
         }).RequirePermission("organization:manage");
 
@@ -357,8 +357,12 @@ public static partial class WooCommerceEndpoints
             [FromServices] SecretBox secrets,
             [FromServices] IWooCommerceClient woo,
             [FromServices] StorefrontOrderImporter importer,
+            [FromServices] IConfiguration configuration,
+            [FromServices] TimeProvider time,
             CancellationToken cancellationToken) =>
         {
+            var budget = StorefrontProviders.SyncBudget(configuration);
+            var started = time.GetTimestamp();
             if (!secrets.IsConfigured)
             {
                 return NotConfigured();
@@ -381,29 +385,44 @@ public static partial class WooCommerceEndpoints
             };
             var alreadyImported = 0;
             var complete = false;
+            var resumePoint = new SyncResumePoint(startedAt);
 
             try
             {
                 var credentials = Credentials(secrets, connection);
-                for (var page = 1; page <= MaxSyncPages; page++)
+                for (var page = 1; page <= MaxSyncPages && time.GetElapsedTime(started) <= budget; page++)
                 {
                     var result = await woo.ListOrdersAsync(connection.StoreAddress, credentials, since, page, cancellationToken);
-                    foreach (var order in result.Orders)
+                    var outOfTime = false;
+                    for (var i = 0; i < result.Orders.Count; i++)
                     {
-                        if (WooCommerceOrder.IsAwaitingCheckout(order))
+                        var order = result.Orders[i];
+                        if (time.GetElapsedTime(started) > budget)
                         {
-                            continue;
+                            outOfTime = true;
+                            resumePoint.Unfinished(result.Orders.Skip(i).Select(WooCommerceOrder.ProviderCreatedAt));
+                            break;
                         }
 
-                        var outcome = await importer.ImportAsync(connection.Target, order, cancellationToken);
-                        if (outcome.AlreadyRecorded)
+                        if (!WooCommerceOrder.IsAwaitingCheckout(order))
                         {
-                            alreadyImported++;
+                            var outcome = await importer.ImportAsync(connection.Target, order, cancellationToken);
+                            if (outcome.AlreadyRecorded)
+                            {
+                                alreadyImported++;
+                            }
+                            else
+                            {
+                                counts[outcome.Status]++;
+                            }
                         }
-                        else
-                        {
-                            counts[outcome.Status]++;
-                        }
+
+                        resumePoint.Finished(WooCommerceOrder.ProviderCreatedAt(order));
+                    }
+
+                    if (outOfTime)
+                    {
+                        break;
                     }
 
                     if (!result.HasMore)
@@ -423,7 +442,7 @@ public static partial class WooCommerceEndpoints
             await SetSyncStateAsync(
                 dataSource,
                 connection.Id,
-                complete ? startedAt : null,
+                complete ? startedAt : resumePoint.Value,
                 complete ? null : "More orders are waiting in WooCommerce; run Sync now again.",
                 cancellationToken);
 
@@ -729,8 +748,9 @@ public static partial class WooCommerceEndpoints
         await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
         await using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "update public.integration_connections set webhook_ids = @ids, last_error = @error where id = @id";
+            cmd.CommandText = "update public.integration_connections set webhook_ids = @ids, last_error = @error where id = @id and organization_id = @org_id";
             cmd.Parameters.AddWithValue("id", connectionId);
+            cmd.Parameters.AddWithValue("org_id", orgId);
             cmd.Parameters.AddWithValue("ids", webhookIds.ToArray());
             cmd.Parameters.AddWithValue("error", (object?)webhookError ?? DBNull.Value);
             await cmd.ExecuteNonQueryAsync(cancellationToken);
@@ -803,12 +823,13 @@ public static partial class WooCommerceEndpoints
         }
     }
 
-    private static async Task DeleteConnectionAsync(NpgsqlDataSource dataSource, Guid connectionId, CancellationToken cancellationToken)
+    private static async Task DeleteConnectionAsync(NpgsqlDataSource dataSource, Guid connectionId, Guid organizationId, CancellationToken cancellationToken)
     {
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "delete from public.integration_connections where id = @id";
+        cmd.CommandText = "delete from public.integration_connections where id = @id and organization_id = @org_id";
         cmd.Parameters.AddWithValue("id", connectionId);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -823,7 +844,7 @@ public static partial class WooCommerceEndpoints
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             update public.integration_connections
-            set last_synced_at = coalesce(@synced_at, last_synced_at), last_error = @error
+            set last_synced_at = greatest(last_synced_at, @synced_at), last_error = @error
             where id = @id
             """;
         cmd.Parameters.AddWithValue("id", connectionId);

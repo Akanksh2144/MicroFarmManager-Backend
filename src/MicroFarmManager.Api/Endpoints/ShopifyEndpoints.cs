@@ -366,7 +366,7 @@ public static partial class ShopifyEndpoints
             }
 
             tokens.Forget(connection.Id);
-            await DeleteConnectionAsync(dataSource, connection.Id, cancellationToken);
+            await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
             return Results.NoContent();
         }).RequirePermission("organization:manage");
 
@@ -378,8 +378,12 @@ public static partial class ShopifyEndpoints
             [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOAuth oauth,
             [FromServices] StorefrontOrderImporter importer,
+            [FromServices] IConfiguration configuration,
+            [FromServices] TimeProvider time,
             CancellationToken cancellationToken) =>
         {
+            var budget = StorefrontProviders.SyncBudget(configuration);
+            var started = time.GetTimestamp();
             if (!secrets.IsConfigured)
             {
                 return NotConfigured();
@@ -402,16 +406,26 @@ public static partial class ShopifyEndpoints
             };
             var alreadyImported = 0;
             var complete = false;
+            var resumePoint = new SyncResumePoint(startedAt);
 
             try
             {
                 var token = await AccessTokenAsync(new TokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken);
                 string? pageInfo = null;
-                for (var page = 0; page < MaxSyncPages; page++)
+                for (var page = 0; page < MaxSyncPages && time.GetElapsedTime(started) <= budget; page++)
                 {
                     var result = await shopify.ListOrdersAsync(connection.ShopDomain, token, since, pageInfo, cancellationToken);
-                    foreach (var order in result.Orders)
+                    var outOfTime = false;
+                    for (var i = 0; i < result.Orders.Count; i++)
                     {
+                        var order = result.Orders[i];
+                        if (time.GetElapsedTime(started) > budget)
+                        {
+                            outOfTime = true;
+                            resumePoint.Unfinished(result.Orders.Skip(i).Select(ShopifyOrder.ProviderCreatedAt));
+                            break;
+                        }
+
                         var outcome = await importer.ImportAsync(connection.Target, order, cancellationToken);
                         if (outcome.AlreadyRecorded)
                         {
@@ -421,6 +435,13 @@ public static partial class ShopifyEndpoints
                         {
                             counts[outcome.Status]++;
                         }
+
+                        resumePoint.Finished(ShopifyOrder.ProviderCreatedAt(order));
+                    }
+
+                    if (outOfTime)
+                    {
+                        break;
                     }
 
                     pageInfo = result.NextPageInfo;
@@ -440,7 +461,7 @@ public static partial class ShopifyEndpoints
             await SetSyncStateAsync(
                 dataSource,
                 connection.Id,
-                complete ? startedAt : null,
+                complete ? startedAt : resumePoint.Value,
                 complete ? null : "More orders are waiting in Shopify; run Sync now again.",
                 cancellationToken);
 
@@ -485,9 +506,18 @@ public static partial class ShopifyEndpoints
                 return Results.StatusCode(StatusCodes.Status410Gone);
             }
 
-            var signingSecret = connection.CredentialType == CredentialTypes.OAuth
-                ? oauth.ClientSecret
-                : secrets.Open(connection.ApiSecret!, SecretContext(connection.OrganizationId));
+            string? signingSecret;
+            try
+            {
+                signingSecret = connection.CredentialType == CredentialTypes.OAuth
+                    ? oauth.ClientSecret
+                    : secrets.Open(connection.ApiSecret!, SecretContext(connection.OrganizationId));
+            }
+            catch (CryptographicException)
+            {
+                return Results.Unauthorized();
+            }
+
             if (signingSecret is null
                 || !IsValidSignature(body, http.Request.Headers["X-Shopify-Hmac-Sha256"].ToString(), signingSecret))
             {
@@ -504,7 +534,7 @@ public static partial class ShopifyEndpoints
             if (string.Equals(topic, UninstalledTopic, StringComparison.OrdinalIgnoreCase))
             {
                 tokens.Forget(connection.Id);
-                await DeleteConnectionAsync(dataSource, connection.Id, cancellationToken);
+                await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
                 return Results.Ok();
             }
 
@@ -823,8 +853,9 @@ public static partial class ShopifyEndpoints
         await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
         await using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "update public.integration_connections set webhook_ids = @ids, last_error = @error where id = @id";
+            cmd.CommandText = "update public.integration_connections set webhook_ids = @ids, last_error = @error where id = @id and organization_id = @org_id";
             cmd.Parameters.AddWithValue("id", connectionId);
+            cmd.Parameters.AddWithValue("org_id", orgId);
             cmd.Parameters.AddWithValue("ids", webhookIds.ToArray());
             cmd.Parameters.AddWithValue("error", (object?)webhookError ?? DBNull.Value);
             await cmd.ExecuteNonQueryAsync(cancellationToken);
@@ -834,12 +865,13 @@ public static partial class ShopifyEndpoints
         return Results.Ok(await StatusAsync(dataSource, secrets, oauth, saved, cancellationToken));
     }
 
-    private static async Task DeleteConnectionAsync(NpgsqlDataSource dataSource, Guid connectionId, CancellationToken cancellationToken)
+    private static async Task DeleteConnectionAsync(NpgsqlDataSource dataSource, Guid connectionId, Guid organizationId, CancellationToken cancellationToken)
     {
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "delete from public.integration_connections where id = @id";
+        cmd.CommandText = "delete from public.integration_connections where id = @id and organization_id = @org_id";
         cmd.Parameters.AddWithValue("id", connectionId);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -1068,7 +1100,7 @@ public static partial class ShopifyEndpoints
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             update public.integration_connections
-            set last_synced_at = coalesce(@synced_at, last_synced_at), last_error = @error
+            set last_synced_at = greatest(last_synced_at, @synced_at), last_error = @error
             where id = @id
             """;
         cmd.Parameters.AddWithValue("id", connectionId);

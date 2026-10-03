@@ -290,6 +290,129 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AcceptingCreditNeverWritesToAnotherFarmsOutlet()
+    {
+        var farm = await factory.CreateFarmAsync("credit-tenant");
+        var other = await factory.CreateFarmAsync("credit-tenant-other");
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "credit-tenant", ("Banjara Hills", "500034"));
+        using var _buyer = buyer;
+        var customerId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.buyer_connection_requests where buyer_business_id = @id", businessId);
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/customers/{customerId}/account", new { billingMode = "per_location" }, HttpStatusCode.OK);
+        var banjara = await IntegrationDatabase.ScalarAsync<Guid>("select id from public.buyer_locations where business_id = @id", businessId);
+        var asked = await buyer.PostExpectingAsync("/api/v1/buyer/credit-requests", new { farmId = farm.OrganizationId, locationId = banjara, netDays = 15 }, HttpStatusCode.OK);
+        await farm.Client.PostExpectingAsync($"/api/v1/credit-requests/{asked.Id()}/offer", new { netDays = 30, creditLimit = 9000m }, HttpStatusCode.OK);
+
+        var otherCustomer = await other.CreateCustomerAsync("Someone else's cafe");
+        var otherOutlet = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.customer_locations where customer_id = @id order by is_primary desc limit 1", otherCustomer);
+        // The tenant foreign key now refuses this row, so it is planted with FK triggers off to prove the code check too.
+        await IntegrationDatabase.ExecuteAsync("""
+            begin;
+            set local session_replication_role = replica;
+            update public.buyer_credit_requests set customer_location_id = @outlet where id = @id;
+            commit;
+            """,
+            ("outlet", otherOutlet),
+            ("id", asked.Id()));
+
+        await buyer.SendExpectingAsync(HttpMethod.Post, $"/api/v1/buyer/credit-requests/{asked.Id()}/accept", new { }, HttpStatusCode.NotFound);
+
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select credit_limit is null and payment_terms_days is null from public.customer_locations where id = @id", otherOutlet));
+        Assert.Equal("offered", await IntegrationDatabase.ScalarAsync<string>(
+            "select status from public.buyer_credit_requests where id = @id", asked.Id()));
+    }
+
+    [IntegrationFact]
+    public async Task OptionalOutletFieldsCanBeCleared()
+    {
+        var farm = await factory.CreateFarmAsync("outlet-clear");
+        var customerId = await farm.CreateCustomerAsync("Third Wave Kondapur");
+        var outlet = await farm.Client.PostExpectingAsync($"/api/v1/customers/{customerId}/locations", Outlet("Kondapur", "500084"), HttpStatusCode.Created);
+        var path = $"/api/v1/customers/{customerId}/locations/{outlet.Id()}";
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { addressLine2 = "Floor 2", instructions = "Back door" }, HttpStatusCode.OK);
+
+        var cleared = await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { addressLine2 = "", instructions = "  " }, HttpStatusCode.OK);
+        Assert.Equal(JsonValueKind.Null, cleared.GetProperty("addressLine2").ValueKind);
+        Assert.Equal(JsonValueKind.Null, cleared.GetProperty("instructions").ValueKind);
+        Assert.Equal("Asha Rao", cleared.Text("contactName"));
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { addressLine2 = "Floor 3" }, HttpStatusCode.OK);
+        var renamed = await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { name = "Kondapur X" }, HttpStatusCode.OK);
+        Assert.Equal("Kondapur X", renamed.Text("name"));
+        Assert.Equal("Floor 3", renamed.Text("addressLine2"));
+        Assert.Equal("Asha Rao", renamed.Text("contactName"));
+        Assert.Equal("+91 98480 11223", renamed.Text("phone"));
+    }
+
+    [IntegrationFact]
+    public async Task BuyersWithdrawOutletsCloseOutletsAndRemovePeople()
+    {
+        var farm = await factory.CreateFarmAsync("buyer-writes");
+        var code = (await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect")).Text("code");
+        var (buyer, _) = await CreateBuyerAsync("writes");
+        using var _buyer = buyer;
+        var business = await buyer.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = "Chain writes",
+            locations = new[] { Outlet("Kondapur", "500084"), Outlet("Madhapur", "500081") },
+        }, HttpStatusCode.Created);
+        var businessId = business.Id();
+        var locations = business.GetProperty("locations").EnumerateArray().Select(l => l.Id()).ToArray();
+
+        var sent = await buyer.PostExpectingAsync("/api/v1/buyer/connections", new { code }, HttpStatusCode.Created);
+        foreach (var locationId in locations)
+        {
+            await buyer.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/buyer/connections/{sent.Id()}/locations/{locationId}", null, HttpStatusCode.NoContent);
+        }
+
+        Assert.Equal("cancelled", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.buyer_connection_requests where id = @id", sent.Id()));
+
+        await buyer.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/buyer/business/locations/{locations[0]}", null, HttpStatusCode.NoContent);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select archived_at is not null from public.buyer_locations where id = @id", locations[0]));
+
+        var (_, helperId) = await CreateBuyerAsync("writes-helper");
+        var memberId = await IntegrationDatabase.ScalarAsync<Guid>(
+            $"insert into public.buyer_business_members (business_id, user_id, name, role, status) values (@id, '{helperId}', 'Helper', 'staff', 'active') returning id",
+            businessId);
+        await buyer.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/buyer/business/members/{memberId}", null, HttpStatusCode.NoContent);
+        Assert.Equal("removed", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.buyer_business_members where id = @id", memberId));
+    }
+
+    [IntegrationFact]
+    public async Task RequiredOutletAddressFieldsCannotBeBlanked()
+    {
+        var farm = await factory.CreateFarmAsync("outlet-required");
+        var zone = await CreateZoneAsync(farm, "West", "500084");
+        var customerId = await farm.CreateCustomerAsync("Third Wave Kondapur");
+        var outlet = await farm.Client.PostExpectingAsync($"/api/v1/customers/{customerId}/locations", Outlet("Kondapur", "500084"), HttpStatusCode.Created);
+        var path = $"/api/v1/customers/{customerId}/locations/{outlet.Id()}";
+        const string Row = "select address_line1 || '|' || city || '|' || postal_code || '|' || coalesce(delivery_zone_id::text, '') from public.customer_locations where id = @id";
+        var before = await IntegrationDatabase.ScalarAsync<string>(Row, outlet.Id());
+        Assert.EndsWith($"|{zone}", before, StringComparison.Ordinal);
+
+        foreach (var (field, body) in new (string, object)[]
+        {
+            ("addressLine1", new { addressLine1 = "" }),
+            ("city", new { city = "  " }),
+            ("postalCode", new { postalCode = "" }),
+        })
+        {
+            var problem = await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, body, HttpStatusCode.BadRequest);
+            Assert.True(problem.GetProperty("errors").TryGetProperty(field, out _), $"No {field} error: {problem}");
+        }
+
+        Assert.Equal(before, await IntegrationDatabase.ScalarAsync<string>(Row, outlet.Id()));
+
+        var moved = await farm.Client.SendExpectingAsync(HttpMethod.Patch, path, new { city = "Pune" }, HttpStatusCode.OK);
+        Assert.Equal("Pune", moved.Text("city"));
+    }
+
+    [IntegrationFact]
     public async Task OutletsAlreadyApprovedJoinAnAreaDrawnAroundThem()
     {
         var farm = await factory.CreateFarmAsync("chain-late-area");
@@ -331,6 +454,39 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
             lines = new[] { new { productId, quantityOrdered = 1, unitPrice = 100m, taxRatePercent = 0m } },
         }, HttpStatusCode.Created);
         Assert.Equal(95m, order.GetProperty("totalAmount").GetDecimal());
+    }
+
+    [IntegrationFact]
+    public async Task ApprovingAnAlreadyApprovedRequestWithACustomerRelinksIt()
+    {
+        var farm = await factory.CreateFarmAsync("chain-relink");
+        await CreateZoneAsync(farm, "Central", "500034");
+        var (buyer, businessId) = await ConnectedChainAsync(farm, "relink", ("Banjara Hills", "500034"));
+        using var _buyer = buyer;
+        var requestId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.buyer_connection_requests where buyer_business_id = @id", businessId);
+        var kokapet = (await buyer.PostExpectingAsync("/api/v1/buyer/business/locations", Outlet("Kokapet", "500075"), HttpStatusCode.Created)).Id();
+        await buyer.PostExpectingAsync($"/api/v1/buyer/connections/{requestId}/locations", new { locationIds = new[] { kokapet } }, HttpStatusCode.OK);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.buyer_connection_requests set customer_id = null where id = @id",
+            ("id", requestId));
+        var customerId = await farm.CreateCustomerAsync("Chain relink account");
+
+        var other = await factory.CreateFarmAsync("chain-relink-other");
+        var otherCustomer = await other.CreateCustomerAsync("Someone else's cafe");
+        await other.Client.PostExpectingAsync(
+            $"/api/v1/buyer-connect/requests/{requestId}/approve", new { customerId = otherCustomer }, HttpStatusCode.NotFound);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select customer_id is null and status::text = 'approved' from public.buyer_connection_requests where id = @id", requestId));
+
+        var relinked = await farm.Client.PostExpectingAsync(
+            $"/api/v1/buyer-connect/requests/{requestId}/approve", new { customerId }, HttpStatusCode.OK);
+
+        Assert.Equal(customerId, relinked.GetProperty("customerId").GetGuid());
+        Assert.Equal(customerId, await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.buyer_connection_requests where id = @id", requestId));
+        Assert.Equal(customerId, await IntegrationDatabase.ScalarAsync<Guid>(
+            "select customer_id from public.customer_locations where buyer_location_id = @id and status = 'active'", kokapet));
     }
 
     private static object Outlet(string name, string postalCode) => new

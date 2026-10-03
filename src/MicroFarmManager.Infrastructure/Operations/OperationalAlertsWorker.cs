@@ -29,7 +29,7 @@ public sealed class OperationalAlertsWorker(
             {
                 await PerformOperationalCheckAsync(stoppingToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
                 logger.LogError(ex, "Error occurred during operational worker pass.");
             }
