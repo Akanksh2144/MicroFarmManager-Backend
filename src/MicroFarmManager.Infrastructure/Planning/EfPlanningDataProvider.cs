@@ -88,7 +88,8 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
         var orderLines = await (
             from o in _db.SalesOrders.AsNoTracking()
             join l in _db.SalesOrderLines.AsNoTracking() on o.Id equals l.SalesOrderId
-            where o.TargetDeliveryDate >= planningDate
+            where l.ProductId != null
+               && o.TargetDeliveryDate >= planningDate
                && o.TargetDeliveryDate <= horizonEnd
                && (o.Status == SalesOrderStatus.Confirmed || o.Status == SalesOrderStatus.Draft || o.Status == SalesOrderStatus.InPreparation)
                && o.Status != SalesOrderStatus.Cancelled
@@ -99,7 +100,7 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
             {
                 LineId = l.Id,
                 CustomerId = o.CustomerId,
-                ProductId = l.ProductId,
+                ProductId = l.ProductId!.Value,
                 DeliveryDate = o.TargetDeliveryDate,
                 QuantityOrdered = l.QuantityOrdered,
                 QuantityAllocated = l.QuantityAllocated,
@@ -164,14 +165,15 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
         var allocatedLines = await (
             from o in _db.SalesOrders.AsNoTracking()
             join l in _db.SalesOrderLines.AsNoTracking() on o.Id equals l.SalesOrderId
-            where l.QuantityAllocated > 0
+            where l.ProductId != null
+               && l.QuantityAllocated > 0
                && o.Status != SalesOrderStatus.Cancelled
                && o.FulfillmentStatus != OrderFulfillmentStatus.Fulfilled
                && o.FulfillmentStatus != OrderFulfillmentStatus.Cancelled
                && (facilityId == null || o.FacilityId == facilityId)
             select new
             {
-                ProductId = l.ProductId,
+                ProductId = l.ProductId!.Value,
                 AllocatedUnits = Math.Min(l.QuantityAllocated, l.QuantityOrdered),
             })
             .ToListAsync(cancellationToken)

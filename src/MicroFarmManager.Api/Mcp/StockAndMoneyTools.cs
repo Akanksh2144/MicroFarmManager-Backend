@@ -231,7 +231,7 @@ public sealed class MoneyTools(McpFarm farm)
             select l.product_name, o.currency, sum(l.quantity_ordered), sum(l.line_total)
             from public.sales_order_lines l
             join public.sales_orders o on o.id = l.sales_order_id and o.organization_id = l.organization_id
-            where {sold}
+            where {sold} and l.line_kind = 'product'
             group by l.product_name, o.currency
             order by 4 desc
             limit 10

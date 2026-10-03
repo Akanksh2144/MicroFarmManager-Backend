@@ -211,7 +211,7 @@ public sealed class EfProductionPlanStore(MicroFarmDbContext db) : IProductionPl
 
                 var alreadyAdded = newUnitsByLine.GetValueOrDefault(orderLineId);
                 var unallocated = Math.Max(0, line.QuantityOrdered - line.QuantityAllocated - alreadyAdded);
-                if (unallocated <= 0 || !products.TryGetValue(line.ProductId, out var product))
+                if (unallocated <= 0 || line.ProductId is not { } productId || !products.TryGetValue(productId, out var product))
                 {
                     continue;
                 }

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Npgsql;
@@ -297,7 +298,17 @@ public sealed class QuickBooksSync(
     private sealed record OrderRow(
         Guid Id, string Number, DateOnly TxnDate, string Currency, Guid CustomerId, int? TermsDays, string? Email, Address? ShipTo);
 
-    private sealed record LineRow(Guid? ProductId, string Name, int Quantity, decimal UnitPrice, decimal DiscountPercent, decimal TaxRate, decimal Subtotal);
+    private sealed record LineRow(Guid? ProductId, string Name, int Quantity, decimal UnitPrice, decimal DiscountPercent, decimal TaxRate, decimal Subtotal, bool IsDeliveryFee);
+
+    /// <summary>
+    /// The local id a farm's "Delivery fee" QuickBooks item is recorded under: stable per farm
+    /// and never a product's id or the farm's own (which stands for lines with no product).
+    /// </summary>
+    public static Guid DeliveryFeeItemKey(Guid organizationId)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"quickbooks-item:delivery_fee:{organizationId:N}"));
+        return new Guid(hash.AsSpan(0, 16));
+    }
 
     private sealed record PaymentRow(Guid LocalId, string EntityType, string Reference, decimal Amount, DateOnly Date, string? Note, string InvoiceId, Guid CustomerId);
 
@@ -610,7 +621,7 @@ public sealed class QuickBooksSync(
 
         private async Task<string> ItemAsync(LineRow line, CancellationToken cancellationToken)
         {
-            var key = line.ProductId ?? connection.OrganizationId;
+            var key = line.IsDeliveryFee ? DeliveryFeeItemKey(connection.OrganizationId) : line.ProductId ?? connection.OrganizationId;
             if (_resolved.TryGetValue(("item", key), out var known)
                 || (known = await sync.RemoteIdAsync(connection.Id, "item", key, cancellationToken)) is not null)
             {
@@ -652,7 +663,7 @@ public sealed class QuickBooksSync(
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             select product_id, product_name, quantity_ordered, unit_price, coalesce(discount_percent, 0),
-                   coalesce(tax_rate_percent, 0), line_subtotal
+                   coalesce(tax_rate_percent, 0), line_subtotal, line_kind = 'delivery_fee'
             from public.sales_order_lines
             where sales_order_id = @order and organization_id = @org
             order by line_number
@@ -665,7 +676,7 @@ public sealed class QuickBooksSync(
         {
             rows.Add(new LineRow(
                 reader.IsDBNull(0) ? null : reader.GetGuid(0), reader.GetString(1), reader.GetInt32(2),
-                reader.GetDecimal(3), reader.GetDecimal(4), reader.GetDecimal(5), reader.GetDecimal(6)));
+                reader.GetDecimal(3), reader.GetDecimal(4), reader.GetDecimal(5), reader.GetDecimal(6), reader.GetBoolean(7)));
         }
 
         return rows;
@@ -715,7 +726,13 @@ public sealed class QuickBooksSync(
         string? description = null;
         decimal price = line.UnitPrice;
         decimal rate = line.TaxRate;
-        if (line.ProductId is { } productId)
+        var type = "NonInventory";
+        if (line.IsDeliveryFee)
+        {
+            name = "Delivery fee";
+            type = "Service";
+        }
+        else if (line.ProductId is { } productId)
         {
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
             await using var cmd = conn.CreateCommand();
@@ -736,7 +753,7 @@ public sealed class QuickBooksSync(
         var body = new Dictionary<string, object>
         {
             ["Name"] = SafeName(name, 100),
-            ["Type"] = "NonInventory",
+            ["Type"] = type,
             ["IncomeAccountRef"] = new { value = connection.IncomeAccountId! },
             ["UnitPrice"] = price,
         };

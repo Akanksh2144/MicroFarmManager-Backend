@@ -320,6 +320,17 @@ public sealed class SalesOrderRecord
     public Guid? UpdatedByUserId { get; set; }
 }
 
+/// <summary>
+/// What a sales order line sells. A delivery fee line has no product and needs no
+/// stock; it is created with quantity_allocated = quantity_ordered.
+/// </summary>
+public static class SalesOrderLineKinds
+{
+    public const string Product = "product";
+    public const string DeliveryFee = "delivery_fee";
+    public const string DeliveryFeeName = "Delivery fee";
+}
+
 public sealed class SalesOrderLineRecord
 {
     public Guid Id { get; set; }
@@ -328,7 +339,10 @@ public sealed class SalesOrderLineRecord
 
     public Guid SalesOrderId { get; set; }
 
-    public Guid ProductId { get; set; }
+    public string LineKind { get; set; } = SalesOrderLineKinds.Product;
+
+    /// <summary>Null only on a delivery fee line.</summary>
+    public Guid? ProductId { get; set; }
 
     public short LineNumber { get; set; }
 

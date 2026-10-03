@@ -37,6 +37,22 @@ public sealed class OrderTotalsAndReportDatesTests
     }
 
     [Fact]
+    public void A_delivery_fee_line_adds_the_fee_once_untaxed_and_undiscounted()
+    {
+        var products = new[] { OrderAmounts.Line(4, 150m, 5m, 10m) };
+        var fee = OrderAmounts.DeliveryFee(49.995m);
+
+        var header = OrderAmounts.Header([.. products, fee]);
+        var withoutFee = OrderAmounts.Header(products);
+
+        Assert.Equal(new OrderLineAmounts(50m, 0m, 0m, 50m, 50m, 0m, 50m), fee);
+        Assert.Equal(withoutFee.Total + 50m, header.Total);
+        Assert.Equal(withoutFee.Subtotal + 50m, header.Subtotal);
+        Assert.Equal(withoutFee.Discount, header.Discount);
+        Assert.Equal(withoutFee.Tax, header.Tax);
+    }
+
+    [Fact]
     public void Inputs_are_rounded_to_their_column_scale_first()
     {
         var line = OrderAmounts.Line(2, 1.005m, 7.125m, 0.005m);

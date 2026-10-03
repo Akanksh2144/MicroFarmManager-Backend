@@ -68,6 +68,18 @@ public sealed class QuickBooksTests
         Assert.Equal(expected, QuickBooksSync.RateKey(decimal.Parse(rate, System.Globalization.CultureInfo.InvariantCulture)));
 
     [Fact]
+    public void EachFarmsDeliveryFeeItemHasItsOwnStableKey()
+    {
+        var farm = Guid.NewGuid();
+        var other = Guid.NewGuid();
+
+        Assert.Equal(QuickBooksSync.DeliveryFeeItemKey(farm), QuickBooksSync.DeliveryFeeItemKey(farm));
+        Assert.NotEqual(QuickBooksSync.DeliveryFeeItemKey(farm), QuickBooksSync.DeliveryFeeItemKey(other));
+        Assert.NotEqual(farm, QuickBooksSync.DeliveryFeeItemKey(farm));
+        Assert.NotEqual(Guid.Empty, QuickBooksSync.DeliveryFeeItemKey(farm));
+    }
+
+    [Fact]
     public void NamesDropColonsAndLineBreaksAndFitQuickBooksLimits()
     {
         Assert.Equal("Microgreens Pea Shoots", QuickBooksSync.SafeName("  Microgreens\r\n  Pea Shoots ", 100));

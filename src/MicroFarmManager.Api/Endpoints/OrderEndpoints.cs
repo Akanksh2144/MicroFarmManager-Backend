@@ -155,7 +155,7 @@ public static partial class OrderEndpoints
             var orderIds = orders.Select(o => o.Id).ToList();
             var lineCounts = await db.SalesOrderLines
                 .AsNoTracking()
-                .Where(l => orderIds.Contains(l.SalesOrderId))
+                .Where(l => orderIds.Contains(l.SalesOrderId) && l.ProductId != null)
                 .GroupBy(l => l.SalesOrderId)
                 .Select(g => new { OrderId = g.Key, Count = g.Count() })
                 .ToDictionaryAsync(x => x.OrderId, x => x.Count, cancellationToken)
@@ -874,7 +874,7 @@ public static partial class OrderEndpoints
             .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
         var lineCount = await db.SalesOrderLines
-            .CountAsync(l => l.SalesOrderId == orderId, cancellationToken)
+            .CountAsync(l => l.SalesOrderId == orderId && l.ProductId != null, cancellationToken)
             .ConfigureAwait(false);
 
         return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount));
@@ -1074,6 +1074,9 @@ public static class OrderAmounts
             Money(discounted * (1 + tax / 100m)));
     }
 
+    /// <summary>A delivery fee line: one, untaxed and undiscounted.</summary>
+    public static OrderLineAmounts DeliveryFee(decimal fee) => Line(1, fee, 0m, 0m);
+
     public static OrderHeaderAmounts Header(IEnumerable<OrderLineAmounts> lines)
     {
         decimal gross = 0m, subtotal = 0m, tax = 0m, total = 0m;
@@ -1157,6 +1160,7 @@ public sealed record CancelOrderRequest
     public string? Reason { get; init; }
 }
 
+/// <param name="LineCount">Product lines; a delivery fee line is not counted.</param>
 public sealed record OrderSummaryResponse(
     Guid Id,
     string OrderNumber,
@@ -1204,10 +1208,13 @@ public sealed record OrderSummaryResponse(
         lineCount);
 }
 
+/// <param name="Kind">product, or delivery_fee: no product and nothing to pack (allocated on creation).</param>
+/// <param name="ProductId">Null on a delivery fee line.</param>
 public sealed record OrderLineResponse(
     Guid Id,
     short LineNumber,
-    Guid ProductId,
+    string Kind,
+    Guid? ProductId,
     string ProductName,
     string ProductSku,
     int QuantityOrdered,
@@ -1224,6 +1231,7 @@ public sealed record OrderLineResponse(
     public static OrderLineResponse From(SalesOrderLineRecord record) => new(
         record.Id,
         record.LineNumber,
+        record.LineKind,
         record.ProductId,
         record.ProductName,
         record.ProductSku,

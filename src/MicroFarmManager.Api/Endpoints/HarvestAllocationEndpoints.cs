@@ -169,6 +169,11 @@ public static class HarvestAllocationEndpoints
                 return EndpointHelpers.NotFound("Sales order line not found.");
             }
 
+            if (line.ProductId is null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.SalesOrderLineId), "The delivery fee line needs no stock.");
+            }
+
             var order = await db.SalesOrders
                 .AsNoTracking()
                 .Where(o => o.Id == line.SalesOrderId)

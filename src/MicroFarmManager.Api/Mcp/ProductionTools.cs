@@ -132,6 +132,7 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
             join public.sales_orders o on o.id = l.sales_order_id and o.organization_id = l.organization_id
             left join public.products p on p.id = l.product_id and p.organization_id = l.organization_id
             where o.organization_id = @org
+              and l.line_kind = 'product'
               and {McpFarm.InScope("o.facility_id")}
               and o.status in ('draft', 'confirmed', 'in_preparation', 'packed')
               and o.target_delivery_date between @from and @to

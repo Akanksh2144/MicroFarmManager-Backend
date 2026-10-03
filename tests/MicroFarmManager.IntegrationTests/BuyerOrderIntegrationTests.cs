@@ -75,6 +75,58 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task TheDeliveryFeeIsAnOrderLineTheFarmBillsButNeverPacks()
+    {
+        var shop = await ShopAsync("order-fee-line");
+        using var buyer = shop.Buyer;
+
+        var placed = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        var bought = Assert.Single(placed.GetProperty("lines").EnumerateArray());
+        Assert.Equal(shop.ProductId, bought.GetProperty("productId").GetGuid());
+        Assert.Equal(600m, placed.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(50m, placed.GetProperty("deliveryFee").GetDecimal());
+        Assert.Equal(650m, placed.GetProperty("total").GetDecimal());
+
+        var farmView = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/orders/{placed.Id()}");
+        var lines = farmView.GetProperty("lines").EnumerateArray().ToList();
+        Assert.Equal(["product", "delivery_fee"], lines.Select(l => l.Text("kind")));
+        var fee = lines[1];
+        Assert.Equal(JsonValueKind.Null, fee.GetProperty("productId").ValueKind);
+        Assert.Equal("Delivery fee", fee.Text("productName"));
+        Assert.Equal(2, fee.GetProperty("lineNumber").GetInt32());
+        Assert.Equal(1, fee.GetProperty("quantityOrdered").GetInt32());
+        Assert.Equal(1, fee.GetProperty("quantityAllocated").GetInt32());
+        Assert.Equal(50m, fee.GetProperty("lineTotal").GetDecimal());
+        Assert.Equal(650m, farmView.GetProperty("subtotalAmount").GetDecimal());
+        Assert.Equal(650m, farmView.GetProperty("totalAmount").GetDecimal());
+        Assert.Equal(650m, lines.Sum(l => l.GetProperty("lineTotal").GetDecimal()));
+
+        var listed = (await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders")).EnumerateArray().Single(o => o.Id() == placed.Id());
+        Assert.Equal(1, listed.GetProperty("lineCount").GetInt32());
+
+        var free = await PlaceAsync(buyer, OrderBody(shop, quantity: 7), Guid.NewGuid(), HttpStatusCode.Created);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_order_lines where sales_order_id = @id and line_kind = 'delivery_fee'", free.Id()));
+
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status = "confirmed" }, HttpStatusCode.OK);
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status = "in_preparation" }, HttpStatusCode.OK);
+        var lot = await CreateLotAsync(shop.Farm, shop.ProductId, units: 10);
+        await shop.Farm.Client.PostExpectingAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = fee.Id(), quantity = 1, packagedStockId = lot }, HttpStatusCode.BadRequest);
+        await shop.Farm.Client.PostExpectingAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = lines[0].Id(), quantity = 4, packagedStockId = lot }, HttpStatusCode.Created);
+        Assert.Equal("allocated", (await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/orders/{placed.Id()}")).Text("fulfillmentStatus"));
+
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status = "packed" }, HttpStatusCode.OK);
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status = "delivered" }, HttpStatusCode.OK);
+        var delivered = await buyer.GetExpectingOkAsync($"{Orders}/{placed.Id()}");
+        Assert.Equal(4, Assert.Single(delivered.GetProperty("lines").EnumerateArray()).GetProperty("delivered").GetInt32());
+
+        var economics = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/reports/economics");
+        Assert.Equal(650m, economics.GetProperty("kpis").GetProperty("revenueByCurrency").GetProperty("INR").GetDecimal());
+    }
+
+    [IntegrationFact]
     public async Task BuyersCancelUntilTheFarmConfirmsAndSeeWhenTheFarmDeclines()
     {
         var shop = await ShopAsync("order-cancel");
@@ -352,6 +404,19 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
         var text = await response.Content.ReadAsStringAsync();
         Assert.True(response.StatusCode == expected, $"Expected {expected}, got {response.StatusCode}: {text}");
         return string.IsNullOrEmpty(text) ? default : JsonDocument.Parse(text).RootElement.Clone();
+    }
+
+    private static async Task<Guid> CreateLotAsync(TestFarm farm, Guid productId, int units)
+    {
+        var product = await farm.Client.GetExpectingOkAsync($"/api/v1/products/{productId}");
+        var lot = await farm.Client.PostExpectingAsync("/api/v1/packaged-stock", new
+        {
+            facilityId = farm.RequireFacility(),
+            productId,
+            primaryHarvestLogId = await farm.CreateHarvestLogAsync(product.GetProperty("cropVarietyId").GetGuid(), Math.Max(1000m, units * 200m)),
+            unitsPackaged = units,
+        }, HttpStatusCode.Created);
+        return lot.Id();
     }
 
     private static string Sign(string orderId, string paymentId, string secret) =>
