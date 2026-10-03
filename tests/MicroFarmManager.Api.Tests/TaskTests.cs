@@ -123,6 +123,19 @@ public sealed class TaskTests
         Assert.Equal(3, response.TraysRemaining);
     }
 
+    [Theory]
+    [InlineData("Harvest SUN-2609-01 for The Green Fork", "Harvest Black Oil for The Green Fork")]
+    [InlineData("Water sunflower trays (SUN-2609-01)", "Water sunflower trays")]
+    [InlineData("Check sun-2609-01 [SUN-2609-01]", "Check sun-2609-01")]
+    [InlineData("Plant and humidity dome", "Plant and humidity dome")]
+    public void TitlesNameTheCropInsteadOfRepeatingTheBatchNumber(string stored, string expected)
+    {
+        var batch = new TaskBatchInfo("SUN-2609-01", 4, "Black Oil", IsBlend: false, TraysRemaining: 4);
+
+        Assert.Equal(expected, TaskResponse.ReadableTitle(stored, batch));
+        Assert.Equal(stored, TaskResponse.ReadableTitle(stored, null));
+    }
+
     [Fact]
     public void TaskWithoutABatchHasNoSowOrHarvestDate()
     {

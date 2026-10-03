@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -1310,7 +1311,7 @@ public sealed record TaskResponse(
         record.BatchId,
         batch?.BatchNumber,
         record.TaskNumber,
-        record.Title,
+        ReadableTitle(record.Title, batch),
         PgEnum.Label(record.Category),
         PgEnum.Label(record.Priority),
         batch?.Trays ?? 0,
@@ -1328,6 +1329,28 @@ public sealed record TaskResponse(
         record.AssignedToUserId,
         PgEnum.Label(record.Status),
         record.Category == TaskCategory.Harvest ? batch?.TraysRemaining : null);
+
+    /// <summary>
+    /// The batch number travels in its own field, so a title that repeats it names the crop
+    /// instead: "Harvest SUN-2609-01 for The Green Fork" reads "Harvest Black Oil for The Green Fork",
+    /// and "Water trays (SUN-2609-01)" reads "Water trays".
+    /// </summary>
+    public static string ReadableTitle(string title, TaskBatchInfo? batch)
+    {
+        if (batch is null || string.IsNullOrWhiteSpace(batch.BatchNumber)
+            || !title.Contains(batch.BatchNumber, StringComparison.OrdinalIgnoreCase))
+        {
+            return title;
+        }
+
+        var code = Regex.Escape(batch.BatchNumber);
+        var withoutBracketed = Regex.Replace(title, $@"\s*[(\[]\s*{code}\s*[)\]]", string.Empty, RegexOptions.IgnoreCase);
+        var readable = withoutBracketed != title
+            ? withoutBracketed
+            : Regex.Replace(title, code, _ => batch.Crop, RegexOptions.IgnoreCase);
+        readable = Regex.Replace(readable, @"\s{2,}", " ").Trim();
+        return readable.Length > 0 ? readable : title;
+    }
 }
 
 /// <summary>
