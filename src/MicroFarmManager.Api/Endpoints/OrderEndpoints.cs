@@ -276,9 +276,6 @@ public static partial class OrderEndpoints
                 : request.TargetDeliveryDate;
 
             var generatedNumber = string.IsNullOrWhiteSpace(request.OrderNumber);
-            var orderNumber = generatedNumber
-                ? NewOrderNumber(targetDeliveryDate)
-                : request.OrderNumber!.Trim().ToLowerInvariant();
 
             var currency = string.IsNullOrWhiteSpace(request.Currency) ? customer.Currency.Trim() : request.Currency.Trim().ToUpperInvariant();
             if (!CurrencyPattern().IsMatch(currency))
@@ -390,6 +387,9 @@ public static partial class OrderEndpoints
             }
 
             var header = OrderAmounts.Header(lineAmounts);
+            var orderNumber = generatedNumber
+                ? await OrderNumbers.NextAsync(db, orgId, OrderNumbers.Farm, cancellationToken).ConfigureAwait(false)
+                : request.OrderNumber!.Trim().ToLowerInvariant();
             var order = new SalesOrderRecord
             {
                 Id = orderId,
@@ -449,7 +449,7 @@ public static partial class OrderEndpoints
                 }
                 catch (DbUpdateException exception) when (IsOrderNumberCollision(exception))
                 {
-                    order.OrderNumber = NewOrderNumber(targetDeliveryDate);
+                    order.OrderNumber = await OrderNumbers.NextAsync(db, orgId, OrderNumbers.Farm, cancellationToken).ConfigureAwait(false);
                 }
                 catch (DbUpdateException exception) when (exception.InnerException is PostgresException postgres)
                 {
@@ -892,9 +892,6 @@ public static partial class OrderEndpoints
 
     [GeneratedRegex("^[A-Z]{3}$")]
     private static partial Regex CurrencyPattern();
-
-    public static string NewOrderNumber(DateOnly deliveryDate) =>
-        $"so-{deliveryDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8]}";
 
     private static bool IsOrderNumberCollision(DbUpdateException exception) =>
         exception.InnerException is PostgresException

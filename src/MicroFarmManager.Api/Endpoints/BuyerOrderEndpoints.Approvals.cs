@@ -90,7 +90,7 @@ public static partial class BuyerOrderEndpoints
         var offset = TimeSpan.FromMinutes(Math.Round((outlet.LocalNow - DateTime.UtcNow).TotalMinutes));
         var expiresAt = new DateTimeOffset(DateTime.SpecifyKind(cutoff - offset, DateTimeKind.Utc));
         var mode = held.PayOnDelivery ? BuyerCatalogEndpoints.PaymentModes.OnDelivery : outlet.PaymentMode;
-        var number = NewOrderNumber(request.DeliveryDate);
+        var number = await OrderNumbers.NextAsync(conn, tx, outlet.OrganizationId, OrderNumbers.Tatsoi, cancellationToken);
 
         await tx.SaveAsync("buyer_hold", cancellationToken);
         try
