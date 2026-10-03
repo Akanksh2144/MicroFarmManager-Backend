@@ -108,7 +108,8 @@ public sealed class StockTools(McpFarm farm)
         var lots = await farm.QueryAsync(
             $"""
             select p.name, ps.package_lot_number, ps.status::text, ps.units_on_hand, ps.units_reserved, ps.units_available,
-                   ps.pack_date, ps.best_by_date, f.name
+                   ps.pack_date, ps.best_by_date, f.name,
+                   (sum(ps.units_available) over (partition by p.name))::int, (sum(ps.units_on_hand) over (partition by p.name))::int
             from public.packaged_stock ps
             join public.products p on p.id = ps.product_id and p.organization_id = ps.organization_id
             join public.facilities f on f.id = ps.facility_id
@@ -125,16 +126,25 @@ public sealed class StockTools(McpFarm farm)
                 p.AddWithValue("empty", NpgsqlDbType.Boolean, includeEmpty);
                 p.AddWithValue("product", NpgsqlDbType.Text, (object?)McpArgs.Like(product) ?? DBNull.Value);
             },
-            r => (Product: r.GetString(0), Lot: new PackagedLot(
+            r => (Product: r.GetString(0), Available: r.GetInt32(9), OnHand: r.GetInt32(10), Lot: new PackagedLot(
                 r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.Day(6), r.Day(7), r.GetString(8))),
             cancellationToken);
 
-        var products = lots
-            .Take(MaxPackagedLots)
+        var truncated = lots.Count > MaxPackagedLots;
+        var shown = lots.Take(MaxPackagedLots).ToList();
+
+        // A product the cap cuts off part-way through its lots is left for a narrower query, unless it's the only one.
+        if (truncated && lots[MaxPackagedLots].Product == shown[^1].Product && shown[0].Product != shown[^1].Product)
+        {
+            var cut = shown[^1].Product;
+            shown.RemoveAll(l => l.Product == cut);
+        }
+
+        var products = shown
             .GroupBy(l => l.Product)
-            .Select(g => new PackagedProduct(g.Key, g.Sum(l => l.Lot.Available), g.Sum(l => l.Lot.OnHand), g.Select(l => l.Lot).ToList()))
+            .Select(g => new PackagedProduct(g.Key, g.First().Available, g.First().OnHand, g.Select(l => l.Lot).ToList()))
             .ToList();
-        return new PackagedStockList(products.Count, lots.Count > MaxPackagedLots, products);
+        return new PackagedStockList(products.Count, truncated, products);
     }
 }
 

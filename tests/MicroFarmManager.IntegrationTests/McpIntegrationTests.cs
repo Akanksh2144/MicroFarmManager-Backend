@@ -172,6 +172,52 @@ public sealed class McpIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task PackagedStockListsWholeProductsWhenThereAreTooManyLots()
+    {
+        var farm = await factory.CreateFarmAsync("mcp-lots");
+        var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
+        var arugula = await farm.CreateProductAsync(varietyId, "Arugula 50g");
+        var basil = await farm.CreateProductAsync(varietyId, "Basil 50g");
+        await AddLotsAsync(farm, arugula, "A", 1, 2);
+        await AddLotsAsync(farm, basil, "B", 1, 499);
+        await using var client = await ConnectAsync(await CreateTokenAsync(farm));
+
+        // 501 lots: Basil's last lot doesn't fit, so Basil is left out rather than shown with wrong totals.
+        var all = await CallAsync(client, "packaged_stock", new());
+        Assert.True(all.GetProperty("truncated").GetBoolean());
+        var product = Assert.Single(all.GetProperty("products").EnumerateArray());
+        Assert.StartsWith("Arugula", product.Text("product"), StringComparison.Ordinal);
+        Assert.Equal(20, product.GetProperty("available").GetInt32());
+        Assert.Equal(2, product.GetProperty("lots").GetArrayLength());
+
+        var basilOnly = await CallAsync(client, "packaged_stock", new() { ["product"] = "basil" });
+        Assert.False(basilOnly.GetProperty("truncated").GetBoolean());
+        product = Assert.Single(basilOnly.GetProperty("products").EnumerateArray());
+        Assert.Equal(4990, product.GetProperty("available").GetInt32());
+        Assert.Equal(499, product.GetProperty("lots").GetArrayLength());
+
+        // A single product with more lots than the cap keeps its true totals.
+        await AddLotsAsync(farm, basil, "B", 500, 502);
+        var tooMany = await CallAsync(client, "packaged_stock", new() { ["product"] = "basil" });
+        Assert.True(tooMany.GetProperty("truncated").GetBoolean());
+        product = Assert.Single(tooMany.GetProperty("products").EnumerateArray());
+        Assert.Equal(5020, product.GetProperty("available").GetInt32());
+        Assert.Equal(5020, product.GetProperty("onHand").GetInt32());
+        Assert.Equal(500, product.GetProperty("lots").GetArrayLength());
+    }
+
+    private static Task AddLotsAsync(TestFarm farm, Guid productId, string prefix, int from, int to) =>
+        IntegrationDatabase.ExecuteAsync(
+            """
+            insert into public.packaged_stock
+                (organization_id, facility_id, product_id, package_lot_number, units_packaged, units_on_hand, pack_date, best_by_date)
+            select @org, @facility, @product, @prefix || '-' || lpad(n::text, 4, '0'), 10, 10, current_date, current_date + 5
+            from generate_series(@from, @to) n
+            """,
+            ("org", farm.OrganizationId), ("facility", farm.RequireFacility()), ("product", productId),
+            ("prefix", prefix), ("from", from), ("to", to));
+
+    [IntegrationFact]
     public async Task ATokenSeesOnlyWhatItsMembersRoleCan()
     {
         var farm = await factory.CreateFarmAsync("mcp-role");
