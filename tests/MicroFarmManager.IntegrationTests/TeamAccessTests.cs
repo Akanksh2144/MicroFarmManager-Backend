@@ -26,6 +26,15 @@ public sealed class TeamAccessTests(ApiFactory factory)
         Assert.DoesNotContain("inventory:adjust", permissions);
         Assert.DoesNotContain("staff:view", permissions);
         Assert.Empty(me.GetProperty("appRoles").EnumerateArray());
+        Assert.Equal("edit", me.GetProperty("areas").Text("pack"));
+        Assert.Equal("view", me.GetProperty("areas").Text("inventory"));
+        Assert.Equal("view", me.GetProperty("areas").Text("orders"));
+        Assert.Equal("off", me.GetProperty("areas").Text("deliveries"));
+        Assert.Equal("off", me.GetProperty("areas").Text("team"));
+
+        var ownerMe = await farm.Client.GetExpectingOkAsync("/api/v1/me");
+        Assert.Equal("edit", ownerMe.GetProperty("areas").Text("team"));
+        Assert.Equal("view", ownerMe.GetProperty("areas").Text("reports"));
 
         var members = await farm.Client.GetExpectingOkAsync("/api/v1/organization/members");
         var row = members.EnumerateArray().Single(m => m.Id() == membershipId);

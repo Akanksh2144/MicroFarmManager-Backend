@@ -200,6 +200,11 @@ public static class MeEndpoints
             ? []
             : await ReadPermissionsAsync(connection, activeMembership.MembershipId, cancellationToken)
                 .ConfigureAwait(false);
+        var areas = activeMembership is null
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : activeMembership.Roles.Contains("owner")
+                ? MemberAccess.FullLevels()
+                : MemberAccess.LevelsOf(permissions.ToHashSet(StringComparer.Ordinal));
 
         return Results.Ok(new SessionResponse(
             userId,
@@ -209,6 +214,7 @@ public static class MeEndpoints
             activeMembership?.MembershipId,
             activeMembership?.Roles ?? [],
             permissions,
+            areas,
             RequiresOnboarding: !memberships.Any(m => m.Status == "active"),
             TokenRefreshRequired: effectiveOrganizationId is not null && tokenFarmId != effectiveOrganizationId));
     }
@@ -423,6 +429,7 @@ public sealed record SessionResponse(
     Guid? ActiveMembershipId,
     IReadOnlyList<string> AppRoles,
     IReadOnlyList<string> Permissions,
+    IReadOnlyDictionary<string, string> Areas,
     bool RequiresOnboarding,
     bool TokenRefreshRequired);
 
