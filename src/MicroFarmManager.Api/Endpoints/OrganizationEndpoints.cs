@@ -170,6 +170,11 @@ public static partial class OrganizationEndpoints
             organization.LogoUrl = string.IsNullOrWhiteSpace(request.LogoUrl) ? null : request.LogoUrl.Trim();
         }
 
+        if (request.UpiId is not null)
+        {
+            organization.UpiId = string.IsNullOrWhiteSpace(request.UpiId) ? null : request.UpiId.Trim();
+        }
+
         if (OrganizationAuthorization.CallerId(user) is { } userId)
         {
             organization.UpdatedByUserId = userId;
@@ -1257,7 +1262,7 @@ public static partial class MemberTextValidator
     private static partial Regex PhonePattern();
 }
 
-public static class OrganizationSettingsValidator
+public static partial class OrganizationSettingsValidator
 {
     public static Dictionary<string, string[]> Validate(UpdateOrganizationRequest request)
     {
@@ -1296,10 +1301,18 @@ public static class OrganizationSettingsValidator
             errors[nameof(request.LogoUrl)] = ["Logo URL must be an absolute http or https URL."];
         }
 
+        if (!string.IsNullOrWhiteSpace(request.UpiId) && !UpiIdPattern().IsMatch(request.UpiId.Trim()))
+        {
+            errors[nameof(request.UpiId)] = ["Enter a UPI ID like greens@okicici."];
+        }
+
         return errors;
     }
 
     private static bool IsKnownTimeZone(string timezone) => FarmCalendar.IsKnownTimeZone(timezone);
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[A-Za-z0-9._-]{2,255}@[A-Za-z][A-Za-z0-9.-]{1,63}$")]
+    private static partial System.Text.RegularExpressions.Regex UpiIdPattern();
 }
 
 public sealed record UpdateOrganizationRequest
@@ -1314,6 +1327,9 @@ public sealed record UpdateOrganizationRequest
 
     /// <summary>Absolute http(s) URL; an empty string clears the logo.</summary>
     public string? LogoUrl { get; init; }
+
+    /// <summary>The UPI ID buyers pay directly, e.g. greens@okicici; an empty string removes it.</summary>
+    public string? UpiId { get; init; }
 }
 
 public sealed record OrganizationResponse(
@@ -1326,7 +1342,8 @@ public sealed record OrganizationResponse(
     string Timezone,
     string Status,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt)
+    DateTimeOffset UpdatedAt,
+    string? UpiId = null)
 {
     public static OrganizationResponse From(OrganizationRecord record) => new(
         record.Id,
@@ -1338,7 +1355,8 @@ public sealed record OrganizationResponse(
         record.Timezone,
         record.Status,
         record.CreatedAt,
-        record.UpdatedAt);
+        record.UpdatedAt,
+        record.UpiId);
 }
 
 public sealed record OrgMemberResponse(

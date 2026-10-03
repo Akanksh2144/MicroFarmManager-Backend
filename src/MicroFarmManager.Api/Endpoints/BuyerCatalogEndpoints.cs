@@ -52,7 +52,8 @@ public sealed record FarmOutlet(
     FarmOutletZone? Zone,
     Guid FacilityId,
     DateTime LocalNow,
-    IReadOnlyList<string> PaymentProviders)
+    IReadOnlyList<string> PaymentProviders,
+    string? UpiId = null)
 {
     /// <summary>prepay, on_delivery or credit: how the farm wants this outlet to pay.</summary>
     public string PaymentMode => BuyerCatalogEndpoints.PaymentModeFor(PaymentTerms);
@@ -178,7 +179,8 @@ public static class BuyerCatalogEndpoints
         outlet.PaymentProviders.Count > 0,
         outlet.PaymentProviders,
         overdue,
-        outlet.PaymentMode == PaymentModes.Credit && overdue > 0);
+        outlet.PaymentMode == PaymentModes.Credit && overdue > 0,
+        outlet.UpiId);
 
     /// <summary>A select expression: the farm's connected payment gateways, as a sorted text[].</summary>
     public static string PaymentProvidersSql(string organizationIdColumn) => $"""
@@ -221,7 +223,8 @@ public static class BuyerCatalogEndpoints
                    z.free_delivery_above,
                    f.id,
                    (now() at time zone coalesce(nullif(f.timezone, ''), nullif(o.timezone, ''), 'UTC')),
-                   {PaymentProvidersSql("o.id")}
+                   {PaymentProvidersSql("o.id")},
+                   o.upi_id
             from public.customer_locations cl
             join public.customers c on c.id = cl.customer_id and c.is_active
             join public.organizations o on o.id = cl.organization_id and o.status = 'active'
@@ -290,7 +293,8 @@ public static class BuyerCatalogEndpoints
             zone,
             reader.GetGuid(31),
             reader.GetDateTime(32),
-            reader.GetFieldValue<string[]>(33));
+            reader.GetFieldValue<string[]>(33),
+            Text(34));
     }
 
     /// <summary>The farm's active products in the outlet's currency, priced for the outlet.</summary>
@@ -413,6 +417,7 @@ public sealed record BuyerDeliveryDate(DateOnly Date, DateTime CutoffAt);
 /// <param name="PaymentProviders">razorpay and/or stripe.</param>
 /// <param name="Overdue">What the outlet owes on invoices past their due date.</param>
 /// <param name="CreditPaused">Credit terms are paused by an overdue invoice: new orders are billed on delivery until it is paid.</param>
+/// <param name="UpiId">The farm's UPI ID for paying it directly, then reporting the payment on the invoice.</param>
 public sealed record BuyerPaymentTerms(
     string Mode,
     int? NetDays,
@@ -422,7 +427,8 @@ public sealed record BuyerPaymentTerms(
     bool OnlinePayment,
     IReadOnlyList<string> PaymentProviders,
     decimal Overdue = 0,
-    bool CreditPaused = false);
+    bool CreditPaused = false,
+    string? UpiId = null);
 
 public sealed record BuyerCatalogResponse(
     Guid FarmId,

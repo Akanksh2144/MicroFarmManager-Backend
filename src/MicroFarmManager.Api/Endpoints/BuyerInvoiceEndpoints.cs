@@ -377,7 +377,8 @@ public static class BuyerInvoiceEndpoints
                    (now() at time zone coalesce(nullif(o.timezone, ''), 'UTC'))::date,
                    last_pay.via,
                    rep.status, rep.amount, rep.reference, rep.created_at, rep.decline_reason,
-                   {BuyerCatalogEndpoints.PaymentProvidersSql("i.organization_id")}
+                   {BuyerCatalogEndpoints.PaymentProvidersSql("i.organization_id")},
+                   o.upi_id
             from public.invoices i
             join public.buyer_orders bo on bo.sales_order_id = i.sales_order_id and bo.organization_id = i.organization_id
             join public.organizations o on o.id = i.organization_id
@@ -466,7 +467,8 @@ public static class BuyerInvoiceEndpoints
                             reader.IsDBNull(24) ? null : reader.GetString(24)),
                     open && reportStatus != "pending" && providers.Length > 0 && balance >= 1m,
                     providers,
-                    []));
+                    [],
+                    reader.IsDBNull(26) ? null : reader.GetString(26)));
             }
         }
 
@@ -608,6 +610,7 @@ public sealed record BuyerPaymentReportResponse(string Status, decimal Amount, s
 /// <param name="Terms">The terms printed on the invoice, e.g. "Net 15" or "Due on delivery".</param>
 /// <param name="Report">The latest UPI payment the buyer reported, while the invoice is open.</param>
 /// <param name="PayOnline">The invoice can be paid in the app now, through its order's checkout.</param>
+/// <param name="UpiId">The farm's UPI ID, to pay it directly and then report the payment.</param>
 public sealed record BuyerInvoiceResponse(
     Guid Id,
     string Number,
@@ -631,7 +634,8 @@ public sealed record BuyerInvoiceResponse(
     BuyerPaymentReportResponse? Report,
     bool PayOnline,
     IReadOnlyList<string> PaymentProviders,
-    IReadOnlyList<BuyerInvoiceLineResponse> Lines);
+    IReadOnlyList<BuyerInvoiceLineResponse> Lines,
+    string? UpiId = null);
 
 public sealed record FarmPaymentReportResponse(
     Guid Id,

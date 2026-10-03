@@ -18,6 +18,13 @@ public sealed class BuyerInvoiceIntegrationTests(ApiFactory factory)
         var shop = await ShopAsync("invoice-upi", netDays: 15, creditLimit: 5000m);
         using var buyer = shop.Buyer;
 
+        await shop.Farm.Client.SendExpectingAsync(HttpMethod.Patch, "/api/v1/organization", new { upiId = "not a upi id" }, HttpStatusCode.BadRequest);
+        var farm = await shop.Farm.Client.SendExpectingAsync(HttpMethod.Patch, "/api/v1/organization", new { upiId = " greens@okicici " }, HttpStatusCode.OK);
+        Assert.Equal("greens@okicici", farm.Text("upiId"));
+        var catalog = await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}");
+        Assert.Equal("greens@okicici", catalog.GetProperty("payment").Text("upiId"));
+        Assert.False(catalog.GetProperty("payment").GetProperty("creditPaused").GetBoolean());
+
         var order = await PlaceAsync(buyer, shop, quantity: 4);
         Assert.Equal(JsonValueKind.Null, order.GetProperty("invoiceId").ValueKind);
         Assert.Empty((await buyer.GetExpectingOkAsync(Invoices)).EnumerateArray());
@@ -35,6 +42,7 @@ public sealed class BuyerInvoiceIntegrationTests(ApiFactory factory)
             DateOnly.Parse(invoice.Text("issuedOn")!).AddDays(15),
             DateOnly.Parse(invoice.Text("dueOn")!));
         Assert.Equal(2, invoice.GetProperty("lines").GetArrayLength());
+        Assert.Equal("greens@okicici", invoice.Text("upiId"));
 
         var delivered = await buyer.GetExpectingOkAsync($"{Orders}/{order.Id()}");
         Assert.Equal(invoice.Id(), delivered.GetProperty("invoiceId").GetGuid());
