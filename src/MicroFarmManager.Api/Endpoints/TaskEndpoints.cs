@@ -5,6 +5,7 @@ using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 
 namespace MicroFarmManager.Api.Endpoints;
@@ -160,6 +161,10 @@ public static class TaskEndpoints
                     .Where(v => varietyIds.Contains(v.Id))
                     .ToDictionaryAsync(v => v.Id, v => v.Name, cancellationToken)
                     .ConfigureAwait(false);
+                var harvestedTrays = await TaskBatchInfo.HarvestedTraysAsync(
+                    db,
+                    activeBatches.Where(b => b.Status == BatchStatus.Harvesting).Select(b => b.Id).ToList(),
+                    cancellationToken).ConfigureAwait(false);
 
                 // Check which batch tasks already have persistent records
                 var existingBatchCategories = storedTasks
@@ -271,9 +276,10 @@ public static class TaskEndpoints
                         }
                     }
 
-                    // 4. Harvest task
-                    if (!b.ActualHarvestAt.HasValue && b.Status is BatchStatus.Growing or BatchStatus.Harvesting)
+                    // 4. Harvest task, kept until the last tray is harvested
+                    if (b.Status == BatchStatus.Harvesting || (b.Status == BatchStatus.Growing && !b.ActualHarvestAt.HasValue))
                     {
+                        var trays = b.TrayCountStarted ?? b.TrayCountPlanned;
                         var harvestDate = FarmClock.DateInZone(b.PlannedHarvestAt, zone);
                         if (harvestDate <= horizon && !existingBatchCategories.Contains((b.Id, TaskCategory.Harvest)))
                         {
@@ -286,7 +292,7 @@ public static class TaskEndpoints
                                 Name: "Harvest",
                                 Category: "harvest",
                                 Priority: "high",
-                                Trays: b.TrayCountStarted ?? b.TrayCountPlanned,
+                                Trays: trays,
                                 Crop: cropName,
                                 IsBlend: isBlend,
                                 DueDate: harvestDate,
@@ -297,7 +303,8 @@ public static class TaskEndpoints
                                 HarvestDate: harvestDateStr,
                                 RackLocation: "Harvest Station",
                                 Completed: false,
-                                Description: b.Notes));
+                                Description: b.Notes,
+                                TraysRemaining: Math.Max(0, trays - harvestedTrays.GetValueOrDefault(b.Id))));
                         }
                     }
                 }
@@ -607,12 +614,13 @@ public static class TaskEndpoints
                 batchId = id;
             }
 
+            BatchRecord? batch = null;
             if (batchId.HasValue)
             {
                 await db.Database.ExecuteSqlInterpolatedAsync(
                     $"select 1 from public.batches where id = {batchId.Value} and organization_id = {organizationId} for update",
                     cancellationToken).ConfigureAwait(false);
-                var batch = await db.Batches.FirstOrDefaultAsync(b => b.Id == batchId.Value, cancellationToken).ConfigureAwait(false);
+                batch = await db.Batches.FirstOrDefaultAsync(b => b.Id == batchId.Value, cancellationToken).ConfigureAwait(false);
 
                 if (task is null && batch is not null && !scope.Allows(batch.FacilityId))
                 {
@@ -662,6 +670,45 @@ public static class TaskEndpoints
                                 return TaskConflict("Log the harvest (POST /api/v1/harvest/log) before completing the harvest task.");
                             }
 
+                            var connection = (NpgsqlConnection)db.Database.GetDbConnection();
+                            var npgsqlTransaction = (NpgsqlTransaction)transaction.GetDbTransaction();
+                            var traysLeft = await RemainingTrays
+                                .CountAsync(connection, npgsqlTransaction, organizationId, batch.Id, cancellationToken)
+                                .ConfigureAwait(false);
+                            if (traysLeft > 0)
+                            {
+                                if (request?.CloseBatch != true)
+                                {
+                                    return Results.Ok(new CompleteTaskResponse(
+                                        $"{traysLeft} {(traysLeft == 1 ? "tray is" : "trays are")} still growing, so the harvest stays open. Send closeBatch: true to close the batch.",
+                                        CompletedAt: null,
+                                        Completed: false,
+                                        BatchStatus: PgEnum.Label(batch.Status),
+                                        TraysRemaining: traysLeft));
+                                }
+
+                                if (!await permissions.HasAnyPermissionAsync(CloseBatchPermissions, cancellationToken).ConfigureAwait(false))
+                                {
+                                    return Results.Problem(
+                                        title: "Forbidden",
+                                        detail: $"Closing a batch with trays still growing requires one of these permissions: {string.Join(", ", CloseBatchPermissions)}.",
+                                        statusCode: StatusCodes.Status403Forbidden);
+                                }
+
+                                await RemainingTrays.CullAsync(connection, npgsqlTransaction, organizationId, batch.Id, cancellationToken).ConfigureAwait(false);
+                                var otherHarvestTasks = await db.Tasks
+                                    .Where(t => t.BatchId == batch.Id && t.Id != id && t.Category == TaskCategory.Harvest
+                                        && t.Status != OperationalTaskStatus.Completed && t.Status != OperationalTaskStatus.Cancelled)
+                                    .ToListAsync(cancellationToken)
+                                    .ConfigureAwait(false);
+                                foreach (var other in otherHarvestTasks)
+                                {
+                                    other.Status = OperationalTaskStatus.Completed;
+                                    other.CompletedAt = completedAt;
+                                    other.CompletedByUserId = caller.UserId;
+                                }
+                            }
+
                             batch.Status = BatchStatus.Completed;
                             batch.ActualHarvestAt ??= completedAt;
                             batch.CompletedAt = completedAt;
@@ -701,7 +748,11 @@ public static class TaskEndpoints
                 completedAt,
                 status = "completed",
             });
-            return Results.Ok(new { message = "Task completed successfully", completedAt });
+            return Results.Ok(new CompleteTaskResponse(
+                "Task completed successfully",
+                completedAt,
+                Completed: true,
+                BatchStatus: batch is null ? null : PgEnum.Label(batch.Status)));
         })
         .WithName("CompleteTask")
         .WithIdempotency();
@@ -1080,6 +1131,8 @@ public static class TaskEndpoints
 
     private static readonly string[] CompletePermissions = ["tasks:complete", "production:batch_edit", "production:yield_record"];
 
+    private static readonly string[] CloseBatchPermissions = ["production:yield_record", "production:batch_edit"];
+
     private static IResult TaskConflict(string detail) =>
         Results.Problem(title: "Conflict", detail: detail, statusCode: StatusCodes.Status409Conflict);
 
@@ -1131,7 +1184,25 @@ public sealed record CompleteTaskRequest
     public decimal? ActualYieldGrams { get; init; }
     public decimal? WasteGrams { get; init; }
     public string? Notes { get; init; }
+
+    /// <summary>
+    /// For a harvest task whose batch still has trays growing: true culls them
+    /// and closes the batch; omitted or false leaves the task open and the batch
+    /// harvesting. Ignored when every tray is harvested.
+    /// </summary>
+    public bool? CloseBatch { get; init; }
 }
+
+/// <summary>
+/// <see cref="Completed"/> is false when a harvest task stays open because
+/// <see cref="TraysRemaining"/> trays are still growing.
+/// </summary>
+public sealed record CompleteTaskResponse(
+    string Message,
+    DateTimeOffset? CompletedAt,
+    bool Completed,
+    string? BatchStatus = null,
+    int? TraysRemaining = null);
 
 public sealed record AssignTaskRequest
 {
@@ -1165,7 +1236,8 @@ public sealed record TaskResponse(
     bool Completed,
     string? Description,
     Guid? AssignedToUserId = null,
-    string Status = "pending")
+    string Status = "pending",
+    int? TraysRemaining = null)
 {
     public static TaskResponse From(TaskRecord record, string dateType, TaskBatchInfo? batch) => new(
         record.Id,
@@ -1188,10 +1260,15 @@ public sealed record TaskResponse(
         record.Status == OperationalTaskStatus.Completed,
         record.Description,
         record.AssignedToUserId,
-        PgEnum.Label(record.Status));
+        PgEnum.Label(record.Status),
+        record.Category == TaskCategory.Harvest ? batch?.TraysRemaining : null);
 }
 
-public sealed record TaskBatchInfo(string BatchNumber, int Trays, string Crop, bool IsBlend)
+/// <summary>
+/// <see cref="TraysRemaining"/> is the tray count less every logged harvest:
+/// what a harvest task still has to cover.
+/// </summary>
+public sealed record TaskBatchInfo(string BatchNumber, int Trays, string Crop, bool IsBlend, int TraysRemaining)
 {
     public static async Task<Dictionary<Guid, TaskBatchInfo>> LoadAsync(
         MicroFarmDbContext db,
@@ -1217,11 +1294,30 @@ public sealed record TaskBatchInfo(string BatchNumber, int Trays, string Crop, b
             })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
+        var harvested = await HarvestedTraysAsync(db, ids, cancellationToken).ConfigureAwait(false);
 
         return rows.ToDictionary(
             r => r.Id,
-            r => new TaskBatchInfo(r.BatchNumber, r.Trays, r.Variety ?? r.RecipeName, r.ProductionType == BatchProductionType.PreHarvestBlend));
+            r => new TaskBatchInfo(
+                r.BatchNumber,
+                r.Trays,
+                r.Variety ?? r.RecipeName,
+                r.ProductionType == BatchProductionType.PreHarvestBlend,
+                Math.Max(0, r.Trays - harvested.GetValueOrDefault(r.Id))));
     }
+
+    public static async Task<Dictionary<Guid, int>> HarvestedTraysAsync(
+        MicroFarmDbContext db,
+        IReadOnlyCollection<Guid> batchIds,
+        CancellationToken cancellationToken) =>
+        batchIds.Count == 0
+            ? []
+            : await db.HarvestLogs.AsNoTracking()
+                .Where(h => batchIds.Contains(h.BatchId))
+                .GroupBy(h => h.BatchId)
+                .Select(g => new { BatchId = g.Key, Trays = g.Sum(h => h.TraysHarvested) })
+                .ToDictionaryAsync(g => g.BatchId, g => g.Trays, cancellationToken)
+                .ConfigureAwait(false);
 
     public static async Task<TaskBatchInfo?> LoadAsync(MicroFarmDbContext db, Guid? batchId, CancellationToken cancellationToken) =>
         batchId is { } id && (await LoadAsync(db, [id], cancellationToken).ConfigureAwait(false)).TryGetValue(id, out var info)

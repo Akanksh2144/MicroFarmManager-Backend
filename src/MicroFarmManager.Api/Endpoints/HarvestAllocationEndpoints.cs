@@ -562,11 +562,17 @@ public static class HarvestAllocationEndpoints
             harvestLogId = (Guid)(await harvest.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
         }
 
+        if (request.CloseBatch)
+        {
+            await RemainingTrays.CullAsync(connection, transaction, orgId, request.BatchId, cancellationToken).ConfigureAwait(false);
+        }
+
         var netYield = Math.Max(0, grossYield - cullWaste);
         string batchStatus;
+        int traysRemaining;
         await using (var update = EndpointHelpers.Sql(connection, transaction, """
             with remaining as (
-                select count(*) as trays from public.batch_trays
+                select count(*)::int as trays from public.batch_trays
                 where batch_id = @batch_id and organization_id = @org_id and status not in ('harvested', 'culled')
             )
             update public.batches b
@@ -577,7 +583,7 @@ public static class HarvestAllocationEndpoints
                 waste_grams = coalesce(b.waste_grams, 0) + @cull
             from remaining r
             where b.id = @batch_id and b.organization_id = @org_id
-            returning b.status::text
+            returning b.status::text, r.trays
             """))
         {
             update.Parameters
@@ -585,7 +591,9 @@ public static class HarvestAllocationEndpoints
                 .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                 .AddTyped("net", NpgsqlDbType.Numeric, netYield)
                 .AddTyped("cull", NpgsqlDbType.Numeric, cullWaste);
-            batchStatus = (string)(await update.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+            await using var reader = await update.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            (batchStatus, traysRemaining) = (reader.GetString(0), reader.GetInt32(1));
         }
 
         if (batchStatus == "completed")
@@ -625,7 +633,8 @@ public static class HarvestAllocationEndpoints
             request.IsWashed,
             harvestedAt,
             EndpointHelpers.TrimOrNull(request.Notes),
-            batchStatus);
+            batchStatus,
+            traysRemaining);
 
         return (Results.Created($"/api/v1/harvest/logs/{harvestLogId}", response), response, facilityId);
     }
@@ -695,6 +704,12 @@ public sealed record LogHarvestRequest
     public string? Notes { get; init; }
     public IReadOnlyList<Guid>? TrayIds { get; init; }
     public IReadOnlyList<decimal>? TrayYieldsGrams { get; init; }
+
+    /// <summary>
+    /// Culls the trays this harvest leaves growing and closes the batch. Without
+    /// it a partial harvest leaves the batch harvesting.
+    /// </summary>
+    public bool CloseBatch { get; init; }
 }
 
 public sealed record HarvestLogResponse(
@@ -710,7 +725,8 @@ public sealed record HarvestLogResponse(
     bool IsWashed,
     DateTimeOffset HarvestedAt,
     string? Notes,
-    string? BatchStatus = null);
+    string? BatchStatus = null,
+    int? TraysRemaining = null);
 
 public sealed record AllocateHarvestRequest
 {
