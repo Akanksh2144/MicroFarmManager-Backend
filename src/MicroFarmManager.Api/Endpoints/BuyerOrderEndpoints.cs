@@ -890,6 +890,24 @@ public static class BuyerOrderEndpoints
         return (reader.GetGuid(0), reader.GetFieldValue<DateTimeOffset>(1));
     }
 
+    private static readonly string[] Stages = ["confirmed", "in_preparation", "packed", "out_for_delivery", "delivered"];
+
+    /// <summary>When the order reached each stage up to its current one; a stage it went back from is left out.</summary>
+    private static List<BuyerOrderStage> Progress(NpgsqlDataReader reader, string status)
+    {
+        var reached = Array.IndexOf(Stages, status);
+        var progress = new List<BuyerOrderStage>();
+        for (var i = 0; i <= reached; i++)
+        {
+            if (!reader.IsDBNull(25 + i))
+            {
+                progress.Add(new BuyerOrderStage(Stages[i], reader.GetFieldValue<DateTimeOffset>(25 + i)));
+            }
+        }
+
+        return progress;
+    }
+
     private static async Task<BuyerOrderResponse?> LoadOneAsync(
         NpgsqlConnection conn, NpgsqlTransaction? tx, BuyerMembership member, Guid orderId, CancellationToken cancellationToken) =>
         (await LoadOrdersAsync(conn, tx, member, orderId, null, null, "all", 1, cancellationToken)).FirstOrDefault();
@@ -919,7 +937,8 @@ public static class BuyerOrderEndpoints
                                                   where fl.sales_order_id = so.id and fl.organization_id = so.organization_id
                                                     and fl.line_kind = 'delivery_fee'), 0),
                    so.discount_amount,
-                   so.tax_amount, bo.delivery_fee, so.total_amount, so.customer_notes, bo.po_number, bo.allow_substitutes
+                   so.tax_amount, bo.delivery_fee, so.total_amount, so.customer_notes, bo.po_number, bo.allow_substitutes,
+                   so.confirmed_at, so.in_preparation_at, so.packed_at, so.delivery_started_at, so.delivered_at
             from public.buyer_orders bo
             join public.sales_orders so on so.id = bo.sales_order_id and so.organization_id = bo.organization_id
             join public.organizations o on o.id = so.organization_id
@@ -982,7 +1001,8 @@ public static class BuyerOrderEndpoints
                     reader.IsDBNull(23) ? null : reader.GetString(23),
                     reader.GetBoolean(24),
                     status == "draft" && paid == 0 && member.Role != BuyerAccess.Roles.Accounts,
-                    []));
+                    [],
+                    Progress(reader, status)));
             }
         }
 
@@ -1091,6 +1111,7 @@ public sealed record BuyerOrderLineResponse(
 /// <param name="DeliveryFee">The order's delivery fee line, which <paramref name="Lines"/> leaves out.</param>
 /// <param name="Total">Including tax and the delivery fee.</param>
 /// <param name="Lines">The products ordered.</param>
+/// <param name="Progress">When the farm moved it to each stage it has reached, oldest first.</param>
 public sealed record BuyerOrderResponse(
     Guid Id,
     string Number,
@@ -1119,7 +1140,11 @@ public sealed record BuyerOrderResponse(
     string? PoNumber,
     bool AllowSubstitutes,
     bool CanCancel,
-    IReadOnlyList<BuyerOrderLineResponse> Lines);
+    IReadOnlyList<BuyerOrderLineResponse> Lines,
+    IReadOnlyList<BuyerOrderStage> Progress);
+
+/// <param name="Status">confirmed, in_preparation, packed, out_for_delivery or delivered.</param>
+public sealed record BuyerOrderStage(string Status, DateTimeOffset At);
 
 /// <summary>
 /// What the app needs to take the payment: for razorpay, what it passes to Razorpay Checkout;

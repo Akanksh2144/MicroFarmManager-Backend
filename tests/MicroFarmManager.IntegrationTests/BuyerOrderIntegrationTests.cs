@@ -147,6 +147,35 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task BuyersSeeWhenTheFarmMovedTheOrderToEachStage()
+    {
+        var shop = await ShopAsync("order-progress");
+        using var buyer = shop.Buyer;
+
+        var placed = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        Assert.Equal(0, placed.GetProperty("progress").GetArrayLength());
+
+        foreach (var status in new[] { "confirmed", "in_preparation" })
+        {
+            await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status }, HttpStatusCode.OK);
+        }
+
+        await IntegrationDatabase.ExecuteAsync("update public.sales_orders set status = 'packed' where id = @id", ("id", placed.Id()));
+
+        var packed = await buyer.GetExpectingOkAsync($"{Orders}/{placed.Id()}");
+        var stages = packed.GetProperty("progress").EnumerateArray().ToList();
+        Assert.Equal(["confirmed", "in_preparation", "packed"], stages.Select(s => s.Text("status")));
+        var times = stages.Select(s => s.GetProperty("at").GetDateTimeOffset()).ToList();
+        Assert.Equal(times.Order(), times);
+        Assert.All(times, t => Assert.True(t >= placed.GetProperty("placedAt").GetDateTimeOffset()));
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set status = 'in_preparation' where id = @id", ("id", placed.Id()));
+        var back = await buyer.GetExpectingOkAsync($"{Orders}/{placed.Id()}");
+        Assert.Equal(["confirmed", "in_preparation"], back.GetProperty("progress").EnumerateArray().Select(s => s.Text("status")));
+    }
+
+    [IntegrationFact]
     public async Task BuyersCancelUntilTheFarmConfirmsAndSeeWhenTheFarmDeclines()
     {
         var shop = await ShopAsync("order-cancel");
