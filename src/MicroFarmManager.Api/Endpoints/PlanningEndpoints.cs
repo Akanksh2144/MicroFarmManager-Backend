@@ -151,7 +151,7 @@ public static class PlanningEndpoints
 
     private const int MaxHorizonDays = 90;
 
-    private static async Task<PlanPreviewResponse> WithVarietyNamesAsync(
+    internal static async Task<PlanPreviewResponse> WithVarietyNamesAsync(
         MicroFarmDbContext db,
         PlanPreviewResponse response,
         CancellationToken cancellationToken)

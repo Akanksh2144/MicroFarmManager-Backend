@@ -36,6 +36,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public FakeWhatsAppClient WhatsApp { get; } = new();
 
+    public FakeQuickBooksClient QuickBooks { get; } = new();
+
     public FakeInviteEmailSender InviteEmails { get; } = new();
 
     private readonly Lazy<Task<TestFarm>> _sharedFarm;
@@ -59,6 +61,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("Shopify:AppClientId", ShopifyAppClientId);
         builder.UseSetting("Shopify:AppClientSecret", ShopifyAppClientSecret);
         builder.UseSetting("Shopify:RedirectUrl", "https://app.integration.test/integrations/shopify/callback");
+        builder.UseSetting("QuickBooks:ClientId", "mfm-quickbooks-integration");
+        builder.UseSetting("QuickBooks:ClientSecret", "quickbooks-integration-secret");
+        builder.UseSetting("QuickBooks:RedirectUrl", "https://app.integration.test/integrations/quickbooks/callback");
 
         builder.ConfigureTestServices(services =>
         {
@@ -68,6 +73,14 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(OperationalAlertsWorker));
             services.Remove(alertsWorker);
+
+            // Tests run QuickBooks syncs through "Sync now" so they can assert on each run.
+            services.Remove(services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(QuickBooksSyncWorker)));
+
+            services.RemoveAll<IQuickBooksClient>();
+            services.AddSingleton<IQuickBooksClient>(QuickBooks);
 
             services.RemoveAll<IShopifyClient>();
             services.AddSingleton<IShopifyClient>(Shopify);
