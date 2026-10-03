@@ -1,3 +1,4 @@
+using System.Text.Json;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Infrastructure.Persistence;
 using Xunit;
@@ -72,7 +73,7 @@ public sealed class TaskTests
             CompletedAt = DateTimeOffset.UtcNow,
         };
 
-        var response = TaskResponse.From(record, "today", new TaskBatchInfo("SUN-2609-01", 4, "Sunflower, Black Oil", IsBlend: false));
+        var response = TaskResponse.From(record, "today", new TaskBatchInfo("SUN-2609-01", 4, "Sunflower, Black Oil", IsBlend: false, TraysRemaining: 4));
 
         Assert.Equal(record.Id, response.Id);
         Assert.Equal("TSK-2026-001", response.TaskNumber);
@@ -84,6 +85,41 @@ public sealed class TaskTests
         Assert.Equal("SUN-2609-01", response.BatchNumber);
         Assert.Equal(4, response.Trays);
         Assert.True(response.Completed);
+        Assert.Null(response.TraysRemaining);
+    }
+
+    [Fact]
+    public void HarvestTaskResponseCarriesTheTraysStillToHarvest()
+    {
+        var record = new TaskRecord
+        {
+            Id = Guid.NewGuid(),
+            OrganizationId = Guid.NewGuid(),
+            FacilityId = Guid.NewGuid(),
+            BatchId = Guid.NewGuid(),
+            TaskNumber = "TSK-2026-003",
+            Category = TaskCategory.Harvest,
+            Priority = TaskPriority.High,
+            Status = OperationalTaskStatus.Pending,
+            Title = "Harvest",
+            DueDate = new DateOnly(2026, 9, 26),
+        };
+
+        var response = TaskResponse.From(record, "today", new TaskBatchInfo("SUN-2609-01", 4, "Sunflower", IsBlend: false, TraysRemaining: 3));
+
+        Assert.Equal(4, response.Trays);
+        Assert.Equal(3, response.TraysRemaining);
+    }
+
+    [Fact]
+    public void CompletingWithoutCloseBatchKeepsTraysGrowing()
+    {
+        var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var request = JsonSerializer.Deserialize<CompleteTaskRequest>("""{"completedAt":"2026-09-26T08:00:00Z"}""", web)!;
+        var harvest = JsonSerializer.Deserialize<LogHarvestRequest>("""{"traysHarvested":1,"grossYieldGrams":100}""", web)!;
+
+        Assert.Null(request.CloseBatch);
+        Assert.False(harvest.CloseBatch);
     }
 
     [Fact]
