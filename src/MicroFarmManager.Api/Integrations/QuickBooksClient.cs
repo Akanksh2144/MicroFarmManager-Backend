@@ -48,6 +48,9 @@ public interface IQuickBooksClient
     /// <summary>The Id of the first <paramref name="entity"/> whose <paramref name="field"/> equals <paramref name="value"/>.</summary>
     Task<string?> FindIdAsync(QuickBooksSession session, string entity, string field, string value, CancellationToken cancellationToken);
 
+    /// <summary>The Id of the customer's payment with this reference number, if one was recorded.</summary>
+    Task<string?> FindPaymentIdAsync(QuickBooksSession session, string customerId, string referenceNumber, CancellationToken cancellationToken);
+
     /// <summary>Creates a <paramref name="entity"/> (Customer, Item, Invoice, Payment) and returns its Id.</summary>
     Task<string> CreateAsync(QuickBooksSession session, string entity, object body, CancellationToken cancellationToken);
 }
@@ -119,6 +122,16 @@ public sealed class QuickBooksClient(HttpClient http, QuickBooksOAuth oauth) : I
     public async Task<string?> FindIdAsync(QuickBooksSession session, string entity, string field, string value, CancellationToken cancellationToken)
     {
         var rows = await QueryAsync(session, $"select Id from {entity} where {field} = '{QuickBooksSync.QueryLiteral(value)}' maxresults 1", entity, cancellationToken);
+        return rows.Select(r => Text(r, "Id")).FirstOrDefault();
+    }
+
+    public async Task<string?> FindPaymentIdAsync(QuickBooksSession session, string customerId, string referenceNumber, CancellationToken cancellationToken)
+    {
+        var rows = await QueryAsync(
+            session,
+            $"select Id from Payment where PaymentRefNum = '{QuickBooksSync.QueryLiteral(referenceNumber)}' and CustomerRef = '{QuickBooksSync.QueryLiteral(customerId)}' maxresults 1",
+            "Payment",
+            cancellationToken);
         return rows.Select(r => Text(r, "Id")).FirstOrDefault();
     }
 

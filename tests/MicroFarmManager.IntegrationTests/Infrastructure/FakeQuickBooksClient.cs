@@ -18,6 +18,7 @@ public sealed class FakeQuickBooksClient : IQuickBooksClient
     private readonly ConcurrentDictionary<string, ConcurrentQueue<Created>> _created = new();
     private readonly ConcurrentDictionary<string, byte> _accessTokens = new();
     private readonly ConcurrentDictionary<string, byte> _refreshTokens = new();
+    private readonly ConcurrentDictionary<(string Realm, string Entity), byte> _failAfterSaving = new();
     private int _nextId = 100;
 
     public sealed record Created(string Entity, string Id, JsonElement Body);
@@ -99,13 +100,31 @@ public sealed class FakeQuickBooksClient : IQuickBooksClient
         return Task.FromResult(match?.Id);
     }
 
+    public Task<string?> FindPaymentIdAsync(QuickBooksSession session, string customerId, string referenceNumber, CancellationToken cancellationToken)
+    {
+        Verify(session);
+        var match = _created[session.RealmId].FirstOrDefault(c =>
+            c.Entity == "Payment"
+            && c.Body.GetProperty("PaymentRefNum").GetString() == referenceNumber
+            && c.Body.GetProperty("CustomerRef").GetProperty("value").GetString() == customerId);
+        return Task.FromResult(match?.Id);
+    }
+
     public Task<string> CreateAsync(QuickBooksSession session, string entity, object body, CancellationToken cancellationToken)
     {
         Verify(session);
         var id = Interlocked.Increment(ref _nextId).ToString(System.Globalization.CultureInfo.InvariantCulture);
         _created[session.RealmId].Enqueue(new Created(entity, id, JsonSerializer.SerializeToElement(body, Json)));
+        if (_failAfterSaving.TryRemove((session.RealmId, entity), out _))
+        {
+            throw new QuickBooksApiException("QuickBooks could not be reached. It will be tried again shortly.");
+        }
+
         return Task.FromResult(id);
     }
+
+    /// <summary>The next <paramref name="entity"/> created in the company is saved, but the reply never arrives.</summary>
+    public void FailAfterSaving(string realm, string entity) => _failAfterSaving[(realm, entity)] = 0;
 
     private QuickBooksTokens Issue()
     {

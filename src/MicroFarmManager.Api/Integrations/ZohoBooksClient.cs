@@ -33,21 +33,37 @@ public sealed record ZohoTax(string Id, string Name, decimal Percentage, string?
 /// <summary>A record found by name or number: its id and, for invoices, its status (draft, sent, paid…).</summary>
 public sealed record ZohoFound(string Id, string? Status);
 
+/// <summary>An invoice as Zoho Books worked it out: its total and what is still to be paid.</summary>
+public sealed record ZohoInvoice(string Id, string? Status, decimal Total, decimal Balance);
+
 /// <summary>A Zoho call failed; <see cref="Exception.Message"/> is safe to show the farm.</summary>
-public sealed class ZohoApiException(string message, HttpStatusCode? status = null, string? code = null, bool transient = false) : Exception(message)
+public sealed class ZohoApiException(
+    string message, HttpStatusCode? status = null, string? code = null, bool transient = false, bool token = false) : Exception(message)
 {
     public HttpStatusCode? Status { get; } = status;
 
     /// <summary>Zoho's error code: an OAuth error such as invalid_code, or a Books API code.</summary>
     public string? Code { get; } = code;
 
-    /// <summary>The tokens no longer work: the farm has to connect again.</summary>
-    public bool IsAuthError => Status == HttpStatusCode.Unauthorized || Code == "invalid_code";
+    public bool IsTransient { get; } = transient;
+
+    /// <summary>Zoho's accounts server wouldn't issue an access token, so nothing can be sent until that is fixed.</summary>
+    public bool IsTokenError { get; } = token;
+
+    /// <summary>The refresh token was rejected or revoked: the farm has to connect again.</summary>
+    public bool NeedsReconnect => Code == "invalid_code";
+
+    /// <summary>
+    /// Zoho Books refused the access token. Zoho answers 401 (code 57) both for a token it
+    /// invalidated early and for a user whose role lacks the permission, so this alone
+    /// doesn't mean the farm has to connect again.
+    /// </summary>
+    public bool IsUnauthorized => Status == HttpStatusCode.Unauthorized;
 
     public bool IsRateLimited => Status == HttpStatusCode.TooManyRequests;
 
     /// <summary>Not about this record: the run stops and everything waits for the next one.</summary>
-    public bool StopsRun => IsAuthError || IsRateLimited || transient || (int?)Status >= 500;
+    public bool StopsRun => IsTokenError || NeedsReconnect || IsUnauthorized || IsRateLimited || IsTransient || (int?)Status >= 500;
 
     public bool IsDuplicate =>
         Code is "1001" or "3062" || Message.Contains("already exist", StringComparison.OrdinalIgnoreCase);
@@ -72,8 +88,19 @@ public interface IZohoBooksClient
     /// </summary>
     Task<ZohoFound?> FindAsync(ZohoSession session, string entity, string field, string value, CancellationToken cancellationToken);
 
-    /// <summary>Creates a contact, item, invoice (with our own number) or customer payment and returns its id.</summary>
+    /// <summary>Creates a contact, item or customer payment and returns its id.</summary>
     Task<string> CreateAsync(ZohoSession session, string entity, object body, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Creates an invoice with our own number, or with <paramref name="invoiceId"/> replaces
+    /// that invoice's contents, and returns it as Zoho totalled it.
+    /// </summary>
+    Task<ZohoInvoice> SaveInvoiceAsync(ZohoSession session, string? invoiceId, object body, CancellationToken cancellationToken);
+
+    Task<ZohoInvoice> GetInvoiceAsync(ZohoSession session, string invoiceId, CancellationToken cancellationToken);
+
+    /// <summary>The id of the customer's payment with exactly this reference number, if one was recorded.</summary>
+    Task<string?> FindPaymentAsync(ZohoSession session, string customerId, string referenceNumber, CancellationToken cancellationToken);
 
     /// <summary>Moves a draft invoice to sent, so payments can be recorded against it.</summary>
     Task MarkInvoiceSentAsync(ZohoSession session, string invoiceId, CancellationToken cancellationToken);
@@ -162,8 +189,7 @@ public sealed class ZohoBooksClient(HttpClient http, ZohoBooksOAuth oauth) : IZo
     public async Task<string> CreateAsync(ZohoSession session, string entity, object body, CancellationToken cancellationToken)
     {
         var (idField, single) = Entities[entity];
-        var path = entity == "invoices" ? "invoices?ignore_auto_number_generation=true" : entity;
-        using var request = new HttpRequestMessage(HttpMethod.Post, Url(session, path))
+        using var request = new HttpRequestMessage(HttpMethod.Post, Url(session, entity))
         {
             Content = new StringContent(JsonSerializer.Serialize(body, Json), Encoding.UTF8, "application/json"),
         };
@@ -171,6 +197,29 @@ public sealed class ZohoBooksClient(HttpClient http, ZohoBooksOAuth oauth) : IZo
         return created.TryGetProperty(single, out var record) && Text(record, idField) is { } id
             ? id
             : throw new ZohoApiException($"Zoho Books did not return an id for the new {single}.");
+    }
+
+    public async Task<ZohoInvoice> SaveInvoiceAsync(ZohoSession session, string? invoiceId, object body, CancellationToken cancellationToken)
+    {
+        var path = invoiceId is null ? "invoices" : $"invoices/{Uri.EscapeDataString(invoiceId)}";
+        using var request = new HttpRequestMessage(invoiceId is null ? HttpMethod.Post : HttpMethod.Put, Url(session, $"{path}?ignore_auto_number_generation=true"))
+        {
+            Content = new StringContent(JsonSerializer.Serialize(body, Json), Encoding.UTF8, "application/json"),
+        };
+        return Invoice(await SendApiAsync(session, request, cancellationToken));
+    }
+
+    public async Task<ZohoInvoice> GetInvoiceAsync(ZohoSession session, string invoiceId, CancellationToken cancellationToken) =>
+        Invoice(await GetAsync(session, $"invoices/{Uri.EscapeDataString(invoiceId)}", cancellationToken));
+
+    public async Task<string?> FindPaymentAsync(ZohoSession session, string customerId, string referenceNumber, CancellationToken cancellationToken)
+    {
+        var body = await GetAsync(
+            session, $"customerpayments?reference_number={Uri.EscapeDataString(referenceNumber)}&customer_id={Uri.EscapeDataString(customerId)}", cancellationToken);
+        return Rows(body, "customerpayments")
+            .Where(r => Text(r, "reference_number")?.Trim() == referenceNumber.Trim() && Text(r, "customer_id") == customerId)
+            .Select(r => Text(r, "payment_id"))
+            .FirstOrDefault(id => id is not null);
     }
 
     public async Task MarkInvoiceSentAsync(ZohoSession session, string invoiceId, CancellationToken cancellationToken)
@@ -214,21 +263,38 @@ public sealed class ZohoBooksClient(HttpClient http, ZohoBooksOAuth oauth) : IZo
 
     private async Task<ZohoTokens> TokenAsync(string accountsServer, Dictionary<string, string> form, CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"{accountsServer}/oauth/v2/token") { Content = new FormUrlEncodedContent(form) };
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        using var response = await SendAsync(request, cancellationToken);
-        var body = await ReadAsync(response, cancellationToken);
-
-        // Zoho reports OAuth errors with a 200 and an "error" field.
-        if (Text(body, "error") is { } error)
+        try
         {
-            throw OAuthError(error, response.StatusCode);
-        }
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{accountsServer}/oauth/v2/token") { Content = new FormUrlEncodedContent(form) };
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            using var response = await SendAsync(request, cancellationToken);
+            var body = await ReadAsync(response, cancellationToken);
 
-        var access = Text(body, "access_token") ?? throw new ZohoApiException("Zoho did not return an access token. Connect Zoho Books again.");
-        var seconds = double.TryParse(Text(body, "expires_in"), NumberStyles.Float, CultureInfo.InvariantCulture, out var s) ? s : 3600;
-        return new ZohoTokens(access, DateTimeOffset.UtcNow.AddSeconds(seconds), Text(body, "refresh_token"), Text(body, "api_domain"));
+            // Zoho reports OAuth errors with a 200 and an "error" field.
+            if (Text(body, "error") is { } error)
+            {
+                throw OAuthError(error, response.StatusCode);
+            }
+
+            var access = Text(body, "access_token") ?? throw new ZohoApiException("Zoho did not return an access token. Connect Zoho Books again.");
+            var seconds = double.TryParse(Text(body, "expires_in"), NumberStyles.Float, CultureInfo.InvariantCulture, out var s) ? s : 3600;
+            return new ZohoTokens(access, DateTimeOffset.UtcNow.AddSeconds(seconds), Text(body, "refresh_token"), Text(body, "api_domain"));
+        }
+        catch (ZohoApiException ex) when (!ex.IsTokenError)
+        {
+            throw new ZohoApiException(ex.Message, ex.Status, ex.Code, ex.IsTransient, token: true);
+        }
     }
+
+    private static ZohoInvoice Invoice(JsonElement reply) =>
+        reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty("invoice", out var invoice) && Text(invoice, "invoice_id") is { } id
+            ? new ZohoInvoice(id, Text(invoice, "status"), Amount(invoice, "total"), Amount(invoice, "balance"))
+            : throw new ZohoApiException("Zoho Books did not return the invoice.");
+
+    private static decimal Amount(JsonElement element, string name) =>
+        decimal.TryParse(Text(element, name), NumberStyles.Float, CultureInfo.InvariantCulture, out var amount)
+            ? amount
+            : throw new ZohoApiException($"Zoho Books did not return the invoice's {name}.");
 
     private static ZohoApiException OAuthError(string error, HttpStatusCode status) => error switch
     {
@@ -299,7 +365,7 @@ public sealed class ZohoBooksClient(HttpClient http, ZohoBooksOAuth oauth) : IZo
 
         message = response.StatusCode switch
         {
-            HttpStatusCode.Unauthorized => "Zoho Books access has expired or was revoked. Connect Zoho Books again.",
+            HttpStatusCode.Unauthorized => message ?? "Zoho Books refused the access token.",
             HttpStatusCode.TooManyRequests => "Zoho Books is rate limiting requests. The rest will be sent on the next sync.",
             _ => message ?? $"Zoho Books returned an error ({(int)response.StatusCode}).",
         };
