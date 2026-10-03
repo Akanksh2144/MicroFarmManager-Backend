@@ -12,7 +12,10 @@ namespace MicroFarmManager.Api.Integrations;
 /// sent), creating the contacts and items they need first, then records each payment
 /// against its invoice. In Indian GST organizations each line gets the CGST+SGST group
 /// when the place of supply is the farm's own state and the IGST tax otherwise, plus its
-/// HSN/SAC code. What was created is kept in zoho_books_sync_records, so a run only sends
+/// HSN/SAC code. An invoice is only marked sent once Zoho's total equals the order's (with
+/// a rounding adjustment when Zoho's per-tax rounding leaves a few paise between them), and
+/// payments are capped at what the invoice still owes. What was created is kept in
+/// zoho_books_sync_records, so a run only sends
 /// what is new; a failed record is retried on later runs until <see cref="MaxAttempts"/>,
 /// or straight away after "Retry" in Settings.
 /// </summary>
@@ -50,6 +53,7 @@ public sealed class ZohoBooksSync(
         byte[] RefreshToken,
         IReadOnlyDictionary<string, TaxPair> TaxMap,
         string? DefaultHsnCode,
+        string? DeliveryFeeSacCode,
         DateOnly SyncFrom,
         bool AutoSync,
         bool NeedsReconnect,
@@ -92,6 +96,10 @@ public sealed class ZohoBooksSync(
         code = digits;
         return true;
     }
+
+    /// <summary>Reads a SAC code for a service: an HSN/SAC code (see <see cref="TryHsn"/>) that starts with 99.</summary>
+    public static bool TrySac(string? input, out string? code) =>
+        TryHsn(input, out code) && (code is null || code.StartsWith("99", StringComparison.Ordinal));
 
     /// <summary>Whether a Zoho organization files GST: it has CGST/SGST/IGST taxes.</summary>
     public static bool IsGstOrganization(IEnumerable<ZohoTax> taxes) => taxes.Any(t => t.IsGst);
@@ -154,7 +162,8 @@ public sealed class ZohoBooksSync(
         cmd.CommandText = """
             select id, organization_id, accounts_server, api_domain, zoho_organization_id, zoho_organization_name, currency_code,
                    gst_enabled, farm_state_code, access_token_ciphertext, access_token_expires_at, refresh_token_ciphertext,
-                   tax_map::text, default_hsn_code, sync_from, auto_sync, needs_reconnect, last_synced_at, last_error
+                   tax_map::text, default_hsn_code, sync_from, auto_sync, needs_reconnect, last_synced_at, last_error,
+                   delivery_fee_sac_code
             from public.zoho_books_connections where organization_id = @org
             """;
         cmd.Parameters.AddWithValue("org", NpgsqlDbType.Uuid, organizationId);
@@ -169,23 +178,25 @@ public sealed class ZohoBooksSync(
             reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
             Str(reader, 5), Str(reader, 6), reader.GetBoolean(7), Str(reader, 8),
             reader.GetFieldValue<byte[]>(9), reader.GetFieldValue<DateTimeOffset>(10), reader.GetFieldValue<byte[]>(11),
-            map, Str(reader, 13), reader.GetFieldValue<DateOnly>(14), reader.GetBoolean(15), reader.GetBoolean(16),
+            map, Str(reader, 13), Str(reader, 19), reader.GetFieldValue<DateOnly>(14), reader.GetBoolean(15), reader.GetBoolean(16),
             reader.IsDBNull(17) ? null : reader.GetFieldValue<DateTimeOffset>(17), Str(reader, 18));
     }
 
     /// <summary>
-    /// A session with a working access token, refreshing it when it is about to expire.
-    /// Zoho allows only ten new access tokens per ten minutes, so the row is locked while
-    /// refreshing and a second caller reuses the new token instead of asking again.
+    /// A session with a working access token, refreshing it when it is about to expire or
+    /// when Zoho Books refused <paramref name="rejectedAccessToken"/>. Zoho allows only ten
+    /// new access tokens per ten minutes, so the row is locked while refreshing and a second
+    /// caller reuses the new token instead of asking again. Only a rejected or revoked
+    /// refresh token marks the connection as needing to be connected again.
     /// </summary>
-    public async Task<ZohoSession> SessionAsync(Connection connection, CancellationToken cancellationToken)
+    public async Task<ZohoSession> SessionAsync(Connection connection, CancellationToken cancellationToken, string? rejectedAccessToken = null)
     {
         if (connection.NeedsReconnect)
         {
             throw new ZohoApiException("Zoho Books access has expired or was revoked. Connect Zoho Books again.", code: "invalid_code");
         }
 
-        if (connection.AccessTokenExpiresAt > DateTimeOffset.UtcNow.Add(RefreshMargin))
+        if (rejectedAccessToken is null && connection.AccessTokenExpiresAt > DateTimeOffset.UtcNow.Add(RefreshMargin))
         {
             return Session(connection, secrets.Open(connection.AccessToken, AccessContext(connection.OrganizationId)));
         }
@@ -211,10 +222,11 @@ public sealed class ZohoBooksSync(
             (access, refresh, expiresAt) = (reader.GetFieldValue<byte[]>(0), reader.GetFieldValue<byte[]>(1), reader.GetFieldValue<DateTimeOffset>(2));
         }
 
-        if (expiresAt > DateTimeOffset.UtcNow.Add(RefreshMargin))
+        if (expiresAt > DateTimeOffset.UtcNow.Add(RefreshMargin)
+            && secrets.Open(access, AccessContext(connection.OrganizationId)) is var stored && stored != rejectedAccessToken)
         {
             await tx.CommitAsync(cancellationToken);
-            return Session(connection, secrets.Open(access, AccessContext(connection.OrganizationId)));
+            return Session(connection, stored);
         }
 
         ZohoTokens tokens;
@@ -222,7 +234,7 @@ public sealed class ZohoBooksSync(
         {
             tokens = await client.RefreshAsync(connection.AccountsServer, secrets.Open(refresh, RefreshContext(connection.OrganizationId)), cancellationToken);
         }
-        catch (ZohoApiException ex) when (ex.IsAuthError)
+        catch (ZohoApiException ex) when (ex.NeedsReconnect)
         {
             await using var flag = conn.CreateCommand();
             flag.Transaction = tx;
@@ -267,7 +279,7 @@ public sealed class ZohoBooksSync(
         await using var lockConn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using (var take = lockConn.CreateCommand())
         {
-            take.CommandText = "select pg_try_advisory_lock(hashtextextended('zoho-books:' || @id::text, 0))";
+            take.CommandText = $"select pg_try_advisory_lock({LockKey})";
             take.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, connection.Id);
             if (!(bool)(await take.ExecuteScalarAsync(cancellationToken))!)
             {
@@ -282,10 +294,25 @@ public sealed class ZohoBooksSync(
         finally
         {
             await using var release = lockConn.CreateCommand();
-            release.CommandText = "select pg_advisory_unlock(hashtextextended('zoho-books:' || @id::text, 0))";
+            release.CommandText = $"select pg_advisory_unlock({LockKey})";
             release.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, connection.Id);
             await release.ExecuteScalarAsync(CancellationToken.None);
         }
+    }
+
+    private const string LockKey = "hashtextextended('zoho-books:' || @id::text, 0)";
+
+    /// <summary>
+    /// Takes the connection's sync lock until <paramref name="tx"/> ends, for settings changes
+    /// that delete or repoint what a run writes. False while a run holds it.
+    /// </summary>
+    public static async Task<bool> TryLockForChangeAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid connectionId, CancellationToken cancellationToken)
+    {
+        await using var take = conn.CreateCommand();
+        take.Transaction = tx;
+        take.CommandText = $"select pg_try_advisory_xact_lock({LockKey})";
+        take.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, connectionId);
+        return (bool)(await take.ExecuteScalarAsync(cancellationToken))!;
     }
 
     private async Task<Result> RunAsync(Connection connection, CancellationToken cancellationToken)
@@ -294,34 +321,38 @@ public sealed class ZohoBooksSync(
         int invoices = 0, payments = 0, failed = 0;
         try
         {
-            var run = new Run(this, connection);
             var orders = await OrdersToInvoiceAsync(connection, cancellationToken);
+            var pending = orders.Count == 0 ? await PaymentsToRecordAsync(connection, cancellationToken) : null;
             if (orders.Count > 0 && connection.GstEnabled && connection.FarmStateCode is null)
             {
                 throw new ZohoApiException("Choose your farm's GST state in Settings > Integrations > Zoho Books.");
             }
 
-            foreach (var order in orders)
+            if (orders.Count > 0 || pending is { Count: > 0 })
             {
-                if (await run.InvoiceAsync(order, cancellationToken))
+                var run = new Run(this, connection, await SessionAsync(connection, cancellationToken));
+                foreach (var order in orders)
                 {
-                    invoices++;
+                    if (await run.InvoiceAsync(order, cancellationToken))
+                    {
+                        invoices++;
+                    }
+                    else
+                    {
+                        failed++;
+                    }
                 }
-                else
-                {
-                    failed++;
-                }
-            }
 
-            foreach (var payment in await PaymentsToRecordAsync(connection, cancellationToken))
-            {
-                if (await run.PaymentAsync(payment, cancellationToken))
+                foreach (var payment in pending ?? await PaymentsToRecordAsync(connection, cancellationToken))
                 {
-                    payments++;
-                }
-                else
-                {
-                    failed++;
+                    if (await run.PaymentAsync(payment, cancellationToken))
+                    {
+                        payments++;
+                    }
+                    else
+                    {
+                        failed++;
+                    }
                 }
             }
 
@@ -335,10 +366,17 @@ public sealed class ZohoBooksSync(
         catch (ZohoApiException ex)
         {
             error = ex.Message;
-            if (ex.IsAuthError)
+            if (ex.NeedsReconnect)
             {
                 await SetReconnectAsync(connection.Id, ex.Message, cancellationToken);
             }
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogError(ex, "Zoho Books sync for farm {FarmId} failed.", connection.OrganizationId);
+            error = ex is CryptographicException
+                ? "The saved Zoho Books sign-in can't be read on the server any more. Connect Zoho Books again."
+                : "The Zoho Books sync stopped because of a server error. It will be tried again on the next sync.";
         }
 
         await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
@@ -371,7 +409,7 @@ public sealed class ZohoBooksSync(
     private sealed record OrderRow(
         Guid Id, string Number, DateOnly Date, string Currency, Guid CustomerId, int? TermsDays,
         string? Gstin, bool HasCompany, string? DeliveryState, string? DeliveryCountry,
-        string? CustomerDeliveryState, string? BillingState, string? CustomerCountry);
+        string? CustomerDeliveryState, string? BillingState, string? CustomerCountry, decimal Total);
 
     private sealed record LineRow(
         Guid? ProductId, string Name, int Quantity, decimal UnitPrice, decimal DiscountPercent, decimal TaxRate, decimal Subtotal,
@@ -391,7 +429,7 @@ public sealed class ZohoBooksSync(
                    o.delivery_state_province, o.delivery_country,
                    c.delivery_state_province,
                    case when c.billing_address_same_as_delivery then c.delivery_state_province else c.billing_state_province end,
-                   coalesce(c.delivery_country, c.billing_country)
+                   coalesce(c.delivery_country, c.billing_country), o.total_amount
             from public.sales_orders o
             join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             left join public.zoho_books_sync_records r
@@ -415,7 +453,8 @@ public sealed class ZohoBooksSync(
             rows.Add(new OrderRow(
                 reader.GetGuid(0), reader.GetString(1), reader.GetFieldValue<DateOnly>(2), reader.GetString(3).Trim(), reader.GetGuid(4),
                 reader.IsDBNull(5) ? null : Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture),
-                Str(reader, 6), reader.GetBoolean(7), Str(reader, 8), Str(reader, 9), Str(reader, 10), Str(reader, 11), Str(reader, 12)));
+                Str(reader, 6), reader.GetBoolean(7), Str(reader, 8), Str(reader, 9), Str(reader, 10), Str(reader, 11), Str(reader, 12),
+                reader.GetDecimal(13)));
         }
 
         return rows;
@@ -543,15 +582,57 @@ public sealed class ZohoBooksSync(
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// The flat discount that brings a line of <paramref name="quantity"/> at
+    /// <paramref name="unitPrice"/> to the farm's rounded <paramref name="lineSubtotal"/>, or
+    /// null when there is none. A percentage would leave Zoho to round the discount its own way.
+    /// </summary>
+    public static decimal? LineDiscount(decimal unitPrice, int quantity, decimal lineSubtotal) =>
+        unitPrice * quantity - lineSubtotal is var discount && discount != 0 ? discount : null;
+
+    /// <summary>
+    /// The adjustment that brings Zoho's invoice total to the order's: 0 when they agree, null
+    /// when they are further apart than rounding explains. The farm rounds each line's total
+    /// once, while Zoho rounds each line's CGST and SGST separately, so up to two paise a line.
+    /// </summary>
+    public static decimal? RoundingAdjustment(decimal orderTotal, decimal zohoTotal, int lines) =>
+        orderTotal - zohoTotal is var difference && Math.Abs(difference) <= 0.02m * lines ? difference : null;
+
     /// <summary>One sync run's calls, with its session and the contacts and items it already resolved.</summary>
-    private sealed class Run(ZohoBooksSync sync, Connection connection)
+    private sealed class Run(ZohoBooksSync sync, Connection connection, ZohoSession session)
     {
         private readonly Dictionary<(string, Guid), string> _resolved = [];
-        private ZohoSession? _session;
+        private ZohoSession _session = session;
 
-        /// <summary>Fetched on first use, so a run with nothing to send spends none of Zoho's token allowance.</summary>
-        private async Task<ZohoSession> SessionAsync(CancellationToken cancellationToken) =>
-            _session ??= await sync.SessionAsync(connection, cancellationToken);
+        /// <summary>
+        /// Calls Zoho Books, and when it refuses the access token gets a new one and tries once
+        /// more. Refused again means the Zoho user's role lacks the permission rather than the
+        /// connection being gone, so the run stops without asking the farm to connect again.
+        /// </summary>
+        private async Task<T> CallAsync<T>(Func<ZohoSession, Task<T>> call, CancellationToken cancellationToken)
+        {
+            try
+            {
+                return await call(_session);
+            }
+            catch (ZohoApiException ex) when (ex.IsUnauthorized)
+            {
+                _session = await sync.SessionAsync(connection, cancellationToken, rejectedAccessToken: _session.AccessToken);
+            }
+
+            try
+            {
+                return await call(_session);
+            }
+            catch (ZohoApiException ex) when (ex.IsUnauthorized)
+            {
+                throw new ZohoApiException(
+                    Clip($"Zoho Books refused access even with a new token ({ex.Message.TrimEnd('.')}). "
+                         + "Check that the Zoho user who connected has an admin role in the organization, then sync again."),
+                    ex.Status,
+                    ex.Code);
+            }
+        }
 
         public async Task<bool> InvoiceAsync(OrderRow order, CancellationToken cancellationToken)
         {
@@ -587,7 +668,9 @@ public sealed class ZohoBooksSync(
                         continue;
                     }
 
-                    var hsn = line.Hsn ?? connection.DefaultHsnCode;
+                    var hsn = line.IsDeliveryFee
+                        ? connection.DeliveryFeeSacCode ?? line.Hsn ?? connection.DefaultHsnCode
+                        : line.Hsn ?? connection.DefaultHsnCode;
                     if (connection.GstEnabled && hsn is null)
                     {
                         throw new ZohoApiException(
@@ -596,14 +679,14 @@ public sealed class ZohoBooksSync(
 
                     var taxId = TaxFor(line.TaxRate, intra, order.Number);
                     var itemId = await ItemAsync(line, hsn, cancellationToken);
-                    var rate = line.DiscountPercent == 0 ? line.UnitPrice : decimal.Round(line.Subtotal / line.Quantity, 2);
                     var item = new Dictionary<string, object>
                     {
                         ["item_id"] = itemId,
                         ["description"] = line.DiscountPercent == 0 ? line.Name : $"{line.Name} ({QuickBooksSync.RateKey(line.DiscountPercent)}% off)",
-                        ["rate"] = rate,
+                        ["rate"] = line.UnitPrice,
                         ["quantity"] = line.Quantity,
                     };
+                    Put(item, "discount", LineDiscount(line.UnitPrice, line.Quantity, line.Subtotal));
                     Put(item, "tax_id", taxId);
                     if (connection.GstEnabled)
                     {
@@ -620,45 +703,70 @@ public sealed class ZohoBooksSync(
                 }
 
                 var customerId = await CustomerAsync(order.CustomerId, cancellationToken);
-                var session = await SessionAsync(cancellationToken);
                 var number = order.Number.Length > 100 ? order.Number[..100] : order.Number;
-                var existing = await sync.Client.FindAsync(session, "invoices", "invoice_number", number, cancellationToken);
-                var invoiceId = existing?.Id;
-                if (invoiceId is null)
+                var existing = await CallAsync(s => sync.Client.FindAsync(s, "invoices", "invoice_number", number, cancellationToken), cancellationToken);
+                var draft = existing is null || string.Equals(existing.Status, "draft", StringComparison.OrdinalIgnoreCase);
+                var body = new Dictionary<string, object>
                 {
-                    var body = new Dictionary<string, object>
-                    {
-                        ["customer_id"] = customerId,
-                        ["invoice_number"] = number,
-                        ["reference_number"] = number,
-                        ["date"] = order.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                        ["is_inclusive_tax"] = false,
-                        ["notes"] = $"MicroFarm Manager order {order.Number}",
-                        ["line_items"] = lines,
-                    };
-                    if (order.TermsDays is > 0 and var days)
-                    {
-                        body["due_date"] = order.Date.AddDays(days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                    }
-
-                    if (connection.GstEnabled)
-                    {
-                        body["place_of_supply"] = placeOfSupply!;
-                        body["gst_treatment"] = GstTreatment(gstin, order.HasCompany);
-                        Put(body, "gst_no", gstin);
-                    }
-
-                    invoiceId = await sync.Client.CreateAsync(session, "invoices", body, cancellationToken);
+                    ["customer_id"] = customerId,
+                    ["invoice_number"] = number,
+                    ["reference_number"] = number,
+                    ["date"] = order.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    ["is_inclusive_tax"] = false,
+                    ["discount_type"] = "item_level",
+                    ["is_discount_before_tax"] = true,
+                    ["adjustment"] = 0m,
+                    ["notes"] = $"MicroFarm Manager order {order.Number}",
+                    ["line_items"] = lines,
+                };
+                if (order.TermsDays is > 0 and var days)
+                {
+                    body["due_date"] = order.Date.AddDays(days).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                 }
 
-                // Zoho takes no payments against drafts. Recording only after this means an
-                // interrupted run finds the draft by its number next time and finishes it.
-                if (existing is null || string.Equals(existing.Status, "draft", StringComparison.OrdinalIgnoreCase))
+                if (connection.GstEnabled)
                 {
-                    await sync.Client.MarkInvoiceSentAsync(session, invoiceId, cancellationToken);
+                    body["place_of_supply"] = placeOfSupply!;
+                    body["gst_treatment"] = GstTreatment(gstin, order.HasCompany);
+                    Put(body, "gst_no", gstin);
                 }
 
-                await sync.RecordAsync(connection, "invoice", order.Id, invoiceId, null, cancellationToken);
+                ZohoInvoice invoice;
+                if (draft)
+                {
+                    invoice = await CallAsync(s => sync.Client.SaveInvoiceAsync(s, existing?.Id, body, cancellationToken), cancellationToken);
+                    if (RoundingAdjustment(order.Total, invoice.Total, lines.Count) is { } adjustment and not 0)
+                    {
+                        body["adjustment"] = adjustment;
+                        body["adjustment_description"] = "Rounding to match the MicroFarm Manager order total";
+                        var saved = invoice;
+                        invoice = await CallAsync(s => sync.Client.SaveInvoiceAsync(s, saved.Id, body, cancellationToken), cancellationToken);
+                    }
+                }
+                else
+                {
+                    invoice = await CallAsync(s => sync.Client.GetInvoiceAsync(s, existing!.Id, cancellationToken), cancellationToken);
+                }
+
+                if (invoice.Total != order.Total)
+                {
+                    var zohoTotal = invoice.Total.ToString("0.00", CultureInfo.InvariantCulture);
+                    var orderTotal = order.Total.ToString("0.00", CultureInfo.InvariantCulture);
+                    throw new ZohoApiException(draft
+                        ? $"Zoho Books totals invoice {number} at {zohoTotal} {order.Currency}, but the order comes to {orderTotal}. "
+                          + "Check the Zoho Books tax chosen for each rate in Settings > Integrations > Zoho Books, then retry. The invoice was left as a draft."
+                        : $"Invoice {number} is already in Zoho Books with a total of {zohoTotal} {order.Currency}, but the order comes to {orderTotal}. "
+                          + "Correct or delete it in Zoho Books, then retry.");
+                }
+
+                // Zoho takes no payments against drafts. Marking it sent only once its total
+                // matches means a later run finds the draft by its number and finishes it.
+                if (draft)
+                {
+                    await CallAsync(async s => { await sync.Client.MarkInvoiceSentAsync(s, invoice.Id, cancellationToken); return true; }, cancellationToken);
+                }
+
+                await sync.RecordAsync(connection, "invoice", order.Id, invoice.Id, null, cancellationToken);
                 return true;
             }
             catch (ZohoApiException ex) when (!ex.StopsRun)
@@ -673,18 +781,32 @@ public sealed class ZohoBooksSync(
             try
             {
                 var customerId = await CustomerAsync(payment.CustomerId, cancellationToken);
-                var amount = decimal.Round(payment.Amount, 2);
-                var body = new Dictionary<string, object>
+                var reference = payment.Reference.Length > 100 ? payment.Reference[..100] : payment.Reference;
+
+                // A run that timed out after Zoho saved the payment finds it here instead of recording it twice.
+                var id = await CallAsync(s => sync.Client.FindPaymentAsync(s, customerId, reference, cancellationToken), cancellationToken);
+                if (id is null)
                 {
-                    ["customer_id"] = customerId,
-                    ["payment_mode"] = PaymentMode(payment.Method),
-                    ["amount"] = amount,
-                    ["date"] = payment.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                    ["reference_number"] = payment.Reference.Length > 100 ? payment.Reference[..100] : payment.Reference,
-                    ["invoices"] = new[] { new Dictionary<string, object> { ["invoice_id"] = payment.InvoiceId, ["amount_applied"] = amount } },
-                };
-                Put(body, "description", payment.Note);
-                var id = await sync.Client.CreateAsync(await SessionAsync(cancellationToken), "customerpayments", body, cancellationToken);
+                    var invoice = await CallAsync(s => sync.Client.GetInvoiceAsync(s, payment.InvoiceId, cancellationToken), cancellationToken);
+                    var amount = Math.Min(decimal.Round(payment.Amount, 2), invoice.Balance);
+                    if (amount <= 0)
+                    {
+                        throw new ZohoApiException($"The invoice for {reference} has nothing left to pay in Zoho Books, so this payment wasn't recorded again.");
+                    }
+
+                    var body = new Dictionary<string, object>
+                    {
+                        ["customer_id"] = customerId,
+                        ["payment_mode"] = PaymentMode(payment.Method),
+                        ["amount"] = amount,
+                        ["date"] = payment.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                        ["reference_number"] = reference,
+                        ["invoices"] = new[] { new Dictionary<string, object> { ["invoice_id"] = payment.InvoiceId, ["amount_applied"] = amount } },
+                    };
+                    Put(body, "description", payment.Note);
+                    id = await CallAsync(s => sync.Client.CreateAsync(s, "customerpayments", body, cancellationToken), cancellationToken);
+                }
+
                 await sync.RecordAsync(connection, payment.EntityType, payment.LocalId, id, null, cancellationToken);
                 return true;
             }
@@ -723,20 +845,19 @@ public sealed class ZohoBooksSync(
 
             try
             {
-                var session = await SessionAsync(cancellationToken);
                 var contact = await sync.ContactBodyAsync(connection, customerId, cancellationToken);
                 var name = (string)contact["contact_name"];
-                var id = (await sync.Client.FindAsync(session, "contacts", "contact_name", name, cancellationToken))?.Id;
+                var id = (await CallAsync(s => sync.Client.FindAsync(s, "contacts", "contact_name", name, cancellationToken), cancellationToken))?.Id;
                 if (id is null)
                 {
                     try
                     {
-                        id = await sync.Client.CreateAsync(session, "contacts", contact, cancellationToken);
+                        id = await CallAsync(s => sync.Client.CreateAsync(s, "contacts", contact, cancellationToken), cancellationToken);
                     }
                     catch (ZohoApiException ex) when (ex.IsDuplicate)
                     {
                         contact["contact_name"] = Clean($"{name} (customer)", 200);
-                        id = await sync.Client.CreateAsync(session, "contacts", contact, cancellationToken);
+                        id = await CallAsync(s => sync.Client.CreateAsync(s, "contacts", contact, cancellationToken), cancellationToken);
                     }
                 }
 
@@ -761,20 +882,19 @@ public sealed class ZohoBooksSync(
 
             try
             {
-                var session = await SessionAsync(cancellationToken);
                 var item = ItemBody(line, hsn);
                 var name = (string)item["name"];
-                var id = (await sync.Client.FindAsync(session, "items", "name", name, cancellationToken))?.Id;
+                var id = (await CallAsync(s => sync.Client.FindAsync(s, "items", "name", name, cancellationToken), cancellationToken))?.Id;
                 if (id is null)
                 {
                     try
                     {
-                        id = await sync.Client.CreateAsync(session, "items", item, cancellationToken);
+                        id = await CallAsync(s => sync.Client.CreateAsync(s, "items", item, cancellationToken), cancellationToken);
                     }
                     catch (ZohoApiException ex) when (ex.IsDuplicate)
                     {
                         item["name"] = Clean($"{name} (MFM)", 100);
-                        id = await sync.Client.CreateAsync(session, "items", item, cancellationToken);
+                        id = await CallAsync(s => sync.Client.CreateAsync(s, "items", item, cancellationToken), cancellationToken);
                     }
                 }
 
@@ -919,4 +1039,6 @@ public sealed class ZohoBooksSync(
 
     private static string? Str(NpgsqlDataReader reader, int i) =>
         reader.IsDBNull(i) ? null : reader.GetString(i).Trim() is { Length: > 0 } text ? text : null;
+
+    private static string Clip(string message) => message.Length > 500 ? message[..500] : message;
 }

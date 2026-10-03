@@ -8,10 +8,15 @@ namespace MicroFarmManager.Api.Integrations;
 /// </summary>
 public sealed class ZohoBooksOAuth
 {
-    /// <summary>Contacts, items and taxes (settings), invoices and customer payments; nothing else in the account.</summary>
+    /// <summary>
+    /// Contacts, items and taxes (settings), invoices and customer payments; nothing else in
+    /// the account. invoices.UPDATE sets a rounding adjustment on our own drafts, and
+    /// customerpayments.READ finds a payment a timed-out run already recorded.
+    /// </summary>
     public const string Scope =
         "ZohoBooks.contacts.CREATE,ZohoBooks.contacts.READ,ZohoBooks.settings.CREATE,ZohoBooks.settings.READ,"
-        + "ZohoBooks.invoices.CREATE,ZohoBooks.invoices.READ,ZohoBooks.customerpayments.CREATE";
+        + "ZohoBooks.invoices.CREATE,ZohoBooks.invoices.READ,ZohoBooks.invoices.UPDATE,"
+        + "ZohoBooks.customerpayments.CREATE,ZohoBooks.customerpayments.READ";
 
     /// <summary>Sign-in starts at the US accounts server; with multi-DC on, Zoho sends the user on to their own.</summary>
     public const string DefaultAccountsServer = "https://accounts.zoho.com";

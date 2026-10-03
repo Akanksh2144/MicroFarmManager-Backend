@@ -58,6 +58,9 @@ public static class IntegrationDatabase
         await command.ExecuteNonQueryAsync();
     }
 
+    /// <summary>A connection of the test's own, e.g. to hold a lock the way another API instance would.</summary>
+    public static ValueTask<NpgsqlConnection> OpenAsync() => AdminDataSource.Value.OpenConnectionAsync();
+
     /// <summary>Reads a single value for asserting on rows the API does not expose.</summary>
     public static async Task<T> ScalarAsync<T>(string sql, Guid id)
     {

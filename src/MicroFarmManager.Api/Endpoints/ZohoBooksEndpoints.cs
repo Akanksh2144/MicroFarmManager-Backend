@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Security.Claims;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
@@ -27,7 +29,27 @@ public static class ZohoBooksEndpoints
         string? DefaultHsnCode,
         Dictionary<string, TaxMappingInput?>? TaxMappings,
         bool? AutoSync,
-        DateOnly? SyncFrom);
+        DateOnly? SyncFrom,
+        ClearableString DeliveryFeeSacCode = default);
+
+    /// <summary>A PATCH field that tells "left out" (IsSet false) apart from null, which clears it.</summary>
+    [JsonConverter(typeof(ClearableStringConverter))]
+    public readonly record struct ClearableString(bool IsSet, string? Value);
+
+    internal sealed class ClearableStringConverter : JsonConverter<ClearableString>
+    {
+        public override bool HandleNull => true;
+
+        public override ClearableString Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.TokenType switch
+        {
+            JsonTokenType.Null => new(true, null),
+            JsonTokenType.String => new(true, reader.GetString()),
+            _ => throw new JsonException("Expected a string or null."),
+        };
+
+        public override void Write(Utf8JsonWriter writer, ClearableString value, JsonSerializerOptions options) =>
+            writer.WriteStringValue(value.Value);
+    }
 
     public static IEndpointRouteBuilder MapZohoBooksEndpoints(this IEndpointRouteBuilder app)
     {
@@ -117,98 +139,124 @@ public static class ZohoBooksEndpoints
             }
 
             var existing = await sync.LoadAsync(orgId, cancellationToken);
-            ZohoTokens tokens;
-            string apiDomain;
-            ZohoOrganization chosen;
-            bool gst;
-            Dictionary<string, ZohoBooksSync.TaxPair> suggested;
+            string? issued = null;
+            var stored = false;
             try
             {
-                tokens = await client.ExchangeCodeAsync(accountsServer, code, cancellationToken);
-                if (tokens.RefreshToken is null)
-                {
-                    throw new ZohoApiException("Zoho didn't grant offline access. Start connecting again and accept the access request.");
-                }
-
-                apiDomain = ZohoBooksOAuth.ApiDomain(tokens.ApiDomain)
-                    ?? throw new ZohoApiException("Zoho returned an API address MicroFarm Manager doesn't know. Start connecting again.");
-                var organizations = await client.ListOrganizationsAsync(new ZohoSession(apiDomain, tokens.AccessToken, null), cancellationToken);
-                chosen = organizations.FirstOrDefault(o => o.Id == existing?.ZohoOrganizationId)
-                    ?? organizations.FirstOrDefault(o => o.IsDefault)
-                    ?? organizations.FirstOrDefault()
-                    ?? throw new ZohoApiException("This Zoho account has no Zoho Books organization yet. Set one up in Zoho Books, then connect again.");
-                var taxes = await client.ListTaxesAsync(new ZohoSession(apiDomain, tokens.AccessToken, chosen.Id), cancellationToken);
-                gst = ZohoBooksSync.IsGstOrganization(taxes);
-                await using var rateConn = await dataSource.OpenConnectionAsync(cancellationToken);
-                suggested = ZohoBooksSync.SuggestTaxes(await RateKeysAsync(rateConn, orgId, null, cancellationToken), taxes, gst);
-            }
-            catch (ZohoApiException exception)
-            {
-                return Results.Problem(exception.Message, statusCode: StatusCodes.Status400BadRequest, title: "Zoho rejected the connection");
-            }
-
-            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            await using var tx = await conn.BeginTransactionAsync(cancellationToken);
-            if (existing is not null && existing.ZohoOrganizationId != chosen.Id)
-            {
-                await using var clear = conn.CreateCommand();
-                clear.Transaction = tx;
-                clear.CommandText = "delete from public.zoho_books_connections where id = @id";
-                clear.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, existing.Id);
-                await clear.ExecuteNonQueryAsync(cancellationToken);
-            }
-
-            await using (var upsert = conn.CreateCommand())
-            {
-                upsert.Transaction = tx;
-                upsert.CommandText = """
-                    insert into public.zoho_books_connections (
-                        organization_id, accounts_server, api_domain, zoho_organization_id, zoho_organization_name, currency_code,
-                        gst_enabled, farm_state_code, access_token_ciphertext, access_token_expires_at, refresh_token_ciphertext,
-                        tax_map, sync_from, created_by)
-                    values (@org, @accounts, @api, @zoho_org, @zoho_name, @currency, @gst, @state, @access, @access_expires, @refresh,
-                            @map::jsonb,
-                            (select (now() at time zone coalesce(o.timezone, 'UTC'))::date from public.organizations o where o.id = @org),
-                            @user)
-                    on conflict (organization_id) do update
-                    set accounts_server = excluded.accounts_server,
-                        api_domain = excluded.api_domain,
-                        zoho_organization_name = excluded.zoho_organization_name,
-                        currency_code = excluded.currency_code,
-                        gst_enabled = excluded.gst_enabled,
-                        farm_state_code = coalesce(zoho_books_connections.farm_state_code, excluded.farm_state_code),
-                        access_token_ciphertext = excluded.access_token_ciphertext,
-                        access_token_expires_at = excluded.access_token_expires_at,
-                        refresh_token_ciphertext = excluded.refresh_token_ciphertext,
-                        tax_map = case when zoho_books_connections.tax_map = '{}'::jsonb then excluded.tax_map else zoho_books_connections.tax_map end,
-                        needs_reconnect = false,
-                        last_error = null,
-                        updated_at = now()
-                    """;
-                upsert.Parameters.AddWithValue("org", NpgsqlDbType.Uuid, orgId);
-                upsert.Parameters.AddWithValue("accounts", NpgsqlDbType.Text, accountsServer);
-                upsert.Parameters.AddWithValue("api", NpgsqlDbType.Text, apiDomain);
-                upsert.Parameters.AddWithValue("zoho_org", NpgsqlDbType.Varchar, chosen.Id);
-                upsert.Parameters.AddWithValue("zoho_name", NpgsqlDbType.Varchar, (object?)Clip(chosen.Name, 255) ?? DBNull.Value);
-                upsert.Parameters.AddWithValue("currency", NpgsqlDbType.Char, (object?)Currency(chosen.CurrencyCode) ?? DBNull.Value);
-                upsert.Parameters.AddWithValue("gst", NpgsqlDbType.Boolean, gst);
-                upsert.Parameters.AddWithValue("state", NpgsqlDbType.Char, (object?)await FacilityStateAsync(conn, tx, orgId, cancellationToken) ?? DBNull.Value);
-                upsert.Parameters.AddWithValue("access", NpgsqlDbType.Bytea, secrets.Seal(tokens.AccessToken, ZohoBooksSync.AccessContext(orgId)));
-                upsert.Parameters.AddWithValue("access_expires", NpgsqlDbType.TimestampTz, tokens.AccessTokenExpiresAt);
-                upsert.Parameters.AddWithValue("refresh", NpgsqlDbType.Bytea, secrets.Seal(tokens.RefreshToken!, ZohoBooksSync.RefreshContext(orgId)));
-                upsert.Parameters.AddWithValue("map", NpgsqlDbType.Text, ZohoBooksSync.SerializeTaxMap(suggested));
-                upsert.Parameters.AddWithValue("user", NpgsqlDbType.Uuid, (object?)callerId ?? DBNull.Value);
+                ZohoTokens tokens;
+                string apiDomain;
+                ZohoOrganization chosen;
+                bool gst;
+                Dictionary<string, ZohoBooksSync.TaxPair> suggested;
                 try
                 {
-                    await upsert.ExecuteNonQueryAsync(cancellationToken);
+                    tokens = await client.ExchangeCodeAsync(accountsServer, code, cancellationToken);
+                    issued = tokens.RefreshToken;
+                    if (tokens.RefreshToken is null)
+                    {
+                        throw new ZohoApiException("Zoho didn't grant offline access. Start connecting again and accept the access request.");
+                    }
+
+                    apiDomain = ZohoBooksOAuth.ApiDomain(tokens.ApiDomain)
+                        ?? throw new ZohoApiException("Zoho returned an API address MicroFarm Manager doesn't know. Start connecting again.");
+                    var organizations = await client.ListOrganizationsAsync(new ZohoSession(apiDomain, tokens.AccessToken, null), cancellationToken);
+                    chosen = organizations.FirstOrDefault(o => o.Id == existing?.ZohoOrganizationId)
+                        ?? organizations.FirstOrDefault(o => o.IsDefault)
+                        ?? organizations.FirstOrDefault()
+                        ?? throw new ZohoApiException("This Zoho account has no Zoho Books organization yet. Set one up in Zoho Books, then connect again.");
+                    var taxes = await client.ListTaxesAsync(new ZohoSession(apiDomain, tokens.AccessToken, chosen.Id), cancellationToken);
+                    gst = ZohoBooksSync.IsGstOrganization(taxes);
+                    await using var rateConn = await dataSource.OpenConnectionAsync(cancellationToken);
+                    suggested = ZohoBooksSync.SuggestTaxes(await RateKeysAsync(rateConn, orgId, null, cancellationToken), taxes, gst);
                 }
-                catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+                catch (ZohoApiException exception)
                 {
-                    return AlreadyConnected();
+                    return Results.Problem(exception.Message, statusCode: StatusCodes.Status400BadRequest, title: "Zoho rejected the connection");
+                }
+
+                await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+                await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+                if (existing is not null && existing.ZohoOrganizationId != chosen.Id)
+                {
+                    if (!await ZohoBooksSync.TryLockForChangeAsync(conn, tx, existing.Id, cancellationToken))
+                    {
+                        return SyncRunning();
+                    }
+
+                    await using var clear = conn.CreateCommand();
+                    clear.Transaction = tx;
+                    clear.CommandText = "delete from public.zoho_books_connections where id = @id";
+                    clear.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, existing.Id);
+                    await clear.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                await using (var upsert = conn.CreateCommand())
+                {
+                    upsert.Transaction = tx;
+                    upsert.CommandText = """
+                        insert into public.zoho_books_connections (
+                            organization_id, accounts_server, api_domain, zoho_organization_id, zoho_organization_name, currency_code,
+                            gst_enabled, farm_state_code, access_token_ciphertext, access_token_expires_at, refresh_token_ciphertext,
+                            tax_map, sync_from, created_by)
+                        values (@org, @accounts, @api, @zoho_org, @zoho_name, @currency, @gst, @state, @access, @access_expires, @refresh,
+                                @map::jsonb,
+                                (select (now() at time zone coalesce(o.timezone, 'UTC'))::date from public.organizations o where o.id = @org),
+                                @user)
+                        on conflict (organization_id) do update
+                        set accounts_server = excluded.accounts_server,
+                            api_domain = excluded.api_domain,
+                            zoho_organization_name = excluded.zoho_organization_name,
+                            currency_code = excluded.currency_code,
+                            gst_enabled = excluded.gst_enabled,
+                            farm_state_code = coalesce(zoho_books_connections.farm_state_code, excluded.farm_state_code),
+                            access_token_ciphertext = excluded.access_token_ciphertext,
+                            access_token_expires_at = excluded.access_token_expires_at,
+                            refresh_token_ciphertext = excluded.refresh_token_ciphertext,
+                            tax_map = case when zoho_books_connections.tax_map = '{}'::jsonb then excluded.tax_map else zoho_books_connections.tax_map end,
+                            needs_reconnect = false,
+                            last_error = null,
+                            updated_at = now()
+                        """;
+                    upsert.Parameters.AddWithValue("org", NpgsqlDbType.Uuid, orgId);
+                    upsert.Parameters.AddWithValue("accounts", NpgsqlDbType.Text, accountsServer);
+                    upsert.Parameters.AddWithValue("api", NpgsqlDbType.Text, apiDomain);
+                    upsert.Parameters.AddWithValue("zoho_org", NpgsqlDbType.Varchar, chosen.Id);
+                    upsert.Parameters.AddWithValue("zoho_name", NpgsqlDbType.Varchar, (object?)Clip(chosen.Name, 255) ?? DBNull.Value);
+                    upsert.Parameters.AddWithValue("currency", NpgsqlDbType.Char, (object?)Currency(chosen.CurrencyCode) ?? DBNull.Value);
+                    upsert.Parameters.AddWithValue("gst", NpgsqlDbType.Boolean, gst);
+                    upsert.Parameters.AddWithValue("state", NpgsqlDbType.Char, (object?)await FacilityStateAsync(conn, tx, orgId, cancellationToken) ?? DBNull.Value);
+                    upsert.Parameters.AddWithValue("access", NpgsqlDbType.Bytea, secrets.Seal(tokens.AccessToken, ZohoBooksSync.AccessContext(orgId)));
+                    upsert.Parameters.AddWithValue("access_expires", NpgsqlDbType.TimestampTz, tokens.AccessTokenExpiresAt);
+                    upsert.Parameters.AddWithValue("refresh", NpgsqlDbType.Bytea, secrets.Seal(tokens.RefreshToken!, ZohoBooksSync.RefreshContext(orgId)));
+                    upsert.Parameters.AddWithValue("map", NpgsqlDbType.Text, ZohoBooksSync.SerializeTaxMap(suggested));
+                    upsert.Parameters.AddWithValue("user", NpgsqlDbType.Uuid, (object?)callerId ?? DBNull.Value);
+                    try
+                    {
+                        await upsert.ExecuteNonQueryAsync(cancellationToken);
+                    }
+                    catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+                    {
+                        return AlreadyConnected();
+                    }
+                }
+
+                await tx.CommitAsync(cancellationToken);
+                stored = true;
+            }
+            finally
+            {
+                if (!stored)
+                {
+                    await RevokeQuietlyAsync(client, accountsServer, issued);
                 }
             }
 
-            await tx.CommitAsync(cancellationToken);
+            if (existing is not null
+                && OpenQuietly(secrets, existing.RefreshToken, ZohoBooksSync.RefreshContext(orgId)) is { } previous && previous != issued)
+            {
+                await RevokeQuietlyAsync(client, existing.AccountsServer, previous);
+            }
+
             return Results.Ok(await StatusAsync(dataSource, sync, oauth, orgId, cancellationToken));
         }).RequirePermission("organization:manage");
 
@@ -287,6 +335,12 @@ public static class ZohoBooksEndpoints
                 return EndpointHelpers.Invalid("defaultHsnCode", "An HSN/SAC code has 4 to 8 digits.");
             }
 
+            var sac = connection.DeliveryFeeSacCode;
+            if (request.DeliveryFeeSacCode.IsSet && !ZohoBooksSync.TrySac(request.DeliveryFeeSacCode.Value, out sac))
+            {
+                return EndpointHelpers.Invalid("deliveryFeeSacCode", "A SAC code for a service starts with 99 and has 4 to 8 digits.");
+            }
+
             if (request.SyncFrom is { } from && (from.Year < 2000 || from > DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1)))
             {
                 return EndpointHelpers.Invalid("syncFrom", "Choose a start date that isn't in the future.");
@@ -352,6 +406,11 @@ public static class ZohoBooksEndpoints
             await using var tx = await conn.BeginTransactionAsync(cancellationToken);
             if (switchTo is not null)
             {
+                if (!await ZohoBooksSync.TryLockForChangeAsync(conn, tx, connection.Id, cancellationToken))
+                {
+                    return SyncRunning();
+                }
+
                 // Records point at the old organization's contacts, items and invoices.
                 await using var clear = conn.CreateCommand();
                 clear.Transaction = tx;
@@ -366,7 +425,7 @@ public static class ZohoBooksEndpoints
                 update.CommandText = """
                     update public.zoho_books_connections
                     set zoho_organization_id = @zoho_org, zoho_organization_name = @zoho_name, currency_code = @currency, gst_enabled = @gst,
-                        farm_state_code = @state, default_hsn_code = @hsn, tax_map = @map::jsonb,
+                        farm_state_code = @state, default_hsn_code = @hsn, delivery_fee_sac_code = @sac, tax_map = @map::jsonb,
                         auto_sync = coalesce(@auto, auto_sync), sync_from = coalesce(@from, sync_from),
                         last_error = case when @switched then null else last_error end, updated_at = now()
                     where id = @id
@@ -378,6 +437,7 @@ public static class ZohoBooksEndpoints
                 update.Parameters.AddWithValue("gst", NpgsqlDbType.Boolean, gst);
                 update.Parameters.AddWithValue("state", NpgsqlDbType.Char, (object?)stateCode ?? DBNull.Value);
                 update.Parameters.AddWithValue("hsn", NpgsqlDbType.Varchar, (object?)hsn ?? DBNull.Value);
+                update.Parameters.AddWithValue("sac", NpgsqlDbType.Varchar, (object?)sac ?? DBNull.Value);
                 update.Parameters.AddWithValue("map", NpgsqlDbType.Text, ZohoBooksSync.SerializeTaxMap(taxMap));
                 update.Parameters.AddWithValue("auto", NpgsqlDbType.Boolean, (object?)request.AutoSync ?? DBNull.Value);
                 update.Parameters.AddWithValue("from", NpgsqlDbType.Date, (object?)request.SyncFrom ?? DBNull.Value);
@@ -489,6 +549,13 @@ public static class ZohoBooksEndpoints
                 return Results.NoContent();
             }
 
+            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+            if (!await ZohoBooksSync.TryLockForChangeAsync(conn, tx, connection.Id, cancellationToken))
+            {
+                return SyncRunning();
+            }
+
             try
             {
                 await client.RevokeAsync(connection.AccountsServer, secrets.Open(connection.RefreshToken, ZohoBooksSync.RefreshContext(orgId)), cancellationToken);
@@ -498,12 +565,16 @@ public static class ZohoBooksEndpoints
                 loggerFactory.CreateLogger("ZohoBooks").LogInformation(exception, "Zoho token revoke failed for farm {FarmId}; disconnecting anyway.", orgId);
             }
 
-            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "delete from public.zoho_books_connections where id = @id and organization_id = @org";
-            cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, connection.Id);
-            cmd.Parameters.AddWithValue("org", NpgsqlDbType.Uuid, orgId);
-            await cmd.ExecuteNonQueryAsync(cancellationToken);
+            await using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "delete from public.zoho_books_connections where id = @id and organization_id = @org";
+                cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, connection.Id);
+                cmd.Parameters.AddWithValue("org", NpgsqlDbType.Uuid, orgId);
+                await cmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await tx.CommitAsync(cancellationToken);
             return Results.NoContent();
         }).RequirePermission("organization:manage");
 
@@ -516,9 +587,7 @@ public static class ZohoBooksEndpoints
         var result = await sync.SyncAsync(orgId, cancellationToken);
         if (result.Skipped)
         {
-            return result.Error is null
-                ? Results.Problem("A Zoho Books sync is already running. Try again in a minute.", statusCode: StatusCodes.Status409Conflict, title: "Sync already running")
-                : NotConnected();
+            return result.Error is null ? SyncRunning() : NotConnected();
         }
 
         return Results.Ok(new
@@ -651,6 +720,7 @@ public static class ZohoBooksEndpoints
             gstEnabled = connection.GstEnabled,
             farmStateCode = connection.FarmStateCode,
             defaultHsnCode = connection.DefaultHsnCode,
+            deliveryFeeSacCode = connection.DeliveryFeeSacCode,
             productsWithoutHsn = withoutHsn,
             taxRates = rateKeys,
             taxMappings = connection.TaxMap.ToDictionary(p => p.Key, p => new { tax = p.Value.Tax, igst = p.Value.Igst }),
@@ -681,6 +751,40 @@ public static class ZohoBooksEndpoints
         "Connect Zoho Books first.",
         statusCode: StatusCodes.Status404NotFound,
         title: "Zoho Books not connected");
+
+    private static IResult SyncRunning() => Results.Problem(
+        "A Zoho Books sync is already running. Try again in a minute.",
+        statusCode: StatusCodes.Status409Conflict,
+        title: "Sync already running");
+
+    /// <summary>Best effort: a token Zoho won't revoke now is no reason to fail what the farm asked for.</summary>
+    private static async Task RevokeQuietlyAsync(IZohoBooksClient client, string accountsServer, string? refreshToken)
+    {
+        if (refreshToken is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await client.RevokeAsync(accountsServer, refreshToken, CancellationToken.None);
+        }
+        catch (ZohoApiException)
+        {
+        }
+    }
+
+    private static string? OpenQuietly(SecretBox secrets, byte[] ciphertext, string context)
+    {
+        try
+        {
+            return secrets.Open(ciphertext, context);
+        }
+        catch (System.Security.Cryptography.CryptographicException)
+        {
+            return null;
+        }
+    }
 
     private static IResult AlreadyConnected() => Results.Problem(
         "This Zoho Books organization is already connected to another farm. Disconnect it there first.",
