@@ -127,6 +127,37 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task MembersLimitedToAnotherFacilityCannotReachItsOrdersPaymentLinks()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-facility");
+        await ConnectAsync(farm);
+        var orderId = await CreateOrderAsync(farm);
+        var linksPath = $"/api/v1/orders/{orderId}/payment-links";
+        var link = await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Created);
+        var south = (await farm.Client.PostExpectingAsync("/api/v1/facilities", new
+        {
+            name = "South Shed",
+            code = $"S{Guid.NewGuid():N}"[..8],
+            country = "IN",
+        }, HttpStatusCode.Created)).Id();
+
+        using var outsider = await FacilityMemberAsync(farm, south);
+        await outsider.SendExpectingAsync(HttpMethod.Get, linksPath, null, HttpStatusCode.NotFound);
+        await outsider.PostExpectingAsync(linksPath, new { }, HttpStatusCode.NotFound);
+        await outsider.PostExpectingAsync($"{linksPath}/{link.Id()}/refresh", new { }, HttpStatusCode.NotFound);
+        await outsider.PostExpectingAsync($"{linksPath}/{link.Id()}/cancel", new { }, HttpStatusCode.NotFound);
+        Assert.Equal("created", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.payment_links where id = @id", link.Id()));
+
+        using var insider = await FacilityMemberAsync(farm, farm.RequireFacility());
+        Assert.Equal(link.Id(), Assert.Single((await insider.GetExpectingOkAsync(linksPath)).EnumerateArray()).Id());
+        Assert.Equal(link.Id(), (await insider.PostExpectingAsync(linksPath, new { }, HttpStatusCode.OK)).Id());
+        await insider.PostExpectingAsync($"{linksPath}/{link.Id()}/refresh", new { }, HttpStatusCode.OK);
+        var cancelled = await insider.PostExpectingAsync($"{linksPath}/{link.Id()}/cancel", new { }, HttpStatusCode.OK);
+        Assert.Equal("cancelled", cancelled.Text("status"));
+    }
+
+    [IntegrationFact]
     public async Task PaymentLinksNeedRazorpayConnected()
     {
         var farm = await factory.CreateFarmAsync("rzp-none");
@@ -139,6 +170,27 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
         var status = await farm.Client.SendExpectingAsync(
             HttpMethod.Put, Path, new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
         return (status.Text("webhookSecret"), await ConnectionIdAsync(farm));
+    }
+
+    private async Task<HttpClient> FacilityMemberAsync(TestFarm farm, Guid facilityId)
+    {
+        var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var invite = await farm.Client.PostExpectingAsync("/api/v1/organization/members", new
+        {
+            email,
+            areas = new Dictionary<string, string> { ["orders"] = "edit" },
+            allFacilities = false,
+            facilityIds = new[] { facilityId },
+        }, HttpStatusCode.Created);
+        var membershipId = invite.Id();
+
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        using (var preTenant = factory.CreateClient(TestTokens.Issue(userId, email)))
+        {
+            await preTenant.PostExpectingAsync($"/api/v1/me/invitations/{membershipId}/accept", new { }, HttpStatusCode.OK);
+        }
+
+        return factory.CreateClient(TestTokens.Issue(userId, email, farm.OrganizationId, membershipId));
     }
 
     private static Task<Guid> ConnectionIdAsync(TestFarm farm) =>

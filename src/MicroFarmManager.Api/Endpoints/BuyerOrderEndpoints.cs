@@ -498,7 +498,16 @@ public static class BuyerOrderEndpoints
             ["source"] = "tatsoi",
         };
         var contact = await CheckoutContactAsync(conn, member, user, cancellationToken);
-        var link = await OpenCheckoutAsync(conn, order.FarmId, id, provider, due, cancellationToken);
+
+        // Held to commit, so a second Pay tap waits and then reuses the checkout this one creates.
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+        await using (var lockCmd = EndpointHelpers.Sql(conn, tx, "select pg_advisory_xact_lock(hashtextextended(@key, 0))"))
+        {
+            lockCmd.Parameters.AddWithValue("key", $"buyer_checkout:{id}");
+            await lockCmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        var link = await OpenCheckoutAsync(conn, tx, order.FarmId, id, provider, due, cancellationToken);
 
         if (razorpayKeys is { } keys)
         {
@@ -515,10 +524,11 @@ public static class BuyerOrderEndpoints
                 }
 
                 link = await GatewayPayments.InsertAsync(
-                    conn, null, order.FarmId, id, keys.Connection.Id, GatewayPayments.Razorpay, GatewayPayments.CheckoutKind, created.Id, null,
+                    conn, tx, order.FarmId, id, keys.Connection.Id, GatewayPayments.Razorpay, GatewayPayments.CheckoutKind, created.Id, null,
                     due, order.Currency, null, OrganizationAuthorization.CallerId(user), cancellationToken);
             }
 
+            await tx.CommitAsync(cancellationToken);
             return Results.Ok(new BuyerCheckoutResponse(
                 GatewayPayments.Razorpay,
                 link.Amount,
@@ -557,10 +567,11 @@ public static class BuyerOrderEndpoints
             }
 
             link = await GatewayPayments.InsertAsync(
-                conn, null, order.FarmId, id, stripeAccount.Connection.Id, GatewayPayments.Stripe, GatewayPayments.CheckoutKind, created.Id, created.Url,
+                conn, tx, order.FarmId, id, stripeAccount.Connection.Id, GatewayPayments.Stripe, GatewayPayments.CheckoutKind, created.Id, created.Url,
                 due, order.Currency, created.ExpiresAt, OrganizationAuthorization.CallerId(user), cancellationToken);
         }
 
+        await tx.CommitAsync(cancellationToken);
         return Results.Ok(new BuyerCheckoutResponse(
             GatewayPayments.Stripe,
             link.Amount,
@@ -1040,9 +1051,9 @@ public static class BuyerOrderEndpoints
 
     /// <summary>An unpaid checkout for the same amount the buyer can still finish (a Stripe one with time to spare).</summary>
     private static async Task<GatewayPayments.LinkRow?> OpenCheckoutAsync(
-        NpgsqlConnection conn, Guid orgId, Guid orderId, string provider, decimal amount, CancellationToken cancellationToken)
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid orgId, Guid orderId, string provider, decimal amount, CancellationToken cancellationToken)
     {
-        await using var cmd = new NpgsqlCommand($"""
+        await using var cmd = EndpointHelpers.Sql(conn, tx, $"""
             select {GatewayPayments.LinkColumns}
             from public.payment_links
             where sales_order_id = @order_id and organization_id = @org_id and kind = 'checkout' and provider = @provider
@@ -1050,7 +1061,7 @@ public static class BuyerOrderEndpoints
               and (expires_at is null or expires_at > now() + interval '15 minutes')
             order by created_at desc
             limit 1
-            """, conn);
+            """);
         cmd.Parameters.AddWithValue("order_id", orderId);
         cmd.Parameters.AddWithValue("org_id", orgId);
         cmd.Parameters.AddWithValue("provider", provider);
