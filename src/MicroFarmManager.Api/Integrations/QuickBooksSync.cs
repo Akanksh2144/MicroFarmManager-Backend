@@ -267,6 +267,13 @@ public sealed class QuickBooksSync(
                 await SetReconnectAsync(connection.Id, ex.Message, cancellationToken);
             }
         }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            logger.LogError(ex, "QuickBooks sync for farm {FarmId} failed.", connection.OrganizationId);
+            error = ex is CryptographicException
+                ? "The saved QuickBooks sign-in can't be read on the server any more. Connect QuickBooks again."
+                : "The QuickBooks sync stopped because of a server error. It will be tried again on the next sync.";
+        }
 
         await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
         await using (var cmd = conn.CreateCommand())
@@ -547,19 +554,27 @@ public sealed class QuickBooksSync(
             try
             {
                 var customerId = await CustomerAsync(payment.CustomerId, cancellationToken);
-                var body = new Dictionary<string, object>
+                var reference = payment.Reference.Length > 21 ? payment.Reference[..21] : payment.Reference;
+
+                // A run that timed out after QuickBooks saved the payment finds it here instead of recording it twice.
+                var id = await sync.Client.FindPaymentIdAsync(session, customerId, reference, cancellationToken);
+                if (id is null)
                 {
-                    ["CustomerRef"] = new { value = customerId },
-                    ["TotalAmt"] = decimal.Round(payment.Amount, 2),
-                    ["TxnDate"] = payment.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                    ["PaymentRefNum"] = payment.Reference.Length > 21 ? payment.Reference[..21] : payment.Reference,
-                    ["Line"] = new[]
+                    var body = new Dictionary<string, object>
                     {
-                        new { Amount = decimal.Round(payment.Amount, 2), LinkedTxn = new[] { new { TxnId = payment.InvoiceId, TxnType = "Invoice" } } },
-                    },
-                };
-                Put(body, "PrivateNote", payment.Note);
-                var id = await sync.Client.CreateAsync(session, "Payment", body, cancellationToken);
+                        ["CustomerRef"] = new { value = customerId },
+                        ["TotalAmt"] = decimal.Round(payment.Amount, 2),
+                        ["TxnDate"] = payment.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                        ["PaymentRefNum"] = reference,
+                        ["Line"] = new[]
+                        {
+                            new { Amount = decimal.Round(payment.Amount, 2), LinkedTxn = new[] { new { TxnId = payment.InvoiceId, TxnType = "Invoice" } } },
+                        },
+                    };
+                    Put(body, "PrivateNote", payment.Note);
+                    id = await sync.Client.CreateAsync(session, "Payment", body, cancellationToken);
+                }
+
                 await sync.RecordAsync(connection, payment.EntityType, payment.LocalId, id, null, cancellationToken);
                 return true;
             }

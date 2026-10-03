@@ -138,6 +138,34 @@ public sealed class QuickBooksIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task APaymentSavedBeforeATimeoutIsNotRecordedAgain()
+    {
+        var farm = await factory.CreateFarmAsync("qbo-timeout");
+        var realm = factory.QuickBooks.AddCompany("US", "INR");
+        await ConnectAsync(farm, realm);
+        var (orderId, _) = await CreateOrderAsync(farm);
+        await DeliverAsync(orderId, paid: true);
+
+        factory.QuickBooks.FailAfterSaving(realm, "Payment");
+        var timedOut = await SyncAsync(farm);
+        Assert.Equal(1, timedOut.GetProperty("invoices").GetInt32());
+        Assert.Equal(1, timedOut.GetProperty("failed").GetInt32());
+        Assert.Single(factory.QuickBooks.CreatedIn(realm, "Payment"));
+
+        var retried = await SyncAsync(farm);
+        Assert.Equal(1, retried.GetProperty("payments").GetInt32());
+        Assert.Equal(0, retried.GetProperty("failed").GetInt32());
+        Assert.Single(factory.QuickBooks.CreatedIn(realm, "Payment"));
+
+        // Tokens the server can no longer decrypt end the run with a message, not a server error.
+        await IntegrationDatabase.ExecuteAsync(
+            @"update public.quickbooks_connections set access_token_ciphertext = '\x00'::bytea where organization_id = @org", ("org", farm.OrganizationId));
+        var unreadable = await SyncAsync(farm);
+        Assert.Contains("can't be read", unreadable.Text("error"), StringComparison.Ordinal);
+        Assert.Contains("can't be read", unreadable.GetProperty("status").Text("lastError"), StringComparison.Ordinal);
+    }
+
+    [IntegrationFact]
     public async Task OutsideTheUsEachTaxRateNeedsAQuickBooksTaxCode()
     {
         var farm = await factory.CreateFarmAsync("qbo-uk");
