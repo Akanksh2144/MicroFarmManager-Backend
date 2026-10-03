@@ -87,6 +87,11 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(ZohoBooksSyncWorker)));
 
+            // Tests place standing orders by calling PlaceDueAsync, so the timer can't race them.
+            services.Remove(services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(StandingOrderWorker)));
+
             services.RemoveAll<IQuickBooksClient>();
             services.AddSingleton<IQuickBooksClient>(QuickBooks);
 

@@ -140,6 +140,7 @@ builder.Services.AddSingleton<ZohoBooksOAuth>();
 builder.Services.AddHttpClient<IZohoBooksClient, ZohoBooksClient>(client => client.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddScoped<ZohoBooksSync>();
 builder.Services.AddHostedService<ZohoBooksSyncWorker>();
+builder.Services.AddHostedService<StandingOrderWorker>();
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Outside Development the API refuses to start without an
@@ -291,6 +292,7 @@ app.MapBuyerOrderEndpoints();
 app.MapBuyerCreditEndpoints();
 app.MapBuyerInvoiceEndpoints();
 app.MapBuyerIssueEndpoints();
+app.MapBuyerStandingOrderEndpoints();
 app.MapMcpTokenEndpoints();
 app.MapCalendarFeedEndpoints();
 app.MapQuickBooksEndpoints();

@@ -76,18 +76,9 @@ public static partial class BuyerAccess
             return null;
         }
 
-        const string select = """
-            select m.id, m.business_id, b.name, m.role, m.location_ids, b.supplier_choice
-            from public.buyer_business_members m
-            join public.buyer_businesses b on b.id = m.business_id
-            """;
-        await using (var cmd = new NpgsqlCommand($"{select} where m.user_id = @user_id and m.status = 'active'", conn, tx))
+        if (await LoadActiveAsync(conn, tx, userId, cancellationToken) is { } member)
         {
-            cmd.Parameters.AddWithValue("user_id", userId);
-            if (await ReadAsync(cmd, cancellationToken) is { } member)
-            {
-                return member;
-            }
+            return member;
         }
 
         // Invites match the caller's confirmed email in auth.users, never a token claim.
@@ -104,7 +95,7 @@ public static partial class BuyerAccess
                 )
                 returning *
             )
-            {select.Replace("public.buyer_business_members m", "accepted m", StringComparison.Ordinal)}
+            {MemberSelect.Replace("public.buyer_business_members m", "accepted m", StringComparison.Ordinal)}
             """, conn, tx);
         accept.Parameters.AddWithValue("user_id", userId);
         try
@@ -115,6 +106,21 @@ public static partial class BuyerAccess
         {
             return null;
         }
+    }
+
+    private const string MemberSelect = """
+        select m.id, m.business_id, b.name, m.role, m.location_ids, b.supplier_choice
+        from public.buyer_business_members m
+        join public.buyer_businesses b on b.id = m.business_id
+        """;
+
+    /// <summary>The user's active membership, without accepting invites: for work done on a member's behalf.</summary>
+    public static async Task<BuyerMembership?> LoadActiveAsync(
+        NpgsqlConnection conn, NpgsqlTransaction? tx, Guid userId, CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand($"{MemberSelect} where m.user_id = @user_id and m.status = 'active'", conn, tx);
+        cmd.Parameters.AddWithValue("user_id", userId);
+        return await ReadAsync(cmd, cancellationToken);
     }
 
     private static async Task<BuyerMembership?> ReadAsync(NpgsqlCommand cmd, CancellationToken cancellationToken)

@@ -955,7 +955,7 @@ public static partial class BuyerOrderEndpoints
     public static string NewOrderNumber(DateOnly deliveryDate) =>
         $"ts-{deliveryDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8]}";
 
-    private static async Task<string?> MemberNameAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid memberId, CancellationToken cancellationToken)
+    internal static async Task<string?> MemberNameAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid memberId, CancellationToken cancellationToken)
     {
         await using var cmd = EndpointHelpers.Sql(conn, tx, """
             select coalesce(nullif(btrim(name), ''), invited_email) from public.buyer_business_members where id = @id
@@ -1035,7 +1035,7 @@ public static partial class BuyerOrderEndpoints
                    so.confirmed_at, so.in_preparation_at, so.packed_at, so.delivery_started_at, so.delivered_at,
                    bo.pay_on_delivery, inv.id, inv.balance_due,
                    boa.decided_by_name, boa.decided_at, boa.threshold, boa.expires_at,
-                   coalesce(so.delivered_at, so.updated_at)
+                   coalesce(so.delivered_at, so.updated_at), bo.standing_order_id
             from public.buyer_orders bo
             join public.sales_orders so on so.id = bo.sales_order_id and so.organization_id = bo.organization_id
             join public.organizations o on o.id = so.organization_id
@@ -1122,7 +1122,8 @@ public static partial class BuyerOrderEndpoints
                             reader.IsDBNull(33) ? null : reader.GetString(33),
                             reader.GetFieldValue<DateTimeOffset>(34),
                             null),
-                    ReportUntil: status == "delivered" ? reader.GetFieldValue<DateTimeOffset>(37) + ProblemWindow : null));
+                    ReportUntil: status == "delivered" ? reader.GetFieldValue<DateTimeOffset>(37) + ProblemWindow : null,
+                    StandingOrderId: reader.IsDBNull(38) ? null : reader.GetGuid(38)));
             }
         }
 
@@ -1257,6 +1258,7 @@ public sealed record BuyerOrderLineResponse(
 /// <param name="Problems">Problems reported with what was delivered, oldest first.</param>
 /// <param name="CanRequestChange">The caller can ask the farm for a change now.</param>
 /// <param name="CanReport">The caller can report a problem now (until <paramref name="ReportUntil"/>).</param>
+/// <param name="StandingOrderId">The standing order that placed it, if one did.</param>
 public sealed record BuyerOrderResponse(
     Guid Id,
     string Number,
@@ -1294,7 +1296,8 @@ public sealed record BuyerOrderResponse(
     IReadOnlyList<BuyerProblemResponse>? Problems = null,
     bool CanRequestChange = false,
     bool CanReport = false,
-    DateTimeOffset? ReportUntil = null);
+    DateTimeOffset? ReportUntil = null,
+    Guid? StandingOrderId = null);
 
 /// <param name="Status">pending, approved, declined (by an admin), withdrawn (by whoever placed it) or expired (the cutoff passed first).</param>
 /// <param name="Threshold">The outlet's approval threshold the order was over (before tax, with the delivery fee).</param>
