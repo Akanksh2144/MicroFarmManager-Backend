@@ -919,7 +919,11 @@ public static partial class BuyerOrderEndpoints
                 insert.Parameters.AddWithValue("facility_id", outlet.FacilityId);
                 insert.Parameters.AddWithValue("customer_id", outlet.CustomerId);
                 insert.Parameters.AddWithValue("customer_location_id", outlet.CustomerLocationId);
-                insert.Parameters.AddWithValue("order_number", attempt == 1 && orderNumber is not null ? orderNumber : NewOrderNumber(request.DeliveryDate));
+                insert.Parameters.AddWithValue(
+                    "order_number",
+                    attempt == 1 && orderNumber is not null
+                        ? orderNumber
+                        : await OrderNumbers.NextAsync(conn, tx, outlet.OrganizationId, OrderNumbers.Tatsoi, cancellationToken));
                 insert.Parameters.AddWithValue("today", outlet.Today);
                 insert.Parameters.AddWithValue("delivery_date", request.DeliveryDate);
                 insert.Parameters.AddWithValue("currency", outlet.Currency);
@@ -951,9 +955,6 @@ public static partial class BuyerOrderEndpoints
             }
         }
     }
-
-    public static string NewOrderNumber(DateOnly deliveryDate) =>
-        $"ts-{deliveryDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..8]}";
 
     internal static async Task<string?> MemberNameAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid memberId, CancellationToken cancellationToken)
     {

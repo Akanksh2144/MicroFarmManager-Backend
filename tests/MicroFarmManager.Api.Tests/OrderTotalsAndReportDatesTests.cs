@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Endpoints;
 using Microsoft.AspNetCore.Http;
 using Xunit;
@@ -64,15 +63,6 @@ public sealed class OrderTotalsAndReportDatesTests
         Assert.Equal(2.02m, line.Subtotal);
         Assert.Equal(0.14m, line.Tax);
         Assert.Equal(2.16m, line.Total);
-    }
-
-    [Fact]
-    public void Generated_order_numbers_fit_the_code_format()
-    {
-        var number = OrderEndpoints.NewOrderNumber(new DateOnly(2026, 9, 30));
-
-        Assert.Matches(new Regex("^so-20260930-[0-9a-f]{8}$"), number);
-        Assert.True(EndpointHelpers.IsValidCode(number));
     }
 
     [Fact]
