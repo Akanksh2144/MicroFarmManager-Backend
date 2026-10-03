@@ -1,4 +1,4 @@
-using System.IO.Compression;
+﻿using System.IO.Compression;
 using MicroFarmManager.Api.Calendar;
 using MicroFarmManager.Api.Contracts;
 using MicroFarmManager.Api.Endpoints;
@@ -290,6 +290,7 @@ app.MapBuyerCatalogEndpoints();
 app.MapBuyerOrderEndpoints();
 app.MapBuyerCreditEndpoints();
 app.MapBuyerInvoiceEndpoints();
+app.MapBuyerIssueEndpoints();
 app.MapMcpTokenEndpoints();
 app.MapCalendarFeedEndpoints();
 app.MapQuickBooksEndpoints();

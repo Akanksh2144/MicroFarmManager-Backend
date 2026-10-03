@@ -69,6 +69,7 @@ public static partial class BuyerOrderEndpoints
         group.MapPost("/{id:guid}/decline", DeclineAsync).WithName("DeclineBuyerOrder");
         group.MapPost("/{id:guid}/payment", StartPaymentAsync).WithName("StartBuyerOrderPayment");
         group.MapPost("/{id:guid}/payment/verify", VerifyPaymentAsync).WithName("VerifyBuyerOrderPayment");
+        MapIssueRoutes(group);
         return app;
     }
 
@@ -1033,7 +1034,8 @@ public static partial class BuyerOrderEndpoints
                    so.tax_amount, bo.delivery_fee, so.total_amount, so.customer_notes, bo.po_number, bo.allow_substitutes,
                    so.confirmed_at, so.in_preparation_at, so.packed_at, so.delivery_started_at, so.delivered_at,
                    bo.pay_on_delivery, inv.id, inv.balance_due,
-                   boa.decided_by_name, boa.decided_at, boa.threshold, boa.expires_at
+                   boa.decided_by_name, boa.decided_at, boa.threshold, boa.expires_at,
+                   coalesce(so.delivered_at, so.updated_at)
             from public.buyer_orders bo
             join public.sales_orders so on so.id = bo.sales_order_id and so.organization_id = bo.organization_id
             join public.organizations o on o.id = so.organization_id
@@ -1119,7 +1121,8 @@ public static partial class BuyerOrderEndpoints
                             false,
                             reader.IsDBNull(33) ? null : reader.GetString(33),
                             reader.GetFieldValue<DateTimeOffset>(34),
-                            null)));
+                            null),
+                    ReportUntil: status == "delivered" ? reader.GetFieldValue<DateTimeOffset>(37) + ProblemWindow : null));
             }
         }
 
@@ -1153,7 +1156,16 @@ public static partial class BuyerOrderEndpoints
             }
         }
 
-        var placed = orders.Select(o => o with { Lines = lines[o.Id] });
+        var (changes, problems) = await LoadIssuesAsync(conn, tx, lines.Keys.ToArray(), cancellationToken);
+        var placed = orders.Select(o => o with
+        {
+            Lines = lines[o.Id],
+            ChangeRequest = changes.GetValueOrDefault(o.Id),
+            Problems = problems.GetValueOrDefault(o.Id) ?? [],
+            CanRequestChange = ChangeableStatuses.Contains(o.Status) && member.Role != BuyerAccess.Roles.Accounts
+                && changes.GetValueOrDefault(o.Id)?.Status != "pending",
+            CanReport = o.ReportUntil > DateTimeOffset.UtcNow,
+        });
         return holds.Count == 0
             ? placed.ToList()
             : placed.Concat(holds).OrderByDescending(o => o.DeliveryDate).ThenByDescending(o => o.PlacedAt).Take(limit).ToList();
@@ -1241,6 +1253,10 @@ public sealed record BuyerOrderLineResponse(
 /// <param name="InvoiceId">The invoice the farm issued once it was delivered.</param>
 /// <param name="AmountDue">What is left to pay: the invoice's balance once there is one, else the total less checkout payments.</param>
 /// <param name="Approval">For a staff order over the outlet's approval threshold: where its approval stands.</param>
+/// <param name="ChangeRequest">The latest change the buyer asked the farm for.</param>
+/// <param name="Problems">Problems reported with what was delivered, oldest first.</param>
+/// <param name="CanRequestChange">The caller can ask the farm for a change now.</param>
+/// <param name="CanReport">The caller can report a problem now (until <paramref name="ReportUntil"/>).</param>
 public sealed record BuyerOrderResponse(
     Guid Id,
     string Number,
@@ -1273,7 +1289,12 @@ public sealed record BuyerOrderResponse(
     IReadOnlyList<BuyerOrderStage> Progress,
     Guid? InvoiceId = null,
     decimal AmountDue = 0,
-    BuyerOrderApproval? Approval = null);
+    BuyerOrderApproval? Approval = null,
+    BuyerChangeRequestResponse? ChangeRequest = null,
+    IReadOnlyList<BuyerProblemResponse>? Problems = null,
+    bool CanRequestChange = false,
+    bool CanReport = false,
+    DateTimeOffset? ReportUntil = null);
 
 /// <param name="Status">pending, approved, declined (by an admin), withdrawn (by whoever placed it) or expired (the cutoff passed first).</param>
 /// <param name="Threshold">The outlet's approval threshold the order was over (before tax, with the delivery fee).</param>
