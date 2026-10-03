@@ -8,7 +8,8 @@ namespace MicroFarmManager.Infrastructure.Push;
 
 /// <summary>
 /// Sends what database triggers put in <c>buyer_push_outbox</c> to the Tatsoi phones
-/// of the buyer business members who cover the outlet. Rows are leased through
+/// of the buyer business members who cover the outlet, or to one member when the row
+/// names a user. Rows are leased through
 /// <c>claimed_until</c> by one auto-committed claim, so replicas never send the same
 /// row twice and no lock or transaction is held while FCM is called.
 /// </summary>
@@ -70,7 +71,7 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
         return handled;
     }
 
-    private sealed record Row(Guid Id, Guid BusinessId, Guid? LocationId, string Audience, string Title, string Body, string Data, DateTime CreatedAt);
+    private sealed record Row(Guid Id, Guid BusinessId, Guid? LocationId, string Audience, string Title, string Body, string Data, DateTime CreatedAt, Guid? UserId);
 
     private async Task<int> SendBatchAsync(CancellationToken cancellationToken)
     {
@@ -84,7 +85,7 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
                 order by created_at
                 limit @limit
                 for update skip locked)
-            returning o.id, o.buyer_business_id, o.buyer_location_id, o.audience, o.title, o.body, o.data::text, o.created_at
+            returning o.id, o.buyer_business_id, o.buyer_location_id, o.audience, o.title, o.body, o.data::text, o.created_at, o.user_id
             """))
         {
             claim.Parameters.AddWithValue("max", (short)MaxAttempts);
@@ -100,7 +101,8 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
                     reader.GetString(4),
                     reader.GetString(5),
                     reader.GetString(6),
-                    reader.GetDateTime(7)));
+                    reader.GetDateTime(7),
+                    reader.IsDBNull(8) ? null : reader.GetGuid(8)));
             }
         }
 
@@ -192,9 +194,11 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
             where m.business_id = @business
               and m.role = any(@roles)
               and (@location::uuid is null or cardinality(m.location_ids) = 0 or @location::uuid = any(m.location_ids))
+              and (@user::uuid is null or m.user_id = @user::uuid)
             """);
         command.Parameters.AddWithValue("business", row.BusinessId);
         command.Parameters.AddWithValue("roles", roles);
+        command.Parameters.Add(new NpgsqlParameter("user", NpgsqlDbType.Uuid) { Value = (object?)row.UserId ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("location", NpgsqlDbType.Uuid) { Value = (object?)row.LocationId ?? DBNull.Value });
         var tokens = new List<string>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);

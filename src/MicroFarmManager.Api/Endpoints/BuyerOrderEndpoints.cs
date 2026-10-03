@@ -18,9 +18,10 @@ namespace MicroFarmManager.Api.Endpoints;
 /// sales order (numbered ts-..., draft until the farm confirms it) priced at the outlet's
 /// prices, checked against its delivery area's days, cutoff and minimum, and its credit limit.
 /// The buyer can cancel until the farm confirms, and pay in the app when the farm has
-/// Razorpay or Stripe connected.
+/// Razorpay or Stripe connected. A staff order over the outlet's approval threshold waits
+/// for an admin first (see BuyerOrderEndpoints.Approvals.cs).
 /// </summary>
-public static class BuyerOrderEndpoints
+public static partial class BuyerOrderEndpoints
 {
     public const string AlertType = "buyer_order";
     public const string OrderEvent = "order.buyer_updated";
@@ -64,6 +65,8 @@ public static class BuyerOrderEndpoints
         group.MapPost("/", CreateAsync).WithName("PlaceBuyerOrder");
         group.MapGet("/{id:guid}", GetAsync).WithName("GetBuyerOrder");
         group.MapPost("/{id:guid}/cancel", CancelAsync).WithName("CancelBuyerOrder");
+        group.MapPost("/{id:guid}/approve", ApproveAsync).WithName("ApproveBuyerOrder");
+        group.MapPost("/{id:guid}/decline", DeclineAsync).WithName("DeclineBuyerOrder");
         group.MapPost("/{id:guid}/payment", StartPaymentAsync).WithName("StartBuyerOrderPayment");
         group.MapPost("/{id:guid}/payment/verify", VerifyPaymentAsync).WithName("VerifyBuyerOrderPayment");
         return app;
@@ -139,9 +142,6 @@ public static class BuyerOrderEndpoints
             return invalid;
         }
 
-        var note = EndpointHelpers.TrimOrNull(request.Note);
-        var poNumber = EndpointHelpers.TrimOrNull(request.PoNumber);
-        var lines = request.Lines!;
         var requestHash = Hash(request);
 
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
@@ -151,7 +151,7 @@ public static class BuyerOrderEndpoints
             return BuyerAccess.NoBusiness();
         }
 
-        if (await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, cancellationToken) is { } replay)
+        if (await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, includeHolds: true, cancellationToken) is { } replay)
         {
             return replay;
         }
@@ -165,6 +165,46 @@ public static class BuyerOrderEndpoints
         {
             return BuyerAccess.NotAllowed("You can only order for your own outlets.");
         }
+
+        var placedBy = await MemberNameAsync(conn, tx, member.MemberId, cancellationToken);
+        var placement = new Placement(
+            member, userId, placedBy, request, idempotencyKey, requestHash, Guid.NewGuid(), null, MayHold: member.Role == BuyerAccess.Roles.Staff);
+        return await PlaceAsync(conn, tx, placement, realtime, null, cancellationToken);
+    }
+
+    /// <param name="Member">Whose business it is: the member placing it, or the one approving a held order.</param>
+    /// <param name="PlacerId">The user the order is placed for.</param>
+    /// <param name="OrderNumber">The number a held order was shown with; a new one otherwise.</param>
+    /// <param name="MayHold">A staff order over the outlet's approval threshold waits for an admin instead.</param>
+    private sealed record Placement(
+        BuyerMembership Member,
+        Guid PlacerId,
+        string? PlacerName,
+        CreateRequest Request,
+        Guid Key,
+        string Hash,
+        Guid OrderId,
+        string? OrderNumber,
+        bool MayHold);
+
+    /// <summary>
+    /// Prices the order at the outlet's prices and checks its delivery date, minimum and credit, then places it
+    /// with the farm, or holds it for an admin. <paramref name="beforeCommit"/> runs in the transaction once a
+    /// farm order is placed.
+    /// </summary>
+    private static async Task<IResult> PlaceAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Placement placement,
+        IRealtimeEventService realtime,
+        Func<BuyerOrderResponse, Task>? beforeCommit,
+        CancellationToken cancellationToken)
+    {
+        var (member, request) = (placement.Member, placement.Request);
+        var (userId, idempotencyKey, requestHash) = (placement.PlacerId, placement.Key, placement.Hash);
+        var note = EndpointHelpers.TrimOrNull(request.Note);
+        var poNumber = EndpointHelpers.TrimOrNull(request.PoNumber);
+        var lines = request.Lines!;
 
         if (await BuyerCatalogEndpoints.LoadOutletAsync(conn, tx, request.FarmId, member.BusinessId, request.LocationId, cancellationToken) is not { } outlet)
         {
@@ -217,7 +257,7 @@ public static class BuyerOrderEndpoints
                 }
 
                 // A same-key retry that waited on the lock must see the order it is retrying, not count it against the limit.
-                if (await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, cancellationToken) is { } lockedReplay)
+                if (await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, placement.MayHold, cancellationToken) is { } lockedReplay)
                 {
                     return lockedReplay;
                 }
@@ -237,12 +277,21 @@ public static class BuyerOrderEndpoints
             }
         }
 
-        var placedBy = await MemberNameAsync(conn, tx, member.MemberId, cancellationToken);
-        var orderId = Guid.NewGuid();
+        if (placement.MayHold
+            && await ApprovalThresholdAsync(conn, tx, request.LocationId, cancellationToken) is { } threshold
+            && total - header.Tax > threshold)
+        {
+            var hold = new HeldOrder(outlet, products, amounts, productTotals.Subtotal, header, deliveryFee, threshold, payOnDelivery);
+            return await HoldAsync(conn, tx, placement, hold, cancellationToken);
+        }
+
+        var placedBy = placement.PlacerName;
+        var orderId = placement.OrderId;
         await tx.SaveAsync("buyer_order", cancellationToken);
         try
         {
-            await InsertSalesOrderAsync(conn, tx, outlet, orderId, request, note, poNumber, placedBy, header, deliveryFee, total, userId, cancellationToken);
+            await InsertSalesOrderAsync(
+                conn, tx, outlet, orderId, placement.OrderNumber, request, note, poNumber, placedBy, header, deliveryFee, total, userId, cancellationToken);
             for (var i = 0; i < lines.Count; i++)
             {
                 await using var insertLine = EndpointHelpers.Sql(conn, tx, """
@@ -308,13 +357,19 @@ public static class BuyerOrderEndpoints
         catch (PostgresException exception) when (exception is { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "uq_buyer_orders_idempotency" })
         {
             await tx.RollbackAsync("buyer_order", cancellationToken);
-            return await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, cancellationToken) ?? Results.Conflict();
+            return await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, includeHolds: false, cancellationToken) ?? Results.Conflict();
         }
 
         var title = BuyerOutlets.Clip($"New Tatsoi order from {member.BusinessName}", 255);
         var message = $"{outlet.OutletName} wants delivery on {request.DeliveryDate:ddd d MMM}: {lines.Count} {(lines.Count == 1 ? "product" : "products")}, {Money(total, outlet.Currency)}. Confirm or decline it in Orders.";
         var (alertId, alertAt) = await RaiseAlertAsync(conn, tx, outlet.OrganizationId, orderId, title, message, cancellationToken);
         var order = await LoadOneAsync(conn, tx, member, orderId, cancellationToken);
+        if (beforeCommit is not null)
+        {
+            await beforeCommit(order!);
+            order = await LoadOneAsync(conn, tx, member, orderId, cancellationToken);
+        }
+
         await tx.CommitAsync(cancellationToken);
 
         realtime.Publish(outlet.OrganizationId, AlertCreatedEvent.EventType, AlertCreatedEvent.Create(
@@ -335,6 +390,11 @@ public static class BuyerOrderEndpoints
         if (await BuyerAccess.LoadAsync(conn, tx, user, cancellationToken) is not { } member)
         {
             return OrganizationAuthorization.CallerId(user) is null ? Results.Unauthorized() : NotFound();
+        }
+
+        if (await WithdrawHoldAsync(conn, tx, member, OrganizationAuthorization.CallerId(user)!.Value, id, cancellationToken) is { } withdrawn)
+        {
+            return withdrawn;
         }
 
         Guid orgId;
@@ -767,14 +827,26 @@ public static class BuyerOrderEndpoints
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
     }
 
-    /// <summary>The order an earlier request with the same key placed, or a conflict when the key came with a different order.</summary>
+    /// <summary>
+    /// The order an earlier request with the same key placed (or held, with <paramref name="includeHolds"/>), or a
+    /// conflict when the key came with a different order.
+    /// </summary>
     private static async Task<IResult?> ReplayAsync(
-        NpgsqlConnection conn, NpgsqlTransaction tx, BuyerMembership member, Guid key, string requestHash, CancellationToken cancellationToken)
+        NpgsqlConnection conn, NpgsqlTransaction tx, BuyerMembership member, Guid key, string requestHash, bool includeHolds, CancellationToken cancellationToken)
     {
         await using var cmd = EndpointHelpers.Sql(conn, tx, """
-            select sales_order_id, request_hash from public.buyer_orders
-            where buyer_business_id = @business_id and idempotency_key = @key
+            select id, request_hash
+            from (
+                select sales_order_id as id, request_hash, 0 as rank from public.buyer_orders
+                where buyer_business_id = @business_id and idempotency_key = @key
+                union all
+                select id, request_hash, 1 from public.buyer_order_approvals
+                where @include_holds and buyer_business_id = @business_id and idempotency_key = @key
+            ) placed
+            order by rank
+            limit 1
             """);
+        cmd.Parameters.AddWithValue("include_holds", includeHolds);
         cmd.Parameters.AddWithValue("business_id", member.BusinessId);
         cmd.Parameters.AddWithValue("key", key);
         Guid orderId;
@@ -804,6 +876,7 @@ public static class BuyerOrderEndpoints
         NpgsqlTransaction tx,
         FarmOutlet outlet,
         Guid orderId,
+        string? orderNumber,
         CreateRequest request,
         string? note,
         string? poNumber,
@@ -845,7 +918,7 @@ public static class BuyerOrderEndpoints
                 insert.Parameters.AddWithValue("facility_id", outlet.FacilityId);
                 insert.Parameters.AddWithValue("customer_id", outlet.CustomerId);
                 insert.Parameters.AddWithValue("customer_location_id", outlet.CustomerLocationId);
-                insert.Parameters.AddWithValue("order_number", NewOrderNumber(request.DeliveryDate));
+                insert.Parameters.AddWithValue("order_number", attempt == 1 && orderNumber is not null ? orderNumber : NewOrderNumber(request.DeliveryDate));
                 insert.Parameters.AddWithValue("today", outlet.Today);
                 insert.Parameters.AddWithValue("delivery_date", request.DeliveryDate);
                 insert.Parameters.AddWithValue("currency", outlet.Currency);
@@ -959,10 +1032,12 @@ public static class BuyerOrderEndpoints
                    so.discount_amount,
                    so.tax_amount, bo.delivery_fee, so.total_amount, so.customer_notes, bo.po_number, bo.allow_substitutes,
                    so.confirmed_at, so.in_preparation_at, so.packed_at, so.delivery_started_at, so.delivered_at,
-                   bo.pay_on_delivery, inv.id, inv.balance_due
+                   bo.pay_on_delivery, inv.id, inv.balance_due,
+                   boa.decided_by_name, boa.decided_at, boa.threshold, boa.expires_at
             from public.buyer_orders bo
             join public.sales_orders so on so.id = bo.sales_order_id and so.organization_id = bo.organization_id
             join public.organizations o on o.id = so.organization_id
+            left join public.buyer_order_approvals boa on boa.id = so.id and boa.status = 'approved'
             join public.customers c on c.id = so.customer_id
             left join public.customer_locations cl on cl.id = so.customer_location_id
             left join public.buyer_locations bl on bl.id = bo.buyer_location_id
@@ -1034,13 +1109,24 @@ public static class BuyerOrderEndpoints
                     [],
                     Progress(reader, status),
                     invoiceId,
-                    due));
+                    due,
+                    reader.IsDBNull(34)
+                        ? null
+                        : new BuyerOrderApproval(
+                            ApprovalStatuses.Approved,
+                            reader.GetDecimal(35),
+                            reader.GetFieldValue<DateTimeOffset>(36),
+                            false,
+                            reader.IsDBNull(33) ? null : reader.GetString(33),
+                            reader.GetFieldValue<DateTimeOffset>(34),
+                            null)));
             }
         }
 
+        var holds = await LoadHoldsAsync(conn, tx, member, orderId, farmId, locationId, filter, limit, cancellationToken);
         if (orders.Count == 0)
         {
-            return orders;
+            return holds;
         }
 
         var lines = orders.ToDictionary(o => o.Id, _ => new List<BuyerOrderLineResponse>());
@@ -1067,7 +1153,10 @@ public static class BuyerOrderEndpoints
             }
         }
 
-        return orders.Select(o => o with { Lines = lines[o.Id] }).ToList();
+        var placed = orders.Select(o => o with { Lines = lines[o.Id] });
+        return holds.Count == 0
+            ? placed.ToList()
+            : placed.Concat(holds).OrderByDescending(o => o.DeliveryDate).ThenByDescending(o => o.PlacedAt).Take(limit).ToList();
     }
 
     /// <summary>An unpaid checkout for the same amount the buyer can still finish (a Stripe one with time to spare).</summary>
@@ -1134,8 +1223,13 @@ public sealed record BuyerOrderLineResponse(
     decimal UnitPrice,
     decimal Total);
 
-/// <param name="Status">The farm's order status: draft (waiting for the farm), confirmed, in_preparation, packed, out_for_delivery, delivered or cancelled.</param>
-/// <param name="CancelledBy">buyer or farm (the farm declined), when cancelled.</param>
+/// <param name="Status">
+/// awaiting_approval (a staff order waiting for an admin; the farm has not seen it), then the farm's order status:
+/// draft (waiting for the farm), confirmed, in_preparation, packed, out_for_delivery, delivered or cancelled.
+/// </param>
+/// <param name="CancelledBy">
+/// buyer, farm (the farm declined), approver (an admin declined it) or expired (not approved before the cutoff), when cancelled.
+/// </param>
 /// <param name="PaymentMode">prepay, on_delivery or credit, as the farm set it for the outlet.</param>
 /// <param name="PayOnline">The order can be paid in the app now.</param>
 /// <param name="PaymentProviders">The farm's gateways the app can pay with: razorpay and/or stripe.</param>
@@ -1146,6 +1240,7 @@ public sealed record BuyerOrderLineResponse(
 /// <param name="Progress">When the farm moved it to each stage it has reached, oldest first.</param>
 /// <param name="InvoiceId">The invoice the farm issued once it was delivered.</param>
 /// <param name="AmountDue">What is left to pay: the invoice's balance once there is one, else the total less checkout payments.</param>
+/// <param name="Approval">For a staff order over the outlet's approval threshold: where its approval stands.</param>
 public sealed record BuyerOrderResponse(
     Guid Id,
     string Number,
@@ -1177,7 +1272,21 @@ public sealed record BuyerOrderResponse(
     IReadOnlyList<BuyerOrderLineResponse> Lines,
     IReadOnlyList<BuyerOrderStage> Progress,
     Guid? InvoiceId = null,
-    decimal AmountDue = 0);
+    decimal AmountDue = 0,
+    BuyerOrderApproval? Approval = null);
+
+/// <param name="Status">pending, approved, declined (by an admin), withdrawn (by whoever placed it) or expired (the cutoff passed first).</param>
+/// <param name="Threshold">The outlet's approval threshold the order was over (before tax, with the delivery fee).</param>
+/// <param name="ExpiresAt">The farm's cutoff for the delivery date.</param>
+/// <param name="CanDecide">The caller can approve or decline it now.</param>
+public sealed record BuyerOrderApproval(
+    string Status,
+    decimal Threshold,
+    DateTimeOffset ExpiresAt,
+    bool CanDecide,
+    string? DecidedBy,
+    DateTimeOffset? DecidedAt,
+    string? Reason);
 
 /// <param name="Status">confirmed, in_preparation, packed, out_for_delivery or delivered.</param>
 public sealed record BuyerOrderStage(string Status, DateTimeOffset At);

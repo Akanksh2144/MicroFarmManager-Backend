@@ -233,6 +233,33 @@ public sealed class BuyerPushIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task APushForOneMemberReachesOnlyThatMember()
+    {
+        var (outboxId, token) = await SeedOutboxRowAsync("targeted");
+        var businessId = await IntegrationDatabase.ScalarAsync<Guid>("select buyer_business_id from public.buyer_push_outbox where id = @id", outboxId);
+        var otherId = await IntegrationDatabase.CreateAuthUserAsync($"buyer-other-{Guid.NewGuid().ToString("N")[..12]}@integration.test");
+        await IntegrationDatabase.ExecuteAsync(
+            "insert into public.buyer_business_members (business_id, user_id, name, role, status) values (@business, @user, 'Other', 'admin', 'active')",
+            ("business", businessId),
+            ("user", otherId));
+        var otherToken = $"fcm-other-{Guid.NewGuid():N}";
+        await IntegrationDatabase.ExecuteAsync(
+            "insert into public.buyer_push_tokens (token, user_id, platform) values (@token, @user, 'android')", ("token", otherToken), ("user", otherId));
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.buyer_push_outbox set user_id = (select user_id from public.buyer_push_tokens where token = @token) where id = @id",
+            ("token", token),
+            ("id", outboxId));
+        var sender = new FakeSender();
+        await using var dataSource = NpgsqlDataSource.Create(IntegrationDatabase.ApiConnectionString!);
+        var worker = new BuyerPushWorker(dataSource, sender, NullLogger<BuyerPushWorker>.Instance);
+
+        await worker.DrainAsync(CancellationToken.None);
+
+        Assert.Single(sender.To(token));
+        Assert.Empty(sender.To(otherToken));
+    }
+
+    [IntegrationFact]
     public async Task APoisonPayloadDoesNotStallTheBatch()
     {
         var (poisonId, poisonToken) = await SeedOutboxRowAsync("poison", data: "[1,2]", age: TimeSpan.FromMinutes(1));
