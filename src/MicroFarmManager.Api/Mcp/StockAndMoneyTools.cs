@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Security;
 using ModelContextProtocol.Server;
 using NpgsqlTypes;
@@ -180,7 +181,7 @@ public sealed class MoneyTools(McpFarm farm)
         DateOnly? DeliveryDate,
         string Currency,
         decimal Total,
-        decimal PaidOnline);
+        decimal Paid);
 
     public sealed record UnpaidOrders(int Count, IReadOnlyList<CurrencyAmount> Outstanding, bool Truncated, IReadOnlyList<UnpaidOrder> Orders);
 
@@ -277,7 +278,7 @@ public sealed class MoneyTools(McpFarm farm)
     }
 
     [McpServerTool(Name = "unpaid_orders", Title = "Unpaid orders", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Orders not yet fully paid (drafts and cancelled excluded), oldest delivery first, with the customer's phone, the order total and what was paid through payment links; plus the total outstanding.")]
+    [Description("Orders not yet fully paid (drafts and cancelled excluded), oldest delivery first, with the customer's phone, the order total and what was paid so far (payment links plus cash, UPI or card taken by hand); plus the total outstanding.")]
     public async Task<UnpaidOrders> ListUnpaidOrders(
         [Description("At most this many orders (1-200, default 50).")] int? limit = null,
         CancellationToken cancellationToken = default)
@@ -307,8 +308,7 @@ public sealed class MoneyTools(McpFarm farm)
             $"""
             select o.order_number, coalesce(c.name, o.delivery_recipient_name), coalesce(c.phone, o.delivery_phone),
                    o.status::text, o.payment_status::text, o.order_date, o.target_delivery_date, o.currency, o.total_amount,
-                   coalesce((select sum(pl.amount_paid) from public.payment_links pl
-                              where pl.sales_order_id = o.id and pl.organization_id = o.organization_id), 0)
+                   {OrderPayments.PaidSql("o")}
             from public.sales_orders o
             left join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             where {unpaid}

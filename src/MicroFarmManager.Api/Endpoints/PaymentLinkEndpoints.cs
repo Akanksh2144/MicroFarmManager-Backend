@@ -137,7 +137,7 @@ public static class PaymentLinkEndpoints
                         $"Cancel it to send a {GatewayPayments.DisplayName(provider)} link instead.");
             }
 
-            var paidSoFar = await PaidSoFarAsync(conn, orgId, orderId, cancellationToken);
+            var paidSoFar = await OrderPayments.PaidSoFarAsync(conn, null, orgId, orderId, cancellationToken);
             var amount = order.TotalAmount - paidSoFar;
             if (amount < 1m)
             {
@@ -373,18 +373,6 @@ public static class PaymentLinkEndpoints
         cmd.Parameters.AddWithValue("org_id", organizationId);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? GatewayPayments.ReadLink(reader) : null;
-    }
-
-    private static async Task<decimal> PaidSoFarAsync(NpgsqlConnection conn, Guid organizationId, Guid orderId, CancellationToken cancellationToken)
-    {
-        await using var cmd = new NpgsqlCommand("""
-            select coalesce(sum(amount_paid), 0)
-            from public.payment_links
-            where sales_order_id = @order_id and organization_id = @org_id
-            """, conn);
-        cmd.Parameters.AddWithValue("order_id", orderId);
-        cmd.Parameters.AddWithValue("org_id", organizationId);
-        return (decimal)(await cmd.ExecuteScalarAsync(cancellationToken))!;
     }
 
     /// <summary>The order is this farm's and sits in a facility the caller can see.</summary>
