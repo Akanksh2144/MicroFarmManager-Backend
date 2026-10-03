@@ -1,6 +1,8 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
+using Npgsql;
 using Xunit;
 
 namespace MicroFarmManager.IntegrationTests;
@@ -142,6 +144,35 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
         var request = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect/requests")).EnumerateArray());
         Assert.Equal(sent.Id(), request.Id());
         Assert.Equal("Koramangala", Assert.Single(request.GetProperty("outlets").EnumerateArray()).Text("name"));
+    }
+
+    [IntegrationFact]
+    public async Task InvitesJoinOnTheConfirmedSignInEmailNotTheTokenClaim()
+    {
+        var (admin, _) = await CreateBuyerAsync("invite-admin");
+        using var _admin = admin;
+        await admin.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = "Invite check",
+            locations = new[] { Outlet("Kondapur", "500084") },
+        }, HttpStatusCode.Created);
+        var invitedEmail = $"invitee-{Guid.NewGuid().ToString("N")[..10]}@integration.test";
+        await admin.PostExpectingAsync("/api/v1/buyer/business/members", new { email = invitedEmail, name = "Meera", role = "accounts" }, HttpStatusCode.OK);
+
+        var impostorId = await IntegrationDatabase.CreateAuthUserAsync($"impostor-{Guid.NewGuid().ToString("N")[..10]}@integration.test");
+        using (var impostor = factory.CreateClient(TestTokens.Issue(impostorId, invitedEmail)))
+        {
+            await impostor.SendExpectingAsync(HttpMethod.Get, "/api/v1/buyer/business", null, HttpStatusCode.NotFound);
+        }
+
+        var inviteeId = await IntegrationDatabase.CreateAuthUserAsync(invitedEmail);
+        await IntegrationDatabase.ExecuteAsync("update auth.users set email_confirmed_at = null where id = @id", ("id", inviteeId));
+        using var invitee = factory.CreateClient(TestTokens.Issue(inviteeId, invitedEmail));
+        await invitee.SendExpectingAsync(HttpMethod.Get, "/api/v1/buyer/business", null, HttpStatusCode.NotFound);
+
+        await IntegrationDatabase.ExecuteAsync("update auth.users set email_confirmed_at = now() where id = @id", ("id", inviteeId));
+        var joined = await invitee.GetExpectingOkAsync("/api/v1/buyer/business");
+        Assert.Equal("accounts", joined.GetProperty("me").Text("role"));
     }
 
     [IntegrationFact]
@@ -384,6 +415,72 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task TwoAdminsDemotingEachOtherAtOnceLeaveOneAdmin()
+    {
+        var (first, _) = await CreateBuyerAsync("admins-first");
+        using var _first = first;
+        var business = await first.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = "Two admins",
+            locations = new[] { Outlet("Kondapur", "500084") },
+        }, HttpStatusCode.Created);
+        var firstMemberId = business.GetProperty("me").GetProperty("memberId").GetGuid();
+        var (second, secondUserId) = await CreateBuyerAsync("admins-second");
+        using var _second = second;
+        var secondMemberId = await IntegrationDatabase.ScalarAsync<Guid>(
+            $"insert into public.buyer_business_members (business_id, user_id, name, role, status) values (@id, '{secondUserId}', 'Second', 'admin', 'active') returning id",
+            business.Id());
+
+        async Task<HttpStatusCode> Demote(HttpClient admin, Guid memberId)
+        {
+            using var response = await admin.PatchAsJsonAsync($"/api/v1/buyer/business/members/{memberId}", new { role = "accounts" });
+            return response.StatusCode;
+        }
+
+        // Both demotions queue behind a held lock on the business, so they always overlap.
+        await using var blocker = new NpgsqlConnection(IntegrationDatabase.ConnectionString);
+        await blocker.OpenAsync();
+        Task<HttpStatusCode[]> demotions;
+        await using (var transaction = await blocker.BeginTransactionAsync())
+        {
+            int blockerPid;
+            await using (var lockBusiness = new NpgsqlCommand("select pg_backend_pid() from public.buyer_businesses where id = @id for update", blocker, transaction))
+            {
+                lockBusiness.Parameters.AddWithValue("id", business.Id());
+                blockerPid = (int)(await lockBusiness.ExecuteScalarAsync())!;
+            }
+
+            demotions = Task.WhenAll(Demote(first, secondMemberId), Demote(second, firstMemberId));
+            await WaitForWaitersAsync(blockerPid, 2);
+            await transaction.CommitAsync();
+        }
+
+        var results = await demotions;
+        Assert.Equal(1, results.Count(s => s == HttpStatusCode.OK));
+        Assert.Equal(1, results.Count(s => s == HttpStatusCode.Conflict));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.buyer_business_members where business_id = @id and role = 'admin' and status = 'active'", business.Id()));
+    }
+
+    [IntegrationFact]
+    public async Task TheLastAdminCannotBeDemotedOrRemoved()
+    {
+        var (admin, _) = await CreateBuyerAsync("last-admin");
+        using var _admin = admin;
+        var business = await admin.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = "One admin",
+            locations = new[] { Outlet("Kondapur", "500084") },
+        }, HttpStatusCode.Created);
+        var memberId = business.GetProperty("me").GetProperty("memberId").GetGuid();
+
+        await admin.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/buyer/business/members/{memberId}", new { role = "accounts" }, HttpStatusCode.Conflict);
+        await admin.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/buyer/business/members/{memberId}", null, HttpStatusCode.Conflict);
+        Assert.Equal("admin", await IntegrationDatabase.ScalarAsync<string>(
+            "select role::text from public.buyer_business_members where id = @id and status = 'active'", memberId));
+    }
+
+    [IntegrationFact]
     public async Task RequiredOutletAddressFieldsCannotBeBlanked()
     {
         var farm = await factory.CreateFarmAsync("outlet-required");
@@ -498,6 +595,32 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
         contactName = "Asha Rao",
         phone = "+91 98480 11223",
     };
+
+    /// <summary>Waits until this many sessions are queued, directly or behind each other, on the blocker's locks.</summary>
+    private static async Task WaitForWaitersAsync(int blockerPid, int count)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        long waiting;
+        do
+        {
+            await Task.Delay(50);
+            await using var probe = new NpgsqlConnection(IntegrationDatabase.ConnectionString);
+            await probe.OpenAsync();
+            await using var cmd = new NpgsqlCommand("""
+                with recursive waiting(pid) as (
+                    select a.pid from pg_stat_activity a where @blocker = any(pg_blocking_pids(a.pid))
+                    union
+                    select a.pid from pg_stat_activity a join waiting w on w.pid = any(pg_blocking_pids(a.pid))
+                )
+                select count(*) from waiting
+                """, probe);
+            cmd.Parameters.AddWithValue("blocker", blockerPid);
+            waiting = (long)(await cmd.ExecuteScalarAsync())!;
+        }
+        while (waiting < count && DateTime.UtcNow < deadline);
+
+        Assert.True(waiting >= count, $"Only {waiting} of {count} requests waited on the lock.");
+    }
 
     private static DateOnly NextDay(DayOfWeek day)
     {

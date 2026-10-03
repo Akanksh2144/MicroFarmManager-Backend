@@ -518,6 +518,7 @@ public static partial class BuyerBusinessEndpoints
             return BuyerAccess.NotAllowed("Only admins can change roles and outlets.");
         }
 
+        await LockBusinessAsync(conn, tx, member.BusinessId, cancellationToken);
         string currentRole;
         Guid[] currentLocations;
         await using (var load = EndpointHelpers.Sql(conn, tx, """
@@ -589,6 +590,7 @@ public static partial class BuyerBusinessEndpoints
             return BuyerAccess.NotAllowed("Only admins can remove people.");
         }
 
+        await LockBusinessAsync(conn, tx, member.BusinessId, cancellationToken);
         string role;
         await using (var load = EndpointHelpers.Sql(conn, tx, """
             select role from public.buyer_business_members
@@ -620,6 +622,14 @@ public static partial class BuyerBusinessEndpoints
 
         await tx.CommitAsync(cancellationToken);
         return Results.NoContent();
+    }
+
+    /// <summary>Held to commit, so two admins demoting or removing each other at once cannot both pass the last-admin check.</summary>
+    private static async Task LockBusinessAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid businessId, CancellationToken cancellationToken)
+    {
+        await using var cmd = EndpointHelpers.Sql(conn, tx, "select 1 from public.buyer_businesses where id = @id for update");
+        cmd.Parameters.AddWithValue("id", businessId);
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static async Task<long> AdminCountAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid businessId, CancellationToken cancellationToken)

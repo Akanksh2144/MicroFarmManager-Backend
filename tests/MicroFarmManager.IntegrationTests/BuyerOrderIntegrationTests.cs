@@ -259,6 +259,28 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task TwoPayTapsAtOnceShareOneRazorpayOrder()
+    {
+        var shop = await ShopAsync("order-pay-race");
+        using var buyer = shop.Buyer;
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/customers/{shop.CustomerId}/locations/{shop.CustomerLocationId}", new { paymentTerms = "prepaid" }, HttpStatusCode.OK);
+        var keyId = FakeRazorpayClient.NewKeyId();
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId, keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        factory.Razorpay.SlowOrders(keyId, TimeSpan.FromMilliseconds(500));
+        var order = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+
+        var taps = await Task.WhenAll(
+            buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment", new { }, HttpStatusCode.OK),
+            buyer.PostExpectingAsync($"{Orders}/{order.Id()}/payment", new { }, HttpStatusCode.OK));
+
+        Assert.Equal(taps[0].Text("razorpayOrderId"), taps[1].Text("razorpayOrderId"));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.payment_links where sales_order_id = @id", order.Id()));
+    }
+
+    [IntegrationFact]
     public async Task BuyersPickStripeWhenTheFarmTakesBothAndTheSessionMarksTheOrderPaid()
     {
         var shop = await ShopAsync("order-stripe");

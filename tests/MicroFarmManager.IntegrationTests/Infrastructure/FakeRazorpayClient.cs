@@ -12,10 +12,14 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     private readonly ConcurrentDictionary<string, RazorpayLinkRequest> _linkRequests = new();
     private readonly ConcurrentDictionary<string, RazorpayOrder> _orders = new();
     private readonly ConcurrentDictionary<string, List<RazorpayPayment>> _orderPayments = new();
+    private readonly ConcurrentDictionary<string, TimeSpan> _orderDelays = new();
 
     private static string NewId() => Guid.NewGuid().ToString("N")[..14];
 
     public static string NewKeyId() => "rzp_test_" + NewId();
+
+    /// <summary>Razorpay takes this long to create orders for the key, so overlapping requests reach it together.</summary>
+    public void SlowOrders(string keyId, TimeSpan delay) => _orderDelays[keyId] = delay;
 
     public RazorpayLinkRequest LinkRequest(string linkId) => _linkRequests[linkId];
 
@@ -72,7 +76,7 @@ public sealed class FakeRazorpayClient : IRazorpayClient
         return Task.FromResult(_links[linkId] = link with { Status = "cancelled" });
     }
 
-    public Task<RazorpayOrder> CreateOrderAsync(
+    public async Task<RazorpayOrder> CreateOrderAsync(
         RazorpayCredentials credentials,
         decimal amount,
         string currency,
@@ -81,9 +85,14 @@ public sealed class FakeRazorpayClient : IRazorpayClient
         CancellationToken cancellationToken)
     {
         Verify(credentials);
+        if (_orderDelays.TryGetValue(credentials.KeyId, out var delay))
+        {
+            await Task.Delay(delay, cancellationToken);
+        }
+
         var order = new RazorpayOrder($"order_{NewId()}", amount, 0, currency, "created");
         _orders[order.Id] = order;
-        return Task.FromResult(order);
+        return order;
     }
 
     public Task<RazorpayOrder> GetOrderAsync(RazorpayCredentials credentials, string orderId, CancellationToken cancellationToken)
