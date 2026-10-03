@@ -10,7 +10,7 @@ namespace MicroFarmManager.Api.Integrations;
 /// Records what a payment gateway (Razorpay or Stripe) reports about a payment link or
 /// checkout: the captured payments become <c>payments</c> rows, the link's status follows
 /// the gateway's, and the sales order's payment status follows what has been paid across
-/// all of its links.
+/// all of its links and the payments taken by hand (<see cref="OrderPayments"/>).
 /// </summary>
 public static class GatewayPayments
 {
@@ -227,32 +227,7 @@ public static class GatewayPayments
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        string? orderStatus;
-        await using (var order = new NpgsqlCommand("""
-            with totals as (
-                select coalesce(sum(amount_paid), 0) as paid
-                from public.payment_links
-                where sales_order_id = @order_id and organization_id = @org_id
-            )
-            update public.sales_orders so
-            set payment_status = case
-                    when totals.paid >= so.total_amount then 'paid'::public.order_payment_status
-                    else 'partially_paid'::public.order_payment_status end
-            from totals
-            where so.id = @order_id and so.organization_id = @org_id
-              and totals.paid > 0
-              and so.payment_status in ('pending', 'partially_paid')
-              and so.payment_status <> case
-                    when totals.paid >= so.total_amount then 'paid'::public.order_payment_status
-                    else 'partially_paid'::public.order_payment_status end
-            returning so.payment_status::text
-            """, conn, tx))
-        {
-            order.Parameters.AddWithValue("order_id", link.SalesOrderId);
-            order.Parameters.AddWithValue("org_id", link.OrganizationId);
-            orderStatus = await order.ExecuteScalarAsync(cancellationToken) as string;
-        }
-
+        var orderStatus = await OrderPayments.RefreshStatusAsync(conn, tx, link.OrganizationId, link.SalesOrderId, cancellationToken);
         return new Outcome(nextStatus, orderStatus, recorded);
     }
 

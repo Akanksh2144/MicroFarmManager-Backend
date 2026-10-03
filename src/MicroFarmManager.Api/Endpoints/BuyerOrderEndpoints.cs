@@ -402,10 +402,8 @@ public static partial class BuyerOrderEndpoints
         Guid locationId;
         string status;
         decimal paid;
-        await using (var load = EndpointHelpers.Sql(conn, tx, """
-            select so.organization_id, bo.buyer_location_id, so.status::text,
-                   coalesce((select sum(pl.amount_paid) from public.payment_links pl
-                             where pl.sales_order_id = so.id and pl.organization_id = so.organization_id), 0)
+        await using (var load = EndpointHelpers.Sql(conn, tx, $"""
+            select so.organization_id, bo.buyer_location_id, so.status::text, {OrderPayments.PaidSql("so")}
             from public.buyer_orders bo
             join public.sales_orders so on so.id = bo.sales_order_id and so.organization_id = bo.organization_id
             where bo.sales_order_id = @id and bo.buyer_business_id = @business_id
@@ -1023,8 +1021,7 @@ public static partial class BuyerOrderEndpoints
         await using (var cmd = new NpgsqlCommand($"""
             select so.id, so.order_number, so.organization_id, o.name, bo.buyer_location_id, coalesce(bl.name, cl.name),
                    so.status::text, bo.cancelled_by_buyer_at is not null, so.payment_status::text,
-                   coalesce((select sum(pl.amount_paid) from public.payment_links pl
-                             where pl.sales_order_id = so.id and pl.organization_id = so.organization_id), 0),
+                   {OrderPayments.PaidSql("so")},
                    coalesce(cl.payment_terms, c.payment_terms)::text, coalesce(cl.payment_terms_days, c.payment_terms_days)::int,
                    {BuyerCatalogEndpoints.PaymentProvidersSql("so.organization_id")},
                    so.target_delivery_date, bo.created_at, bo.placed_by_name, so.currency,

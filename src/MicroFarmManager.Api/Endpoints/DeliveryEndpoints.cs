@@ -25,6 +25,9 @@ public static class DeliveryEndpoints
 
     private static readonly HashSet<string> ProofTypes = ["photo", "signature"];
 
+    /// <summary>A driver takes payment once the order is packed, at the door or just after.</summary>
+    private static readonly string[] CollectStatuses = ["packed", "out_for_delivery", "delivered"];
+
     public static IEndpointRouteBuilder MapDeliveryEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/deliveries").RequireAuthorization().RequireActiveMember();
@@ -53,7 +56,7 @@ public static class DeliveryEndpoints
 
             var day = date ?? await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
 
-            await using var command = dataSource.CreateCommand("""
+            await using var command = dataSource.CreateCommand($"""
                 select o.id, o.order_number, o.status::text, o.fulfillment_status::text, o.facility_id,
                        o.target_delivery_date, c.name, o.delivery_recipient_name, o.delivery_phone,
                        o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
@@ -64,7 +67,8 @@ public static class DeliveryEndpoints
                        (select coalesce(sum(l.quantity_ordered), 0) from public.sales_order_lines l
                         where l.sales_order_id = o.id and l.line_kind = 'product')::int,
                        (select count(*) from public.delivery_proofs p where p.sales_order_id = o.id)::int,
-                       o.delivery_handback_reason, o.delivery_handback_at
+                       o.delivery_handback_reason, o.delivery_handback_at,
+                       o.total_amount, o.currency, o.payment_status::text, {OrderPayments.PaidSql("o")}
                 from public.sales_orders o
                 join public.customers c on c.id = o.customer_id
                 where o.organization_id = @org_id
@@ -117,7 +121,11 @@ public static class DeliveryEndpoints
                     reader.GetInt32(21),
                     reader.GetInt32(22),
                     Text(23),
-                    reader.IsDBNull(24) ? null : reader.GetFieldValue<DateTimeOffset>(24)));
+                    reader.IsDBNull(24) ? null : reader.GetFieldValue<DateTimeOffset>(24),
+                    reader.GetDecimal(25),
+                    reader.GetString(26).Trim(),
+                    reader.GetString(27),
+                    reader.GetDecimal(28)));
             }
 
             return Results.Ok(EndpointPaging.Truncate(http, stops, MaxStops));
@@ -520,6 +528,36 @@ public static class DeliveryEndpoints
         .RequirePermission("deliveries:complete")
         .WithIdempotency();
 
+        group.MapPost("/{id:guid}/payments", async (
+            Guid id,
+            RecordPaymentRequest request,
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            if (caller.UserId is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var (_, denied) = await AuthorizeDriverAsync(http, dataSource, permissions, orgId, id, userId, cancellationToken).ConfigureAwait(false);
+            if (denied is not null)
+            {
+                return denied;
+            }
+
+            return await OrderPayments.RecordAsync(dataSource, realtime, orgId, id, userId, request, CollectStatuses, cancellationToken)
+                .ConfigureAwait(false);
+        })
+        .WithName("CollectDeliveryPayment")
+        .RequirePermission("deliveries:complete")
+        .WithIdempotency();
+
         return app;
     }
 
@@ -612,7 +650,11 @@ public sealed record DeliveryStopResponse(
     int Units,
     int ProofCount,
     string? HandbackReason,
-    DateTimeOffset? HandbackAt);
+    DateTimeOffset? HandbackAt,
+    decimal TotalAmount,
+    string Currency,
+    string PaymentStatus,
+    decimal AmountPaid);
 
 public sealed record DriverResponse(Guid UserId, string Name);
 

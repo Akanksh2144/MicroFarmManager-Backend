@@ -283,6 +283,7 @@ app.MapWooCommerceEndpoints();
 app.MapRazorpayEndpoints();
 app.MapStripeEndpoints();
 app.MapPaymentLinkEndpoints();
+app.MapOrderPaymentEndpoints();
 app.MapWhatsAppEndpoints();
 app.MapReferralEndpoints();
 app.MapBuyerConnectEndpoints();
