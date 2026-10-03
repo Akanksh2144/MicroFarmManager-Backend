@@ -90,18 +90,16 @@ public static partial class BuyerAccess
             }
         }
 
-        if (EndpointHelpers.TrimOrNull(user.FindFirstValue("email"))?.ToLowerInvariant() is not { } email)
-        {
-            return null;
-        }
-
+        // Invites match the caller's confirmed email in auth.users, never a token claim.
         await using var accept = new NpgsqlCommand($"""
             with accepted as (
                 update public.buyer_business_members set user_id = @user_id, status = 'active'
                 where id = (
-                    select id from public.buyer_business_members
-                    where status = 'invited' and lower(invited_email) = @email
-                    order by created_at
+                    select i.id from public.buyer_business_members i
+                    join auth.users u on u.id = @user_id
+                    where i.status = 'invited' and u.email_confirmed_at is not null
+                      and lower(i.invited_email) = lower(u.email)
+                    order by i.created_at
                     limit 1
                 )
                 returning *
@@ -109,7 +107,6 @@ public static partial class BuyerAccess
             {select.Replace("public.buyer_business_members m", "accepted m", StringComparison.Ordinal)}
             """, conn, tx);
         accept.Parameters.AddWithValue("user_id", userId);
-        accept.Parameters.AddWithValue("email", email);
         try
         {
             return await ReadAsync(accept, cancellationToken);

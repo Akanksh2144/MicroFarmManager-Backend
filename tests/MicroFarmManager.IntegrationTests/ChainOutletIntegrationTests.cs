@@ -145,6 +145,35 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task InvitesJoinOnTheConfirmedSignInEmailNotTheTokenClaim()
+    {
+        var (admin, _) = await CreateBuyerAsync("invite-admin");
+        using var _admin = admin;
+        await admin.PostExpectingAsync("/api/v1/buyer/business", new
+        {
+            name = "Invite check",
+            locations = new[] { Outlet("Kondapur", "500084") },
+        }, HttpStatusCode.Created);
+        var invitedEmail = $"invitee-{Guid.NewGuid().ToString("N")[..10]}@integration.test";
+        await admin.PostExpectingAsync("/api/v1/buyer/business/members", new { email = invitedEmail, name = "Meera", role = "accounts" }, HttpStatusCode.OK);
+
+        var impostorId = await IntegrationDatabase.CreateAuthUserAsync($"impostor-{Guid.NewGuid().ToString("N")[..10]}@integration.test");
+        using (var impostor = factory.CreateClient(TestTokens.Issue(impostorId, invitedEmail)))
+        {
+            await impostor.SendExpectingAsync(HttpMethod.Get, "/api/v1/buyer/business", null, HttpStatusCode.NotFound);
+        }
+
+        var inviteeId = await IntegrationDatabase.CreateAuthUserAsync(invitedEmail);
+        await IntegrationDatabase.ExecuteAsync("update auth.users set email_confirmed_at = null where id = @id", ("id", inviteeId));
+        using var invitee = factory.CreateClient(TestTokens.Issue(inviteeId, invitedEmail));
+        await invitee.SendExpectingAsync(HttpMethod.Get, "/api/v1/buyer/business", null, HttpStatusCode.NotFound);
+
+        await IntegrationDatabase.ExecuteAsync("update auth.users set email_confirmed_at = now() where id = @id", ("id", inviteeId));
+        var joined = await invitee.GetExpectingOkAsync("/api/v1/buyer/business");
+        Assert.Equal("accounts", joined.GetProperty("me").Text("role"));
+    }
+
+    [IntegrationFact]
     public async Task OrdersUseTheOutletAddressTermsAndWarnings()
     {
         var farm = await factory.CreateFarmAsync("chain-orders");
