@@ -888,9 +888,23 @@ public static class TaskEndpoints
                 return TaskConflict($"Only completed tasks can be reopened; this task is {PgEnum.Label(task.Status)}.");
             }
 
+            string? batchStatus = null;
             if (task.BatchId.HasValue && BatchAdvancingCategories.Contains(task.Category))
             {
-                return TaskConflict("Completing this task advanced its batch, so it cannot be reopened.");
+                await db.Database.ExecuteSqlInterpolatedAsync(
+                    $"select 1 from public.batches where id = {task.BatchId.Value} and organization_id = {organizationId} for update",
+                    cancellationToken).ConfigureAwait(false);
+                var batch = await db.Batches.FirstOrDefaultAsync(b => b.Id == task.BatchId.Value, cancellationToken).ConfigureAwait(false);
+                if (batch is not null)
+                {
+                    var refusal = await StepBackAsync(db, organizationId, batch, task, cancellationToken).ConfigureAwait(false);
+                    if (refusal is not null)
+                    {
+                        return TaskConflict(refusal);
+                    }
+
+                    batchStatus = PgEnum.Label(batch.Status);
+                }
             }
 
             var now = DateTimeOffset.UtcNow;
@@ -915,6 +929,7 @@ public static class TaskEndpoints
                 batchId = task.BatchId,
                 facilityId = task.FacilityId,
                 status = PgEnum.Label(task.Status),
+                batchStatus,
             });
             var taskBatch = await TaskBatchInfo.LoadAsync(db, task.BatchId, cancellationToken).ConfigureAwait(false);
             return Results.Ok(TaskResponse.From(task, TaskDateWindow.Classify(task.DueDate, today), taskBatch));
@@ -1135,6 +1150,57 @@ public static class TaskEndpoints
 
     private static IResult TaskConflict(string detail) =>
         Results.Problem(title: "Conflict", detail: detail, statusCode: StatusCodes.Status409Conflict);
+
+    private const string LaterStepDone = "A later step on this batch is already done; reopen that step first.";
+
+    /// <summary>
+    /// Moves the batch back over the step this task completed. Only the batch's latest step can
+    /// go back, and only while the batch still carries that step's completion time; otherwise
+    /// returns why the task cannot be reopened.
+    /// </summary>
+    private static async Task<string?> StepBackAsync(
+        MicroFarmDbContext db,
+        Guid organizationId,
+        BatchRecord batch,
+        TaskRecord task,
+        CancellationToken cancellationToken)
+    {
+        var completedAt = task.CompletedAt;
+        switch (task.Category)
+        {
+            case TaskCategory.Seeding when completedAt.HasValue && batch.ActualSoakAt == completedAt:
+                if (batch.Status != BatchStatus.Soaking) return LaterStepDone;
+                batch.Status = BatchStatus.Planned;
+                batch.ActualSoakAt = null;
+                return null;
+            case TaskCategory.Germination when completedAt.HasValue && batch.ActualSowAt == completedAt:
+                if (batch.Status != BatchStatus.Germinating) return LaterStepDone;
+                batch.Status = batch.ActualSoakAt.HasValue ? BatchStatus.Soaking : BatchStatus.Planned;
+                batch.ActualSowAt = null;
+                return null;
+            case TaskCategory.LightCycle when completedAt.HasValue && batch.ActualLightAt == completedAt:
+                if (batch.Status != BatchStatus.Growing) return LaterStepDone;
+                batch.Status = BatchStatus.Germinating;
+                batch.ActualLightAt = null;
+                return null;
+            case TaskCategory.Harvest when completedAt.HasValue && batch.Status == BatchStatus.Completed && batch.CompletedAt == completedAt:
+                var discardedTrays = await db.Database
+                    .SqlQuery<bool>($"select exists (select 1 from public.batch_trays where batch_id = {batch.Id} and organization_id = {organizationId} and status = 'culled' and cull_reason = {RemainingTrays.CloseReason}) as \"Value\"")
+                    .SingleAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (discardedTrays)
+                {
+                    return "Closing this batch discarded its unharvested trays, so its harvest cannot be reopened.";
+                }
+
+                // Logged harvests stay; the batch waits for the harvest to be ticked off again.
+                batch.Status = BatchStatus.Harvesting;
+                batch.CompletedAt = null;
+                return null;
+            default:
+                return "Its batch has been changed since; adjust the batch from Production Batches instead.";
+        }
+    }
 
     private static TaskCategory? NextBatchStep(BatchRecord batch) => batch.Status switch
     {
