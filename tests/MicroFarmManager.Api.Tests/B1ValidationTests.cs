@@ -237,7 +237,8 @@ public sealed class B1ValidationTests
         var errors = ProductEndpoints.ValidateCreate(
             new CreateProductRequest { Name = "Sunflower 100g", UnitPrice = 6 },
             out var type,
-            out var sku);
+            out var sku,
+            out _);
 
         Assert.Equal("single_variety_cut", type);
         Assert.Equal("sunflower-100g", sku);

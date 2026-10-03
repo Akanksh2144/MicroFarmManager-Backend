@@ -38,6 +38,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public FakeQuickBooksClient QuickBooks { get; } = new();
 
+    public FakeZohoBooksClient ZohoBooks { get; } = new();
+
     public FakeInviteEmailSender InviteEmails { get; } = new();
 
     private readonly Lazy<Task<TestFarm>> _sharedFarm;
@@ -64,6 +66,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("QuickBooks:ClientId", "mfm-quickbooks-integration");
         builder.UseSetting("QuickBooks:ClientSecret", "quickbooks-integration-secret");
         builder.UseSetting("QuickBooks:RedirectUrl", "https://app.integration.test/integrations/quickbooks/callback");
+        builder.UseSetting("ZohoBooks:ClientId", "mfm-zoho-books-integration");
+        builder.UseSetting("ZohoBooks:ClientSecret", "zoho-books-integration-secret");
+        builder.UseSetting("ZohoBooks:RedirectUrl", "https://app.integration.test/integrations/zoho-books/callback");
 
         builder.ConfigureTestServices(services =>
         {
@@ -74,13 +79,19 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 && descriptor.ImplementationType == typeof(OperationalAlertsWorker));
             services.Remove(alertsWorker);
 
-            // Tests run QuickBooks syncs through "Sync now" so they can assert on each run.
+            // Tests run QuickBooks and Zoho Books syncs through "Sync now" so they can assert on each run.
             services.Remove(services.Single(descriptor =>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(QuickBooksSyncWorker)));
+            services.Remove(services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(ZohoBooksSyncWorker)));
 
             services.RemoveAll<IQuickBooksClient>();
             services.AddSingleton<IQuickBooksClient>(QuickBooks);
+
+            services.RemoveAll<IZohoBooksClient>();
+            services.AddSingleton<IZohoBooksClient>(ZohoBooks);
 
             services.RemoveAll<IShopifyClient>();
             services.AddSingleton<IShopifyClient>(Shopify);

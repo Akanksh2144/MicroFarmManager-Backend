@@ -136,6 +136,10 @@ builder.Services.AddSingleton<QuickBooksOAuth>();
 builder.Services.AddHttpClient<IQuickBooksClient, QuickBooksClient>(client => client.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddScoped<QuickBooksSync>();
 builder.Services.AddHostedService<QuickBooksSyncWorker>();
+builder.Services.AddSingleton<ZohoBooksOAuth>();
+builder.Services.AddHttpClient<IZohoBooksClient, ZohoBooksClient>(client => client.Timeout = TimeSpan.FromSeconds(30));
+builder.Services.AddScoped<ZohoBooksSync>();
+builder.Services.AddHostedService<ZohoBooksSyncWorker>();
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Outside Development the API refuses to start without an
@@ -288,6 +292,7 @@ app.MapBuyerCreditEndpoints();
 app.MapMcpTokenEndpoints();
 app.MapCalendarFeedEndpoints();
 app.MapQuickBooksEndpoints();
+app.MapZohoBooksEndpoints();
 app.MapMicroFarmMcp();
 app.MapBuyerDeviceEndpoints();
 app.MapDeliveryZoneEndpoints();

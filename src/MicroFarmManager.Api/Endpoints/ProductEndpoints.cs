@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
@@ -19,6 +20,8 @@ public static class ProductEndpoints
     public static readonly string[] ProductTypes = ["single_variety_cut", "blend_mix_cut", "live_tray", "bulk_cut", "other"];
 
     private static readonly string[] ViewPermissions = ["crops:view", "orders:view", "orders:create", "inventory:view"];
+
+    private const string HsnError = "An HSN/SAC code has 4 to 8 digits.";
 
     public static IEndpointRouteBuilder MapProductEndpoints(this IEndpointRouteBuilder app)
     {
@@ -80,7 +83,7 @@ public static class ProductEndpoints
             [FromServices] ITenantContext tenant,
             CancellationToken cancellationToken) =>
         {
-            var errors = ValidateCreate(request, out var productType, out var sku);
+            var errors = ValidateCreate(request, out var productType, out var sku, out var hsn);
             if (errors.Count > 0)
             {
                 return Results.ValidationProblem(errors);
@@ -93,10 +96,10 @@ public static class ProductEndpoints
                 await using (var insert = EndpointHelpers.Sql(connection, transaction, """
                     insert into public.products
                         (organization_id, name, sku, product_type, crop_variety_id, target_net_weight_grams,
-                         unit_price, currency, expected_shelf_life_days, description)
+                         unit_price, currency, expected_shelf_life_days, description, hsn_sac_code)
                     values (@org_id, @name, @sku, @product_type::product_type, @variety_id, @net_weight,
                             @unit_price, coalesce(@currency, (select currency from public.organizations where id = @org_id)),
-                            coalesce(@shelf_life, 10), @description)
+                            coalesce(@shelf_life, 10), @description, @hsn)
                     returning id
                     """))
                 {
@@ -110,7 +113,8 @@ public static class ProductEndpoints
                         .AddTyped("unit_price", NpgsqlDbType.Numeric, request.UnitPrice)
                         .AddTyped("currency", NpgsqlDbType.Char, EndpointHelpers.TrimOrNull(request.Currency)?.ToUpperInvariant())
                         .AddTyped("shelf_life", NpgsqlDbType.Smallint, request.ExpectedShelfLifeDays is { } days ? (short)days : null)
-                        .AddTyped("description", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Description));
+                        .AddTyped("description", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Description))
+                        .AddTyped("hsn", NpgsqlDbType.Varchar, hsn);
                     productId = (Guid)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
                 }
 
@@ -135,7 +139,7 @@ public static class ProductEndpoints
             [FromServices] ITenantContext tenant,
             CancellationToken cancellationToken) =>
         {
-            var errors = ValidateUpdate(request, out var sku);
+            var errors = ValidateUpdate(request, out var sku, out var hsn);
             if (errors.Count > 0)
             {
                 return Results.ValidationProblem(errors);
@@ -170,6 +174,7 @@ public static class ProductEndpoints
                         target_net_weight_grams = case when @clear_net_weight then null else coalesce(@net_weight, target_net_weight_grams) end,
                         expected_shelf_life_days = coalesce(@shelf_life, expected_shelf_life_days),
                         description = coalesce(@description, description),
+                        hsn_sac_code = case when @set_hsn then @hsn else hsn_sac_code end,
                         is_active = coalesce(@is_active, is_active)
                     where id = @id and organization_id = @org_id
                     """))
@@ -182,6 +187,8 @@ public static class ProductEndpoints
                         .AddTyped("net_weight", NpgsqlDbType.Numeric, request.TargetNetWeightGrams is > 0 ? request.TargetNetWeightGrams : null)
                         .AddTyped("shelf_life", NpgsqlDbType.Smallint, request.ExpectedShelfLifeDays is { } days ? (short)days : null)
                         .AddTyped("description", NpgsqlDbType.Text, request.Description?.Trim())
+                        .AddTyped("set_hsn", NpgsqlDbType.Boolean, request.HsnSacCode is not null)
+                        .AddTyped("hsn", NpgsqlDbType.Varchar, hsn)
                         .AddTyped("is_active", NpgsqlDbType.Boolean, request.IsActive)
                         .AddTyped("id", NpgsqlDbType.Uuid, id)
                         .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
@@ -253,9 +260,14 @@ public static class ProductEndpoints
         return app;
     }
 
-    public static Dictionary<string, string[]> ValidateCreate(CreateProductRequest request, out string productType, out string sku)
+    public static Dictionary<string, string[]> ValidateCreate(CreateProductRequest request, out string productType, out string sku, out string? hsn)
     {
         var errors = new Dictionary<string, string[]>();
+        if (!ZohoBooksSync.TryHsn(request.HsnSacCode, out hsn))
+        {
+            errors[nameof(request.HsnSacCode)] = [HsnError];
+        }
+
         var hasBlend = request.BlendItems is { Count: > 0 };
         productType = EndpointHelpers.TrimOrNull(request.ProductType)?.ToLowerInvariant()
             ?? (hasBlend ? "blend_mix_cut" : "single_variety_cut");
@@ -306,10 +318,14 @@ public static class ProductEndpoints
         return errors;
     }
 
-    public static Dictionary<string, string[]> ValidateUpdate(UpdateProductRequest request, out string? sku)
+    public static Dictionary<string, string[]> ValidateUpdate(UpdateProductRequest request, out string? sku, out string? hsn)
     {
         var errors = new Dictionary<string, string[]>();
         sku = null;
+        if (!ZohoBooksSync.TryHsn(request.HsnSacCode, out hsn))
+        {
+            errors[nameof(request.HsnSacCode)] = [HsnError];
+        }
 
         if (request.Name is not null && string.IsNullOrWhiteSpace(request.Name))
         {
@@ -421,7 +437,7 @@ public static class ProductEndpoints
                                   'notes', i.notes) order by i.percentage desc)::text
                        from public.product_recipe_items i
                        where i.product_id = p.id and i.organization_id = p.organization_id), '[]'),
-                   p.tax_rate_percent
+                   p.tax_rate_percent, p.hsn_sac_code
             from public.products p
             left join public.crop_varieties v on v.id = p.crop_variety_id and v.organization_id = p.organization_id
             where p.organization_id = @org_id and {filter}
@@ -449,7 +465,8 @@ public static class ProductEndpoints
                 reader.GetInt16(9),
                 reader.IsDBNull(10) ? null : reader.GetString(10),
                 reader.GetBoolean(11),
-                JsonSerializer.Deserialize<List<ProductBlendItem>>(reader.GetString(12), BlendJson) ?? []));
+                JsonSerializer.Deserialize<List<ProductBlendItem>>(reader.GetString(12), BlendJson) ?? [],
+                reader.IsDBNull(14) ? null : reader.GetString(14)));
         }
 
         return products;
@@ -474,7 +491,8 @@ public sealed record ProductResponse(
     int ExpectedShelfLifeDays,
     string? Description,
     bool IsActive,
-    IReadOnlyList<ProductBlendItem> BlendItems);
+    IReadOnlyList<ProductBlendItem> BlendItems,
+    string? HsnSacCode);
 
 public sealed record CreateProductRequest
 {
@@ -488,6 +506,7 @@ public sealed record CreateProductRequest
     public string? Currency { get; init; }
     public int? ExpectedShelfLifeDays { get; init; }
     public string? Description { get; init; }
+    public string? HsnSacCode { get; init; }
 }
 
 public sealed record UpdateProductRequest
@@ -500,6 +519,9 @@ public sealed record UpdateProductRequest
     public string? Description { get; init; }
     public bool? IsActive { get; init; }
     public IReadOnlyList<ProductBlendItem>? BlendItems { get; init; }
+
+    /// <summary>Null leaves the code as it is; an empty string clears it.</summary>
+    public string? HsnSacCode { get; init; }
 }
 
 public sealed record DeleteProductResponse(Guid Id, string Outcome);
