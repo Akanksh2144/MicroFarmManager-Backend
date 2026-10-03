@@ -117,6 +117,8 @@ public sealed record PlanWarningResponse
 
     public Guid? VarietyId { get; init; }
 
+    public string? VarietyName { get; init; }
+
     public DateOnly? Date { get; init; }
 
     public static PlanWarningResponse From(PlanWarning warning) => new()

@@ -156,7 +156,10 @@ public static class PlanningEndpoints
         PlanPreviewResponse response,
         CancellationToken cancellationToken)
     {
-        var varietyIds = response.Groups.Select(g => g.VarietyId).Distinct().ToList();
+        var varietyIds = response.Groups.Select(g => g.VarietyId)
+            .Concat(response.Warnings.Where(w => w.VarietyId is not null).Select(w => w.VarietyId!.Value))
+            .Distinct()
+            .ToList();
         if (varietyIds.Count == 0)
         {
             return response;
@@ -174,6 +177,11 @@ public static class PlanningEndpoints
         {
             Groups = response.Groups
                 .Select(g => g with { VarietyName = names.GetValueOrDefault(g.VarietyId) })
+                .ToList(),
+            Warnings = response.Warnings
+                .Select(w => w.VarietyId is { } id && names.TryGetValue(id, out var name)
+                    ? w with { VarietyName = name, Message = w.Message.Replace($"variety {id}", name, StringComparison.OrdinalIgnoreCase) }
+                    : w)
                 .ToList(),
         };
     }

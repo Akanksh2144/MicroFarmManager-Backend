@@ -40,6 +40,9 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
     public sealed record SowingGroup(
         string? Crop,
         string Form,
+        DateOnly StartBy,
+        bool Late,
+        DateOnly? ReadyIfStartedToday,
         DateOnly SowDate,
         DateTime? SoakStartsAt,
         DateOnly LightStartDate,
@@ -158,7 +161,7 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
     }
 
     [McpServerTool(Name = "sowing_plan", Title = "Sowing plan", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("What to soak and sow, and when, to cover confirmed orders: the same plan the Planning screen previews, from today's orders and growing batches. Nothing is created.")]
+    [Description("What to soak and sow, and when, to cover confirmed orders: the same plan the Planning screen previews, from today's orders and growing batches. Nothing is created. startBy is the first soak or sow day; when it has passed, late is true and readyIfStartedToday is when that crop would be ready if started today, so suggest packed stock, a later delivery or a smaller order instead.")]
     public async Task<SowingPlan> GetSowingPlan(
         [Description("How many days ahead to plan for (1-90, default 14).")] int? horizonDays = null,
         CancellationToken cancellationToken = default)
@@ -192,10 +195,16 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
             response.Groups
                 .OrderBy(g => g.SowDate)
                 .ThenBy(g => g.VarietyName)
-                .Select(g => new SowingGroup(
-                    g.VarietyName, g.FulfillmentForm, g.SowDate, g.SoakStartsAt, g.LightStartDate, g.HarvestDate,
-                    g.PhysicalTrays, g.DemandGrams, g.CoveredByExistingGrams, g.ProjectedOutputGrams, g.ProjectedShortfallGrams,
-                    g.Explanation))
+                .Select(g =>
+                {
+                    var startBy = g.SoakStartsAt is { } soak ? DateOnly.FromDateTime(soak) : g.SowDate;
+                    var daysLate = planDate.DayNumber - startBy.DayNumber;
+                    return new SowingGroup(
+                        g.VarietyName, g.FulfillmentForm, startBy, daysLate > 0, daysLate > 0 ? g.HarvestDate.AddDays(daysLate) : null,
+                        g.SowDate, g.SoakStartsAt, g.LightStartDate, g.HarvestDate,
+                        g.PhysicalTrays, g.DemandGrams, g.CoveredByExistingGrams, g.ProjectedOutputGrams, g.ProjectedShortfallGrams,
+                        g.Explanation);
+                })
                 .ToList(),
             response.Warnings.Select(w => w.Message).ToList());
     }

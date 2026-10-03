@@ -91,7 +91,9 @@ public sealed class McpIntegrationTests(ApiFactory factory)
     {
         var farm = await factory.CreateFarmAsync("mcp-tools");
         var customerId = await farm.CreateCustomerAsync();
-        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: 150m);
+        var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
+        await farm.CreateRecipeAsync(varietyId);
+        var productId = await farm.CreateProductAsync(varietyId, unitPrice: 150m);
         var delivery = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(3));
         var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
         {
@@ -131,7 +133,27 @@ public sealed class McpIntegrationTests(ApiFactory factory)
         Assert.Equal(1, Assert.Single(sales.GetProperty("totals").EnumerateArray()).GetProperty("orders").GetInt32());
         Assert.StartsWith("Sunflower 100g", Assert.Single(sales.GetProperty("topProducts").EnumerateArray()).Text("name"), StringComparison.Ordinal);
 
-        foreach (var tool in new[] { "sowing_plan", "list_tasks", "list_batches", "list_inventory", "packaged_stock", "open_payment_links" })
+        // Delivery in 3 days can't be grown from today: the group is late, with the date it would be ready if started now.
+        var plan = await CallAsync(client, "sowing_plan", new());
+        var group = Assert.Single(plan.GetProperty("groups").EnumerateArray());
+        Assert.True(group.GetProperty("late").GetBoolean());
+        var harvest = DateOnly.Parse(group.Text("harvestDate"));
+        var startBy = DateOnly.Parse(group.Text("startBy"));
+        var today = DateOnly.Parse(plan.Text("planningDate"));
+        Assert.Equal(harvest.AddDays(today.DayNumber - startBy.DayNumber), DateOnly.Parse(group.Text("readyIfStartedToday")));
+        var late = plan.GetProperty("warnings").EnumerateArray().Select(w => w.GetString()!).Single(w => w.StartsWith("Work for", StringComparison.Ordinal));
+        Assert.StartsWith($"Work for {group.Text("crop")} needed to start on", late, StringComparison.Ordinal);
+        Assert.DoesNotContain(varietyId.ToString(), plan.GetRawText(), StringComparison.OrdinalIgnoreCase);
+
+        foreach (var (tool, list) in new[] { ("packaged_stock", "products"), ("open_payment_links", "links") })
+        {
+            var result = await CallAsync(client, tool, new());
+            Assert.Equal(0, result.GetProperty("count").GetInt32());
+            Assert.False(result.GetProperty("truncated").GetBoolean());
+            Assert.Empty(result.GetProperty(list).EnumerateArray());
+        }
+
+        foreach (var tool in new[] { "list_tasks", "list_batches", "list_inventory" })
         {
             await CallAsync(client, tool, new());
         }

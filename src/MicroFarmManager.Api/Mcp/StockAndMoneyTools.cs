@@ -20,6 +20,10 @@ public sealed class StockTools(McpFarm farm)
 
     public sealed record PackagedProduct(string Product, int Available, int OnHand, IReadOnlyList<PackagedLot> Lots);
 
+    public sealed record PackagedStockList(int Count, bool Truncated, IReadOnlyList<PackagedProduct> Products);
+
+    private const int MaxPackagedLots = 500;
+
     [McpServerTool(Name = "list_inventory", Title = "Inventory", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description("Seed stock per crop variety (grams available across active lots) and supplies such as soil, trays and packaging, each flagged when at or below its reorder point.")]
     public async Task<Inventory> ListInventory(
@@ -95,7 +99,7 @@ public sealed class StockTools(McpFarm farm)
 
     [McpServerTool(Name = "packaged_stock", Title = "Packaged stock", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description("Packed product ready to sell, per product and lot: units on hand, reserved for orders and available, with pack and best-by dates.")]
-    public async Task<IReadOnlyList<PackagedProduct>> PackagedStock(
+    public async Task<PackagedStockList> PackagedStock(
         [Description("Only products whose name contains this text.")] string? product = null,
         [Description("Include depleted, expired, quarantined and recalled lots. Default false.")] bool includeEmpty = false,
         CancellationToken cancellationToken = default)
@@ -113,10 +117,11 @@ public sealed class StockTools(McpFarm farm)
               and (@empty or (ps.units_on_hand > 0 and ps.status in ('available', 'allocated')))
               and (@product::text is null or p.name ilike @product::text)
             order by p.name, ps.best_by_date nulls last
-            limit 500
+            limit @take
             """,
             p =>
             {
+                p.AddWithValue("take", NpgsqlDbType.Integer, MaxPackagedLots + 1);
                 p.AddWithValue("empty", NpgsqlDbType.Boolean, includeEmpty);
                 p.AddWithValue("product", NpgsqlDbType.Text, (object?)McpArgs.Like(product) ?? DBNull.Value);
             },
@@ -124,10 +129,12 @@ public sealed class StockTools(McpFarm farm)
                 r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.Day(6), r.Day(7), r.GetString(8))),
             cancellationToken);
 
-        return lots
+        var products = lots
+            .Take(MaxPackagedLots)
             .GroupBy(l => l.Product)
             .Select(g => new PackagedProduct(g.Key, g.Sum(l => l.Lot.Available), g.Sum(l => l.Lot.OnHand), g.Select(l => l.Lot).ToList()))
             .ToList();
+        return new PackagedStockList(products.Count, lots.Count > MaxPackagedLots, products);
     }
 }
 
@@ -181,6 +188,8 @@ public sealed class MoneyTools(McpFarm farm)
         string Url,
         DateTimeOffset CreatedAt,
         DateTimeOffset? ExpiresAt);
+
+    public sealed record OpenLinks(int Count, bool Truncated, IReadOnlyList<OpenLink> Links);
 
     [McpServerTool(Name = "sales_summary", Title = "Sales summary", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description("Sales for a period by order date (drafts and cancelled orders excluded): order count, revenue, tax, discounts, average order, paid vs unpaid, and the top 10 products and customers by revenue. Defaults to the last 30 days.")]
@@ -307,12 +316,13 @@ public sealed class MoneyTools(McpFarm farm)
 
     [McpServerTool(Name = "open_payment_links", Title = "Open payment links", ReadOnly = true, Idempotent = true, OpenWorld = false)]
     [Description("Razorpay and Stripe payment links and checkouts still waiting for payment, newest first, with the order, customer, amount and link.")]
-    public async Task<IReadOnlyList<OpenLink>> OpenPaymentLinks(
+    public async Task<OpenLinks> OpenPaymentLinks(
         [Description("At most this many links (1-200, default 50).")] int? limit = null,
         CancellationToken cancellationToken = default)
     {
         await farm.RequireAsync("orders", ReadAccess.Orders, cancellationToken);
-        return await farm.QueryAsync(
+        var take = McpArgs.Limit(limit);
+        var rows = await farm.QueryAsync(
             $"""
             select o.order_number, coalesce(c.name, o.delivery_recipient_name), pl.provider, pl.kind, pl.status, pl.currency,
                    pl.amount, pl.amount_paid, pl.short_url, pl.created_at, pl.expires_at
@@ -326,10 +336,12 @@ public sealed class MoneyTools(McpFarm farm)
             order by pl.created_at desc
             limit @take
             """,
-            p => p.AddWithValue("take", NpgsqlDbType.Integer, McpArgs.Limit(limit)),
+            p => p.AddWithValue("take", NpgsqlDbType.Integer, take + 1),
             r => new OpenLink(
                 r.GetString(0), r.Str(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5),
                 r.GetDecimal(6), r.GetDecimal(7), r.GetString(8), r.GetFieldValue<DateTimeOffset>(9), r.Time(10)),
             cancellationToken);
+
+        return new OpenLinks(Math.Min(rows.Count, take), rows.Count > take, rows.Take(take).ToList());
     }
 }
