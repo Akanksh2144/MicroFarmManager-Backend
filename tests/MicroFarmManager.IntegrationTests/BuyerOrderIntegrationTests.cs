@@ -75,6 +75,78 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task TheDeliveryFeeIsAnOrderLineTheFarmBillsButNeverPacks()
+    {
+        var shop = await ShopAsync("order-fee-line");
+        using var buyer = shop.Buyer;
+
+        var placed = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        var bought = Assert.Single(placed.GetProperty("lines").EnumerateArray());
+        Assert.Equal(shop.ProductId, bought.GetProperty("productId").GetGuid());
+        Assert.Equal(600m, placed.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(50m, placed.GetProperty("deliveryFee").GetDecimal());
+        Assert.Equal(650m, placed.GetProperty("total").GetDecimal());
+
+        Assert.Equal("no product|Delivery fee|2|1|1|50", await IntegrationDatabase.ScalarAsync<string>(
+            """
+            select concat_ws('|', case when product_id is null then 'no product' end, product_name, line_number,
+                             quantity_ordered, quantity_allocated, trim_scale(line_total))
+            from public.sales_order_lines where sales_order_id = @id and line_kind = 'delivery_fee'
+            """, placed.Id()));
+        var feeLineId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.sales_order_lines where sales_order_id = @id and line_kind = 'delivery_fee'", placed.Id());
+
+        async Task<JsonElement> FarmViewAsync()
+        {
+            var view = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/orders/{placed.Id()}");
+            var product = Assert.Single(view.GetProperty("lines").EnumerateArray());
+            Assert.Equal(shop.ProductId, product.GetProperty("productId").GetGuid());
+            Assert.Equal(600m, product.GetProperty("lineTotal").GetDecimal());
+            Assert.Equal(50m, view.GetProperty("deliveryFee").GetDecimal());
+            Assert.Equal(650m, view.GetProperty("subtotalAmount").GetDecimal());
+            Assert.Equal(650m, view.GetProperty("totalAmount").GetDecimal());
+            return product;
+        }
+
+        var productLine = await FarmViewAsync();
+        var listed = (await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders")).EnumerateArray().Single(o => o.Id() == placed.Id());
+        Assert.Equal(1, listed.GetProperty("lineCount").GetInt32());
+        Assert.Equal(50m, listed.GetProperty("deliveryFee").GetDecimal());
+
+        var free = await PlaceAsync(buyer, OrderBody(shop, quantity: 7), Guid.NewGuid(), HttpStatusCode.Created);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_order_lines where sales_order_id = @id and line_kind = 'delivery_fee'", free.Id()));
+        var freeView = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/orders/{free.Id()}");
+        Assert.Equal(0m, freeView.GetProperty("deliveryFee").GetDecimal());
+        Assert.Single(freeView.GetProperty("lines").EnumerateArray());
+
+        var edited = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/orders/{placed.Id()}", new { internalNotes = "Leave at the back door" }, HttpStatusCode.OK);
+        Assert.Equal(50m, edited.GetProperty("deliveryFee").GetDecimal());
+        Assert.Equal(feeLineId, await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.sales_order_lines where sales_order_id = @id and line_kind = 'delivery_fee'", placed.Id()));
+        await FarmViewAsync();
+
+        var confirmed = await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status = "confirmed" }, HttpStatusCode.OK);
+        Assert.Equal(50m, confirmed.GetProperty("deliveryFee").GetDecimal());
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status = "in_preparation" }, HttpStatusCode.OK);
+        var lot = await CreateLotAsync(shop.Farm, shop.ProductId, units: 10);
+        await shop.Farm.Client.PostExpectingAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = feeLineId, quantity = 1, packagedStockId = lot }, HttpStatusCode.BadRequest);
+        await shop.Farm.Client.PostExpectingAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = productLine.Id(), quantity = 4, packagedStockId = lot }, HttpStatusCode.Created);
+        Assert.Equal("allocated", (await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/orders/{placed.Id()}")).Text("fulfillmentStatus"));
+
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status = "packed" }, HttpStatusCode.OK);
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{placed.Id()}/status", new { status = "delivered" }, HttpStatusCode.OK);
+        var delivered = await buyer.GetExpectingOkAsync($"{Orders}/{placed.Id()}");
+        Assert.Equal(4, Assert.Single(delivered.GetProperty("lines").EnumerateArray()).GetProperty("delivered").GetInt32());
+
+        var economics = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/reports/economics");
+        Assert.Equal(650m, economics.GetProperty("kpis").GetProperty("revenueByCurrency").GetProperty("INR").GetDecimal());
+    }
+
+    [IntegrationFact]
     public async Task BuyersCancelUntilTheFarmConfirmsAndSeeWhenTheFarmDeclines()
     {
         var shop = await ShopAsync("order-cancel");
@@ -352,6 +424,19 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
         var text = await response.Content.ReadAsStringAsync();
         Assert.True(response.StatusCode == expected, $"Expected {expected}, got {response.StatusCode}: {text}");
         return string.IsNullOrEmpty(text) ? default : JsonDocument.Parse(text).RootElement.Clone();
+    }
+
+    private static async Task<Guid> CreateLotAsync(TestFarm farm, Guid productId, int units)
+    {
+        var product = await farm.Client.GetExpectingOkAsync($"/api/v1/products/{productId}");
+        var lot = await farm.Client.PostExpectingAsync("/api/v1/packaged-stock", new
+        {
+            facilityId = farm.RequireFacility(),
+            productId,
+            primaryHarvestLogId = await farm.CreateHarvestLogAsync(product.GetProperty("cropVarietyId").GetGuid(), Math.Max(1000m, units * 200m)),
+            unitsPackaged = units,
+        }, HttpStatusCode.Created);
+        return lot.Id();
     }
 
     private static string Sign(string orderId, string paymentId, string secret) =>

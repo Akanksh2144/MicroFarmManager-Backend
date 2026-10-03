@@ -114,7 +114,7 @@ public sealed class OrderTools(McpFarm farm)
                    o.target_delivery_date, coalesce(c.name, o.delivery_recipient_name), o.currency, o.total_amount,
                    (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
                       from public.sales_order_lines l
-                     where l.sales_order_id = o.id and l.organization_id = o.organization_id)
+                     where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product')
             from public.sales_orders o
             left join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             where o.organization_id = @org
@@ -310,7 +310,7 @@ public sealed class OrderTools(McpFarm farm)
                    o.target_delivery_date, c.name, o.currency, o.total_amount,
                    (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
                       from public.sales_order_lines l
-                     where l.sales_order_id = o.id and l.organization_id = o.organization_id)
+                     where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product')
             from public.sales_orders o
             join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             where o.organization_id = @org and o.customer_id = @customer and {McpFarm.InScope("o.facility_id")}

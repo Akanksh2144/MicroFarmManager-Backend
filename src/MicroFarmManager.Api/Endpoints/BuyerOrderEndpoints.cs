@@ -6,6 +6,7 @@ using System.Text.Json;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using NpgsqlTypes;
@@ -189,8 +190,8 @@ public static class BuyerOrderEndpoints
         var amounts = lines
             .Select(l => OrderAmounts.Line(l.Quantity, products[l.ProductId].ListPrice, products[l.ProductId].TaxRatePercent, outlet.Discount))
             .ToList();
-        var header = OrderAmounts.Header(amounts);
-        var netSubtotal = header.Subtotal - header.Discount;
+        var productTotals = OrderAmounts.Header(amounts);
+        var netSubtotal = productTotals.Subtotal - productTotals.Discount;
         if (outlet.Zone is { MinimumOrder: > 0 } zone && netSubtotal < zone.MinimumOrder)
         {
             return Results.Problem(
@@ -200,7 +201,9 @@ public static class BuyerOrderEndpoints
         }
 
         var deliveryFee = outlet.DeliveryFeeFor(netSubtotal);
-        var total = header.Total + deliveryFee;
+        var feeLine = deliveryFee > 0 ? OrderAmounts.DeliveryFee(deliveryFee) : null;
+        var header = OrderAmounts.Header(feeLine is null ? amounts : [.. amounts, feeLine]);
+        var total = header.Total;
         if (outlet.PaymentMode == BuyerCatalogEndpoints.PaymentModes.Credit && outlet.CreditLimit is { } limit)
         {
             // Held to commit, so a concurrent order for the same customer sees this one before checking its own limit.
@@ -253,6 +256,24 @@ public static class BuyerOrderEndpoints
                 insertLine.Parameters.AddWithValue("discount", amounts[i].DiscountPercent);
                 insertLine.Parameters.AddWithValue("user_id", userId);
                 await insertLine.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            if (feeLine is not null)
+            {
+                await using var insertFee = EndpointHelpers.Sql(conn, tx, """
+                    insert into public.sales_order_lines (
+                        organization_id, sales_order_id, line_kind, product_id, line_number, product_name, product_sku,
+                        quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, discount_percent, updated_by_user_id)
+                    values (@org_id, @order_id, @kind, null, @line_number, @name, '', 1, 1, @price, 0, 0, @user_id)
+                    """);
+                insertFee.Parameters.AddWithValue("org_id", outlet.OrganizationId);
+                insertFee.Parameters.AddWithValue("order_id", orderId);
+                insertFee.Parameters.AddWithValue("kind", SalesOrderLineKinds.DeliveryFee);
+                insertFee.Parameters.AddWithValue("line_number", (short)(lines.Count + 1));
+                insertFee.Parameters.AddWithValue("name", SalesOrderLineKinds.DeliveryFeeName);
+                insertFee.Parameters.AddWithValue("price", feeLine.UnitPrice);
+                insertFee.Parameters.AddWithValue("user_id", userId);
+                await insertFee.ExecuteNonQueryAsync(cancellationToken);
             }
 
             await using var link = EndpointHelpers.Sql(conn, tx, """
@@ -893,7 +914,11 @@ public static class BuyerOrderEndpoints
                              where pl.sales_order_id = so.id and pl.organization_id = so.organization_id), 0),
                    coalesce(cl.payment_terms, c.payment_terms)::text, coalesce(cl.payment_terms_days, c.payment_terms_days)::int,
                    {BuyerCatalogEndpoints.PaymentProvidersSql("so.organization_id")},
-                   so.target_delivery_date, bo.created_at, bo.placed_by_name, so.currency, so.subtotal_amount, so.discount_amount,
+                   so.target_delivery_date, bo.created_at, bo.placed_by_name, so.currency,
+                   so.subtotal_amount - coalesce((select sum(fl.line_subtotal) from public.sales_order_lines fl
+                                                  where fl.sales_order_id = so.id and fl.organization_id = so.organization_id
+                                                    and fl.line_kind = 'delivery_fee'), 0),
+                   so.discount_amount,
                    so.tax_amount, bo.delivery_fee, so.total_amount, so.customer_notes, bo.po_number, bo.allow_substitutes
             from public.buyer_orders bo
             join public.sales_orders so on so.id = bo.sales_order_id and so.organization_id = bo.organization_id
@@ -971,7 +996,7 @@ public static class BuyerOrderEndpoints
             select sales_order_id, product_id, product_name, product_sku, quantity_ordered, quantity_fulfilled,
                    unit_price, discount_percent, line_total
             from public.sales_order_lines
-            where sales_order_id = any(@ids)
+            where sales_order_id = any(@ids) and line_kind = 'product'
             order by sales_order_id, line_number
             """, conn, tx))
         {
@@ -1062,7 +1087,10 @@ public sealed record BuyerOrderLineResponse(
 /// <param name="PaymentMode">prepay, on_delivery or credit, as the farm set it for the outlet.</param>
 /// <param name="PayOnline">The order can be paid in the app now.</param>
 /// <param name="PaymentProviders">The farm's gateways the app can pay with: razorpay and/or stripe.</param>
+/// <param name="Subtotal">The products before discount; the delivery fee is not in it.</param>
+/// <param name="DeliveryFee">The order's delivery fee line, which <paramref name="Lines"/> leaves out.</param>
 /// <param name="Total">Including tax and the delivery fee.</param>
+/// <param name="Lines">The products ordered.</param>
 public sealed record BuyerOrderResponse(
     Guid Id,
     string Number,

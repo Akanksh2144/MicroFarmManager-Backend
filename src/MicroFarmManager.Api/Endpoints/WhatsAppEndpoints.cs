@@ -700,7 +700,7 @@ public static partial class WhatsAppEndpoints
             select order_number, target_delivery_date, total_amount, currency::text from public.sales_orders
             where id = @id and organization_id = @org_id;
             select product_name, quantity_ordered from public.sales_order_lines
-            where sales_order_id = @id and organization_id = @org_id
+            where sales_order_id = @id and organization_id = @org_id and line_kind = 'product'
             order by line_number;
             """;
         cmd.Parameters.AddWithValue("id", orderId);

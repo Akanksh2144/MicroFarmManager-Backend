@@ -542,6 +542,7 @@ public static class ReportEndpoints
             // Orders delivered from allocations record per-line fulfilled quantities,
             // so revenue is prorated to what shipped; orders delivered through
             // packaged-stock dispatch record none and count their full line totals.
+            // A delivery fee line ships no stock and always counts in full.
             var fromDay = filter.From;
             var toDay = filter.To;
             var deliveredQuery =
@@ -555,7 +556,7 @@ public static class ReportEndpoints
                 {
                     o.Currency,
                     o.FacilityId,
-                    Amount = lineFulfilment
+                    Amount = lineFulfilment && l.ProductId != null
                         ? Math.Round((l.LineTotal ?? 0m) * l.QuantityFulfilled / l.QuantityOrdered, 2)
                         : l.LineTotal ?? 0m,
                 };

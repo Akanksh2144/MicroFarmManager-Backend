@@ -99,6 +99,45 @@ public sealed class QuickBooksIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task DeliveryFeeLinesAreInvoicedAsOneDeliveryFeeServiceItem()
+    {
+        var farm = await factory.CreateFarmAsync("qbo-fee");
+        var realm = factory.QuickBooks.AddCompany("US", "INR");
+        await ConnectAsync(farm, realm);
+
+        var (orderId, _) = await CreateOrderAsync(farm);
+        await AddDeliveryFeeAsync(orderId, 50m);
+        await DeliverAsync(orderId, paid: true);
+        var synced = await SyncAsync(farm);
+        Assert.Equal(1, synced.GetProperty("invoices").GetInt32());
+        Assert.Equal(0, synced.GetProperty("failed").GetInt32());
+
+        var items = factory.QuickBooks.CreatedIn(realm, "Item");
+        Assert.Equal(2, items.Count);
+        var feeItem = Assert.Single(items, i => i.Body.Text("Name") == "Delivery fee");
+        Assert.Equal("Service", feeItem.Body.Text("Type"));
+        Assert.Equal(50m, feeItem.Body.GetProperty("UnitPrice").GetDecimal());
+        Assert.False(feeItem.Body.GetProperty("Taxable").GetBoolean());
+
+        var invoiceLines = Assert.Single(factory.QuickBooks.CreatedIn(realm, "Invoice")).Body.GetProperty("Line").EnumerateArray().ToList();
+        Assert.Equal([450m, 50m], invoiceLines.Select(l => l.GetProperty("Amount").GetDecimal()));
+        var feeLine = invoiceLines[1];
+        Assert.Equal("Delivery fee", feeLine.Text("Description"));
+        Assert.Equal(feeItem.Id, feeLine.GetProperty("SalesItemLineDetail").GetProperty("ItemRef").Text("value"));
+        Assert.Equal(1m, feeLine.GetProperty("SalesItemLineDetail").GetProperty("Qty").GetDecimal());
+        Assert.Equal(500m, Assert.Single(factory.QuickBooks.CreatedIn(realm, "Payment")).Body.GetProperty("TotalAmt").GetDecimal());
+
+        var (secondOrder, _) = await CreateOrderAsync(farm, existingCustomer: await CustomerIdAsync(orderId));
+        await AddDeliveryFeeAsync(secondOrder, 80m);
+        await DeliverAsync(secondOrder, paid: false);
+        Assert.Equal(1, (await SyncAsync(farm)).GetProperty("invoices").GetInt32());
+        Assert.Single(factory.QuickBooks.CreatedIn(realm, "Item"), i => i.Body.Text("Name") == "Delivery fee");
+        var secondFee = factory.QuickBooks.CreatedIn(realm, "Invoice")[1].Body.GetProperty("Line")[1];
+        Assert.Equal(80m, secondFee.GetProperty("Amount").GetDecimal());
+        Assert.Equal(feeItem.Id, secondFee.GetProperty("SalesItemLineDetail").GetProperty("ItemRef").Text("value"));
+    }
+
+    [IntegrationFact]
     public async Task OutsideTheUsEachTaxRateNeedsAQuickBooksTaxCode()
     {
         var farm = await factory.CreateFarmAsync("qbo-uk");
@@ -196,6 +235,17 @@ public sealed class QuickBooksIntegrationTests(ApiFactory factory)
 
     private static Task<Guid> CustomerIdAsync(Guid orderId) =>
         IntegrationDatabase.ScalarAsync<Guid>("select customer_id from public.sales_orders where id = @id", orderId);
+
+    /// <summary>The fee line a Tatsoi order carries, added to a farm-entered order.</summary>
+    private static Task AddDeliveryFeeAsync(Guid orderId, decimal fee) => IntegrationDatabase.ExecuteAsync("""
+        with fee as (
+            insert into public.sales_order_lines (
+                organization_id, sales_order_id, line_kind, line_number, product_name, product_sku, quantity_ordered, quantity_allocated, unit_price)
+            select organization_id, id, 'delivery_fee', 2, 'Delivery fee', '', 1, 1, @fee from public.sales_orders where id = @id
+            returning sales_order_id, line_total)
+        update public.sales_orders so set subtotal_amount = subtotal_amount + fee.line_total, total_amount = total_amount + fee.line_total
+        from fee where so.id = fee.sales_order_id
+        """, ("id", orderId), ("fee", fee));
 
     private static async Task DeliverAsync(Guid orderId, bool paid)
     {

@@ -153,18 +153,24 @@ public static partial class OrderEndpoints
                 .ConfigureAwait(false);
 
             var orderIds = orders.Select(o => o.Id).ToList();
-            var lineCounts = await db.SalesOrderLines
+            var lineTotals = await db.SalesOrderLines
                 .AsNoTracking()
                 .Where(l => orderIds.Contains(l.SalesOrderId))
                 .GroupBy(l => l.SalesOrderId)
-                .Select(g => new { OrderId = g.Key, Count = g.Count() })
-                .ToDictionaryAsync(x => x.OrderId, x => x.Count, cancellationToken)
+                .Select(g => new
+                {
+                    OrderId = g.Key,
+                    Count = g.Count(l => l.LineKind == SalesOrderLineKinds.Product),
+                    DeliveryFee = g.Where(l => l.LineKind == SalesOrderLineKinds.DeliveryFee).Sum(l => l.LineTotal ?? 0m),
+                })
+                .ToDictionaryAsync(x => x.OrderId, cancellationToken)
                 .ConfigureAwait(false);
 
             var responses = orders.Select(order => OrderSummaryResponse.From(
                 order,
                 customerNames.GetValueOrDefault(order.CustomerId, "Unknown Customer"),
-                lineCounts.GetValueOrDefault(order.Id))).ToList();
+                lineTotals.GetValueOrDefault(order.Id)?.Count ?? 0,
+                lineTotals.GetValueOrDefault(order.Id)?.DeliveryFee ?? 0m)).ToList();
 
             return Results.Ok(responses);
         })
@@ -874,10 +880,14 @@ public static partial class OrderEndpoints
             .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
         var lineCount = await db.SalesOrderLines
-            .CountAsync(l => l.SalesOrderId == orderId, cancellationToken)
+            .CountAsync(l => l.SalesOrderId == orderId && l.LineKind == SalesOrderLineKinds.Product, cancellationToken)
+            .ConfigureAwait(false);
+        var deliveryFee = await db.SalesOrderLines
+            .Where(l => l.SalesOrderId == orderId && l.LineKind == SalesOrderLineKinds.DeliveryFee)
+            .SumAsync(l => l.LineTotal ?? 0m, cancellationToken)
             .ConfigureAwait(false);
 
-        return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount));
+        return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount, deliveryFee));
     }
 
     [GeneratedRegex("^[A-Z]{3}$")]
@@ -1074,6 +1084,9 @@ public static class OrderAmounts
             Money(discounted * (1 + tax / 100m)));
     }
 
+    /// <summary>A delivery fee line: one, untaxed and undiscounted.</summary>
+    public static OrderLineAmounts DeliveryFee(decimal fee) => Line(1, fee, 0m, 0m);
+
     public static OrderHeaderAmounts Header(IEnumerable<OrderLineAmounts> lines)
     {
         decimal gross = 0m, subtotal = 0m, tax = 0m, total = 0m;
@@ -1157,6 +1170,8 @@ public sealed record CancelOrderRequest
     public string? Reason { get; init; }
 }
 
+/// <param name="LineCount">Product lines; a delivery fee line is not counted.</param>
+/// <param name="DeliveryFee">The delivery fee line's total, already in <c>TotalAmount</c>; 0 when none.</param>
 public sealed record OrderSummaryResponse(
     Guid Id,
     string OrderNumber,
@@ -1178,9 +1193,10 @@ public sealed record OrderSummaryResponse(
     string DeliveryRecipientName,
     string DeliveryCity,
     DateTimeOffset CreatedAt,
-    int LineCount)
+    int LineCount,
+    decimal DeliveryFee)
 {
-    public static OrderSummaryResponse From(SalesOrderRecord record, string customerName, int lineCount = 0) => new(
+    public static OrderSummaryResponse From(SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m) => new(
         record.Id,
         record.OrderNumber,
         record.CustomerId,
@@ -1201,9 +1217,11 @@ public sealed record OrderSummaryResponse(
         record.DeliveryRecipientName,
         record.DeliveryCity,
         record.CreatedAt,
-        lineCount);
+        lineCount,
+        deliveryFee);
 }
 
+/// <summary>A product line. The delivery fee line is never sent as a line; it is the order's <c>DeliveryFee</c>.</summary>
 public sealed record OrderLineResponse(
     Guid Id,
     short LineNumber,
@@ -1224,7 +1242,7 @@ public sealed record OrderLineResponse(
     public static OrderLineResponse From(SalesOrderLineRecord record) => new(
         record.Id,
         record.LineNumber,
-        record.ProductId,
+        record.ProductId ?? throw new InvalidOperationException($"Sales order line {record.Id} has no product."),
         record.ProductName,
         record.ProductSku,
         record.QuantityOrdered,
@@ -1239,6 +1257,8 @@ public sealed record OrderLineResponse(
         record.Notes);
 }
 
+/// <param name="DeliveryFee">The delivery fee line's total, already in <c>SubtotalAmount</c> and <c>TotalAmount</c>; 0 when none.</param>
+/// <param name="Lines">Product lines only.</param>
 public sealed record OrderDetailResponse(
     Guid Id,
     string OrderNumber,
@@ -1256,6 +1276,7 @@ public sealed record OrderDetailResponse(
     decimal DiscountAmount,
     decimal TaxAmount,
     decimal TotalAmount,
+    decimal DeliveryFee,
     string? DeliveryRouteCode,
     string DeliveryRecipientName,
     string? DeliveryPhone,
@@ -1280,7 +1301,7 @@ public sealed record OrderDetailResponse(
     public static OrderDetailResponse From(
         SalesOrderRecord record,
         string customerName,
-        IEnumerable<SalesOrderLineRecord> lines) => new(
+        IReadOnlyCollection<SalesOrderLineRecord> lines) => new(
         record.Id,
         record.OrderNumber,
         record.CustomerId,
@@ -1297,6 +1318,7 @@ public sealed record OrderDetailResponse(
         record.DiscountAmount,
         record.TaxAmount,
         record.TotalAmount,
+        lines.Where(l => l.LineKind == SalesOrderLineKinds.DeliveryFee).Sum(l => l.LineTotal ?? 0m),
         record.DeliveryRouteCode,
         record.DeliveryRecipientName,
         record.DeliveryPhone,
@@ -1310,7 +1332,7 @@ public sealed record OrderDetailResponse(
         record.DeliveryInstructions,
         record.CustomerNotes,
         record.InternalNotes,
-        lines.Select(OrderLineResponse.From).ToList(),
+        lines.Where(l => l.LineKind == SalesOrderLineKinds.Product).Select(OrderLineResponse.From).ToList(),
         record.CreatedAt,
         record.UpdatedAt,
         record.CustomerLocationId);

@@ -60,8 +60,9 @@ public static class DeliveryEndpoints
                        o.delivery_state_province, o.delivery_postal_code, o.delivery_country,
                        o.delivery_instructions, o.assigned_driver_user_id, o.delivery_stop_sequence,
                        o.delivery_started_at, o.delivered_at,
-                       (select count(*) from public.sales_order_lines l where l.sales_order_id = o.id)::int,
-                       (select coalesce(sum(l.quantity_ordered), 0) from public.sales_order_lines l where l.sales_order_id = o.id)::int,
+                       (select count(*) from public.sales_order_lines l where l.sales_order_id = o.id and l.line_kind = 'product')::int,
+                       (select coalesce(sum(l.quantity_ordered), 0) from public.sales_order_lines l
+                        where l.sales_order_id = o.id and l.line_kind = 'product')::int,
                        (select count(*) from public.delivery_proofs p where p.sales_order_id = o.id)::int,
                        o.delivery_handback_reason, o.delivery_handback_at
                 from public.sales_orders o
