@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -1310,7 +1311,7 @@ public sealed record TaskResponse(
         record.BatchId,
         batch?.BatchNumber,
         record.TaskNumber,
-        record.Title,
+        ReadableTitle(record.Title, batch),
         PgEnum.Label(record.Category),
         PgEnum.Label(record.Priority),
         batch?.Trays ?? 0,
@@ -1320,21 +1321,50 @@ public sealed record TaskResponse(
         record.ScheduledStartAt ?? new DateTimeOffset(record.DueDate.ToDateTime(new TimeOnly(8, 0)), TimeSpan.Zero),
         record.DueDate.ToString("ddd, MMM dd"),
         dateType,
-        "-",
-        "-",
+        batch?.SowDate?.ToString("MMM dd") ?? "-",
+        batch?.HarvestDate?.ToString("MMM dd") ?? "-",
         null,
         record.Status == OperationalTaskStatus.Completed,
         record.Description,
         record.AssignedToUserId,
         PgEnum.Label(record.Status),
         record.Category == TaskCategory.Harvest ? batch?.TraysRemaining : null);
+
+    /// <summary>
+    /// The batch number travels in its own field, so a title that repeats it names the crop
+    /// instead: "Harvest SUN-2609-01 for The Green Fork" reads "Harvest Black Oil for The Green Fork",
+    /// and "Water trays (SUN-2609-01)" reads "Water trays".
+    /// </summary>
+    public static string ReadableTitle(string title, TaskBatchInfo? batch)
+    {
+        if (batch is null || string.IsNullOrWhiteSpace(batch.BatchNumber)
+            || !title.Contains(batch.BatchNumber, StringComparison.OrdinalIgnoreCase))
+        {
+            return title;
+        }
+
+        var code = Regex.Escape(batch.BatchNumber);
+        var withoutBracketed = Regex.Replace(title, $@"\s*[(\[]\s*{code}\s*[)\]]", string.Empty, RegexOptions.IgnoreCase);
+        var readable = withoutBracketed != title
+            ? withoutBracketed
+            : Regex.Replace(title, code, _ => batch.Crop, RegexOptions.IgnoreCase);
+        readable = Regex.Replace(readable, @"\s{2,}", " ").Trim();
+        return readable.Length > 0 ? readable : title;
+    }
 }
 
 /// <summary>
 /// <see cref="TraysRemaining"/> is the tray count less every logged harvest:
 /// what a harvest task still has to cover.
 /// </summary>
-public sealed record TaskBatchInfo(string BatchNumber, int Trays, string Crop, bool IsBlend, int TraysRemaining)
+public sealed record TaskBatchInfo(
+    string BatchNumber,
+    int Trays,
+    string Crop,
+    bool IsBlend,
+    int TraysRemaining,
+    DateOnly? SowDate = null,
+    DateOnly? HarvestDate = null)
 {
     public static async Task<Dictionary<Guid, TaskBatchInfo>> LoadAsync(
         MicroFarmDbContext db,
@@ -1357,19 +1387,29 @@ public sealed record TaskBatchInfo(string BatchNumber, int Trays, string Crop, b
                 Variety = db.CropVarieties.Where(v => v.Id == b.CropVarietyId).Select(v => v.Name).FirstOrDefault(),
                 b.RecipeName,
                 b.ProductionType,
+                SowAt = b.ActualSowAt ?? (DateTimeOffset?)b.PlannedSowAt,
+                b.PlannedHarvestAt,
+                Zone = db.Facilities.Where(f => f.Id == b.FacilityId).Select(f => f.Timezone).FirstOrDefault(),
             })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
         var harvested = await HarvestedTraysAsync(db, ids, cancellationToken).ConfigureAwait(false);
+        var farmZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
 
         return rows.ToDictionary(
             r => r.Id,
-            r => new TaskBatchInfo(
-                r.BatchNumber,
-                r.Trays,
-                r.Variety ?? r.RecipeName,
-                r.ProductionType == BatchProductionType.PreHarvestBlend,
-                Math.Max(0, r.Trays - harvested.GetValueOrDefault(r.Id))));
+            r =>
+            {
+                var zone = string.IsNullOrWhiteSpace(r.Zone) ? farmZone : r.Zone;
+                return new TaskBatchInfo(
+                    r.BatchNumber,
+                    r.Trays,
+                    r.Variety ?? r.RecipeName,
+                    r.ProductionType == BatchProductionType.PreHarvestBlend,
+                    Math.Max(0, r.Trays - harvested.GetValueOrDefault(r.Id)),
+                    r.SowAt is { } sowAt && sowAt != default ? FarmClock.DateInZone(sowAt, zone) : null,
+                    r.PlannedHarvestAt != default ? FarmClock.DateInZone(r.PlannedHarvestAt, zone) : null);
+            });
     }
 
     public static async Task<Dictionary<Guid, int>> HarvestedTraysAsync(
