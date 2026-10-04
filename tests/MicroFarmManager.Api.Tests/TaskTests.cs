@@ -87,7 +87,8 @@ public sealed class TaskTests
 
         Assert.Equal(record.Id, response.Id);
         Assert.Equal("Sep 26", response.PlantedDate);
-        Assert.Equal("Oct 05", response.HarvestDate);
+        Assert.Equal("Oct 5", response.HarvestDate);
+        Assert.Equal("Sat, Sep 26", response.DateStr);
         Assert.Equal("TSK-2026-001", response.TaskNumber);
         Assert.Equal("seeding", response.Category);
         Assert.Equal("high", response.Priority);

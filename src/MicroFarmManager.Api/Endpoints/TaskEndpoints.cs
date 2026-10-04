@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Claims;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Security;
@@ -182,9 +183,9 @@ public static class TaskEndpoints
                     var isBlend = b.ProductionType == BatchProductionType.PreHarvestBlend;
                     var zone = zones.For(b.FacilityId);
                     var plantedDateStr = b.ActualSowAt.HasValue
-                        ? FarmClock.DateInZone(b.ActualSowAt.Value, zone).ToString("MMM dd")
-                        : (b.PlannedSowAt != default ? FarmClock.DateInZone(b.PlannedSowAt, zone).ToString("MMM dd") : "-");
-                    var harvestDateStr = FarmClock.DateInZone(b.PlannedHarvestAt, zone).ToString("MMM dd");
+                        ? FarmClock.DateInZone(b.ActualSowAt.Value, zone).ToString("MMM d", CultureInfo.InvariantCulture)
+                        : (b.PlannedSowAt != default ? FarmClock.DateInZone(b.PlannedSowAt, zone).ToString("MMM d", CultureInfo.InvariantCulture) : "-");
+                    var harvestDateStr = FarmClock.DateInZone(b.PlannedHarvestAt, zone).ToString("MMM d", CultureInfo.InvariantCulture);
 
                     // 1. Soak task (if recipe requires soaking)
                     if (b.Status == BatchStatus.Planned && b.PlannedSoakAt.HasValue && !b.ActualSoakAt.HasValue)
@@ -206,7 +207,7 @@ public static class TaskEndpoints
                                 IsBlend: isBlend,
                                 DueDate: soakDate,
                                 DueAt: b.PlannedSoakAt.Value,
-                                DateStr: soakDate.ToString("ddd, MMM dd"),
+                                DateStr: soakDate.ToString("ddd, MMM d", CultureInfo.InvariantCulture),
                                 DateType: dateType,
                                 PlantedDate: plantedDateStr,
                                 HarvestDate: harvestDateStr,
@@ -237,7 +238,7 @@ public static class TaskEndpoints
                                 IsBlend: isBlend,
                                 DueDate: sowDate,
                                 DueAt: b.PlannedSowAt,
-                                DateStr: sowDate.ToString("ddd, MMM dd"),
+                                DateStr: sowDate.ToString("ddd, MMM d", CultureInfo.InvariantCulture),
                                 DateType: dateType,
                                 PlantedDate: plantedDateStr,
                                 HarvestDate: harvestDateStr,
@@ -267,7 +268,7 @@ public static class TaskEndpoints
                                 IsBlend: isBlend,
                                 DueDate: lightDate,
                                 DueAt: b.PlannedLightAt.Value,
-                                DateStr: lightDate.ToString("ddd, MMM dd"),
+                                DateStr: lightDate.ToString("ddd, MMM d", CultureInfo.InvariantCulture),
                                 DateType: dateType,
                                 PlantedDate: plantedDateStr,
                                 HarvestDate: harvestDateStr,
@@ -298,7 +299,7 @@ public static class TaskEndpoints
                                 IsBlend: isBlend,
                                 DueDate: harvestDate,
                                 DueAt: b.PlannedHarvestAt,
-                                DateStr: harvestDate.ToString("ddd, MMM dd"),
+                                DateStr: harvestDate.ToString("ddd, MMM d", CultureInfo.InvariantCulture),
                                 DateType: dateType,
                                 PlantedDate: plantedDateStr,
                                 HarvestDate: harvestDateStr,
@@ -1489,10 +1490,10 @@ public sealed record TaskResponse(
         batch?.IsBlend ?? false,
         record.DueDate,
         record.ScheduledStartAt ?? new DateTimeOffset(record.DueDate.ToDateTime(new TimeOnly(8, 0)), TimeSpan.Zero),
-        record.DueDate.ToString("ddd, MMM dd"),
+        record.DueDate.ToString("ddd, MMM d", CultureInfo.InvariantCulture),
         dateType,
-        batch?.SowDate?.ToString("MMM dd") ?? "-",
-        batch?.HarvestDate?.ToString("MMM dd") ?? "-",
+        batch?.SowDate?.ToString("MMM d", CultureInfo.InvariantCulture) ?? "-",
+        batch?.HarvestDate?.ToString("MMM d", CultureInfo.InvariantCulture) ?? "-",
         null,
         record.Status == OperationalTaskStatus.Completed,
         record.Description,
