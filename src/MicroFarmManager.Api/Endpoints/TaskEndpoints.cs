@@ -1041,6 +1041,148 @@ public static class TaskEndpoints
         .RequirePermission("tasks:edit")
         .WithIdempotency();
 
+        group.MapPatch("/{id:guid}", async (
+            Guid id,
+            UpdateTaskRequest request,
+            HttpContext http,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] ICallerContext caller,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+            var task = await db.Tasks.FirstOrDefaultAsync(t => t.Id == id, cancellationToken).ConfigureAwait(false);
+            if (task is null)
+            {
+                return await SynthesizedStepOrNotFoundAsync(
+                    db, scope, id, "Batch steps follow their batch. Change the batch from Production Batches instead.", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (!scope.Allows(task.FacilityId))
+            {
+                return Results.NotFound();
+            }
+
+            if (task.Status is OperationalTaskStatus.Completed or OperationalTaskStatus.Cancelled)
+            {
+                return TaskConflict($"A {PgEnum.Label(task.Status)} task cannot be edited.");
+            }
+
+            if (request.Title is not null && string.IsNullOrWhiteSpace(request.Title))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Title), "Task title is required.");
+            }
+
+            TaskCategory? category = null;
+            if (request.Category is not null)
+            {
+                if (!PgEnum.TryParse<TaskCategory>(request.Category, out var parsed))
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.Category),
+                        $"Unknown category. Expected one of: {string.Join(", ", PgEnum.Labels<TaskCategory>())}.");
+                }
+
+                if (task.BatchId is not null && parsed != task.Category
+                    && (BatchAdvancingCategories.Contains(task.Category) || BatchAdvancingCategories.Contains(parsed)))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Category), "A batch step keeps its category; it moves its batch along when done.");
+                }
+
+                category = parsed;
+            }
+
+            TaskPriority? priority = null;
+            if (request.Priority is not null)
+            {
+                if (!PgEnum.TryParse<TaskPriority>(request.Priority, out var parsed))
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.Priority),
+                        $"Unknown priority. Expected one of: {string.Join(", ", PgEnum.Labels<TaskPriority>())}.");
+                }
+
+                priority = parsed;
+            }
+
+            if (request.Title is not null) task.Title = request.Title.Trim();
+            if (category is { } c) task.Category = c;
+            if (priority is { } p) task.Priority = p;
+            if (request.Description is not null) task.Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim();
+            task.UpdatedByUserId = caller.UserId;
+
+            var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
+            if (saved is not Ok)
+            {
+                return saved;
+            }
+
+            realtime.Publish(tenant.FarmId.Value, "task.updated", new
+            {
+                taskId = task.Id,
+                batchId = task.BatchId,
+                facilityId = task.FacilityId,
+                status = PgEnum.Label(task.Status),
+            });
+            var today = await FarmCalendar.TodayAsync(db, task.FacilityId, cancellationToken).ConfigureAwait(false);
+            var taskBatch = await TaskBatchInfo.LoadAsync(db, task.BatchId, cancellationToken).ConfigureAwait(false);
+            return Results.Ok(TaskResponse.From(task, TaskDateWindow.Classify(task.DueDate, today), taskBatch));
+        })
+        .WithName("UpdateTask")
+        .RequirePermission("tasks:edit");
+
+        group.MapDelete("/{id:guid}", async (
+            Guid id,
+            HttpContext http,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+            var task = await db.Tasks.FirstOrDefaultAsync(t => t.Id == id, cancellationToken).ConfigureAwait(false);
+            if (task is null)
+            {
+                return await SynthesizedStepOrNotFoundAsync(
+                    db, scope, id, "Batch steps follow their batch. To drop one, terminate the batch from Production Batches.", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (!scope.Allows(task.FacilityId))
+            {
+                return Results.NotFound();
+            }
+
+            if (task.Status == OperationalTaskStatus.Completed)
+            {
+                return TaskConflict("Completed tasks stay in the farm's record. Reopen the task first to delete it.");
+            }
+
+            // Deleting a stored step would only bring it back as a synthesized one.
+            if (task.BatchId is not null && BatchAdvancingCategories.Contains(task.Category))
+            {
+                return TaskConflict("Batch steps follow their batch. To drop one, terminate the batch from Production Batches.");
+            }
+
+            db.Tasks.Remove(task);
+            var saved = await EndpointHelpers.SaveAsync(db, () => Results.NoContent(), cancellationToken).ConfigureAwait(false);
+            if (saved is NoContent)
+            {
+                realtime.Publish(tenant.FarmId.Value, "task.deleted", new
+                {
+                    taskId = task.Id,
+                    batchId = task.BatchId,
+                    facilityId = task.FacilityId,
+                });
+            }
+
+            return saved;
+        })
+        .WithName("DeleteTask")
+        .RequirePermission("tasks:delete");
+
         return app;
     }
 
@@ -1151,6 +1293,22 @@ public static class TaskEndpoints
 
     private static IResult TaskConflict(string detail) =>
         Results.Problem(title: "Conflict", detail: detail, statusCode: StatusCodes.Status409Conflict);
+
+    /// <summary>Synthesized batch steps carry their batch's id, so an unknown task id may be one.</summary>
+    private static async Task<IResult> SynthesizedStepOrNotFoundAsync(
+        MicroFarmDbContext db,
+        FacilityAccessScope scope,
+        Guid id,
+        string conflict,
+        CancellationToken cancellationToken)
+    {
+        var facilityId = await db.Batches.AsNoTracking()
+            .Where(b => b.Id == id)
+            .Select(b => (Guid?)b.FacilityId)
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return facilityId is { } f && scope.Allows(f) ? TaskConflict(conflict) : Results.NotFound();
+    }
 
     private const string LaterStepDone = "A later step on this batch is already done; reopen that step first.";
 
@@ -1280,6 +1438,18 @@ public sealed record RescheduleTaskRequest
 {
     public DateOnly NewDueDate { get; init; }
     public DateTimeOffset? NewScheduledStartAt { get; init; }
+}
+
+/// <summary>
+/// Fields left null stay as they are. The due date moves through reschedule and the
+/// assignee through assign; an empty description clears it.
+/// </summary>
+public sealed record UpdateTaskRequest
+{
+    public string? Title { get; init; }
+    public string? Category { get; init; }
+    public string? Priority { get; init; }
+    public string? Description { get; init; }
 }
 
 public sealed record TaskResponse(
