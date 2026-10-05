@@ -293,6 +293,7 @@ app.MapBuyerCatalogEndpoints();
 app.MapBuyerOrderEndpoints();
 app.MapBuyerCreditEndpoints();
 app.MapBuyerInvoiceEndpoints();
+app.MapBuyerLedgerEndpoints();
 app.MapBuyerIssueEndpoints();
 app.MapBuyerStandingOrderEndpoints();
 app.MapMcpTokenEndpoints();
