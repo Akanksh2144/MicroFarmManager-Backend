@@ -64,6 +64,9 @@ public static class BuyerRequestEndpoints
 
     public sealed record DeclineRequest(string? Reason);
 
+    /// <param name="AllowSubstitutes">The default for new orders to this farm.</param>
+    public sealed record UpdateConnectionRequest(bool? AllowSubstitutes);
+
     public static IEndpointRouteBuilder MapBuyerRequestEndpoints(this IEndpointRouteBuilder app)
     {
         var buyer = app.MapGroup("/api/v1/buyer/connections").RequireAuthorization();
@@ -71,6 +74,7 @@ public static class BuyerRequestEndpoints
         buyer.MapGet("/", ListMineAsync).WithName("ListMyFarmConnections");
         buyer.MapPost("/", CreateAsync).WithName("RequestFarmConnection");
         buyer.MapDelete("/{id:guid}", CancelAsync).WithName("CancelFarmConnectionRequest");
+        buyer.MapPatch("/{id:guid}", UpdateMineAsync).WithName("UpdateFarmConnection");
         buyer.MapPost("/{id:guid}/locations", AddOutletsAsync).WithName("AddOutletsToFarmConnection");
         buyer.MapDelete("/{id:guid}/locations/{locationId:guid}", WithdrawOutletAsync).WithName("WithdrawOutletFromFarmConnection");
 
@@ -476,6 +480,43 @@ public static class BuyerRequestEndpoints
         return Results.NoContent();
     }
 
+    private static async Task<IResult> UpdateMineAsync(
+        Guid id,
+        ClaimsPrincipal user,
+        [FromBody] UpdateConnectionRequest request,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        if (await BuyerAccess.LoadAsync(conn, null, user, cancellationToken) is not { } member)
+        {
+            return OrganizationAuthorization.CallerId(user) is null ? Results.Unauthorized() : EndpointHelpers.NotFound("No farm connection with that id.");
+        }
+
+        if (member.Role is not (BuyerAccess.Roles.Admin or BuyerAccess.Roles.OutletManager))
+        {
+            return BuyerAccess.NotAllowed("Only admins and outlet managers can change how a farm handles your orders.");
+        }
+
+        if (request.AllowSubstitutes is { } allow)
+        {
+            await using var cmd = new NpgsqlCommand("""
+                update public.buyer_connection_requests set allow_substitutes = @allow
+                where id = @id and buyer_business_id = @business_id
+                """, conn);
+            cmd.Parameters.AddWithValue("allow", allow);
+            cmd.Parameters.AddWithValue("id", id);
+            cmd.Parameters.AddWithValue("business_id", member.BusinessId);
+            if (await cmd.ExecuteNonQueryAsync(cancellationToken) == 0)
+            {
+                return EndpointHelpers.NotFound("No farm connection with that id.");
+            }
+        }
+
+        var found = await LoadConnectionsAsync(conn, null, member.BusinessId, id, cancellationToken);
+        return found.Count == 0 ? EndpointHelpers.NotFound("No farm connection with that id.") : Results.Ok(found[0]);
+    }
+
     /// <summary>Stops asking a farm for an outlet, or stops its deliveries there.</summary>
     private static async Task<IResult> WithdrawOutletAsync(
         Guid id,
@@ -652,7 +693,8 @@ public static class BuyerRequestEndpoints
     {
         var connections = new List<BuyerConnectionResponse>();
         await using (var cmd = new NpgsqlCommand($"""
-            select r.id, r.organization_id, o.name, o.logo_url, r.business_name, r.status, r.decline_reason, r.created_at, r.decided_at
+            select r.id, r.organization_id, o.name, o.logo_url, r.business_name, r.status, r.decline_reason, r.created_at, r.decided_at,
+                   r.allow_substitutes
             from public.buyer_connection_requests r
             join public.organizations o on o.id = r.organization_id
             where r.buyer_business_id = @business_id and (@request_id::uuid is null or r.id = @request_id)
@@ -675,7 +717,8 @@ public static class BuyerRequestEndpoints
                     reader.IsDBNull(6) ? null : reader.GetString(6),
                     reader.GetFieldValue<DateTimeOffset>(7),
                     reader.IsDBNull(8) ? null : reader.GetFieldValue<DateTimeOffset>(8),
-                    []));
+                    [],
+                    reader.GetBoolean(9)));
             }
         }
 
@@ -1336,6 +1379,7 @@ public static class BuyerRequestEndpoints
 }
 
 /// <summary>A buyer's own view of one farm: where the request stands and which outlets it serves.</summary>
+/// <param name="AllowSubstitutes">Whether new orders to this farm start with substitutes allowed.</param>
 public sealed record BuyerConnectionResponse(
     Guid Id,
     Guid FarmId,
@@ -1346,7 +1390,8 @@ public sealed record BuyerConnectionResponse(
     string? DeclineReason,
     DateTimeOffset CreatedAt,
     DateTimeOffset? DecidedAt,
-    IReadOnlyList<BuyerOutletResponse> Outlets);
+    IReadOnlyList<BuyerOutletResponse> Outlets,
+    bool AllowSubstitutes = true);
 
 /// <param name="OutsideArea">The outlet's pincode is in none of the farm's delivery areas.</param>
 public sealed record BuyerOutletResponse(

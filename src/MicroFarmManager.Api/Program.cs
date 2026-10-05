@@ -142,6 +142,10 @@ builder.Services.AddHttpClient<IZohoBooksClient, ZohoBooksClient>(client => clie
 builder.Services.AddScoped<ZohoBooksSync>();
 builder.Services.AddHostedService<ZohoBooksSyncWorker>();
 builder.Services.AddHostedService<StandingOrderWorker>();
+builder.Services.AddHttpClient<ITatsoiWhatsApp, TatsoiWhatsApp>(client => client.Timeout = TimeSpan.FromSeconds(10));
+builder.Services.AddHttpClient<IEmailSender, ResendEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(15));
+builder.Services.AddHostedService<BuyerWhatsAppWorker>();
+builder.Services.AddHostedService<BuyerStatementWorker>();
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Outside Development the API refuses to start without an
@@ -294,6 +298,7 @@ app.MapBuyerOrderEndpoints();
 app.MapBuyerCreditEndpoints();
 app.MapBuyerInvoiceEndpoints();
 app.MapBuyerLedgerEndpoints();
+app.MapBuyerNotificationEndpoints();
 app.MapBuyerIssueEndpoints();
 app.MapBuyerStandingOrderEndpoints();
 app.MapMcpTokenEndpoints();

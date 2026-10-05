@@ -19,12 +19,7 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
     private const int MaxAttempts = 5;
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(5);
 
-    private static readonly Dictionary<string, string[]> Roles = new(StringComparer.Ordinal)
-    {
-        ["orders"] = ["admin", "outlet_manager", "staff"],
-        ["owners"] = ["admin", "outlet_manager"],
-        ["money"] = ["admin", "accounts", "outlet_manager"],
-    };
+    private static readonly IReadOnlyDictionary<string, string[]> Roles = BuyerNoticeKinds.AudienceRoles;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -71,7 +66,7 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
         return handled;
     }
 
-    private sealed record Row(Guid Id, Guid BusinessId, Guid? LocationId, string Audience, string Title, string Body, string Data, DateTime CreatedAt, Guid? UserId);
+    private sealed record Row(Guid Id, Guid BusinessId, Guid? LocationId, string Audience, string Title, string Body, string Data, DateTime CreatedAt, Guid? UserId, string Kind);
 
     private async Task<int> SendBatchAsync(CancellationToken cancellationToken)
     {
@@ -85,7 +80,7 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
                 order by created_at
                 limit @limit
                 for update skip locked)
-            returning o.id, o.buyer_business_id, o.buyer_location_id, o.audience, o.title, o.body, o.data::text, o.created_at, o.user_id
+            returning o.id, o.buyer_business_id, o.buyer_location_id, o.audience, o.title, o.body, o.data::text, o.created_at, o.user_id, o.kind
             """))
         {
             claim.Parameters.AddWithValue("max", (short)MaxAttempts);
@@ -102,7 +97,8 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
                     reader.GetString(5),
                     reader.GetString(6),
                     reader.GetDateTime(7),
-                    reader.IsDBNull(8) ? null : reader.GetGuid(8)));
+                    reader.IsDBNull(8) ? null : reader.GetGuid(8),
+                    reader.GetString(9)));
             }
         }
 
@@ -195,9 +191,12 @@ public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sen
               and m.role = any(@roles)
               and (@location::uuid is null or cardinality(m.location_ids) = 0 or @location::uuid = any(m.location_ids))
               and (@user::uuid is null or m.user_id = @user::uuid)
+              and (@kind::text is null or not exists (
+                  select 1 from public.buyer_notification_prefs p where p.user_id = t.user_id and @kind::text = any(p.push_off)))
             """);
         command.Parameters.AddWithValue("business", row.BusinessId);
         command.Parameters.AddWithValue("roles", roles);
+        command.Parameters.Add(new NpgsqlParameter("kind", NpgsqlDbType.Text) { Value = (object?)BuyerNoticeKinds.For(row.Kind) ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("user", NpgsqlDbType.Uuid) { Value = (object?)row.UserId ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("location", NpgsqlDbType.Uuid) { Value = (object?)row.LocationId ?? DBNull.Value });
         var tokens = new List<string>();

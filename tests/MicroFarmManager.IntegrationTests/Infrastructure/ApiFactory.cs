@@ -44,6 +44,10 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public FakeAuthUserAdmin AuthUsers { get; } = new();
 
+    public FakeTatsoiWhatsApp TatsoiWhatsApp { get; } = new();
+
+    public FakeEmailSender Emails { get; } = new();
+
     private readonly Lazy<Task<TestFarm>> _sharedFarm;
 
     public ApiFactory() => _sharedFarm = new(() => CreateFarmAsync("shared"));
@@ -94,6 +98,14 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(StandingOrderWorker)));
 
+            // Tests drain WhatsApp alerts and send statements by calling the workers' static passes.
+            services.Remove(services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(BuyerWhatsAppWorker)));
+            services.Remove(services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(BuyerStatementWorker)));
+
             services.RemoveAll<IQuickBooksClient>();
             services.AddSingleton<IQuickBooksClient>(QuickBooks);
 
@@ -120,6 +132,12 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
             services.RemoveAll<IAuthUserAdmin>();
             services.AddSingleton<IAuthUserAdmin>(AuthUsers);
+
+            services.RemoveAll<ITatsoiWhatsApp>();
+            services.AddSingleton<ITatsoiWhatsApp>(TatsoiWhatsApp);
+
+            services.RemoveAll<IEmailSender>();
+            services.AddSingleton<IEmailSender>(Emails);
         });
     }
 
