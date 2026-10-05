@@ -64,6 +64,7 @@ public static partial class BuyerOrderEndpoints
         group.MapGet("/", ListAsync).WithName("ListBuyerOrders");
         group.MapPost("/", CreateAsync).WithName("PlaceBuyerOrder");
         group.MapGet("/{id:guid}", GetAsync).WithName("GetBuyerOrder");
+        group.MapPatch("/{id:guid}", EditAsync).WithName("EditBuyerOrder");
         group.MapPost("/{id:guid}/cancel", CancelAsync).WithName("CancelBuyerOrder");
         group.MapPost("/{id:guid}/approve", ApproveAsync).WithName("ApproveBuyerOrder");
         group.MapPost("/{id:guid}/decline", DeclineAsync).WithName("DeclineBuyerOrder");
@@ -214,75 +215,31 @@ public static partial class BuyerOrderEndpoints
 
         if (!outlet.Delivers(request.DeliveryDate))
         {
-            var next = outlet.OpenDates(1);
-            var detail = next.Count > 0
-                ? $"{outlet.FarmName} cannot deliver to {outlet.OutletName} on {request.DeliveryDate:ddd d MMM}. The next open date is {next[0]:ddd d MMM}."
-                : $"{outlet.FarmName} has no open delivery dates for {outlet.OutletName} right now.";
-            return Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Delivery date closed");
+            return DateClosed(outlet, request.DeliveryDate);
         }
 
-        var productIds = lines.Select(l => l.ProductId).ToArray();
-        var products = await BuyerCatalogEndpoints.LoadProductsAsync(conn, tx, outlet, productIds, cancellationToken);
-        if (lines.FirstOrDefault(l => !products.ContainsKey(l.ProductId)) is { } missing)
+        var (priceProblem, priced) = await PriceAsync(conn, tx, outlet, lines, cancellationToken);
+        if (priceProblem is not null)
         {
-            return EndpointHelpers.Invalid("lines", $"{outlet.FarmName} no longer sells one of these products ({missing.ProductId}). Refresh the catalog and try again.");
+            return priceProblem;
         }
 
-        var amounts = lines
-            .Select(l => OrderAmounts.Line(l.Quantity, products[l.ProductId].ListPrice, products[l.ProductId].TaxRatePercent, outlet.Discount))
-            .ToList();
-        var productTotals = OrderAmounts.Header(amounts);
-        var netSubtotal = productTotals.Subtotal - productTotals.Discount;
-        if (outlet.Zone is { MinimumOrder: > 0 } zone && netSubtotal < zone.MinimumOrder)
-        {
-            return Results.Problem(
-                $"{outlet.FarmName} needs at least {Money(zone.MinimumOrder, outlet.Currency)} per order to {zone.Name}; this order is {Money(netSubtotal, outlet.Currency)}.",
-                statusCode: StatusCodes.Status409Conflict,
-                title: "Below the minimum order");
-        }
-
-        var deliveryFee = outlet.DeliveryFeeFor(netSubtotal);
-        var feeLine = deliveryFee > 0 ? OrderAmounts.DeliveryFee(deliveryFee) : null;
-        var header = OrderAmounts.Header(feeLine is null ? amounts : [.. amounts, feeLine]);
+        var (products, amounts, productSubtotal, header, deliveryFee, _) = priced!;
         var total = header.Total;
-        var payOnDelivery = false;
-        if (outlet.PaymentMode == BuyerCatalogEndpoints.PaymentModes.Credit)
+
+        // A same-key retry that waited on the credit lock must see the order it is retrying, not count it against the limit.
+        var (creditProblem, payOnDelivery) = await CheckCreditAsync(
+            conn, tx, outlet, total, () => ReplayAsync(conn, tx, member, idempotencyKey, requestHash, placement.MayHold, cancellationToken), cancellationToken);
+        if (creditProblem is not null)
         {
-            if (outlet.CreditLimit is not null)
-            {
-                // Held to commit, so a concurrent order for the same customer sees this one before checking its own limit.
-                await using (var lockCmd = EndpointHelpers.Sql(conn, tx, "select pg_advisory_xact_lock(hashtextextended(@key, 0))"))
-                {
-                    lockCmd.Parameters.AddWithValue("key", $"buyer_credit:{outlet.CustomerId}");
-                    await lockCmd.ExecuteNonQueryAsync(cancellationToken);
-                }
-
-                // A same-key retry that waited on the lock must see the order it is retrying, not count it against the limit.
-                if (await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, placement.MayHold, cancellationToken) is { } lockedReplay)
-                {
-                    return lockedReplay;
-                }
-            }
-
-            var (outstanding, overdue) = await BuyerCatalogEndpoints.BalanceAsync(conn, tx, outlet, cancellationToken);
-            if (overdue > 0)
-            {
-                payOnDelivery = true;
-            }
-            else if (outlet.CreditLimit is { } limit && outstanding + total > limit)
-            {
-                return Results.Problem(
-                    $"This order would take what you owe {outlet.FarmName} to {Money(outstanding + total, outlet.Currency)}, over your {Money(limit, outlet.Currency)} credit limit. Pay an invoice first, or order less.",
-                    statusCode: StatusCodes.Status409Conflict,
-                    title: "Over the credit limit");
-            }
+            return creditProblem;
         }
 
         if (placement.MayHold
             && await ApprovalThresholdAsync(conn, tx, request.LocationId, cancellationToken) is { } threshold
             && total - header.Tax > threshold)
         {
-            var hold = new HeldOrder(outlet, products, amounts, productTotals.Subtotal, header, deliveryFee, threshold, payOnDelivery);
+            var hold = new HeldOrder(outlet, products, amounts, productSubtotal, header, deliveryFee, threshold, payOnDelivery);
             return await HoldAsync(conn, tx, placement, hold, cancellationToken);
         }
 
@@ -293,46 +250,7 @@ public static partial class BuyerOrderEndpoints
         {
             await InsertSalesOrderAsync(
                 conn, tx, outlet, orderId, placement.OrderNumber, request, note, poNumber, placedBy, header, deliveryFee, total, userId, cancellationToken);
-            for (var i = 0; i < lines.Count; i++)
-            {
-                await using var insertLine = EndpointHelpers.Sql(conn, tx, """
-                    insert into public.sales_order_lines (
-                        organization_id, sales_order_id, product_id, line_number, product_name, product_sku,
-                        quantity_ordered, unit_price, tax_rate_percent, discount_percent, updated_by_user_id)
-                    values (@org_id, @order_id, @product_id, @line_number, @name, @sku, @quantity, @price, @tax, @discount, @user_id)
-                    """);
-                var product = products[lines[i].ProductId];
-                insertLine.Parameters.AddWithValue("org_id", outlet.OrganizationId);
-                insertLine.Parameters.AddWithValue("order_id", orderId);
-                insertLine.Parameters.AddWithValue("product_id", product.Id);
-                insertLine.Parameters.AddWithValue("line_number", (short)(i + 1));
-                insertLine.Parameters.AddWithValue("name", product.Name);
-                insertLine.Parameters.AddWithValue("sku", product.Sku);
-                insertLine.Parameters.AddWithValue("quantity", lines[i].Quantity);
-                insertLine.Parameters.AddWithValue("price", amounts[i].UnitPrice);
-                insertLine.Parameters.AddWithValue("tax", amounts[i].TaxRatePercent);
-                insertLine.Parameters.AddWithValue("discount", amounts[i].DiscountPercent);
-                insertLine.Parameters.AddWithValue("user_id", userId);
-                await insertLine.ExecuteNonQueryAsync(cancellationToken);
-            }
-
-            if (feeLine is not null)
-            {
-                await using var insertFee = EndpointHelpers.Sql(conn, tx, """
-                    insert into public.sales_order_lines (
-                        organization_id, sales_order_id, line_kind, product_id, line_number, product_name, product_sku,
-                        quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, discount_percent, updated_by_user_id)
-                    values (@org_id, @order_id, @kind, null, @line_number, @name, '', 1, 1, @price, 0, 0, @user_id)
-                    """);
-                insertFee.Parameters.AddWithValue("org_id", outlet.OrganizationId);
-                insertFee.Parameters.AddWithValue("order_id", orderId);
-                insertFee.Parameters.AddWithValue("kind", SalesOrderLineKinds.DeliveryFee);
-                insertFee.Parameters.AddWithValue("line_number", (short)(lines.Count + 1));
-                insertFee.Parameters.AddWithValue("name", SalesOrderLineKinds.DeliveryFeeName);
-                insertFee.Parameters.AddWithValue("price", feeLine.UnitPrice);
-                insertFee.Parameters.AddWithValue("user_id", userId);
-                await insertFee.ExecuteNonQueryAsync(cancellationToken);
-            }
+            await InsertLinesAsync(conn, tx, outlet, orderId, lines, priced!, userId, cancellationToken);
 
             await using var link = EndpointHelpers.Sql(conn, tx, """
                 insert into public.buyer_orders (
@@ -870,6 +788,153 @@ public static partial class BuyerOrderEndpoints
         return Results.Ok(await LoadOneAsync(conn, tx, member, orderId, cancellationToken));
     }
 
+    /// <param name="ProductSubtotal">The products before discount, without the delivery fee.</param>
+    private sealed record PricedOrder(
+        Dictionary<Guid, BuyerProductResponse> Products,
+        List<OrderLineAmounts> Amounts,
+        decimal ProductSubtotal,
+        OrderHeaderAmounts Header,
+        decimal DeliveryFee,
+        OrderLineAmounts? FeeLine);
+
+    private static IResult DateClosed(FarmOutlet outlet, DateOnly deliveryDate)
+    {
+        var next = outlet.OpenDates(1);
+        var detail = next.Count > 0
+            ? $"{outlet.FarmName} cannot deliver to {outlet.OutletName} on {deliveryDate:ddd d MMM}. The next open date is {next[0]:ddd d MMM}."
+            : $"{outlet.FarmName} has no open delivery dates for {outlet.OutletName} right now.";
+        return Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Delivery date closed");
+    }
+
+    /// <summary>Prices the lines at the outlet's prices, with its delivery fee, and checks its delivery area's minimum.</summary>
+    private static async Task<(IResult? Problem, PricedOrder? Priced)> PriceAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, FarmOutlet outlet, IReadOnlyList<LineRequest> lines, CancellationToken cancellationToken)
+    {
+        var productIds = lines.Select(l => l.ProductId).ToArray();
+        var products = await BuyerCatalogEndpoints.LoadProductsAsync(conn, tx, outlet, productIds, cancellationToken);
+        if (lines.FirstOrDefault(l => !products.ContainsKey(l.ProductId)) is { } missing)
+        {
+            return (EndpointHelpers.Invalid("lines", $"{outlet.FarmName} no longer sells one of these products ({missing.ProductId}). Refresh the catalog and try again."), null);
+        }
+
+        var amounts = lines
+            .Select(l => OrderAmounts.Line(l.Quantity, products[l.ProductId].ListPrice, products[l.ProductId].TaxRatePercent, outlet.Discount))
+            .ToList();
+        var productTotals = OrderAmounts.Header(amounts);
+        var netSubtotal = productTotals.Subtotal - productTotals.Discount;
+        if (outlet.Zone is { MinimumOrder: > 0 } zone && netSubtotal < zone.MinimumOrder)
+        {
+            return (Results.Problem(
+                $"{outlet.FarmName} needs at least {Money(zone.MinimumOrder, outlet.Currency)} per order to {zone.Name}; this order is {Money(netSubtotal, outlet.Currency)}.",
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Below the minimum order"), null);
+        }
+
+        var deliveryFee = outlet.DeliveryFeeFor(netSubtotal);
+        var feeLine = deliveryFee > 0 ? OrderAmounts.DeliveryFee(deliveryFee) : null;
+        var header = OrderAmounts.Header(feeLine is null ? amounts : [.. amounts, feeLine]);
+        return (null, new PricedOrder(products, amounts, productTotals.Subtotal, header, deliveryFee, feeLine));
+    }
+
+    /// <summary>
+    /// Checks an order of <paramref name="total"/> against the outlet's credit limit (drafts are not counted in what it
+    /// owes). With overdue invoices it is not refused but paid on delivery. <paramref name="afterLock"/> runs once the
+    /// customer's credit lock is held and can answer instead.
+    /// </summary>
+    private static async Task<(IResult? Problem, bool PayOnDelivery)> CheckCreditAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, FarmOutlet outlet, decimal total, Func<Task<IResult?>>? afterLock, CancellationToken cancellationToken)
+    {
+        if (outlet.PaymentMode != BuyerCatalogEndpoints.PaymentModes.Credit)
+        {
+            return (null, false);
+        }
+
+        if (outlet.CreditLimit is not null)
+        {
+            // Held to commit, so a concurrent order for the same customer sees this one before checking its own limit.
+            await using (var lockCmd = EndpointHelpers.Sql(conn, tx, "select pg_advisory_xact_lock(hashtextextended(@key, 0))"))
+            {
+                lockCmd.Parameters.AddWithValue("key", $"buyer_credit:{outlet.CustomerId}");
+                await lockCmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            if (afterLock is not null && await afterLock() is { } answer)
+            {
+                return (answer, false);
+            }
+        }
+
+        var (outstanding, overdue) = await BuyerCatalogEndpoints.BalanceAsync(conn, tx, outlet, cancellationToken);
+        if (overdue > 0)
+        {
+            return (null, true);
+        }
+
+        if (outlet.CreditLimit is { } limit && outstanding + total > limit)
+        {
+            return (Results.Problem(
+                $"This order would take what you owe {outlet.FarmName} to {Money(outstanding + total, outlet.Currency)}, over your {Money(limit, outlet.Currency)} credit limit. Pay an invoice first, or order less.",
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Over the credit limit"), false);
+        }
+
+        return (null, false);
+    }
+
+    /// <summary>The order's product lines, numbered from 1, then its delivery fee line when it has one.</summary>
+    private static async Task InsertLinesAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        FarmOutlet outlet,
+        Guid orderId,
+        IReadOnlyList<LineRequest> lines,
+        PricedOrder priced,
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        for (var i = 0; i < lines.Count; i++)
+        {
+            await using var insertLine = EndpointHelpers.Sql(conn, tx, """
+                insert into public.sales_order_lines (
+                    organization_id, sales_order_id, product_id, line_number, product_name, product_sku,
+                    quantity_ordered, unit_price, tax_rate_percent, discount_percent, updated_by_user_id)
+                values (@org_id, @order_id, @product_id, @line_number, @name, @sku, @quantity, @price, @tax, @discount, @user_id)
+                """);
+            var product = priced.Products[lines[i].ProductId];
+            var amount = priced.Amounts[i];
+            insertLine.Parameters.AddWithValue("org_id", outlet.OrganizationId);
+            insertLine.Parameters.AddWithValue("order_id", orderId);
+            insertLine.Parameters.AddWithValue("product_id", product.Id);
+            insertLine.Parameters.AddWithValue("line_number", (short)(i + 1));
+            insertLine.Parameters.AddWithValue("name", product.Name);
+            insertLine.Parameters.AddWithValue("sku", product.Sku);
+            insertLine.Parameters.AddWithValue("quantity", lines[i].Quantity);
+            insertLine.Parameters.AddWithValue("price", amount.UnitPrice);
+            insertLine.Parameters.AddWithValue("tax", amount.TaxRatePercent);
+            insertLine.Parameters.AddWithValue("discount", amount.DiscountPercent);
+            insertLine.Parameters.AddWithValue("user_id", userId);
+            await insertLine.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (priced.FeeLine is { } feeLine)
+        {
+            await using var insertFee = EndpointHelpers.Sql(conn, tx, """
+                insert into public.sales_order_lines (
+                    organization_id, sales_order_id, line_kind, product_id, line_number, product_name, product_sku,
+                    quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, discount_percent, updated_by_user_id)
+                values (@org_id, @order_id, @kind, null, @line_number, @name, '', 1, 1, @price, 0, 0, @user_id)
+                """);
+            insertFee.Parameters.AddWithValue("org_id", outlet.OrganizationId);
+            insertFee.Parameters.AddWithValue("order_id", orderId);
+            insertFee.Parameters.AddWithValue("kind", SalesOrderLineKinds.DeliveryFee);
+            insertFee.Parameters.AddWithValue("line_number", (short)(lines.Count + 1));
+            insertFee.Parameters.AddWithValue("name", SalesOrderLineKinds.DeliveryFeeName);
+            insertFee.Parameters.AddWithValue("price", feeLine.UnitPrice);
+            insertFee.Parameters.AddWithValue("user_id", userId);
+            await insertFee.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
     private static async Task InsertSalesOrderAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
@@ -1033,9 +1098,11 @@ public static partial class BuyerOrderEndpoints
                    so.confirmed_at, so.in_preparation_at, so.packed_at, so.delivery_started_at, so.delivered_at,
                    bo.pay_on_delivery, inv.id, inv.balance_due,
                    boa.decided_by_name, boa.decided_at, boa.threshold, boa.expires_at,
-                   coalesce(so.delivered_at, so.updated_at), bo.standing_order_id
+                   coalesce(so.delivered_at, so.updated_at), bo.standing_order_id,
+                   coalesce(tm.dropped, 0), coalesce(tm.collected, 0)
             from public.buyer_orders bo
             join public.sales_orders so on so.id = bo.sales_order_id and so.organization_id = bo.organization_id
+            left join public.customer_tray_movements tm on tm.sales_order_id = so.id
             join public.organizations o on o.id = so.organization_id
             left join public.buyer_order_approvals boa on boa.id = so.id and boa.status = 'approved'
             join public.customers c on c.id = so.customer_id
@@ -1121,7 +1188,10 @@ public static partial class BuyerOrderEndpoints
                             reader.GetFieldValue<DateTimeOffset>(34),
                             null),
                     ReportUntil: status == "delivered" ? reader.GetFieldValue<DateTimeOffset>(37) + ProblemWindow : null,
-                    StandingOrderId: reader.IsDBNull(38) ? null : reader.GetGuid(38)));
+                    StandingOrderId: reader.IsDBNull(38) ? null : reader.GetGuid(38),
+                    CanEdit: status == "draft" && paid == 0 && member.Role != BuyerAccess.Roles.Accounts,
+                    TraysDropped: reader.GetInt32(39),
+                    TraysCollected: reader.GetInt32(40)));
             }
         }
 
@@ -1257,6 +1327,9 @@ public sealed record BuyerOrderLineResponse(
 /// <param name="CanRequestChange">The caller can ask the farm for a change now.</param>
 /// <param name="CanReport">The caller can report a problem now (until <paramref name="ReportUntil"/>).</param>
 /// <param name="StandingOrderId">The standing order that placed it, if one did.</param>
+/// <param name="CanEdit">The caller can change it (PATCH) until the cutoff for its delivery date.</param>
+/// <param name="TraysDropped">Live trays left with the outlet when it was delivered.</param>
+/// <param name="TraysCollected">Empties the driver took back on that delivery.</param>
 public sealed record BuyerOrderResponse(
     Guid Id,
     string Number,
@@ -1295,7 +1368,10 @@ public sealed record BuyerOrderResponse(
     bool CanRequestChange = false,
     bool CanReport = false,
     DateTimeOffset? ReportUntil = null,
-    Guid? StandingOrderId = null);
+    Guid? StandingOrderId = null,
+    bool CanEdit = false,
+    int TraysDropped = 0,
+    int TraysCollected = 0);
 
 /// <param name="Status">pending, approved, declined (by an admin), withdrawn (by whoever placed it) or expired (the cutoff passed first).</param>
 /// <param name="Threshold">The outlet's approval threshold the order was over (before tax, with the delivery fee).</param>

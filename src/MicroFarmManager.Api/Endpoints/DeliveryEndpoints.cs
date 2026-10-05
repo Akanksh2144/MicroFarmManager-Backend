@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Claims;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
@@ -68,9 +69,11 @@ public static class DeliveryEndpoints
                         where l.sales_order_id = o.id and l.line_kind = 'product')::int,
                        (select count(*) from public.delivery_proofs p where p.sales_order_id = o.id)::int,
                        o.delivery_handback_reason, o.delivery_handback_at,
-                       o.total_amount, o.currency, o.payment_status::text, {OrderPayments.PaidSql("o")}
+                       o.total_amount, o.currency, o.payment_status::text, {OrderPayments.PaidSql("o")},
+                       {string.Format(CultureInfo.InvariantCulture, TrayMovements.LiveTraysSql, "o")}, tm.dropped, tm.collected
                 from public.sales_orders o
                 join public.customers c on c.id = o.customer_id
+                left join public.customer_tray_movements tm on tm.sales_order_id = o.id
                 where o.organization_id = @org_id
                   and (@all_facilities or o.facility_id = any(@facility_ids))
                   and (@facility_id is null or o.facility_id = @facility_id)
@@ -125,7 +128,10 @@ public static class DeliveryEndpoints
                     reader.GetDecimal(25),
                     reader.GetString(26).Trim(),
                     reader.GetString(27),
-                    reader.GetDecimal(28)));
+                    reader.GetDecimal(28),
+                    reader.GetInt32(29),
+                    reader.IsDBNull(30) ? null : reader.GetInt32(30),
+                    reader.IsDBNull(31) ? null : reader.GetInt32(31)));
             }
 
             return Results.Ok(EndpointPaging.Truncate(http, stops, MaxStops));
@@ -511,6 +517,11 @@ public static class DeliveryEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
+            if (request?.TraysCollected is < 0 or > TrayMovements.MaxCount)
+            {
+                return EndpointHelpers.Invalid("traysCollected", $"Trays collected must be from 0 to {TrayMovements.MaxCount}.");
+            }
+
             var recipient = EndpointHelpers.TrimOrNull(request?.RecipientName);
             var notes = string.Join(" ", new[] { recipient is null ? null : $"Received by {recipient}.", EndpointHelpers.TrimOrNull(request?.Notes) }
                 .Where(n => n is not null));
@@ -519,6 +530,11 @@ public static class DeliveryEndpoints
             if (delivered is not Ok)
             {
                 return delivered;
+            }
+
+            await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await TrayMovements.RecordAsync(conn, null, orgId, id, null, request?.TraysCollected, userId, cancellationToken).ConfigureAwait(false);
             }
 
             realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = "delivered" });
@@ -557,6 +573,50 @@ public static class DeliveryEndpoints
         .WithName("CollectDeliveryPayment")
         .RequirePermission("deliveries:complete")
         .WithIdempotency();
+
+        group.MapPut("/{id:guid}/trays", async (
+            Guid id,
+            DeliveryTraysRequest request,
+            HttpContext http,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] ICallerContext caller,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            if (caller.UserId is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
+            if (request.Dropped is < 0 or > TrayMovements.MaxCount || request.Collected is < 0 or > TrayMovements.MaxCount)
+            {
+                return EndpointHelpers.Invalid("trays", $"Tray counts must be from 0 to {TrayMovements.MaxCount}.");
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var stop = await LoadStopAsync(dataSource, orgId, id, cancellationToken).ConfigureAwait(false);
+            if (stop is null || !(await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false)).Allows(stop.FacilityId))
+            {
+                return Results.NotFound();
+            }
+
+            if (stop.Status != "delivered")
+            {
+                return Results.Problem(
+                    title: "Not delivered",
+                    detail: "Trays are counted when the stop is delivered.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            var counts = await TrayMovements.RecordAsync(conn, null, orgId, id, request.Dropped, request.Collected, userId, cancellationToken)
+                .ConfigureAwait(false) ?? (0, 0);
+            realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = "delivered" });
+            return Results.Ok(new DeliveryTraysResponse(id, counts.Dropped, counts.Collected));
+        })
+        .WithName("CorrectDeliveryTrays")
+        .RequirePermission("orders:edit");
 
         return app;
     }
@@ -654,7 +714,10 @@ public sealed record DeliveryStopResponse(
     decimal TotalAmount,
     string Currency,
     string PaymentStatus,
-    decimal AmountPaid);
+    decimal AmountPaid,
+    int LiveTrays = 0,
+    int? TraysDropped = null,
+    int? TraysCollected = null);
 
 public sealed record DriverResponse(Guid UserId, string Name);
 
@@ -671,4 +734,10 @@ public sealed record DeliveryProofRequest(
     double? Longitude,
     DateTimeOffset? CapturedAt);
 
-public sealed record CompleteDeliveryRequest(string? RecipientName, string? Notes);
+/// <param name="TraysCollected">Empty live trays the driver took back.</param>
+public sealed record CompleteDeliveryRequest(string? RecipientName, string? Notes, int? TraysCollected = null);
+
+/// <summary>Corrected live-tray counts for a delivered stop.</summary>
+public sealed record DeliveryTraysRequest(int Dropped, int Collected);
+
+public sealed record DeliveryTraysResponse(Guid OrderId, int Dropped, int Collected);
