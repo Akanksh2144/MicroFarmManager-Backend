@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using MicroFarmManager.Api.Errors;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -104,10 +105,13 @@ public static class HarvestAllocationEndpoints
                 .ToDictionaryAsync(b => b.Id, b => b.BatchNumber, cancellationToken)
                 .ConfigureAwait(false);
 
+            var corrections = await LoadCorrectionsAsync(dataSource, logs.Select(l => l.Id).ToArray(), cancellationToken).ConfigureAwait(false);
+
             var responses = logs.Select(l =>
             {
                 var batchNum = batches.GetValueOrDefault(l.BatchId, "Unknown Batch");
                 var netYield = l.NetYieldGrams ?? (l.GrossYieldGrams - l.CullWasteGrams);
+                var correction = corrections.GetValueOrDefault(l.Id);
 
                 return new HarvestLogResponse(
                     l.Id,
@@ -121,13 +125,98 @@ public static class HarvestAllocationEndpoints
                     PgEnum.Label(l.QualityGrade),
                     l.IsWashed,
                     l.HarvestedAt,
-                    l.Notes);
+                    l.Notes,
+                    CorrectedAt: correction?.CorrectedAt,
+                    OriginalGrossYieldGrams: correction?.OriginalGrossYieldGrams,
+                    CorrectionReason: correction?.Reason);
             }).ToList();
 
             return Results.Ok(responses);
         })
         .WithName("ListHarvestLogs")
         .RequirePermission("production:batch_view", "production:yield_record", "inventory:view");
+
+        group.MapPost("/logs/{id:guid}/correct", async (
+            Guid id,
+            CorrectHarvestRequest request,
+            ClaimsPrincipal user,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] IPermissionChecker permissions,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            var errors = ValidateCorrection(request);
+            if (errors.Count > 0)
+            {
+                return Results.ValidationProblem(errors);
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var userId = OrganizationAuthorization.CallerId(user);
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
+
+            HarvestLogResponse? corrected = null;
+            Guid facilityId = Guid.Empty;
+            var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
+            {
+                await using (var find = EndpointHelpers.Sql(connection, transaction,
+                    "select facility_id from public.harvest_logs where id = @id and organization_id = @org_id"))
+                {
+                    find.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    if (await find.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not Guid found)
+                    {
+                        return EndpointHelpers.NotFound("Harvest log not found.");
+                    }
+
+                    facilityId = found;
+                }
+
+                if (!scope.Allows(facilityId))
+                {
+                    return EndpointHelpers.FacilityForbidden();
+                }
+
+                await using (var correct = EndpointHelpers.Sql(connection, transaction,
+                    "select public.correct_harvest_log(@org_id, @id, @gross, @cull, @reason)"))
+                {
+                    correct.Parameters
+                        .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                        .AddTyped("id", NpgsqlDbType.Uuid, id)
+                        .AddTyped("gross", NpgsqlDbType.Numeric, request.GrossYieldGrams)
+                        .AddTyped("cull", NpgsqlDbType.Numeric, request.CullWasteGrams)
+                        .AddTyped("reason", NpgsqlDbType.Text, request.Reason!.Trim());
+                    try
+                    {
+                        await correct.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (PostgresException postgres) when (CorrectionProblem(postgres) is { } problem)
+                    {
+                        return problem;
+                    }
+                }
+
+                corrected = await ReadHarvestLogAsync(connection, transaction, orgId, id, cancellationToken).ConfigureAwait(false);
+                return Results.Ok(corrected);
+            }, cancellationToken).ConfigureAwait(false);
+
+            if (corrected is not null && EndpointHelpers.IsSuccess(result))
+            {
+                realtime.Publish(orgId, "harvest.corrected", new
+                {
+                    harvestLogId = corrected.Id,
+                    batchId = corrected.BatchId,
+                    facilityId,
+                    grossYieldGrams = corrected.GrossYieldGrams,
+                    netYieldGrams = corrected.NetYieldGrams,
+                });
+            }
+
+            return result;
+        })
+        .WithName("CorrectHarvestLog")
+        .WithDescription("Corrects a mistyped harvest weight. The log keeps its new weights; the old ones are kept in an append-only correction record with the reason. The batch's yield and waste totals move by the difference.")
+        .RequirePermission("production:yield_record", "production:batch_edit");
 
         group.MapPost("/allocate", async (
             AllocateHarvestRequest request,
@@ -374,6 +463,122 @@ public static class HarvestAllocationEndpoints
     }
 
     private const int MaxListRows = 500;
+
+    private const int MaxCorrectionReasonLength = 500;
+
+    public static Dictionary<string, string[]> ValidateCorrection(CorrectHarvestRequest request)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (request.GrossYieldGrams <= 0)
+        {
+            errors[nameof(request.GrossYieldGrams)] = ["Harvested weight must be greater than zero."];
+        }
+
+        if (request.CullWasteGrams < 0)
+        {
+            errors[nameof(request.CullWasteGrams)] = ["Thrown away cannot be negative."];
+        }
+        else if (request.CullWasteGrams > request.GrossYieldGrams)
+        {
+            errors[nameof(request.CullWasteGrams)] = ["Thrown away cannot be more than the harvested weight."];
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Reason))
+        {
+            errors[nameof(request.Reason)] = ["Say why the weight is being corrected."];
+        }
+        else if (request.Reason.Trim().Length > MaxCorrectionReasonLength)
+        {
+            errors[nameof(request.Reason)] = [$"Keep the reason under {MaxCorrectionReasonLength} characters."];
+        }
+
+        return errors;
+    }
+
+    /// <summary>correct_harvest_log raises its own codes: 22023 for a rule the weights break, 42501 for access, P0002 for a missing log.</summary>
+    private static IResult? CorrectionProblem(PostgresException postgres) => postgres.SqlState switch
+    {
+        "22023" => Results.Problem(
+            title: "Correction not allowed",
+            detail: PostgresProblems.AuthoredMessage(postgres.MessageText),
+            statusCode: StatusCodes.Status409Conflict),
+        PostgresErrorCodes.InsufficientPrivilege => Results.Problem(
+            title: "Permission denied",
+            detail: "You do not have permission to perform this action.",
+            statusCode: StatusCodes.Status403Forbidden),
+        "P0002" => EndpointHelpers.NotFound("Harvest log not found."),
+        _ => null,
+    };
+
+    private sealed record CorrectionSummary(DateTimeOffset CorrectedAt, decimal OriginalGrossYieldGrams, string Reason);
+
+    /// <summary>The latest correction of each log, with the weight first logged.</summary>
+    private static async Task<Dictionary<Guid, CorrectionSummary>> LoadCorrectionsAsync(
+        NpgsqlDataSource dataSource, Guid[] logIds, CancellationToken cancellationToken)
+    {
+        var corrections = new Dictionary<Guid, CorrectionSummary>();
+        if (logIds.Length == 0)
+        {
+            return corrections;
+        }
+
+        await using var command = dataSource.CreateCommand("""
+            select harvest_log_id,
+                   max(corrected_at),
+                   (array_agg(previous_gross_yield_grams order by corrected_at))[1],
+                   (array_agg(reason order by corrected_at desc))[1]
+            from public.harvest_log_corrections
+            where harvest_log_id = any(@ids)
+            group by harvest_log_id
+            """);
+        command.Parameters.AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, logIds);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            corrections[reader.GetGuid(0)] = new CorrectionSummary(
+                reader.GetFieldValue<DateTimeOffset>(1), reader.GetDecimal(2), reader.GetString(3));
+        }
+
+        return corrections;
+    }
+
+    private static async Task<HarvestLogResponse> ReadHarvestLogAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid id, CancellationToken cancellationToken)
+    {
+        await using var read = EndpointHelpers.Sql(connection, transaction, """
+            select h.batch_id, b.batch_number, h.harvest_lot_number, h.trays_harvested, h.gross_yield_grams,
+                   h.cull_waste_grams, h.net_yield_grams, h.quality_grade::text, h.is_washed, h.harvested_at, h.notes,
+                   c.corrected_at, first_c.previous_gross_yield_grams, c.reason
+            from public.harvest_logs h
+            join public.batches b on b.id = h.batch_id and b.organization_id = h.organization_id
+            left join lateral (
+                select corrected_at, reason from public.harvest_log_corrections
+                where harvest_log_id = h.id order by corrected_at desc limit 1) c on true
+            left join lateral (
+                select previous_gross_yield_grams from public.harvest_log_corrections
+                where harvest_log_id = h.id order by corrected_at limit 1) first_c on true
+            where h.id = @id and h.organization_id = @org_id
+            """);
+        read.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        return new HarvestLogResponse(
+            id,
+            reader.GetGuid(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            reader.GetInt32(3),
+            reader.GetDecimal(4),
+            reader.GetDecimal(5),
+            reader.GetDecimal(6),
+            reader.GetString(7),
+            reader.GetBoolean(8),
+            reader.GetFieldValue<DateTimeOffset>(9),
+            reader.IsDBNull(10) ? null : reader.GetString(10),
+            CorrectedAt: reader.IsDBNull(11) ? null : reader.GetFieldValue<DateTimeOffset>(11),
+            OriginalGrossYieldGrams: reader.IsDBNull(12) ? null : reader.GetDecimal(12),
+            CorrectionReason: reader.IsDBNull(13) ? null : reader.GetString(13));
+    }
 
     public static Dictionary<string, string[]> ValidateHarvest(LogHarvestRequest request)
     {
@@ -731,7 +936,17 @@ public sealed record HarvestLogResponse(
     DateTimeOffset HarvestedAt,
     string? Notes,
     string? BatchStatus = null,
-    int? TraysRemaining = null);
+    int? TraysRemaining = null,
+    DateTimeOffset? CorrectedAt = null,
+    decimal? OriginalGrossYieldGrams = null,
+    string? CorrectionReason = null);
+
+public sealed record CorrectHarvestRequest
+{
+    public decimal GrossYieldGrams { get; init; }
+    public decimal CullWasteGrams { get; init; }
+    public string? Reason { get; init; }
+}
 
 public sealed record AllocateHarvestRequest
 {
