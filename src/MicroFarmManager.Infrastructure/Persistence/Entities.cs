@@ -18,6 +18,18 @@ public sealed class OrganizationRecord
     /// <summary>UPI ID buyers can pay directly and then report in Tatsoi.</summary>
     public string? UpiId { get; set; }
 
+    /// <summary>Short line under the farm name on invoices and the buyer catalog.</summary>
+    public string? Tagline { get; set; }
+
+    /// <summary>Farm contact phone buyers and drivers can call.</summary>
+    public string? ContactPhone { get; set; }
+
+    /// <summary>Farm contact email for invoices; separate from any member's sign-in email.</summary>
+    public string? ContactEmail { get; set; }
+
+    /// <summary>GSTIN or PAN in India, or the local tax registration elsewhere; stored upper-case.</summary>
+    public string? TaxId { get; set; }
+
     public string Currency { get; set; } = "USD";
 
     public string MeasurementSystem { get; set; } = "metric";

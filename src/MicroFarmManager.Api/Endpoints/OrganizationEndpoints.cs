@@ -175,6 +175,26 @@ public static partial class OrganizationEndpoints
             organization.UpiId = string.IsNullOrWhiteSpace(request.UpiId) ? null : request.UpiId.Trim();
         }
 
+        if (request.Tagline is not null)
+        {
+            organization.Tagline = EndpointHelpers.TrimOrNull(request.Tagline);
+        }
+
+        if (request.ContactPhone is not null)
+        {
+            organization.ContactPhone = EndpointHelpers.TrimOrNull(request.ContactPhone);
+        }
+
+        if (request.ContactEmail is not null)
+        {
+            organization.ContactEmail = EndpointHelpers.TrimOrNull(request.ContactEmail)?.ToLowerInvariant();
+        }
+
+        if (request.TaxId is not null)
+        {
+            organization.TaxId = EndpointHelpers.TrimOrNull(request.TaxId)?.ToUpperInvariant();
+        }
+
         if (OrganizationAuthorization.CallerId(user) is { } userId)
         {
             organization.UpdatedByUserId = userId;
@@ -1306,6 +1326,27 @@ public static partial class OrganizationSettingsValidator
             errors[nameof(request.UpiId)] = ["Enter a UPI ID like greens@okicici."];
         }
 
+        if (request.Tagline is not null && request.Tagline.Trim().Length > 120)
+        {
+            errors[nameof(request.Tagline)] = ["Keep the tagline to 120 characters."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.ContactPhone) && !PhonePattern().IsMatch(request.ContactPhone.Trim()))
+        {
+            errors[nameof(request.ContactPhone)] = ["Enter a phone number like +91 98765 43210."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.ContactEmail)
+            && (request.ContactEmail.Trim().Length > 254 || !EmailPattern().IsMatch(request.ContactEmail.Trim())))
+        {
+            errors[nameof(request.ContactEmail)] = ["Enter an email like orders@yourfarm.in."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.TaxId) && !TaxIdPattern().IsMatch(request.TaxId.Trim().ToUpperInvariant()))
+        {
+            errors[nameof(request.TaxId)] = ["Enter a GSTIN, PAN or tax number using letters, digits, spaces, / or -."];
+        }
+
         return errors;
     }
 
@@ -1313,6 +1354,15 @@ public static partial class OrganizationSettingsValidator
 
     [System.Text.RegularExpressions.GeneratedRegex(@"^[A-Za-z0-9._-]{2,255}@[A-Za-z][A-Za-z0-9.-]{1,63}$")]
     private static partial System.Text.RegularExpressions.Regex UpiIdPattern();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\+?[0-9][0-9 ()-]{5,22}[0-9]$")]
+    private static partial System.Text.RegularExpressions.Regex PhonePattern();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[^@\s]+@[^@\s]+\.[^@\s]+$")]
+    private static partial System.Text.RegularExpressions.Regex EmailPattern();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[A-Z0-9][A-Z0-9 /-]{2,29}$")]
+    private static partial System.Text.RegularExpressions.Regex TaxIdPattern();
 }
 
 public sealed record UpdateOrganizationRequest
@@ -1330,6 +1380,18 @@ public sealed record UpdateOrganizationRequest
 
     /// <summary>The UPI ID buyers pay directly, e.g. greens@okicici; an empty string removes it.</summary>
     public string? UpiId { get; init; }
+
+    /// <summary>Up to 120 characters; an empty string removes it.</summary>
+    public string? Tagline { get; init; }
+
+    /// <summary>The farm's contact phone; an empty string removes it.</summary>
+    public string? ContactPhone { get; init; }
+
+    /// <summary>The farm's contact email for invoices; an empty string removes it.</summary>
+    public string? ContactEmail { get; init; }
+
+    /// <summary>GSTIN, PAN or local tax number; stored upper-case; an empty string removes it.</summary>
+    public string? TaxId { get; init; }
 }
 
 public sealed record OrganizationResponse(
@@ -1343,7 +1405,11 @@ public sealed record OrganizationResponse(
     string Status,
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
-    string? UpiId = null)
+    string? UpiId = null,
+    string? Tagline = null,
+    string? ContactPhone = null,
+    string? ContactEmail = null,
+    string? TaxId = null)
 {
     public static OrganizationResponse From(OrganizationRecord record) => new(
         record.Id,
@@ -1356,7 +1422,11 @@ public sealed record OrganizationResponse(
         record.Status,
         record.CreatedAt,
         record.UpdatedAt,
-        record.UpiId);
+        record.UpiId,
+        record.Tagline,
+        record.ContactPhone,
+        record.ContactEmail,
+        record.TaxId);
 }
 
 public sealed record OrgMemberResponse(
