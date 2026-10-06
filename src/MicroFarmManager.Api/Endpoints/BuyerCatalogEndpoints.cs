@@ -307,7 +307,7 @@ public static class BuyerCatalogEndpoints
     {
         await using var cmd = new NpgsqlCommand($"""
             select id, name, sku, product_type::text, target_net_weight_grams, unit_price, tax_rate_percent,
-                   description, expected_shelf_life_days
+                   description, expected_shelf_life_days, sold_out, back_on
             from public.products
             where organization_id = @org_id and is_active and currency = @currency
               and (@only::uuid[] is null or id = any(@only))
@@ -334,7 +334,9 @@ public static class BuyerCatalogEndpoints
                 listPrice,
                 reader.GetDecimal(6),
                 reader.IsDBNull(7) ? null : reader.GetString(7),
-                reader.IsDBNull(8) ? null : reader.GetInt16(8));
+                reader.IsDBNull(8) ? null : reader.GetInt16(8),
+                reader.GetBoolean(9),
+                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateOnly>(10));
         }
 
         return products;
@@ -385,6 +387,9 @@ public static class BuyerCatalogEndpoints
 
 /// <param name="Price">This outlet's price per unit, after its discount.</param>
 /// <param name="ListPrice">The farm's price before the outlet's discount.</param>
+/// <param name="SoldOut">The farm has none for now; it cannot be ordered.</param>
+/// <param name="BackOn">When the farm expects it again, if it said.</param>
+/// <param name="Watching">The caller asked to be told when it is back for this outlet.</param>
 public sealed record BuyerProductResponse(
     Guid Id,
     string Name,
@@ -396,7 +401,10 @@ public sealed record BuyerProductResponse(
     decimal ListPrice,
     decimal TaxRatePercent,
     string? Description,
-    short? ShelfLifeDays);
+    short? ShelfLifeDays,
+    bool SoldOut = false,
+    DateOnly? BackOn = null,
+    bool Watching = false);
 
 /// <param name="DeliveryDays">0 (Sunday) to 6.</param>
 /// <param name="CutoffTime">Farm time, HH:mm.</param>
