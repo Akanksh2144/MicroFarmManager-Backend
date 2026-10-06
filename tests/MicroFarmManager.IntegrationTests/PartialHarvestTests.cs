@@ -48,6 +48,7 @@ public sealed class PartialHarvestTests(ApiFactory factory)
         var batch = await farm.Client.GetExpectingOkAsync($"/api/v1/batches/{batchId}");
         Assert.Equal("completed", batch.Text("status"));
         Assert.Equal(3L, await CulledTraysAsync(batchId));
+        Assert.Equal(farm.UserId.ToString(), await CulledTraysUpdatedByAsync(batchId));
     }
 
     [IntegrationTheory]
@@ -148,4 +149,10 @@ public sealed class PartialHarvestTests(ApiFactory factory)
     private static Task<long> CulledTraysAsync(Guid batchId) =>
         IntegrationDatabase.ScalarAsync<long>(
             "select count(*) from public.batch_trays where batch_id = @id and status = 'culled'", batchId);
+
+    /// <summary>The raw-SQL cull runs on the EF transaction's connection; every culled tray must name the caller.</summary>
+    private static Task<string> CulledTraysUpdatedByAsync(Guid batchId) =>
+        IntegrationDatabase.ScalarAsync<string>(
+            "select string_agg(distinct coalesce(updated_by_user_id::text, 'none'), ',') from public.batch_trays where batch_id = @id and status = 'culled'",
+            batchId);
 }
