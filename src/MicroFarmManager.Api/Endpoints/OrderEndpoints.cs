@@ -161,6 +161,7 @@ public static partial class OrderEndpoints
                 {
                     OrderId = g.Key,
                     Count = g.Count(l => l.LineKind == SalesOrderLineKinds.Product),
+                    SetAside = g.Count(l => l.LineKind == SalesOrderLineKinds.Product && l.QuantityAllocated >= l.QuantityOrdered),
                     DeliveryFee = g.Where(l => l.LineKind == SalesOrderLineKinds.DeliveryFee).Sum(l => l.LineTotal ?? 0m),
                 })
                 .ToDictionaryAsync(x => x.OrderId, cancellationToken)
@@ -170,7 +171,8 @@ public static partial class OrderEndpoints
                 order,
                 customerNames.GetValueOrDefault(order.CustomerId, "Unknown Customer"),
                 lineTotals.GetValueOrDefault(order.Id)?.Count ?? 0,
-                lineTotals.GetValueOrDefault(order.Id)?.DeliveryFee ?? 0m)).ToList();
+                lineTotals.GetValueOrDefault(order.Id)?.DeliveryFee ?? 0m,
+                lineTotals.GetValueOrDefault(order.Id)?.SetAside ?? 0)).ToList();
 
             return Results.Ok(responses);
         })
@@ -644,11 +646,11 @@ public static partial class OrderEndpoints
             }
 
             if (targetStatus == SalesOrderStatus.Packed
-                && !await HasStockForOrderAsync(dataSource, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false))
+                && !await HasStockForEveryItemAsync(dataSource, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false))
             {
                 return Results.Problem(
-                    title: "Nothing packed",
-                    detail: "Allocate or dispatch stock to this order before marking it packed, so the driver can deliver it.",
+                    title: "Packs not set aside",
+                    detail: "Set aside packs for every item before marking this order ready.",
                     statusCode: StatusCodes.Status409Conflict);
             }
 
@@ -740,23 +742,48 @@ public static partial class OrderEndpoints
     }
 
     /// <summary>
-    /// Delivers under the order row lock that allocate_sales_order_line also
-    /// takes: reserved stock is consumed by fulfill_sales_order, stock shipped
-    /// through packaged-stock dispatch counts as fulfilled, and an order that
-    /// no stock has left for cannot be delivered.
+    /// True when every product on the order is covered by reserved packs or
+    /// packs already dispatched to it. fulfill_sales_order writes its own
+    /// order_fulfillment rows for reserved packs, so those are counted once.
+    /// Delivery-fee lines have no product and need no packs.
     /// </summary>
-    private static async Task<bool> HasStockForOrderAsync(
+    private static async Task<bool> HasStockForEveryItemAsync(
         NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
     {
         await using var command = dataSource.CreateCommand("""
-            select exists (select 1 from public.sales_order_allocations where sales_order_id = @id and organization_id = @org_id)
-                or exists (select 1 from public.packaged_stock_transactions
-                           where sales_order_id = @id and organization_id = @org_id and transaction_type = 'order_fulfillment')
+            with items as (
+                select l.product_id,
+                       sum(l.quantity_ordered) as ordered,
+                       sum(l.quantity_allocated) as allocated,
+                       sum(l.quantity_fulfilled) as fulfilled
+                from public.sales_order_lines l
+                where l.sales_order_id = @id and l.organization_id = @org_id and l.product_id is not null
+                group by l.product_id
+            ),
+            shipped as (
+                select s.product_id, -sum(t.units_delta) as units
+                from public.packaged_stock_transactions t
+                join public.packaged_stock s on s.id = t.packaged_stock_id and s.organization_id = t.organization_id
+                where t.sales_order_id = @id and t.organization_id = @org_id and t.transaction_type = 'order_fulfillment'
+                group by s.product_id
+            )
+            select exists (select 1 from items)
+               and not exists (
+                   select 1 from items i
+                   left join shipped d on d.product_id = i.product_id
+                   where i.allocated + greatest(coalesce(d.units, 0) - i.fulfilled, 0) < i.ordered)
             """);
         command.Parameters.AddWithValue("id", orderId);
         command.Parameters.AddWithValue("org_id", orgId);
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
+
+    /// <summary>
+    /// Delivers under the order row lock that allocate_sales_order_line also
+    /// takes: reserved stock is consumed by fulfill_sales_order, stock shipped
+    /// through packaged-stock dispatch counts as fulfilled, and an order that
+    /// no stock has left for cannot be delivered.
+    /// </summary>
 
     internal static async Task<IResult> DeliverViaDatabaseAsync(
         NpgsqlDataSource dataSource,
@@ -836,7 +863,7 @@ public static partial class OrderEndpoints
             {
                 return Results.Problem(
                     title: "Nothing to deliver",
-                    detail: "Allocate or dispatch stock to this order before marking it delivered.",
+                    detail: "Set aside packs for this order before marking it delivered.",
                     statusCode: StatusCodes.Status409Conflict);
             }
 
@@ -882,12 +909,17 @@ public static partial class OrderEndpoints
         var lineCount = await db.SalesOrderLines
             .CountAsync(l => l.SalesOrderId == orderId && l.LineKind == SalesOrderLineKinds.Product, cancellationToken)
             .ConfigureAwait(false);
+        var linesSetAside = await db.SalesOrderLines
+            .CountAsync(
+                l => l.SalesOrderId == orderId && l.LineKind == SalesOrderLineKinds.Product && l.QuantityAllocated >= l.QuantityOrdered,
+                cancellationToken)
+            .ConfigureAwait(false);
         var deliveryFee = await db.SalesOrderLines
             .Where(l => l.SalesOrderId == orderId && l.LineKind == SalesOrderLineKinds.DeliveryFee)
             .SumAsync(l => l.LineTotal ?? 0m, cancellationToken)
             .ConfigureAwait(false);
 
-        return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount, deliveryFee));
+        return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount, deliveryFee, linesSetAside));
     }
 
     [GeneratedRegex("^[A-Z]{3}$")]
@@ -1169,6 +1201,7 @@ public sealed record CancelOrderRequest
 
 /// <param name="LineCount">Product lines; a delivery fee line is not counted.</param>
 /// <param name="DeliveryFee">The delivery fee line's total, already in <c>TotalAmount</c>; 0 when none.</param>
+/// <param name="LinesSetAside">Product lines whose packs are all set aside.</param>
 public sealed record OrderSummaryResponse(
     Guid Id,
     string OrderNumber,
@@ -1191,9 +1224,11 @@ public sealed record OrderSummaryResponse(
     string DeliveryCity,
     DateTimeOffset CreatedAt,
     int LineCount,
-    decimal DeliveryFee)
+    decimal DeliveryFee,
+    int LinesSetAside)
 {
-    public static OrderSummaryResponse From(SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m) => new(
+    public static OrderSummaryResponse From(
+        SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m, int linesSetAside = 0) => new(
         record.Id,
         record.OrderNumber,
         record.CustomerId,
@@ -1215,7 +1250,8 @@ public sealed record OrderSummaryResponse(
         record.DeliveryCity,
         record.CreatedAt,
         lineCount,
-        deliveryFee);
+        deliveryFee,
+        linesSetAside);
 }
 
 /// <summary>A product line. The delivery fee line is never sent as a line; it is the order's <c>DeliveryFee</c>.</summary>

@@ -137,6 +137,15 @@ public sealed class TaskTests
         Assert.Equal(stored, TaskResponse.ReadableTitle(stored, null));
     }
 
+    [Theory]
+    [InlineData("Sunflower", "Standard", "Sunflower")]
+    [InlineData("Sunflower", "standard", "Sunflower")]
+    [InlineData("Radish", "Radish", "Radish")]
+    [InlineData("Radish", null, "Radish")]
+    [InlineData("Sunflower", "Black Oil", "Sunflower · Black Oil")]
+    public void TasksNameTheCropAndOnlyAVarietyThatSaysSomething(string crop, string? variety, string expected) =>
+        Assert.Equal(expected, CropLabel.For(crop, variety));
+
     [Fact]
     public void TaskWithoutABatchHasNoSowOrHarvestDate()
     {

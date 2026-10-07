@@ -38,6 +38,20 @@ public sealed class CustomerTests(ApiFactory factory)
         Assert.DoesNotContain(customerId.ToString(), await list.Content.ReadAsStringAsync());
     }
 
+    [IntegrationFact]
+    public async Task UpdatingACustomerRecordsWhoChangedIt()
+    {
+        var farm = await factory.CreateFarmAsync("customeraudit");
+        var customerId = await CreateCustomerAsync(farm, "Audit Cafe");
+        await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}");
+
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/customers/{customerId}", new { name = "Audit Bistro" }, HttpStatusCode.OK);
+
+        Assert.Equal(farm.UserId.ToString(), await IntegrationDatabase.ScalarAsync<string>(
+            "select coalesce(updated_by_user_id::text, 'none') from public.customers where id = @id", customerId));
+    }
+
     private static async Task<Guid> CreateCustomerAsync(TestFarm farm, string name)
     {
         using var response = await farm.Client.PostAsJsonAsync("/api/v1/customers", new
