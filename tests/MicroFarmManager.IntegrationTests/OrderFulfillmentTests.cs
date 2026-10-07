@@ -229,10 +229,18 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
         using var partly = await farm.Client.PostAsJsonAsync($"/api/v1/orders/{orderId}/status", new { status = "packed" });
         await partly.AssertStatusAsync(HttpStatusCode.Conflict);
         Assert.Contains("every item", await partly.Content.ReadAsStringAsync());
+        Assert.Equal(0, await LinesSetAsideAsync(farm, orderId));
 
         await farm.Client.PostExpectingAsync(
             "/api/v1/harvest/allocate", new { salesOrderLineId = lineId, quantity = 1, packagedStockId = lotId }, HttpStatusCode.Created);
+        Assert.Equal(1, await LinesSetAsideAsync(farm, orderId));
         await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "packed" }, HttpStatusCode.OK);
+    }
+
+    private static async Task<int> LinesSetAsideAsync(TestFarm farm, Guid orderId)
+    {
+        var orders = await farm.Client.GetExpectingOkAsync("/api/v1/orders");
+        return orders.EnumerateArray().Single(o => o.Id() == orderId).GetProperty("linesSetAside").GetInt32();
     }
 
     [IntegrationFact]

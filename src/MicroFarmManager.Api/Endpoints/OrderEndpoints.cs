@@ -161,6 +161,7 @@ public static partial class OrderEndpoints
                 {
                     OrderId = g.Key,
                     Count = g.Count(l => l.LineKind == SalesOrderLineKinds.Product),
+                    SetAside = g.Count(l => l.LineKind == SalesOrderLineKinds.Product && l.QuantityAllocated >= l.QuantityOrdered),
                     DeliveryFee = g.Where(l => l.LineKind == SalesOrderLineKinds.DeliveryFee).Sum(l => l.LineTotal ?? 0m),
                 })
                 .ToDictionaryAsync(x => x.OrderId, cancellationToken)
@@ -170,7 +171,8 @@ public static partial class OrderEndpoints
                 order,
                 customerNames.GetValueOrDefault(order.CustomerId, "Unknown Customer"),
                 lineTotals.GetValueOrDefault(order.Id)?.Count ?? 0,
-                lineTotals.GetValueOrDefault(order.Id)?.DeliveryFee ?? 0m)).ToList();
+                lineTotals.GetValueOrDefault(order.Id)?.DeliveryFee ?? 0m,
+                lineTotals.GetValueOrDefault(order.Id)?.SetAside ?? 0)).ToList();
 
             return Results.Ok(responses);
         })
@@ -907,12 +909,17 @@ public static partial class OrderEndpoints
         var lineCount = await db.SalesOrderLines
             .CountAsync(l => l.SalesOrderId == orderId && l.LineKind == SalesOrderLineKinds.Product, cancellationToken)
             .ConfigureAwait(false);
+        var linesSetAside = await db.SalesOrderLines
+            .CountAsync(
+                l => l.SalesOrderId == orderId && l.LineKind == SalesOrderLineKinds.Product && l.QuantityAllocated >= l.QuantityOrdered,
+                cancellationToken)
+            .ConfigureAwait(false);
         var deliveryFee = await db.SalesOrderLines
             .Where(l => l.SalesOrderId == orderId && l.LineKind == SalesOrderLineKinds.DeliveryFee)
             .SumAsync(l => l.LineTotal ?? 0m, cancellationToken)
             .ConfigureAwait(false);
 
-        return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount, deliveryFee));
+        return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount, deliveryFee, linesSetAside));
     }
 
     [GeneratedRegex("^[A-Z]{3}$")]
@@ -1194,6 +1201,7 @@ public sealed record CancelOrderRequest
 
 /// <param name="LineCount">Product lines; a delivery fee line is not counted.</param>
 /// <param name="DeliveryFee">The delivery fee line's total, already in <c>TotalAmount</c>; 0 when none.</param>
+/// <param name="LinesSetAside">Product lines whose packs are all set aside.</param>
 public sealed record OrderSummaryResponse(
     Guid Id,
     string OrderNumber,
@@ -1216,9 +1224,11 @@ public sealed record OrderSummaryResponse(
     string DeliveryCity,
     DateTimeOffset CreatedAt,
     int LineCount,
-    decimal DeliveryFee)
+    decimal DeliveryFee,
+    int LinesSetAside)
 {
-    public static OrderSummaryResponse From(SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m) => new(
+    public static OrderSummaryResponse From(
+        SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m, int linesSetAside = 0) => new(
         record.Id,
         record.OrderNumber,
         record.CustomerId,
@@ -1240,7 +1250,8 @@ public sealed record OrderSummaryResponse(
         record.DeliveryCity,
         record.CreatedAt,
         lineCount,
-        deliveryFee);
+        deliveryFee,
+        linesSetAside);
 }
 
 /// <summary>A product line. The delivery fee line is never sent as a line; it is the order's <c>DeliveryFee</c>.</summary>
