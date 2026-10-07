@@ -438,7 +438,7 @@ public sealed class ZohoBooksSync(
               and o.status = 'delivered'
               and coalesce(o.actual_delivery_date, o.target_delivery_date) >= @from
               and (r.id is null or (r.status = 'failed' and r.attempts < @max))
-            order by coalesce(o.actual_delivery_date, o.target_delivery_date), o.order_number
+            order by coalesce(o.actual_delivery_date, o.target_delivery_date), o.created_at, o.id
             limit @take
             """;
         cmd.Parameters.AddWithValue("conn", NpgsqlDbType.Uuid, connection.Id);

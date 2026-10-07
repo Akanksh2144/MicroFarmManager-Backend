@@ -5,13 +5,16 @@ using Npgsql;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Per-farm sequential order numbers from public.next_order_number: so-1004 for orders the farm
-/// takes, ts-1005 for orders placed in Tatsoi. Both share one counter and skip numbers in use.
+/// Order numbers from public.next_order_number, e.g. t1007-k4m: the channel letter (f farm,
+/// t Tatsoi, s Shopify, w WooCommerce), the month and day in the farm's time zone, and three
+/// random characters. Numbers already used by the farm are drawn again.
 /// </summary>
 public static class OrderNumbers
 {
     public const string Farm = "so";
     public const string Tatsoi = "ts";
+    public const string Shopify = "shopify";
+    public const string WooCommerce = "woo";
 
     public static Task<string> NextAsync(MicroFarmDbContext db, Guid organizationId, string prefix, CancellationToken cancellationToken) =>
         db.Database

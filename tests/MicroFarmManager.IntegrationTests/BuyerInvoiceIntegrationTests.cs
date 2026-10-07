@@ -31,7 +31,9 @@ public sealed class BuyerInvoiceIntegrationTests(ApiFactory factory)
 
         await DeliverAsync(shop, order.Id());
         var invoice = Assert.Single((await buyer.GetExpectingOkAsync($"{Invoices}?farmId={shop.Farm.OrganizationId}")).EnumerateArray());
-        Assert.Equal("INV-" + order.Text("number")!.ToUpperInvariant()[3..], invoice.Text("number"));
+        var farmCode = await IntegrationDatabase.ScalarAsync<string>(
+            "select order_code from public.organizations where id = @id", shop.Farm.OrganizationId);
+        Assert.Matches($"^{farmCode.ToUpperInvariant()}-[0-9]{{2}}-[0-9]{{2}}-0001$", invoice.Text("number"));
         Assert.Equal(order.Id(), invoice.GetProperty("orderId").GetGuid());
         Assert.Equal(shop.LocationId, invoice.GetProperty("locationId").GetGuid());
         Assert.Equal("due", invoice.Text("status"));

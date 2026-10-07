@@ -45,7 +45,6 @@ public static class ShopifyOrder
         return new(
             id,
             name,
-            EndpointHelpers.ToCode($"shopify-{orderNumber}"),
             order.TryGetProperty("created_at", out var created) && created.TryGetDateTimeOffset(out var at) ? at.ToUniversalTime() : DateTimeOffset.UtcNow,
             (Text(order, "currency") ?? "USD").ToUpperInvariant(),
             PaymentStatus(Text(order, "financial_status")),

@@ -15,7 +15,7 @@ namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
 /// Orders a Tatsoi buyer places with a farm, one farm and one outlet per order. Each is a
-/// sales order (numbered ts-..., draft until the farm confirms it) priced at the outlet's
+/// sales order (numbered like t1007-k4m, draft until the farm confirms it) priced at the outlet's
 /// prices, checked against its delivery area's days, cutoff and minimum, and its credit limit.
 /// The buyer can cancel until the farm confirms, and pay in the app when the farm has
 /// Razorpay or Stripe connected. A staff order over the outlet's approval threshold waits

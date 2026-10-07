@@ -380,12 +380,12 @@ public sealed partial class StorefrontOrderImporter(
         var header = OrderAmounts.Header(amounts);
         var address = DeliveryAddress(order, facility);
         var salesOrderId = Guid.NewGuid();
-        var baseNumber = EndpointHelpers.IsValidCode(order.SalesOrderNumber) ? order.SalesOrderNumber : EndpointHelpers.ToCode($"{connection.Provider}-{order.Id}");
+        var prefix = connection.Provider == StorefrontProviders.WooCommerce ? OrderNumbers.WooCommerce : OrderNumbers.Shopify;
 
         for (var attempt = 1; ; attempt++)
         {
-            var orderNumber = attempt == 1 ? baseNumber : $"{EndpointHelpers.Tail(baseNumber, 40)}-{attempt}";
             await tx.SaveAsync("order_number", cancellationToken);
+            var orderNumber = await OrderNumbers.NextAsync(conn, tx, connection.OrganizationId, prefix, cancellationToken);
             try
             {
                 await using var insert = EndpointHelpers.Sql(conn, tx, """

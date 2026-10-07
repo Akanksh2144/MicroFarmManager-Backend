@@ -809,7 +809,7 @@ public static class ReportEndpoints
                       and ({pattern}::text is null
                        or o.order_number ilike {pattern} or c.name ilike {pattern} or b.batch_number ilike {pattern}
                        or b.recipe_name ilike {pattern} or ps.package_lot_number ilike {pattern})
-                    order by o.target_delivery_date desc, o.order_number
+                    order by o.target_delivery_date desc, o.created_at desc, o.id
                     limit 200
                     """)
                 .ToListAsync(cancellationToken)

@@ -75,7 +75,7 @@ public sealed class ShopifyOrderTests
             """));
 
         Assert.Equal("820982911946154508", order.Id);
-        Assert.Equal("shopify-1001", order.SalesOrderNumber);
+        Assert.Equal("#1001", order.Name);
         Assert.Equal("INR", order.Currency);
         Assert.Equal("paid", order.PaymentStatus);
         Assert.False(order.Cancelled);
