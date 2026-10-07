@@ -151,18 +151,10 @@ public static class TaskEndpoints
                 activeBatches = EndpointPaging.Truncate(http, activeBatches, MaxListRows);
                 var zones = await FacilityZonesAsync(db, cancellationToken).ConfigureAwait(false);
 
-                // Fetch crop variety names
-                var varietyIds = activeBatches
-                    .Where(b => b.CropVarietyId.HasValue)
-                    .Select(b => b.CropVarietyId!.Value)
-                    .Distinct()
-                    .ToList();
-
-                var varietyMap = await db.CropVarieties
-                    .AsNoTracking()
-                    .Where(v => varietyIds.Contains(v.Id))
-                    .ToDictionaryAsync(v => v.Id, v => v.Name, cancellationToken)
-                    .ConfigureAwait(false);
+                var cropNames = await CropLabel.NamesAsync(
+                    db,
+                    activeBatches.Where(b => b.CropVarietyId.HasValue).Select(b => b.CropVarietyId!.Value),
+                    cancellationToken).ConfigureAwait(false);
                 var harvestedTrays = await TaskBatchInfo.HarvestedTraysAsync(
                     db,
                     activeBatches.Where(b => b.Status == BatchStatus.Harvesting).Select(b => b.Id).ToList(),
@@ -176,8 +168,8 @@ public static class TaskEndpoints
 
                 foreach (var b in activeBatches)
                 {
-                    var cropName = b.CropVarietyId.HasValue && varietyMap.TryGetValue(b.CropVarietyId.Value, out var name)
-                        ? name
+                    var cropName = b.CropVarietyId.HasValue && cropNames.TryGetValue(b.CropVarietyId.Value, out var names)
+                        ? CropLabel.For(names.Crop, names.Variety)
                         : b.RecipeName;
 
                     var isBlend = b.ProductionType == BatchProductionType.PreHarvestBlend;
@@ -372,11 +364,7 @@ public static class TaskEndpoints
                 .Distinct()
                 .ToList();
 
-            var varietyMap = await db.CropVarieties
-                .AsNoTracking()
-                .Where(v => varietyIds.Contains(v.Id))
-                .ToDictionaryAsync(v => v.Id, v => v.Name, cancellationToken)
-                .ConfigureAwait(false);
+            var cropNames = await CropLabel.NamesAsync(db, varietyIds, cancellationToken).ConfigureAwait(false);
 
             var seedStockGrams = (await (
                     from balance in db.InventoryBalances.AsNoTracking()
@@ -395,9 +383,9 @@ public static class TaskEndpoints
                 .GroupBy(b => (b.CropVarietyId, b.RecipeName, b.SeedDensityGrams))
                 .Select(g =>
                 {
-                    var varietyName = g.Key.CropVarietyId.HasValue && varietyMap.TryGetValue(g.Key.CropVarietyId.Value, out var vName)
-                        ? vName
-                        : g.Key.RecipeName;
+                    var (cropName, varietyName) = g.Key.CropVarietyId.HasValue && cropNames.TryGetValue(g.Key.CropVarietyId.Value, out var names)
+                        ? names
+                        : (g.Key.RecipeName, g.Key.RecipeName);
 
                     var totalTrays = g.Sum(b => b.TrayCountPlanned);
                     var totalDrySeedGrams = totalTrays * g.Key.SeedDensityGrams;
@@ -414,7 +402,7 @@ public static class TaskEndpoints
                     }
 
                     return new SeedPrepResponse(
-                        CropName: varietyName,
+                        CropName: cropName,
                         Variety: varietyName,
                         IsBlend: g.Any(b => b.ProductionType == BatchProductionType.PreHarvestBlend),
                         TraysNeeded: totalTrays,
@@ -1556,6 +1544,9 @@ public sealed record TaskBatchInfo(
                 b.BatchNumber,
                 Trays = b.TrayCountStarted ?? b.TrayCountPlanned,
                 Variety = db.CropVarieties.Where(v => v.Id == b.CropVarietyId).Select(v => v.Name).FirstOrDefault(),
+                Crop = db.CropVarieties.Where(v => v.Id == b.CropVarietyId)
+                    .Join(db.Crops, v => v.CropId, c => c.Id, (v, c) => c.Name)
+                    .FirstOrDefault(),
                 b.RecipeName,
                 b.ProductionType,
                 SowAt = b.ActualSowAt ?? (DateTimeOffset?)b.PlannedSowAt,
@@ -1575,7 +1566,7 @@ public sealed record TaskBatchInfo(
                 return new TaskBatchInfo(
                     r.BatchNumber,
                     r.Trays,
-                    r.Variety ?? r.RecipeName,
+                    r.Crop is { } crop ? CropLabel.For(crop, r.Variety) : r.Variety ?? r.RecipeName,
                     r.ProductionType == BatchProductionType.PreHarvestBlend,
                     Math.Max(0, r.Trays - harvested.GetValueOrDefault(r.Id)),
                     r.SowAt is { } sowAt && sowAt != default ? FarmClock.DateInZone(sowAt, zone) : null,
