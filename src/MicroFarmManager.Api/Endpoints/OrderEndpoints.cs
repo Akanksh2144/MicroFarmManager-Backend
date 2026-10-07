@@ -19,9 +19,11 @@ public static partial class OrderEndpoints
     private const int MaxOrderLines = 500;
     private const int DefaultListLimit = 200;
     private const int MaxListLimit = 500;
+    private const int MaxOpenListLimit = 2000;
     private const int MaxOrderNumberAttempts = 5;
 
     private static readonly string[] OrderListSorts = ["-targetDeliveryDate", "targetDeliveryDate", "-createdAt", "createdAt"];
+    private static readonly string[] OrderListViews = ["all", "open"];
 
     public static IEndpointRouteBuilder MapOrderEndpoints(this IEndpointRouteBuilder app)
     {
@@ -41,6 +43,7 @@ public static partial class OrderEndpoints
             DateOnly? deliveryDateTo,
             int? limit,
             string? sort,
+            string? view,
             CancellationToken cancellationToken) =>
         {
             var query = db.SalesOrders.AsNoTracking();
@@ -49,6 +52,21 @@ public static partial class OrderEndpoints
             if (!OrderListSorts.Contains(sortKey))
             {
                 return EndpointHelpers.Invalid(nameof(sort), $"Unknown sort. Expected one of: {string.Join(", ", OrderListSorts)}.");
+            }
+
+            var viewKey = string.IsNullOrWhiteSpace(view) ? "all" : view.Trim();
+            if (!OrderListViews.Contains(viewKey))
+            {
+                return EndpointHelpers.Invalid(nameof(view), $"Unknown view. Expected one of: {string.Join(", ", OrderListViews)}.");
+            }
+
+            // Open: still to deliver, or delivered and still to be paid.
+            if (viewKey == "open")
+            {
+                query = query.Where(o =>
+                    (o.Status != SalesOrderStatus.Delivered && o.Status != SalesOrderStatus.Cancelled)
+                    || (o.Status == SalesOrderStatus.Delivered
+                        && (o.PaymentStatus == OrderPaymentStatus.Pending || o.PaymentStatus == OrderPaymentStatus.PartiallyPaid)));
             }
 
             var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
@@ -65,12 +83,13 @@ public static partial class OrderEndpoints
                 query = query.Where(o => allowed.Contains(o.FacilityId));
             }
 
+            var maxLimit = viewKey == "open" ? MaxOpenListLimit : MaxListLimit;
             if (limit is <= 0)
             {
-                return EndpointHelpers.Invalid(nameof(limit), $"Limit must be between 1 and {MaxListLimit}.");
+                return EndpointHelpers.Invalid(nameof(limit), $"Limit must be between 1 and {maxLimit}.");
             }
 
-            var take = Math.Min(limit ?? DefaultListLimit, MaxListLimit);
+            var take = Math.Min(limit ?? DefaultListLimit, maxLimit);
             var deliveryFrom = fromDate ?? deliveryDateFrom;
             var deliveryTo = toDate ?? deliveryDateTo;
             if (deliveryFrom > deliveryTo)
@@ -145,36 +164,7 @@ public static partial class OrderEndpoints
                 .ConfigureAwait(false);
             orders = EndpointPaging.Truncate(http, orders, take);
 
-            var customerIds = orders.Select(o => o.CustomerId).Distinct().ToList();
-            var customerNames = await db.Customers
-                .AsNoTracking()
-                .Where(c => customerIds.Contains(c.Id))
-                .ToDictionaryAsync(c => c.Id, c => c.Name, cancellationToken)
-                .ConfigureAwait(false);
-
-            var orderIds = orders.Select(o => o.Id).ToList();
-            var lineTotals = await db.SalesOrderLines
-                .AsNoTracking()
-                .Where(l => orderIds.Contains(l.SalesOrderId))
-                .GroupBy(l => l.SalesOrderId)
-                .Select(g => new
-                {
-                    OrderId = g.Key,
-                    Count = g.Count(l => l.LineKind == SalesOrderLineKinds.Product),
-                    SetAside = g.Count(l => l.LineKind == SalesOrderLineKinds.Product && l.QuantityAllocated >= l.QuantityOrdered),
-                    DeliveryFee = g.Where(l => l.LineKind == SalesOrderLineKinds.DeliveryFee).Sum(l => l.LineTotal ?? 0m),
-                })
-                .ToDictionaryAsync(x => x.OrderId, cancellationToken)
-                .ConfigureAwait(false);
-
-            var responses = orders.Select(order => OrderSummaryResponse.From(
-                order,
-                customerNames.GetValueOrDefault(order.CustomerId, "Unknown Customer"),
-                lineTotals.GetValueOrDefault(order.Id)?.Count ?? 0,
-                lineTotals.GetValueOrDefault(order.Id)?.DeliveryFee ?? 0m,
-                lineTotals.GetValueOrDefault(order.Id)?.SetAside ?? 0)).ToList();
-
-            return Results.Ok(responses);
+            return Results.Ok(await SummariesAsync(db, orders, cancellationToken).ConfigureAwait(false));
         })
         .WithName("ListOrders")
         .RequirePermission("orders:view");
@@ -709,6 +699,8 @@ public static partial class OrderEndpoints
         .RequirePermission("orders:edit")
         .WithIdempotency();
 
+        MapHistoryRoutes(group);
+
         return app;
     }
 
@@ -919,7 +911,13 @@ public static partial class OrderEndpoints
             .SumAsync(l => l.LineTotal ?? 0m, cancellationToken)
             .ConfigureAwait(false);
 
-        return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount, deliveryFee, linesSetAside));
+        var channel = (await OrderChannels.LoadAsync(db, [orderId], cancellationToken).ConfigureAwait(false)).GetValueOrDefault(orderId);
+
+        return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount, deliveryFee, linesSetAside) with
+        {
+            Channel = channel?.Channel ?? OrderChannels.Farm,
+            ExternalOrderName = channel?.ExternalOrderName,
+        });
     }
 
     [GeneratedRegex("^[A-Z]{3}$")]
@@ -1227,6 +1225,12 @@ public sealed record OrderSummaryResponse(
     decimal DeliveryFee,
     int LinesSetAside)
 {
+    /// <summary>farm, tatsoi, shopify or woocommerce.</summary>
+    public string Channel { get; init; } = "farm";
+
+    /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>
+    public string? ExternalOrderName { get; init; }
+
     public static OrderSummaryResponse From(
         SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m, int linesSetAside = 0) => new(
         record.Id,
