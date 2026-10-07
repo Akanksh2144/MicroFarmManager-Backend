@@ -203,8 +203,58 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
 
         var lotId = await CreateLotAsync(farm, productId, units: 5);
         await farm.Client.PostExpectingAsync(
-            $"/api/v1/packaged-stock/{lotId}/dispatch", new { unitsDispatched = 3, salesOrderId = orderId }, HttpStatusCode.OK);
+            $"/api/v1/packaged-stock/{lotId}/dispatch", new { unitsDispatched = 2, salesOrderId = orderId }, HttpStatusCode.OK);
+        using var short1 = await farm.Client.PostAsJsonAsync($"/api/v1/orders/{orderId}/status", new { status = "packed" });
+        await short1.AssertStatusAsync(HttpStatusCode.Conflict);
+
+        await farm.Client.PostExpectingAsync(
+            $"/api/v1/packaged-stock/{lotId}/dispatch", new { unitsDispatched = 1, salesOrderId = orderId }, HttpStatusCode.OK);
         await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "packed" }, HttpStatusCode.OK);
+    }
+
+    [IntegrationFact]
+    public async Task AnOrderIsReadyOnlyWhenEveryItemHasPacks()
+    {
+        var farm = await factory.CreateFarmAsync("pack-partial");
+        var (order, productId) = await CreateOrderAsync(farm, quantity: 4);
+        var orderId = order.Id();
+        var lineId = order.GetProperty("lines")[0].Id();
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "confirmed" }, HttpStatusCode.OK);
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "in_preparation" }, HttpStatusCode.OK);
+
+        var lotId = await CreateLotAsync(farm, productId, units: 10);
+        await farm.Client.PostExpectingAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = lineId, quantity = 3, packagedStockId = lotId }, HttpStatusCode.Created);
+
+        using var partly = await farm.Client.PostAsJsonAsync($"/api/v1/orders/{orderId}/status", new { status = "packed" });
+        await partly.AssertStatusAsync(HttpStatusCode.Conflict);
+        Assert.Contains("every item", await partly.Content.ReadAsStringAsync());
+
+        await farm.Client.PostExpectingAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = lineId, quantity = 1, packagedStockId = lotId }, HttpStatusCode.Created);
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "packed" }, HttpStatusCode.OK);
+    }
+
+    [IntegrationFact]
+    public async Task HarvestListShowsWhatIsLeftToPack()
+    {
+        var farm = await factory.CreateFarmAsync("harvest-left");
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var harvestId = await HarvestForAsync(farm, productId, 5);
+        await farm.Client.PostExpectingAsync("/api/v1/packaged-stock", new
+        {
+            facilityId = farm.RequireFacility(),
+            productId,
+            harvestAllocations = new[] { new { harvestLogId = harvestId, grams = 300m } },
+            unitsPackaged = 3,
+        }, HttpStatusCode.Created);
+
+        var logs = await farm.Client.GetExpectingOkAsync("/api/v1/harvest/logs");
+        var log = logs.EnumerateArray().Single(entry => entry.Id() == harvestId);
+        var product = await farm.Client.GetExpectingOkAsync($"/api/v1/products/{productId}");
+        Assert.Equal(300m, log.GetProperty("gramsPacked").GetDecimal());
+        Assert.Equal(product.GetProperty("cropVarietyId").GetGuid(), log.GetProperty("cropVarietyId").GetGuid());
+        Assert.Equal(farm.RequireFacility(), log.GetProperty("facilityId").GetGuid());
     }
 
     [IntegrationFact]
