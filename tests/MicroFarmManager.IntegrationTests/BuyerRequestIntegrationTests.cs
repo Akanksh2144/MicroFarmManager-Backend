@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -31,6 +32,12 @@ public sealed class BuyerRequestIntegrationTests(ApiFactory factory)
         }, HttpStatusCode.Created);
         Assert.Equal("pending", sent.Text("status"));
         await buyer.PostExpectingAsync("/api/v1/buyer/connections", new { code, businessName = "Leaf & Ladle" }, HttpStatusCode.Conflict);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.organizations set contact_phone = '+91 98765 43210', tagline = 'Hyderabad microgreens' where id = @id",
+            ("id", farm.OrganizationId));
+        var waiting = Assert.Single((await buyer.GetExpectingOkAsync("/api/v1/buyer/connections")).EnumerateArray());
+        Assert.Equal(JsonValueKind.Null, waiting.GetProperty("farmPhone").ValueKind);
+        Assert.Equal("Hyderabad microgreens", waiting.Text("farmTagline"));
 
         var request = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect/requests")).EnumerateArray());
         Assert.Equal("Leaf & Ladle", request.Text("businessName"));
@@ -57,6 +64,7 @@ public sealed class BuyerRequestIntegrationTests(ApiFactory factory)
         var mine = Assert.Single((await buyer.GetExpectingOkAsync("/api/v1/buyer/connections")).EnumerateArray());
         Assert.Equal("approved", mine.Text("status"));
         Assert.Equal(farm.OrganizationId, mine.GetProperty("farmId").GetGuid());
+        Assert.Equal("+91 98765 43210", mine.Text("farmPhone"));
         await buyer.PostExpectingAsync("/api/v1/buyer/connections", new { code, businessName = "Leaf & Ladle" }, HttpStatusCode.Conflict);
     }
 

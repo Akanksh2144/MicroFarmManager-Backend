@@ -694,7 +694,7 @@ public static class BuyerRequestEndpoints
         var connections = new List<BuyerConnectionResponse>();
         await using (var cmd = new NpgsqlCommand($"""
             select r.id, r.organization_id, o.name, o.logo_url, r.business_name, r.status, r.decline_reason, r.created_at, r.decided_at,
-                   r.allow_substitutes
+                   r.allow_substitutes, case when r.status = 'approved' then o.contact_phone end, o.tagline
             from public.buyer_connection_requests r
             join public.organizations o on o.id = r.organization_id
             where r.buyer_business_id = @business_id and (@request_id::uuid is null or r.id = @request_id)
@@ -718,7 +718,9 @@ public static class BuyerRequestEndpoints
                     reader.GetFieldValue<DateTimeOffset>(7),
                     reader.IsDBNull(8) ? null : reader.GetFieldValue<DateTimeOffset>(8),
                     [],
-                    reader.GetBoolean(9)));
+                    reader.GetBoolean(9),
+                    reader.IsDBNull(10) ? null : reader.GetString(10),
+                    reader.IsDBNull(11) ? null : reader.GetString(11)));
             }
         }
 
@@ -1380,6 +1382,8 @@ public static class BuyerRequestEndpoints
 
 /// <summary>A buyer's own view of one farm: where the request stands and which outlets it serves.</summary>
 /// <param name="AllowSubstitutes">Whether new orders to this farm start with substitutes allowed.</param>
+/// <param name="FarmPhone">The farm's contact phone, shared once it has approved the buyer.</param>
+/// <param name="FarmTagline">The short line the farm shows under its name.</param>
 public sealed record BuyerConnectionResponse(
     Guid Id,
     Guid FarmId,
@@ -1391,7 +1395,9 @@ public sealed record BuyerConnectionResponse(
     DateTimeOffset CreatedAt,
     DateTimeOffset? DecidedAt,
     IReadOnlyList<BuyerOutletResponse> Outlets,
-    bool AllowSubstitutes = true);
+    bool AllowSubstitutes = true,
+    string? FarmPhone = null,
+    string? FarmTagline = null);
 
 /// <param name="OutsideArea">The outlet's pincode is in none of the farm's delivery areas.</param>
 public sealed record BuyerOutletResponse(
