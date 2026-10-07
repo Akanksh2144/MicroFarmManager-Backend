@@ -102,14 +102,17 @@ public static class HarvestAllocationEndpoints
             var batches = await db.Batches
                 .AsNoTracking()
                 .Where(b => batchIds.Contains(b.Id))
-                .ToDictionaryAsync(b => b.Id, b => b.BatchNumber, cancellationToken)
+                .ToDictionaryAsync(b => b.Id, b => new { b.BatchNumber, b.CropVarietyId }, cancellationToken)
                 .ConfigureAwait(false);
 
-            var corrections = await LoadCorrectionsAsync(dataSource, logs.Select(l => l.Id).ToArray(), cancellationToken).ConfigureAwait(false);
+            var logIds = logs.Select(l => l.Id).ToArray();
+            var corrections = await LoadCorrectionsAsync(dataSource, logIds, cancellationToken).ConfigureAwait(false);
+            var gramsPacked = await LoadGramsPackedAsync(dataSource, logIds, cancellationToken).ConfigureAwait(false);
 
             var responses = logs.Select(l =>
             {
-                var batchNum = batches.GetValueOrDefault(l.BatchId, "Unknown Batch");
+                var batch = batches.GetValueOrDefault(l.BatchId);
+                var batchNum = batch?.BatchNumber ?? "Unknown Batch";
                 var netYield = l.NetYieldGrams ?? (l.GrossYieldGrams - l.CullWasteGrams);
                 var correction = corrections.GetValueOrDefault(l.Id);
 
@@ -128,7 +131,10 @@ public static class HarvestAllocationEndpoints
                     l.Notes,
                     CorrectedAt: correction?.CorrectedAt,
                     OriginalGrossYieldGrams: correction?.OriginalGrossYieldGrams,
-                    CorrectionReason: correction?.Reason);
+                    CorrectionReason: correction?.Reason,
+                    FacilityId: l.FacilityId,
+                    CropVarietyId: batch?.CropVarietyId,
+                    GramsPacked: gramsPacked.GetValueOrDefault(l.Id));
             }).ToList();
 
             return Results.Ok(responses);
@@ -542,6 +548,31 @@ public static class HarvestAllocationEndpoints
         return corrections;
     }
 
+    private static async Task<Dictionary<Guid, decimal>> LoadGramsPackedAsync(
+        NpgsqlDataSource dataSource, Guid[] logIds, CancellationToken cancellationToken)
+    {
+        var packed = new Dictionary<Guid, decimal>();
+        if (logIds.Length == 0)
+        {
+            return packed;
+        }
+
+        await using var command = dataSource.CreateCommand("""
+            select harvest_log_id, sum(grams_used)
+            from public.packaged_stock_harvests
+            where harvest_log_id = any(@ids)
+            group by harvest_log_id
+            """);
+        command.Parameters.AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, logIds);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            packed[reader.GetGuid(0)] = reader.GetDecimal(1);
+        }
+
+        return packed;
+    }
+
     private static async Task<HarvestLogResponse> ReadHarvestLogAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid id, CancellationToken cancellationToken)
     {
@@ -672,13 +703,14 @@ public static class HarvestAllocationEndpoints
         bool allRemainingTrays = false)
     {
         Guid facilityId;
+        Guid? cropVarietyId;
         string batchNumber;
         string status;
         int traysInBatch;
         // Serializes concurrent harvest logs for one batch so tray selection,
         // yield totals and the completion check see every earlier log.
         await using (var lockBatch = EndpointHelpers.Sql(connection, transaction, """
-            select facility_id, batch_number, status::text, coalesce(tray_count_started, tray_count_planned)
+            select facility_id, batch_number, status::text, coalesce(tray_count_started, tray_count_planned), crop_variety_id
             from public.batches where id = @id and organization_id = @org_id
             for update
             """))
@@ -691,6 +723,7 @@ public static class HarvestAllocationEndpoints
             }
 
             (facilityId, batchNumber, status, traysInBatch) = (reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3));
+            cropVarietyId = reader.IsDBNull(4) ? null : reader.GetGuid(4);
         }
 
         if (!scope.Allows(facilityId))
@@ -844,7 +877,10 @@ public static class HarvestAllocationEndpoints
             harvestedAt,
             EndpointHelpers.TrimOrNull(request.Notes),
             batchStatus,
-            traysRemaining);
+            traysRemaining,
+            FacilityId: facilityId,
+            CropVarietyId: cropVarietyId,
+            GramsPacked: 0m);
 
         return (Results.Created($"/api/v1/harvest/logs/{harvestLogId}", response), response, facilityId);
     }
@@ -939,7 +975,10 @@ public sealed record HarvestLogResponse(
     int? TraysRemaining = null,
     DateTimeOffset? CorrectedAt = null,
     decimal? OriginalGrossYieldGrams = null,
-    string? CorrectionReason = null);
+    string? CorrectionReason = null,
+    Guid? FacilityId = null,
+    Guid? CropVarietyId = null,
+    decimal? GramsPacked = null);
 
 public sealed record CorrectHarvestRequest
 {
