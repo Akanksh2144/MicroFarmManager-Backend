@@ -563,6 +563,7 @@ public static class InventoryEndpoints
             var varieties = await db.CropVarieties
                 .AsNoTracking()
                 .Where(v => varietyIds.Contains(v.Id))
+                .Select(v => new { v.Id, v.Name })
                 .ToDictionaryAsync(v => v.Id, v => v.Name, cancellationToken)
                 .ConfigureAwait(false);
 
