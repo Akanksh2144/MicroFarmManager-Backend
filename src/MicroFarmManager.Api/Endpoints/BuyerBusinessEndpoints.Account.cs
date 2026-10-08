@@ -91,6 +91,9 @@ public static partial class BuyerBusinessEndpoints
             set status = 'removed', user_id = null, name = null, invited_email = null
             where user_id = @user_id;
             delete from public.buyer_push_tokens where user_id = @user_id;
+            delete from public.buyer_notification_prefs where user_id = @user_id;
+            delete from public.buyer_stock_watches where user_id = @user_id;
+            delete from public.buyer_statement_sends where user_id = @user_id;
             """))
         {
             leave.Parameters.AddWithValue("user_id", userId);
