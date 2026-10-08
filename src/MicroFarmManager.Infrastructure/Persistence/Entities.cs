@@ -241,6 +241,9 @@ public sealed class CustomerRecord
 
     public string? DeliveryInstructions { get; set; }
 
+    /// <summary>Weekday numbers, 0 (Sunday) to 6 (Saturday), unique (chk_customers_delivery_days).</summary>
+    public short[]? PreferredDeliveryDays { get; set; }
+
     public bool BillingAddressSameAsDelivery { get; set; } = true;
 
     public string? BillingAddressLine1 { get; set; }

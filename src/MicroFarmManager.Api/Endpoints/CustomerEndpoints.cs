@@ -26,7 +26,6 @@ public static class CustomerEndpoints
         group.MapGet("/", async (
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
-            [FromServices] ITenantContext tenant,
             string? search,
             string? customerType,
             bool? includeInactive,
@@ -68,8 +67,7 @@ public static class CustomerEndpoints
                 .ConfigureAwait(false);
             customers = EndpointPaging.Truncate(http, customers, MaxListRows);
 
-            var deliveryDays = await LoadDeliveryDaysAsync(db, tenant.FarmId.Value, customers.Select(c => c.Id).ToArray(), cancellationToken).ConfigureAwait(false);
-            return Results.Ok(customers.Select(c => CustomerResponse.From(c, deliveryDays.GetValueOrDefault(c.Id))).ToList());
+            return Results.Ok(customers.Select(CustomerResponse.From).ToList());
         })
         .WithName("ListCustomers")
         .RequirePermission(ReadAccess.Customers);
@@ -84,13 +82,7 @@ public static class CustomerEndpoints
                 .FirstOrDefaultAsync(c => c.Id == id, cancellationToken)
                 .ConfigureAwait(false);
 
-            if (customer is null)
-            {
-                return Results.NotFound();
-            }
-
-            var deliveryDays = await LoadDeliveryDaysAsync(db, customer.OrganizationId, [id], cancellationToken).ConfigureAwait(false);
-            return Results.Ok(CustomerResponse.From(customer, deliveryDays.GetValueOrDefault(id)));
+            return customer is null ? Results.NotFound() : Results.Ok(CustomerResponse.From(customer));
         })
         .WithName("GetCustomer")
         .RequirePermission(ReadAccess.Customers);
@@ -175,6 +167,7 @@ public static class CustomerEndpoints
                 DeliveryCountry = deliveryCountry,
                 DeliveryRouteCode = request.DeliveryRouteCode?.Trim(),
                 DeliveryInstructions = request.DeliveryInstructions?.Trim(),
+                PreferredDeliveryDays = preferredDays,
                 BillingAddressSameAsDelivery = request.BillingAddressSameAsDelivery ?? true,
                 TaxExemptCertificateNumber = Blank(request.TaxExemptCertificateNumber),
                 BillingAddressLine1 = Blank(request.BillingAddressLine1),
@@ -195,11 +188,9 @@ public static class CustomerEndpoints
 
             db.Customers.Add(customer);
 
-            return await SaveWithDeliveryDaysAsync(
+            return await EndpointHelpers.SaveAsync(
                 db,
-                customer,
-                preferredDays,
-                days => Results.Created($"/api/v1/customers/{customer.Id}", CustomerResponse.From(customer, days)),
+                () => Results.Created($"/api/v1/customers/{customer.Id}", CustomerResponse.From(customer)),
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateCustomer")
@@ -259,6 +250,11 @@ public static class CustomerEndpoints
             if (CustomerDeliveryDays.Normalize(request.PreferredDeliveryDays, out var preferredDays) is { } daysError)
             {
                 return EndpointHelpers.Invalid(nameof(request.PreferredDeliveryDays), daysError);
+            }
+
+            if (preferredDays is not null)
+            {
+                customer.PreferredDeliveryDays = preferredDays;
             }
 
             if (request.Currency is not null)
@@ -327,11 +323,9 @@ public static class CustomerEndpoints
                 customer.UpdatedByUserId = userId;
             }
 
-            return await SaveWithDeliveryDaysAsync(
+            return await EndpointHelpers.SaveAsync(
                 db,
-                customer,
-                preferredDays,
-                days => Results.Ok(CustomerResponse.From(customer, days)),
+                () => Results.Ok(CustomerResponse.From(customer)),
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("UpdateCustomer")
@@ -377,68 +371,6 @@ public static class CustomerEndpoints
     }
 
     private static string? Blank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-
-    private static async Task<Dictionary<Guid, IReadOnlyList<int>>> LoadDeliveryDaysAsync(
-        MicroFarmDbContext db,
-        Guid organizationId,
-        Guid[] customerIds,
-        CancellationToken cancellationToken)
-    {
-        if (customerIds.Length == 0)
-        {
-            return [];
-        }
-
-        var rows = await db.Database
-            .SqlQuery<CustomerDeliveryDaysRow>($$"""
-                select id as "Id", coalesce(preferred_delivery_days, '{}')::int[] as "Days"
-                from public.customers
-                where id = any({{customerIds}}) and organization_id = {{organizationId}}
-                """)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        return rows.ToDictionary(r => r.Id, r => (IReadOnlyList<int>)r.Days.Order().ToArray());
-    }
-
-    /// <summary>
-    /// preferred_delivery_days is not mapped on CustomerRecord, so it is written
-    /// with raw SQL in the same transaction as the entity save.
-    /// </summary>
-    private static async Task<IResult> SaveWithDeliveryDaysAsync(
-        MicroFarmDbContext db,
-        CustomerRecord customer,
-        short[]? preferredDays,
-        Func<IReadOnlyList<int>?, IResult> onSuccess,
-        CancellationToken cancellationToken)
-    {
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
-        if (!EndpointHelpers.IsSuccess(saved))
-        {
-            return saved;
-        }
-
-        try
-        {
-            if (preferredDays is not null)
-            {
-                await db.Database
-                    .ExecuteSqlInterpolatedAsync(
-                        $"update public.customers set preferred_delivery_days = {preferredDays} where id = {customer.Id} and organization_id = {customer.OrganizationId}",
-                        cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            var days = await LoadDeliveryDaysAsync(db, customer.OrganizationId, [customer.Id], cancellationToken).ConfigureAwait(false);
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return onSuccess(days.GetValueOrDefault(customer.Id));
-        }
-        catch (PostgresException postgres)
-        {
-            return EndpointHelpers.DatabaseProblem(postgres);
-        }
-    }
 
     /// <summary>Mirrors chk_customers_tax_exemption and chk_customers_billing_address.</summary>
     private static IResult? ValidateTaxAndBilling(CustomerRecord customer)
@@ -571,12 +503,6 @@ public static class CustomerDeliveryDays
     }
 }
 
-internal sealed class CustomerDeliveryDaysRow
-{
-    public Guid Id { get; set; }
-    public int[] Days { get; set; } = [];
-}
-
 public sealed record UpdateCustomerRequest
 {
     public string? Name { get; init; }
@@ -652,7 +578,7 @@ public sealed record CustomerResponse(
     string? BillingCountry,
     IReadOnlyList<int> PreferredDeliveryDays)
 {
-    public static CustomerResponse From(CustomerRecord record, IReadOnlyList<int>? preferredDeliveryDays = null) => new(
+    public static CustomerResponse From(CustomerRecord record) => new(
         record.Id,
         record.Name,
         record.AccountNumber,
@@ -687,5 +613,5 @@ public sealed record CustomerResponse(
         record.BillingStateProvince,
         record.BillingPostalCode,
         record.BillingCountry,
-        preferredDeliveryDays ?? []);
+        record.PreferredDeliveryDays?.Select(day => (int)day).Order().ToArray() ?? []);
 }
