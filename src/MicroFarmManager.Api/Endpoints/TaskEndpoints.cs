@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Linq.Expressions;
 using System.Security.Claims;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Security;
@@ -96,27 +97,34 @@ public static class TaskEndpoints
                 query = query.Where(t => t.Category == parsedCategory);
             }
 
-            var storedTasks = await query
+            var batchColumns = TaskBatchInfo.Columns(db);
+            var storedRows = await query
                 .Where(t => (t.DueDate >= targetDate && t.DueDate <= horizon)
                     || (t.DueDate < targetDate && t.Status != OperationalTaskStatus.Completed && t.Status != OperationalTaskStatus.Cancelled))
                 .OrderBy(t => t.DueDate)
                 .ThenBy(t => t.ScheduledStartAt)
                 .Take(MaxListRows + 1)
+                .Select(t => new
+                {
+                    Task = t,
+                    Batch = db.Batches.Where(b => b.Id == t.BatchId).Select(batchColumns).FirstOrDefault(),
+                })
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
-            storedTasks = EndpointPaging.Truncate(http, storedTasks, MaxListRows);
+            storedRows = EndpointPaging.Truncate(http, storedRows, MaxListRows);
+            var storedTasks = storedRows.Select(r => r.Task).ToList();
+            var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
 
             var taskItems = new List<TaskResponse>();
-            var taskBatches = await TaskBatchInfo.LoadAsync(db, storedTasks.Select(t => t.BatchId), cancellationToken).ConfigureAwait(false);
-
-            foreach (var t in storedTasks)
+            foreach (var row in storedRows)
             {
-                var batch = t.BatchId is { } batchId ? taskBatches.GetValueOrDefault(batchId) : null;
-                taskItems.Add(TaskResponse.From(t, TaskDateWindow.Classify(t.DueDate, today), batch));
+                var batch = row.Batch is { } batchRow ? TaskBatchInfo.From(batchRow, zones) : null;
+                taskItems.Add(TaskResponse.From(row.Task, TaskDateWindow.Classify(row.Task.DueDate, today), batch));
             }
 
             // Synthesized batch steps are unassigned, so only callers who see every task get them.
-            if (synthesizeFromBatches != false && canViewAll && statusFilter is null or OperationalTaskStatus.Pending)
+            if (synthesizeFromBatches != false && canViewAll && statusFilter is null or OperationalTaskStatus.Pending
+                && (categoryFilter is not { } onlyCategory || BatchAdvancingCategories.Contains(onlyCategory)))
             {
                 var batchQuery = db.Batches.AsNoTracking()
                     .Where(b => b.Status != BatchStatus.Completed && b.Status != BatchStatus.Terminated);
@@ -145,20 +153,36 @@ public static class TaskEndpoints
                     .Where(x => x.NextAt != null && x.NextAt < cutoff)
                     .OrderBy(x => x.NextAt)
                     .Take(MaxListRows + 1)
-                    .Select(x => x.Batch)
+                    .Select(x => new
+                    {
+                        x.Batch.Id,
+                        x.Batch.FacilityId,
+                        x.Batch.BatchNumber,
+                        x.Batch.Status,
+                        x.Batch.RecipeName,
+                        x.Batch.ProductionType,
+                        x.Batch.TrayCountPlanned,
+                        x.Batch.TrayCountStarted,
+                        x.Batch.Notes,
+                        x.Batch.PlannedSoakAt,
+                        x.Batch.PlannedSowAt,
+                        x.Batch.PlannedLightAt,
+                        x.Batch.PlannedHarvestAt,
+                        x.Batch.ActualSoakAt,
+                        x.Batch.ActualSowAt,
+                        x.Batch.ActualLightAt,
+                        x.Batch.ActualHarvestAt,
+                        Crop = db.CropVarieties.Where(v => v.Id == x.Batch.CropVarietyId)
+                            .Join(db.Crops, v => v.CropId, c => c.Id, (v, c) => c.Name)
+                            .FirstOrDefault(),
+                        Variety = db.CropVarieties.Where(v => v.Id == x.Batch.CropVarietyId).Select(v => v.Name).FirstOrDefault(),
+                        TraysHarvested = x.Batch.Status == BatchStatus.Harvesting
+                            ? db.HarvestLogs.Where(h => h.BatchId == x.Batch.Id).Sum(h => h.TraysHarvested)
+                            : 0,
+                    })
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false);
                 activeBatches = EndpointPaging.Truncate(http, activeBatches, MaxListRows);
-                var zones = await FacilityZonesAsync(db, cancellationToken).ConfigureAwait(false);
-
-                var cropNames = await CropLabel.NamesAsync(
-                    db,
-                    activeBatches.Where(b => b.CropVarietyId.HasValue).Select(b => b.CropVarietyId!.Value),
-                    cancellationToken).ConfigureAwait(false);
-                var harvestedTrays = await TaskBatchInfo.HarvestedTraysAsync(
-                    db,
-                    activeBatches.Where(b => b.Status == BatchStatus.Harvesting).Select(b => b.Id).ToList(),
-                    cancellationToken).ConfigureAwait(false);
 
                 // Check which batch tasks already have persistent records
                 var existingBatchCategories = storedTasks
@@ -168,9 +192,7 @@ public static class TaskEndpoints
 
                 foreach (var b in activeBatches)
                 {
-                    var cropName = b.CropVarietyId.HasValue && cropNames.TryGetValue(b.CropVarietyId.Value, out var names)
-                        ? CropLabel.For(names.Crop, names.Variety)
-                        : b.RecipeName;
+                    var cropName = b.Crop is { } crop ? CropLabel.For(crop, b.Variety) : b.RecipeName;
 
                     var isBlend = b.ProductionType == BatchProductionType.PreHarvestBlend;
                     var zone = zones.For(b.FacilityId);
@@ -298,7 +320,7 @@ public static class TaskEndpoints
                                 RackLocation: "Harvest Station",
                                 Completed: false,
                                 Description: b.Notes,
-                                TraysRemaining: Math.Max(0, trays - harvestedTrays.GetValueOrDefault(b.Id))));
+                                TraysRemaining: Math.Max(0, trays - b.TraysHarvested)));
                         }
                     }
                 }
@@ -329,9 +351,7 @@ public static class TaskEndpoints
             }
 
             var horizonDays = Math.Clamp(daysAhead ?? 7, 1, 30);
-            var zone = facilityId is { } zoneFacility
-                ? await FacilityTimeZoneAsync(db, zoneFacility, cancellationToken).ConfigureAwait(false)
-                : await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            var zone = (await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false)).For(facilityId);
             var today = FarmCalendar.Today(zone);
             var windowStart = FarmClock.ToUtc(today.AddDays(-SeedPrepLookbackDays), TimeOnly.MinValue, zone);
             var windowEnd = FarmClock.ToUtc(today.AddDays(horizonDays + 1), TimeOnly.MinValue, zone);
@@ -354,50 +374,50 @@ public static class TaskEndpoints
             var upcomingBatches = await query
                 .OrderBy(b => b.PlannedSowAt)
                 .Take(MaxSeedPrepBatches)
+                .Select(b => new
+                {
+                    b.CropVarietyId,
+                    b.RecipeName,
+                    b.SeedDensityGrams,
+                    b.FacilityId,
+                    b.TrayCountPlanned,
+                    b.ProductionType,
+                    Crop = db.CropVarieties.Where(v => v.Id == b.CropVarietyId)
+                        .Join(db.Crops, v => v.CropId, c => c.Id, (v, c) => c.Name)
+                        .FirstOrDefault(),
+                    Variety = db.CropVarieties.Where(v => v.Id == b.CropVarietyId).Select(v => v.Name).FirstOrDefault(),
+                    // Active seed of the batch's variety at its facility, in grams.
+                    SeedTracked = (
+                        from balance in db.InventoryBalances
+                        join lot in db.SeedLots on balance.SeedLotId equals lot.Id
+                        where lot.CropVarietyId == b.CropVarietyId && lot.Status == SeedLotStatus.Active && balance.FacilityId == b.FacilityId
+                        select balance.Id).Any(),
+                    SeedGrams = (
+                        from balance in db.InventoryBalances
+                        join lot in db.SeedLots on balance.SeedLotId equals lot.Id
+                        where lot.CropVarietyId == b.CropVarietyId && lot.Status == SeedLotStatus.Active && balance.FacilityId == b.FacilityId
+                        select (balance.QuantityOnHand - balance.QuantityReserved) * (balance.BaseUnit == "kg" ? 1000m : 1m)).Sum(),
+                })
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
-            var batchFacilityIds = upcomingBatches.Select(b => b.FacilityId).Distinct().ToList();
-
-            var varietyIds = upcomingBatches
-                .Where(b => b.CropVarietyId.HasValue)
-                .Select(b => b.CropVarietyId!.Value)
-                .Distinct()
-                .ToList();
-
-            var cropNames = await CropLabel.NamesAsync(db, varietyIds, cancellationToken).ConfigureAwait(false);
-
-            var seedStockGrams = (await (
-                    from balance in db.InventoryBalances.AsNoTracking()
-                    join lot in db.SeedLots.AsNoTracking() on balance.SeedLotId equals lot.Id
-                    where varietyIds.Contains(lot.CropVarietyId) && lot.Status == SeedLotStatus.Active
-                        && batchFacilityIds.Contains(balance.FacilityId)
-                    select new { lot.CropVarietyId, balance.FacilityId, balance.QuantityOnHand, balance.QuantityReserved, balance.BaseUnit })
-                    .ToListAsync(cancellationToken)
-                    .ConfigureAwait(false))
-                .GroupBy(s => (s.CropVarietyId, s.FacilityId))
-                .ToDictionary(
-                    g => g.Key,
-                    g => g.Sum(s => (s.QuantityOnHand - s.QuantityReserved) * (s.BaseUnit == "kg" ? 1000m : 1m)));
 
             var grouped = upcomingBatches
                 .GroupBy(b => (b.CropVarietyId, b.RecipeName, b.SeedDensityGrams))
                 .Select(g =>
                 {
-                    var (cropName, varietyName) = g.Key.CropVarietyId.HasValue && cropNames.TryGetValue(g.Key.CropVarietyId.Value, out var names)
-                        ? names
+                    var first = g.First();
+                    var (cropName, varietyName) = first.Crop is { } crop
+                        ? (crop, first.Variety ?? g.Key.RecipeName)
                         : (g.Key.RecipeName, g.Key.RecipeName);
 
                     var totalTrays = g.Sum(b => b.TrayCountPlanned);
                     var totalDrySeedGrams = totalTrays * g.Key.SeedDensityGrams;
                     decimal? stockGrams = null;
-                    if (g.Key.CropVarietyId is { } varietyId)
+                    if (g.Key.CropVarietyId is not null)
                     {
-                        foreach (var facility in g.Select(b => b.FacilityId).Distinct())
+                        foreach (var atFacility in g.GroupBy(b => b.FacilityId).Select(f => f.First()).Where(b => b.SeedTracked))
                         {
-                            if (seedStockGrams.TryGetValue((varietyId, facility), out var grams))
-                            {
-                                stockGrams = (stockGrams ?? 0m) + grams;
-                            }
+                            stockGrams = (stockGrams ?? 0m) + atFacility.SeedGrams;
                         }
                     }
 
@@ -1241,40 +1261,13 @@ public static class TaskEndpoints
         };
     }
 
-    private sealed record FacilityZones(IReadOnlyDictionary<Guid, string?> ByFacility, string? Organization)
-    {
-        public string? For(Guid facilityId) =>
-            ByFacility.GetValueOrDefault(facilityId) is { Length: > 0 } zone ? zone : Organization;
-    }
-
-    private static async Task<FacilityZones> FacilityZonesAsync(MicroFarmDbContext db, CancellationToken cancellationToken)
-    {
-        var byFacility = await db.Facilities.AsNoTracking()
-            .ToDictionaryAsync(f => f.Id, f => (string?)f.Timezone, cancellationToken)
-            .ConfigureAwait(false);
-        var organization = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
-        return new FacilityZones(byFacility, organization);
-    }
-
     private static readonly TaskCategory[] BatchAdvancingCategories =
         [TaskCategory.Seeding, TaskCategory.Germination, TaskCategory.LightCycle, TaskCategory.Harvest];
 
     private static readonly TimeOnly DefaultStartTime = new(8, 0);
 
-    private static async Task<string?> FacilityTimeZoneAsync(MicroFarmDbContext db, Guid facilityId, CancellationToken cancellationToken)
-    {
-        var zone = await db.Facilities.AsNoTracking()
-            .Where(f => f.Id == facilityId)
-            .Select(f => f.Timezone)
-            .FirstOrDefaultAsync(cancellationToken)
-            .ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(zone)
-            ? await db.Organizations.AsNoTracking()
-                .Select(o => o.Timezone)
-                .FirstOrDefaultAsync(cancellationToken)
-                .ConfigureAwait(false)
-            : zone;
-    }
+    private static async Task<string?> FacilityTimeZoneAsync(MicroFarmDbContext db, Guid facilityId, CancellationToken cancellationToken) =>
+        (await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false)).For(facilityId);
 
     private static readonly string[] CompletePermissions = ["tasks:complete", "production:batch_edit", "production:yield_record"];
 
@@ -1538,59 +1531,63 @@ public sealed record TaskBatchInfo(
 
         var rows = await db.Batches.AsNoTracking()
             .Where(b => ids.Contains(b.Id))
-            .Select(b => new
-            {
-                b.Id,
-                b.BatchNumber,
-                Trays = b.TrayCountStarted ?? b.TrayCountPlanned,
-                Variety = db.CropVarieties.Where(v => v.Id == b.CropVarietyId).Select(v => v.Name).FirstOrDefault(),
-                Crop = db.CropVarieties.Where(v => v.Id == b.CropVarietyId)
-                    .Join(db.Crops, v => v.CropId, c => c.Id, (v, c) => c.Name)
-                    .FirstOrDefault(),
-                b.RecipeName,
-                b.ProductionType,
-                SowAt = b.ActualSowAt ?? (DateTimeOffset?)b.PlannedSowAt,
-                b.PlannedHarvestAt,
-                Zone = db.Facilities.Where(f => f.Id == b.FacilityId).Select(f => f.Timezone).FirstOrDefault(),
-            })
+            .Select(Columns(db))
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
-        var harvested = await HarvestedTraysAsync(db, ids, cancellationToken).ConfigureAwait(false);
-        var farmZone = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
-
-        return rows.ToDictionary(
-            r => r.Id,
-            r =>
-            {
-                var zone = string.IsNullOrWhiteSpace(r.Zone) ? farmZone : r.Zone;
-                return new TaskBatchInfo(
-                    r.BatchNumber,
-                    r.Trays,
-                    r.Crop is { } crop ? CropLabel.For(crop, r.Variety) : r.Variety ?? r.RecipeName,
-                    r.ProductionType == BatchProductionType.PreHarvestBlend,
-                    Math.Max(0, r.Trays - harvested.GetValueOrDefault(r.Id)),
-                    r.SowAt is { } sowAt && sowAt != default ? FarmClock.DateInZone(sowAt, zone) : null,
-                    r.PlannedHarvestAt != default ? FarmClock.DateInZone(r.PlannedHarvestAt, zone) : null);
-            });
+        var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
+        return rows.ToDictionary(r => r.Id, r => From(r, zones));
     }
 
-    public static async Task<Dictionary<Guid, int>> HarvestedTraysAsync(
-        MicroFarmDbContext db,
-        IReadOnlyCollection<Guid> batchIds,
-        CancellationToken cancellationToken) =>
-        batchIds.Count == 0
-            ? []
-            : await db.HarvestLogs.AsNoTracking()
-                .Where(h => batchIds.Contains(h.BatchId))
-                .GroupBy(h => h.BatchId)
-                .Select(g => new { BatchId = g.Key, Trays = g.Sum(h => h.TraysHarvested) })
-                .ToDictionaryAsync(g => g.BatchId, g => g.Trays, cancellationToken)
-                .ConfigureAwait(false);
+    /// <summary>The batch columns a task shows, as a projection that can run inside the task query itself.</summary>
+    public static Expression<Func<BatchRecord, TaskBatchRow>> Columns(MicroFarmDbContext db) => b => new TaskBatchRow
+    {
+        Id = b.Id,
+        FacilityId = b.FacilityId,
+        BatchNumber = b.BatchNumber,
+        Trays = b.TrayCountStarted ?? b.TrayCountPlanned,
+        Variety = db.CropVarieties.Where(v => v.Id == b.CropVarietyId).Select(v => v.Name).FirstOrDefault(),
+        Crop = db.CropVarieties.Where(v => v.Id == b.CropVarietyId)
+            .Join(db.Crops, v => v.CropId, c => c.Id, (v, c) => c.Name)
+            .FirstOrDefault(),
+        RecipeName = b.RecipeName,
+        ProductionType = b.ProductionType,
+        SowAt = b.ActualSowAt ?? (DateTimeOffset?)b.PlannedSowAt,
+        PlannedHarvestAt = b.PlannedHarvestAt,
+        TraysHarvested = db.HarvestLogs.Where(h => h.BatchId == b.Id).Sum(h => h.TraysHarvested),
+    };
+
+    public static TaskBatchInfo From(TaskBatchRow row, FarmTimeZones zones)
+    {
+        var zone = zones.For(row.FacilityId);
+        return new TaskBatchInfo(
+            row.BatchNumber,
+            row.Trays,
+            row.Crop is { } crop ? CropLabel.For(crop, row.Variety) : row.Variety ?? row.RecipeName,
+            row.ProductionType == BatchProductionType.PreHarvestBlend,
+            Math.Max(0, row.Trays - row.TraysHarvested),
+            row.SowAt is { } sowAt && sowAt != default ? FarmClock.DateInZone(sowAt, zone) : null,
+            row.PlannedHarvestAt != default ? FarmClock.DateInZone(row.PlannedHarvestAt, zone) : null);
+    }
 
     public static async Task<TaskBatchInfo?> LoadAsync(MicroFarmDbContext db, Guid? batchId, CancellationToken cancellationToken) =>
         batchId is { } id && (await LoadAsync(db, [id], cancellationToken).ConfigureAwait(false)).TryGetValue(id, out var info)
             ? info
             : null;
+}
+
+public sealed class TaskBatchRow
+{
+    public Guid Id { get; init; }
+    public Guid FacilityId { get; init; }
+    public string BatchNumber { get; init; } = string.Empty;
+    public int Trays { get; init; }
+    public string? Crop { get; init; }
+    public string? Variety { get; init; }
+    public string RecipeName { get; init; } = string.Empty;
+    public BatchProductionType ProductionType { get; init; }
+    public DateTimeOffset? SowAt { get; init; }
+    public DateTimeOffset PlannedHarvestAt { get; init; }
+    public int TraysHarvested { get; init; }
 }
 
 public sealed record SeedPrepResponse(

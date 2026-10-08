@@ -195,6 +195,31 @@ public sealed class ProductionTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task BatchListFiltersOpenAndClosedBatchesByStatus()
+    {
+        var farm = await factory.CreateFarmAsync("batch-status");
+        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        async Task<JsonElement> CreateBatchAsync() => await farm.Client.PostExpectingAsync("/api/v1/batches", new
+        {
+            facilityId = farm.RequireFacility(),
+            recipeId,
+            trayCount = 2,
+            targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
+        }, HttpStatusCode.Created);
+        var open = await CreateBatchAsync();
+        var closed = await CreateBatchAsync();
+        await farm.Client.PostExpectingAsync($"/api/v1/batches/{closed.Id()}/terminate", new { reason = "Mould" }, HttpStatusCode.OK);
+
+        async Task<List<Guid>> ListAsync(string query) =>
+            (await farm.Client.GetExpectingOkAsync($"/api/v1/batches{query}")).EnumerateArray().Select(b => b.Id()).ToList();
+        Assert.Equal([open.Id()], await ListAsync(""));
+        Assert.Equal([open.Id()], await ListAsync($"?status={open.Text("status")}"));
+        Assert.Equal([closed.Id()], await ListAsync("?status=terminated"));
+        Assert.Empty(await ListAsync("?status=completed"));
+        Assert.Equal([open.Id(), closed.Id()], await ListAsync("?includeClosed=true"));
+    }
+
+    [IntegrationFact]
     public async Task TaskCanBeCreatedCompletedAndRescheduled()
     {
         var farm = await factory.CreateFarmAsync("tasks");

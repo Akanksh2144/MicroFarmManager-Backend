@@ -158,13 +158,38 @@ public static partial class OrderEndpoints
                 _ => query.OrderByDescending(o => o.TargetDeliveryDate).ThenByDescending(o => o.CreatedAt),
             };
 
-            var orders = await sorted
+            var rows = await sorted
                 .Take(take + 1)
+                .Select(o => new
+                {
+                    Order = o,
+                    CustomerName = db.Customers.Where(c => c.Id == o.CustomerId).Select(c => c.Name).FirstOrDefault(),
+                    LineCount = db.SalesOrderLines.Count(l => l.SalesOrderId == o.Id && l.LineKind == SalesOrderLineKinds.Product),
+                    SetAside = db.SalesOrderLines.Count(l => l.SalesOrderId == o.Id
+                        && l.LineKind == SalesOrderLineKinds.Product
+                        && l.QuantityAllocated >= l.QuantityOrdered),
+                    DeliveryFee = db.SalesOrderLines
+                        .Where(l => l.SalesOrderId == o.Id && l.LineKind == SalesOrderLineKinds.DeliveryFee)
+                        .Sum(l => l.LineTotal ?? 0m),
+                })
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
-            orders = EndpointPaging.Truncate(http, orders, take);
+            rows = EndpointPaging.Truncate(http, rows, take);
 
-            return Results.Ok(await SummariesAsync(db, orders, cancellationToken).ConfigureAwait(false));
+            var channels = await OrderChannels.LoadAsync(db, rows.Select(row => row.Order.Id).ToList(), cancellationToken)
+                .ConfigureAwait(false);
+            var responses = rows.Select(row => OrderSummaryResponse.From(
+                row.Order,
+                row.CustomerName ?? "Unknown Customer",
+                row.LineCount,
+                row.DeliveryFee,
+                row.SetAside) with
+            {
+                Channel = channels.GetValueOrDefault(row.Order.Id)?.Channel ?? OrderChannels.Farm,
+                ExternalOrderName = channels.GetValueOrDefault(row.Order.Id)?.ExternalOrderName,
+            }).ToList();
+
+            return Results.Ok(responses);
         })
         .WithName("ListOrders")
         .RequirePermission("orders:view");
@@ -175,29 +200,24 @@ public static partial class OrderEndpoints
             [FromServices] MicroFarmDbContext db,
             CancellationToken cancellationToken) =>
         {
-            var order = await db.SalesOrders
+            var found = await db.SalesOrders
                 .AsNoTracking()
-                .FirstOrDefaultAsync(o => o.Id == id, cancellationToken)
+                .Where(o => o.Id == id)
+                .Select(o => new
+                {
+                    Order = o,
+                    CustomerName = db.Customers.Where(c => c.Id == o.CustomerId).Select(c => c.Name).FirstOrDefault(),
+                    Lines = db.SalesOrderLines.Where(l => l.SalesOrderId == o.Id).OrderBy(l => l.LineNumber).ToList(),
+                })
+                .FirstOrDefaultAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            if (order is null || !(await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false)).Allows(order.FacilityId))
+            if (found is null || !(await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false)).Allows(found.Order.FacilityId))
             {
                 return Results.NotFound();
             }
 
-            var customer = await db.Customers
-                .AsNoTracking()
-                .FirstOrDefaultAsync(c => c.Id == order.CustomerId, cancellationToken)
-                .ConfigureAwait(false);
-
-            var lines = await db.SalesOrderLines
-                .AsNoTracking()
-                .Where(l => l.SalesOrderId == id)
-                .OrderBy(l => l.LineNumber)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            return Results.Ok(OrderDetailResponse.From(order, customer?.Name ?? "Unknown Customer", lines));
+            return Results.Ok(OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines));
         })
         .WithName("GetOrder")
         .RequirePermission("orders:view");

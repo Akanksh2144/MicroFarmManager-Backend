@@ -37,8 +37,9 @@ public sealed class TenantResolutionMiddleware
             {
                 tenantContext.SetFarm(FarmId.From(farmId));
             }
-            else if (callerUserId is { } userId)
+            else if (callerUserId is { } userId && !IsSelfContextRequest(context.Request))
             {
+                // Self-context handlers scope every query to the sub claim and never read the tenant.
                 // A database outage must surface as a 5xx, not as a misleading
                 // "no farm" 403 that sends the user back to onboarding.
                 var activeOrgId = await membershipLookup.FindActiveOrganizationIdAsync(userId, context.RequestAborted);

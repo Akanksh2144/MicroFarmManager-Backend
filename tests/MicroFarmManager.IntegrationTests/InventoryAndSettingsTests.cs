@@ -44,8 +44,37 @@ public sealed class InventoryAndSettingsTests(ApiFactory factory)
         var detail = await farm.Client.GetExpectingOkAsync($"/api/v1/inventory/consumables/{itemId}");
         Assert.Contains("25", detail.ToString());
 
+        var listed = (await farm.Client.GetExpectingOkAsync("/api/v1/inventory/items")).EnumerateArray().Single(i => i.Id() == itemId);
+        Assert.Equal(25m, listed.GetProperty("currentStockBase").GetDecimal());
+        Assert.Equal(1m, listed.GetProperty("totalValue").GetDecimal());
+
         var transactions = await farm.Client.GetExpectingOkAsync("/api/v1/inventory/transactions");
         Assert.Contains(transactions.EnumerateArray(), entry => entry.GetProperty("consumableItemId").ToString() == itemId.ToString());
+    }
+
+    [IntegrationFact]
+    public async Task LowStockFilterFindsItemsPastTheListCap()
+    {
+        var farm = await factory.CreateFarmAsync("lowstock");
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.consumable_items (organization_id, name, sku, category)
+            select @org, 'Bulk tray ' || lpad(n::text, 3, '0'), 'bulk-' || n, 'packaging'
+            from generate_series(1, 501) as n
+            """, ("org", farm.OrganizationId));
+        var low = await farm.Client.PostExpectingAsync("/api/v1/inventory/consumables", new
+        {
+            name = "Zinc plant tag",
+            sku = $"zinc-{Guid.NewGuid():N}"[..16],
+            category = "packaging",
+            reorderPoint = 10m,
+        }, HttpStatusCode.Created);
+
+        using var everything = await farm.Client.GetAsync("/api/v1/inventory/items");
+        await everything.AssertStatusAsync(HttpStatusCode.OK);
+        Assert.True(everything.Headers.Contains("X-Truncated"));
+
+        var lowStock = await farm.Client.GetExpectingOkAsync("/api/v1/inventory/items?lowStockOnly=true");
+        Assert.Equal(low.Id(), Assert.Single(lowStock.EnumerateArray()).Id());
     }
 
     [IntegrationFact]

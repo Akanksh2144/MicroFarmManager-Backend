@@ -52,6 +52,41 @@ public sealed class CustomerTests(ApiFactory factory)
             "select coalesce(updated_by_user_id::text, 'none') from public.customers where id = @id", customerId));
     }
 
+    [IntegrationFact]
+    public async Task PreferredDeliveryDaysAreSavedSortedKeptOnOtherEditsAndClearable()
+    {
+        var farm = await factory.CreateFarmAsync("deliverydays");
+        var created = await farm.Client.PostExpectingAsync("/api/v1/customers", new
+        {
+            name = "Weekday Cafe",
+            currency = "INR",
+            deliveryCountry = "IN",
+            deliveryAddressLine1 = "12 MG Road",
+            deliveryCity = "Bengaluru",
+            deliveryPostalCode = "560001",
+            preferredDeliveryDays = new[] { 5, 1, 1 },
+        }, HttpStatusCode.Created);
+        var customerId = created.Id();
+        Assert.Equal([1, 5], Days(created));
+
+        var listed = (await farm.Client.GetExpectingOkAsync("/api/v1/customers")).EnumerateArray().Single(c => c.Id() == customerId);
+        Assert.Equal([1, 5], Days(listed));
+
+        var renamed = await farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/customers/{customerId}", new { name = "Weekday Bistro" }, HttpStatusCode.OK);
+        Assert.Equal([1, 5], Days(renamed));
+
+        using var invalid = await farm.Client.PatchAsJsonAsync($"/api/v1/customers/{customerId}", new { preferredDeliveryDays = new[] { 7 } });
+        await invalid.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/customers/{customerId}", new { preferredDeliveryDays = Array.Empty<int>() }, HttpStatusCode.OK);
+        Assert.Empty(Days(await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}")));
+    }
+
+    private static int[] Days(JsonElement customer) =>
+        [.. customer.GetProperty("preferredDeliveryDays").EnumerateArray().Select(day => day.GetInt32())];
+
     private static async Task<Guid> CreateCustomerAsync(TestFarm farm, string name)
     {
         using var response = await farm.Client.PostAsJsonAsync("/api/v1/customers", new

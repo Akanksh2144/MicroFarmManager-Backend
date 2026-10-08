@@ -1,6 +1,3 @@
-using MicroFarmManager.Infrastructure.Persistence;
-using Microsoft.EntityFrameworkCore;
-
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
@@ -18,25 +15,4 @@ public static class CropLabel
         || variety.Equals(crop, StringComparison.OrdinalIgnoreCase)
             ? crop
             : $"{crop} · {variety}";
-
-    public static async Task<Dictionary<Guid, (string Crop, string Variety)>> NamesAsync(
-        MicroFarmDbContext db,
-        IEnumerable<Guid> varietyIds,
-        CancellationToken cancellationToken)
-    {
-        var ids = varietyIds.Distinct().ToList();
-        if (ids.Count == 0)
-        {
-            return [];
-        }
-
-        var rows = await (
-                from v in db.CropVarieties.AsNoTracking()
-                join c in db.Crops.AsNoTracking() on v.CropId equals c.Id
-                where ids.Contains(v.Id)
-                select new { v.Id, Crop = c.Name, Variety = v.Name })
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        return rows.ToDictionary(r => r.Id, r => (r.Crop, r.Variety));
-    }
 }

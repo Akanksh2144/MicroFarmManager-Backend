@@ -49,6 +49,7 @@ public static class BatchEndpoints
                 query = query.Where(batch => allowed.Contains(batch.FacilityId));
             }
 
+            bool? closedStatus = null;
             if (!string.IsNullOrWhiteSpace(status))
             {
                 if (!PgEnum.TryParse<BatchStatus>(status, out var parsed))
@@ -59,6 +60,7 @@ public static class BatchEndpoints
                 }
 
                 query = query.Where(batch => batch.Status == parsed);
+                closedStatus = parsed is BatchStatus.Completed or BatchStatus.Terminated;
             }
 
             if (facilityId is { } facility)
@@ -66,14 +68,16 @@ public static class BatchEndpoints
                 query = query.Where(batch => batch.FacilityId == facility);
             }
 
-            var withClosed = !string.IsNullOrWhiteSpace(status) || includeClosed == true;
-            var batches = await query
-                .Where(batch => batch.Status != BatchStatus.Completed && batch.Status != BatchStatus.Terminated)
-                .OrderBy(batch => batch.PlannedHarvestAt)
-                .ThenBy(batch => batch.Id)
-                .Take(take + 1)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
+            var withClosed = closedStatus ?? includeClosed == true;
+            var batches = closedStatus == true
+                ? []
+                : await query
+                    .Where(batch => batch.Status != BatchStatus.Completed && batch.Status != BatchStatus.Terminated)
+                    .OrderBy(batch => batch.PlannedHarvestAt)
+                    .ThenBy(batch => batch.Id)
+                    .Take(take + 1)
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
 
             if (withClosed && batches.Count <= take)
             {
