@@ -151,6 +151,7 @@ builder.Services.AddHttpClient<ITatsoiWhatsApp, TatsoiWhatsApp>(client => client
 builder.Services.AddHttpClient<IEmailSender, ResendEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHostedService<BuyerWhatsAppWorker>();
 builder.Services.AddHostedService<BuyerStatementWorker>();
+builder.Services.AddHostedService<WorkerHeartbeatReporter>();
 
 // The browser client is served from a different origin, so CORS is part of the
 // deployment contract. Outside Development the API refuses to start without an
@@ -231,6 +232,7 @@ if (app.Environment.IsDevelopment())
 app.MapGet("/health", async (
     [Microsoft.AspNetCore.Mvc.FromServices] Npgsql.NpgsqlDataSource dataSource,
     [Microsoft.AspNetCore.Mvc.FromServices] ILoggerFactory loggerFactory,
+    [Microsoft.AspNetCore.Mvc.FromServices] WorkerHeartbeats heartbeats,
     CancellationToken cancellationToken) =>
 {
     using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -247,6 +249,9 @@ app.MapGet("/health", async (
         {
             status = "healthy",
             database = "connected",
+            // Worker trouble is reported here and to Sentry, but does not fail the probe:
+            // restarting the API would not fix a provider outage.
+            workers = heartbeats.Failing().Count == 0 ? "ok" : "failing",
             timestampUtc = DateTimeOffset.UtcNow,
         });
     }

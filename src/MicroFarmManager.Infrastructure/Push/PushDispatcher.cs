@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Threading.Channels;
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Operations;
 using MicroFarmManager.Infrastructure.Realtime;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -38,11 +39,14 @@ public sealed class PushDispatcher : BackgroundService, IRealtimeEventObserver
 
     private long _lastDropWarningAt = long.MinValue;
 
-    public PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender, ILogger<PushDispatcher> logger)
+    private readonly WorkerHeartbeats _heartbeats;
+
+    public PushDispatcher(NpgsqlDataSource dataSource, FcmSender sender, ILogger<PushDispatcher> logger, WorkerHeartbeats? heartbeats = null)
     {
         _dataSource = dataSource;
         _sender = sender;
         _logger = logger;
+        _heartbeats = heartbeats ?? new WorkerHeartbeats(TimeProvider.System);
         _queue = Channel.CreateBounded<RealtimeEvent>(
             new BoundedChannelOptions(1024)
             {
@@ -82,12 +86,13 @@ public sealed class PushDispatcher : BackgroundService, IRealtimeEventObserver
             try
             {
                 await HandleAsync(@event, stoppingToken).ConfigureAwait(false);
+                _heartbeats.Succeeded("StaffPush");
             }
             // HttpClient timeouts also surface as OperationCanceledException; only
             // shutdown may end this loop.
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "Push for {EventType} failed.", @event.EventType);
+                _logger.LogWorkerFailure(_heartbeats, "StaffPush", ex, $"Push for {@event.EventType} failed.");
             }
         }
     }

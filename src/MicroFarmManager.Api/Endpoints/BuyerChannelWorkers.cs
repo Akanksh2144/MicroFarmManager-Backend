@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Infrastructure.Operations;
 using MicroFarmManager.Infrastructure.Push;
 using Npgsql;
 using NpgsqlTypes;
@@ -17,8 +18,10 @@ namespace MicroFarmManager.Api.Endpoints;
 public sealed class BuyerWhatsAppWorker(
     ILogger<BuyerWhatsAppWorker> logger,
     NpgsqlDataSource dataSource,
-    ITatsoiWhatsApp whatsApp) : BackgroundService
+    ITatsoiWhatsApp whatsApp,
+    WorkerHeartbeats heartbeats) : BackgroundService
 {
+    private const string Name = "BuyerWhatsApp";
     private const int BatchSize = 20;
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(10);
 
@@ -29,15 +32,17 @@ public sealed class BuyerWhatsAppWorker(
             return;
         }
 
+        heartbeats.Expect(Name, TimeSpan.FromMinutes(5));
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                await DrainAsync(dataSource, whatsApp, logger, stoppingToken);
+                await DrainAsync(dataSource, whatsApp, logger, stoppingToken, heartbeats);
+                heartbeats.Succeeded(Name);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                logger.LogWarning(ex, "Buyer WhatsApp alerts could not be sent.");
+                logger.LogWorkerFailure(heartbeats, Name, ex, "Buyer WhatsApp alerts could not be sent.");
             }
 
             try
@@ -54,12 +59,15 @@ public sealed class BuyerWhatsAppWorker(
     private sealed record Alert(Guid BusinessId, Guid? LocationId, string Audience, string Title, string Body, Guid? UserId, string Kind);
 
     /// <summary>Sends every alert waiting now; returns how many messages went out.</summary>
-    public static async Task<int> DrainAsync(NpgsqlDataSource dataSource, ITatsoiWhatsApp whatsApp, ILogger logger, CancellationToken cancellationToken)
+    public static async Task<int> DrainAsync(
+        NpgsqlDataSource dataSource, ITatsoiWhatsApp whatsApp, ILogger logger, CancellationToken cancellationToken, WorkerHeartbeats? heartbeats = null)
     {
         if (!whatsApp.Configured)
         {
             return 0;
         }
+
+        heartbeats ??= new WorkerHeartbeats(TimeProvider.System);
 
         var sent = 0;
         while (true)
@@ -98,11 +106,12 @@ public sealed class BuyerWhatsAppWorker(
                     try
                     {
                         await whatsApp.SendAlertAsync(phone, alert.Title, alert.Body, cancellationToken);
+                        heartbeats.Succeeded("BuyerWhatsAppSend");
                         sent++;
                     }
                     catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                     {
-                        logger.LogWarning(ex, "A buyer WhatsApp alert could not be sent.");
+                        logger.LogWorkerFailure(heartbeats, "BuyerWhatsAppSend", ex, "A buyer WhatsApp alert could not be sent.");
                     }
                 }
             }
@@ -156,8 +165,10 @@ public sealed class BuyerWhatsAppWorker(
 public sealed class BuyerStatementWorker(
     ILogger<BuyerStatementWorker> logger,
     NpgsqlDataSource dataSource,
-    IEmailSender email) : BackgroundService
+    IEmailSender email,
+    WorkerHeartbeats heartbeats) : BackgroundService
 {
+    private const string Name = "BuyerStatements";
     private const int MaxPerPass = 200;
     private const int SendDays = 7;
     private static readonly TimeSpan Interval = TimeSpan.FromHours(1);
@@ -170,19 +181,23 @@ public sealed class BuyerStatementWorker(
             return;
         }
 
+        heartbeats.Expect(Name, Interval * 3);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 var today = DateOnly.FromDateTime(DateTimeOffset.UtcNow.ToOffset(IndiaOffset).DateTime);
-                var sent = await SendDueAsync(dataSource, email, logger, today, stoppingToken);
+                var sent = await SendDueAsync(dataSource, email, logger, today, stoppingToken, heartbeats);
                 if (sent > 0)
                 {
                     logger.LogInformation("Buyer statements: emailed {Count}.", sent);
                 }
+
+                heartbeats.Succeeded(Name);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
+                heartbeats.Failed(Name);
                 logger.LogError(ex, "Buyer statement pass failed.");
             }
 
@@ -201,12 +216,15 @@ public sealed class BuyerStatementWorker(
 
     /// <summary>Emails last month's statement to everyone due one on <paramref name="today"/>; returns how many were sent.</summary>
     public static async Task<int> SendDueAsync(
-        NpgsqlDataSource dataSource, IEmailSender email, ILogger logger, DateOnly today, CancellationToken cancellationToken)
+        NpgsqlDataSource dataSource, IEmailSender email, ILogger logger, DateOnly today, CancellationToken cancellationToken,
+        WorkerHeartbeats? heartbeats = null)
     {
         if (!email.Configured || today.Day > SendDays)
         {
             return 0;
         }
+
+        heartbeats ??= new WorkerHeartbeats(TimeProvider.System);
 
         var period = new DateOnly(today.Year, today.Month, 1).AddMonths(-1);
         var due = new List<(Guid UserId, string Email)>();
@@ -253,11 +271,12 @@ public sealed class BuyerStatementWorker(
             try
             {
                 await email.SendAsync(address, $"Your Tatsoi statement for {month}", Html(month, lines), Text(month, lines), cancellationToken);
+                heartbeats.Succeeded("BuyerStatementEmail");
                 sent++;
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                logger.LogWarning(ex, "A buyer statement could not be emailed.");
+                logger.LogWorkerFailure(heartbeats, "BuyerStatementEmail", ex, "A buyer statement could not be emailed.");
                 await using var release = dataSource.CreateCommand("delete from public.buyer_statement_sends where user_id = @user_id and period = @period");
                 release.Parameters.AddWithValue("user_id", userId);
                 release.Parameters.AddWithValue("period", period);

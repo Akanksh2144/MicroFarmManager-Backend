@@ -1,3 +1,4 @@
+using MicroFarmManager.Infrastructure.Operations;
 using Npgsql;
 
 namespace MicroFarmManager.Api.Integrations;
@@ -10,8 +11,10 @@ public sealed class ZohoBooksSyncWorker(
     ILogger<ZohoBooksSyncWorker> logger,
     IServiceScopeFactory scopeFactory,
     NpgsqlDataSource dataSource,
-    ZohoBooksOAuth oauth) : BackgroundService
+    ZohoBooksOAuth oauth,
+    WorkerHeartbeats heartbeats) : BackgroundService
 {
+    private const string Name = "ZohoBooks";
     private static readonly TimeSpan Interval = TimeSpan.FromMinutes(5);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -35,9 +38,11 @@ public sealed class ZohoBooksSyncWorker(
             try
             {
                 await SyncAllAsync(stoppingToken).ConfigureAwait(false);
+                heartbeats.Succeeded(Name);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                heartbeats.Failed(Name);
                 logger.LogError(ex, "Zoho Books sync pass failed.");
             }
 
@@ -77,10 +82,11 @@ public sealed class ZohoBooksSyncWorker(
                 using var scope = scopeFactory.CreateScope();
                 var sync = scope.ServiceProvider.GetRequiredService<ZohoBooksSync>();
                 await sync.SyncAsync(farm, cancellationToken).ConfigureAwait(false);
+                heartbeats.Succeeded($"{Name}:{farm}");
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                logger.LogWarning(ex, "Zoho Books sync failed for farm {FarmId}.", farm);
+                logger.LogWorkerFailure(heartbeats, $"{Name}:{farm}", ex, "Zoho Books sync failed for a farm.");
             }
         }
     }
