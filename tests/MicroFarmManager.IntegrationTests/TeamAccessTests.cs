@@ -193,6 +193,40 @@ public sealed class TeamAccessTests(ApiFactory factory)
         await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/organization/members/{southMember}", new { status = "suspended" }, HttpStatusCode.OK);
     }
 
+    [IntegrationFact]
+    public async Task SessionFollowsTheChosenFarmWhenTheCallerBelongsToTwo()
+    {
+        var home = await factory.CreateFarmAsync("two-farms-home");
+        var other = await factory.CreateFarmAsync("two-farms-other");
+        var invite = await other.Client.PostExpectingAsync("/api/v1/organization/members", new
+        {
+            email = home.Email,
+            displayName = "Visiting owner",
+            areas = new Dictionary<string, string> { ["pack"] = "edit" },
+            allFacilities = true,
+        }, HttpStatusCode.Created);
+        var otherMembershipId = invite.Id();
+
+        using var session = factory.CreateClient(TestTokens.Issue(home.UserId, home.Email));
+        await session.PostExpectingAsync($"/api/v1/me/invitations/{otherMembershipId}/accept", new { }, HttpStatusCode.OK);
+
+        await session.PostExpectingAsync("/api/v1/me/active-organization", new { organizationId = other.OrganizationId }, HttpStatusCode.OK);
+        var me = await session.GetExpectingOkAsync("/api/v1/me");
+        Assert.Equal(2, me.GetProperty("memberships").GetArrayLength());
+        Assert.Equal(other.OrganizationId, me.GetProperty("activeOrganizationId").GetGuid());
+        Assert.Equal(otherMembershipId, me.GetProperty("activeMembershipId").GetGuid());
+        var permissions = Codes(me.GetProperty("permissions"));
+        Assert.Contains("orders:fulfill", permissions);
+        Assert.DoesNotContain("staff:view", permissions);
+        Assert.True(me.GetProperty("tokenRefreshRequired").GetBoolean());
+
+        await session.PostExpectingAsync("/api/v1/me/active-organization", new { organizationId = home.OrganizationId }, HttpStatusCode.OK);
+        me = await session.GetExpectingOkAsync("/api/v1/me");
+        Assert.Equal(home.OrganizationId, me.GetProperty("activeOrganizationId").GetGuid());
+        Assert.Equal(home.MembershipId, me.GetProperty("activeMembershipId").GetGuid());
+        Assert.Contains("staff:view", Codes(me.GetProperty("permissions")));
+    }
+
     private async Task<(HttpClient Client, Guid MembershipId)> InviteAndAcceptAsync(
         TestFarm farm,
         Dictionary<string, string> areas,

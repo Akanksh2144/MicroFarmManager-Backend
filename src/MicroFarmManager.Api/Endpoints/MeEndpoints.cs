@@ -181,25 +181,32 @@ public static class MeEndpoints
             ? farmClaim
             : (Guid?)null;
 
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken)
-            .ConfigureAwait(false);
+        await using var batch = dataSource.CreateBatch();
+        batch.BatchCommands.Add(UserCommand(MembershipsSql, userId));
+        batch.BatchCommands.Add(UserCommand(ActiveSelectionSql, userId));
 
-        var memberships = await ReadMembershipsAsync(connection, userId, cancellationToken)
-            .ConfigureAwait(false);
-        var (activeOrganizationId, activeMembershipId) =
-            await ReadActiveSelectionAsync(connection, userId, cancellationToken)
-                .ConfigureAwait(false);
+        var memberships = new List<MembershipSummary>();
+        Guid? activeOrganizationId = null;
+        Guid? activeMembershipId = null;
+        List<string> permissions = [];
+        await using (var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                memberships.Add(ReadMembership(reader));
+            }
 
-        // Mirror the token hook: an explicit active selection wins, otherwise
-        // fall back to the earliest active membership so pre-selection users
-        // still resolve to a working tenant.
-        var activeMembership = memberships.FirstOrDefault(m => m.MembershipId == activeMembershipId && m.Status == "active")
-            ?? memberships.FirstOrDefault(m => m.Status == "active");
+            await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                activeOrganizationId = reader.IsDBNull(0) ? null : reader.GetGuid(0);
+                activeMembershipId = reader.IsDBNull(1) ? null : reader.GetGuid(1);
+                permissions = [.. reader.GetFieldValue<string[]>(2)];
+            }
+        }
+
+        var activeMembership = memberships.FirstOrDefault(m => m.MembershipId == activeMembershipId);
         var effectiveOrganizationId = activeMembership?.OrganizationId ?? activeOrganizationId;
-        var permissions = activeMembership is null
-            ? []
-            : await ReadPermissionsAsync(connection, activeMembership.MembershipId, cancellationToken)
-                .ConfigureAwait(false);
 
         return Results.Ok(new SessionResponse(
             userId,
@@ -213,105 +220,74 @@ public static class MeEndpoints
             TokenRefreshRequired: effectiveOrganizationId is not null && tokenFarmId != effectiveOrganizationId));
     }
 
-    private static async Task<List<string>> ReadPermissionsAsync(
-        NpgsqlConnection connection,
-        Guid membershipId,
-        CancellationToken cancellationToken)
+    private static NpgsqlBatchCommand UserCommand(string sql, Guid userId)
     {
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            select code::text
-            from public.organization_memberships m
-            cross join lateral private.membership_permission_codes(m.id) as code
-            where m.id = @membership_id and m.status = 'active'
-            order by 1;
-            """;
-        command.Parameters.AddWithValue("membership_id", NpgsqlDbType.Uuid, membershipId);
-
-        var codes = new List<string>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            codes.Add(reader.GetString(0));
-        }
-
-        return codes;
-    }
-
-    private static async Task<List<MembershipSummary>> ReadMembershipsAsync(
-        NpgsqlConnection connection,
-        Guid userId,
-        CancellationToken cancellationToken)
-    {
-        var memberships = new List<MembershipSummary>();
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
-            select
-                m.id,
-                m.organization_id,
-                m.status::text,
-                m.display_name,
-                m.job_title,
-                m.all_facilities_access,
-                o.name,
-                o.slug,
-                coalesce(
-                    jsonb_agg(distinct r.code order by r.code)
-                        filter (where r.code is not null),
-                    '[]'::jsonb
-                ) as role_codes
-            from public.organization_memberships m
-            join public.organizations o on o.id = m.organization_id
-            left join public.membership_roles mr
-              on mr.membership_id = m.id and mr.organization_id = m.organization_id
-            left join public.roles r on r.id = mr.role_id and r.is_active
-            where m.user_id = @user_id
-            group by m.id, o.name, o.slug
-            order by m.created_at;
-            """;
+        var command = new NpgsqlBatchCommand(sql);
         command.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
-
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            var roles = JsonSerializer.Deserialize<string[]>(reader.GetFieldValue<string>(8)) ?? [];
-            memberships.Add(new MembershipSummary(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.GetString(2),
-                reader.IsDBNull(3) ? null : reader.GetString(3),
-                reader.IsDBNull(4) ? null : reader.GetString(4),
-                reader.GetBoolean(5),
-                reader.GetString(6),
-                reader.GetString(7),
-                roles));
-        }
-
-        return memberships;
+        return command;
     }
 
-    private static async Task<(Guid? OrganizationId, Guid? MembershipId)> ReadActiveSelectionAsync(
-        NpgsqlConnection connection,
-        Guid userId,
-        CancellationToken cancellationToken)
-    {
-        await using var command = connection.CreateCommand();
-        command.CommandText = """
+    private const string MembershipsSql = """
+        select
+            m.id,
+            m.organization_id,
+            m.status::text,
+            m.display_name,
+            m.job_title,
+            m.all_facilities_access,
+            o.name,
+            o.slug,
+            coalesce(
+                jsonb_agg(distinct r.code order by r.code)
+                    filter (where r.code is not null),
+                '[]'::jsonb
+            ) as role_codes
+        from public.organization_memberships m
+        join public.organizations o on o.id = m.organization_id
+        left join public.membership_roles mr
+          on mr.membership_id = m.id and mr.organization_id = m.organization_id
+        left join public.roles r on r.id = mr.role_id and r.is_active
+        where m.user_id = @user_id
+        group by m.id, o.name, o.slug
+        order by m.created_at, m.id;
+        """;
+
+    // Mirrors the token hook: an explicit active selection wins, otherwise the
+    // earliest active membership, so pre-selection users still resolve to a
+    // working tenant. Always returns one row.
+    private const string ActiveSelectionSql = """
+        with selection as (
             select organization_id, membership_id
             from public.user_active_organizations
-            where user_id = @user_id;
-            """;
-        command.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
+            where user_id = @user_id
+        ),
+        active as (
+            select m.id
+            from public.organization_memberships m
+            where m.user_id = @user_id and m.status = 'active'
+            order by (m.id = (select membership_id from selection)) is true desc, m.created_at, m.id
+            limit 1
+        )
+        select
+            (select organization_id from selection),
+            a.id,
+            case when a.id is null then '{}'::text[]
+                 else array(select code::text from private.membership_permission_codes(a.id) as code order by 1)
+            end
+        from (select 1) as one
+        left join active a on true;
+        """;
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return (reader.GetGuid(0), reader.GetGuid(1));
-        }
-
-        return (null, null);
-    }
+    private static MembershipSummary ReadMembership(NpgsqlDataReader reader) => new(
+        reader.GetGuid(0),
+        reader.GetGuid(1),
+        reader.GetString(2),
+        reader.IsDBNull(3) ? null : reader.GetString(3),
+        reader.IsDBNull(4) ? null : reader.GetString(4),
+        reader.GetBoolean(5),
+        reader.GetString(6),
+        reader.GetString(7),
+        JsonSerializer.Deserialize<string[]>(reader.GetFieldValue<string>(8)) ?? []);
 
     private static async Task<IResult> SetActiveOrganizationAsync(
         SetActiveOrganizationRequest request,
