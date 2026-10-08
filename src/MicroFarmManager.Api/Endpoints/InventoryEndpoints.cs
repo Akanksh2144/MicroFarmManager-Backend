@@ -1,3 +1,4 @@
+using System.Linq.Expressions;
 using System.Security.Claims;
 using System.Text.Json;
 using MicroFarmManager.Api.Security;
@@ -52,56 +53,50 @@ public static class InventoryEndpoints
                 seedLotsQuery = seedLotsQuery.Where(s => s.LotNumber.ToLower().Contains(term));
             }
 
-            var consumables = await consumablesQuery.OrderBy(c => c.Name).Take(CatalogListCap + 1).ToListAsync(cancellationToken).ConfigureAwait(false);
-            var seedLots = await seedLotsQuery.OrderBy(s => s.LotNumber).Take(CatalogListCap + 1).ToListAsync(cancellationToken).ConfigureAwait(false);
-            consumables = EndpointPaging.Truncate(http, consumables, CatalogListCap);
-            seedLots = EndpointPaging.Truncate(http, seedLots, CatalogListCap);
+            Expression<Func<InventoryBalanceRecord, bool>> visible = b => allFacilities || allowed.Contains(b.FacilityId);
+            var lowOnly = lowStockOnly == true;
 
-            var consumableIds = consumables.Select(c => c.Id).ToList();
-            var seedLotIds = seedLots.Select(s => s.Id).ToList();
-
-            var balances = await db.InventoryBalances
-                .AsNoTracking()
-                .Where(b => allFacilities || allowed.Contains(b.FacilityId))
-                .Where(b => (b.ConsumableItemId != null && consumableIds.Contains(b.ConsumableItemId.Value))
-                         || (b.SeedLotId != null && seedLotIds.Contains(b.SeedLotId.Value)))
+            var consumables = await consumablesQuery
+                .Select(c => new
+                {
+                    Item = c,
+                    Quantity = db.InventoryBalances.Where(visible).Where(b => b.ConsumableItemId == c.Id).Sum(b => b.QuantityOnHand),
+                    Value = db.InventoryBalances.Where(visible).Where(b => b.ConsumableItemId == c.Id).Sum(b => b.QuantityOnHand * b.UnitCost),
+                })
+                .Where(x => !lowOnly || (x.Item.ReorderPoint != null && x.Quantity <= x.Item.ReorderPoint))
+                .OrderBy(x => x.Item.Name)
+                .Take(CatalogListCap + 1)
                 .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            var consumableStock = balances
-                .Where(b => b.ConsumableItemId.HasValue)
-                .GroupBy(b => b.ConsumableItemId!.Value)
-                .ToDictionary(g => g.Key, g => StockValue.From(g));
-
-            var seedLotStock = balances
-                .Where(b => b.SeedLotId.HasValue)
-                .GroupBy(b => b.SeedLotId!.Value)
-                .ToDictionary(g => g.Key, g => StockValue.From(g));
-
-            var varietyIds = seedLots.Select(s => s.CropVarietyId).Distinct().ToList();
-            var varieties = await db.CropVarieties
-                .AsNoTracking()
-                .Where(v => varietyIds.Contains(v.Id))
-                .ToDictionaryAsync(v => v.Id, v => new { v.Name, v.ReorderPointGrams }, cancellationToken)
                 .ConfigureAwait(false);
 
             // Seed reorder points are per variety, so a lot's status reflects
             // the variety's total stock across all of its lots.
-            var varietyOnHand = await (
-                    from b in db.InventoryBalances.AsNoTracking()
-                    join s in db.SeedLots.AsNoTracking() on b.SeedLotId equals (Guid?)s.Id
-                    where (allFacilities || allowed.Contains(b.FacilityId)) && varietyIds.Contains(s.CropVarietyId)
-                    group b by s.CropVarietyId into g
-                    select new { VarietyId = g.Key, OnHand = g.Sum(x => x.QuantityOnHand) })
-                .ToDictionaryAsync(x => x.VarietyId, x => x.OnHand, cancellationToken)
+            var seedLots = await seedLotsQuery
+                .Select(s => new
+                {
+                    Lot = s,
+                    Quantity = db.InventoryBalances.Where(visible).Where(b => b.SeedLotId == s.Id).Sum(b => b.QuantityOnHand),
+                    Value = db.InventoryBalances.Where(visible).Where(b => b.SeedLotId == s.Id).Sum(b => b.QuantityOnHand * b.UnitCost),
+                    VarietyName = db.CropVarieties.Where(v => v.Id == s.CropVarietyId).Select(v => v.Name).FirstOrDefault(),
+                    ReorderPoint = db.CropVarieties.Where(v => v.Id == s.CropVarietyId).Select(v => v.ReorderPointGrams).FirstOrDefault(),
+                    VarietyOnHand = db.InventoryBalances.Where(visible)
+                        .Where(b => db.SeedLots.Any(lot => lot.Id == b.SeedLotId && lot.CropVarietyId == s.CropVarietyId))
+                        .Sum(b => b.QuantityOnHand),
+                })
+                .Where(x => !lowOnly || (x.ReorderPoint != null && x.VarietyOnHand <= x.ReorderPoint))
+                .OrderBy(x => x.Lot.LotNumber)
+                .Take(CatalogListCap + 1)
+                .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
+            consumables = EndpointPaging.Truncate(http, consumables, CatalogListCap);
+            seedLots = EndpointPaging.Truncate(http, seedLots, CatalogListCap);
 
             var items = new List<UnifiedInventoryItemResponse>();
 
-            foreach (var c in consumables)
+            foreach (var row in consumables)
             {
-                var stock = consumableStock.GetValueOrDefault(c.Id, StockValue.Empty);
-                if (lowStockOnly == true && !IsLow(stock.Quantity, c.ReorderPoint)) continue;
+                var c = row.Item;
+                var stock = new StockValue(row.Quantity, row.Value);
 
                 items.Add(new UnifiedInventoryItemResponse(
                     c.Id,
@@ -121,15 +116,13 @@ public static class InventoryEndpoints
                     null));
             }
 
-            foreach (var s in seedLots)
+            foreach (var row in seedLots)
             {
-                var stock = seedLotStock.GetValueOrDefault(s.Id, StockValue.Empty);
-                var variety = varieties.GetValueOrDefault(s.CropVarietyId);
-                var reorderPoint = variety?.ReorderPointGrams;
-                var varietyStock = varietyOnHand.GetValueOrDefault(s.CropVarietyId, 0m);
-                if (lowStockOnly == true && !IsLow(varietyStock, reorderPoint)) continue;
-
-                var varietyName = variety?.Name ?? "Unknown Variety";
+                var s = row.Lot;
+                var stock = new StockValue(row.Quantity, row.Value);
+                var reorderPoint = row.ReorderPoint;
+                var varietyStock = row.VarietyOnHand;
+                var varietyName = row.VarietyName ?? "Unknown Variety";
                 items.Add(new UnifiedInventoryItemResponse(
                     s.Id,
                     s.LotNumber,
@@ -799,9 +792,6 @@ public static class InventoryEndpoints
         : stock <= threshold ? "Low Stock"
         : "In Stock";
 
-    private static bool IsLow(decimal stock, decimal? reorderPoint) =>
-        reorderPoint is { } threshold && stock <= threshold;
-
     /// <summary>
     /// Manual stock movements the adjust endpoint accepts. Transfers and
     /// supplier returns have their own ledger semantics (paired rows, supplier
@@ -1347,15 +1337,7 @@ public static class InventoryEndpoints
     /// <summary>On-hand quantity and value of a set of balances, valued at each balance's own unit cost.</summary>
     private sealed record StockValue(decimal Quantity, decimal Value)
     {
-        public static readonly StockValue Empty = new(0m, 0m);
-
         public decimal? UnitCost => Quantity > 0 ? Math.Round(Value / Quantity, 6) : null;
-
-        public static StockValue From(IEnumerable<InventoryBalanceRecord> balances)
-        {
-            var list = balances.ToList();
-            return new StockValue(list.Sum(b => b.QuantityOnHand), list.Sum(b => b.QuantityOnHand * b.UnitCost));
-        }
     }
 }
 
