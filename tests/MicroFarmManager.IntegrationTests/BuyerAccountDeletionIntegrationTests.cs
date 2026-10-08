@@ -111,6 +111,35 @@ public sealed class BuyerAccountDeletionIntegrationTests(ApiFactory factory)
         Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>("select count(*) from auth.users where id = @id", userId));
     }
 
+    [IntegrationFact]
+    public async Task LeavingTatsoiErasesItsSettingsButTheFarmAccountKeepsWorking()
+    {
+        var farm = await factory.CreateFarmAsync("deletion-farm-settings");
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: 150m);
+        using var buyer = factory.CreateClient(TestTokens.Issue(farm.UserId, farm.Email));
+        var business = await CreateBusinessAsync(buyer, "Farm canteen");
+        var locationId = Assert.Single(business.GetProperty("locations").EnumerateArray()).Id();
+        await buyer.SendExpectingAsync(HttpMethod.Put, "/api/v1/buyer/notification-prefs", new { whatsapp = true, whatsappPhone = "98480 11223" }, HttpStatusCode.OK);
+        await IntegrationDatabase.ExecuteAsync(
+            "insert into public.buyer_stock_watches (user_id, product_id, buyer_location_id) values (@user, @product, @location)",
+            ("user", farm.UserId),
+            ("product", productId),
+            ("location", locationId));
+        await IntegrationDatabase.ExecuteAsync(
+            "insert into public.buyer_statement_sends (user_id, period) values (@user, date '2026-09-01')", ("user", farm.UserId));
+
+        var left = await buyer.SendExpectingAsync(HttpMethod.Delete, Account, null, HttpStatusCode.OK);
+        Assert.False(left.GetProperty("signInDeleted").GetBoolean());
+        foreach (var table in new[] { "buyer_notification_prefs", "buyer_stock_watches", "buyer_statement_sends" })
+        {
+            Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>($"select count(*) from public.{table} where user_id = @id", farm.UserId));
+        }
+
+        var me = await farm.Client.GetExpectingOkAsync("/api/v1/me");
+        Assert.Contains(me.GetProperty("memberships").EnumerateArray(), m => m.GetProperty("organizationId").GetGuid() == farm.OrganizationId);
+        await farm.Client.GetExpectingOkAsync("/api/v1/buyer-connect");
+    }
+
     private sealed record Shop(TestFarm Farm, HttpClient Admin, Guid BusinessId, Guid LocationId, Guid ProductId);
 
     private static async Task<JsonElement> CreateBusinessAsync(HttpClient buyer, string name) =>
