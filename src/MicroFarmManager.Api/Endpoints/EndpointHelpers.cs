@@ -174,11 +174,8 @@ internal static class EndpointHelpers
     }
 
     /// <summary>The organization's IANA time zone; null or unknown zones read as UTC in FarmClock.</summary>
-    public static Task<string?> FarmTimeZoneAsync(MicroFarmDbContext db, CancellationToken cancellationToken) =>
-        db.Organizations
-            .AsNoTracking()
-            .Select(o => (string?)o.Timezone)
-            .FirstOrDefaultAsync(cancellationToken);
+    public static async Task<string?> FarmTimeZoneAsync(MicroFarmDbContext db, CancellationToken cancellationToken) =>
+        (await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false)).Organization;
 
     /// <summary>
     /// Shapes a value to the schema's code format (<c>^[a-z0-9_-]{2,50}$</c>,

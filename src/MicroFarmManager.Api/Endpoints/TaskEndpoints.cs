@@ -149,7 +149,7 @@ public static class TaskEndpoints
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false);
                 activeBatches = EndpointPaging.Truncate(http, activeBatches, MaxListRows);
-                var zones = await FacilityZonesAsync(db, cancellationToken).ConfigureAwait(false);
+                var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
 
                 var cropNames = await CropLabel.NamesAsync(
                     db,
@@ -329,9 +329,7 @@ public static class TaskEndpoints
             }
 
             var horizonDays = Math.Clamp(daysAhead ?? 7, 1, 30);
-            var zone = facilityId is { } zoneFacility
-                ? await FacilityTimeZoneAsync(db, zoneFacility, cancellationToken).ConfigureAwait(false)
-                : await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
+            var zone = (await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false)).For(facilityId);
             var today = FarmCalendar.Today(zone);
             var windowStart = FarmClock.ToUtc(today.AddDays(-SeedPrepLookbackDays), TimeOnly.MinValue, zone);
             var windowEnd = FarmClock.ToUtc(today.AddDays(horizonDays + 1), TimeOnly.MinValue, zone);
@@ -1241,40 +1239,13 @@ public static class TaskEndpoints
         };
     }
 
-    private sealed record FacilityZones(IReadOnlyDictionary<Guid, string?> ByFacility, string? Organization)
-    {
-        public string? For(Guid facilityId) =>
-            ByFacility.GetValueOrDefault(facilityId) is { Length: > 0 } zone ? zone : Organization;
-    }
-
-    private static async Task<FacilityZones> FacilityZonesAsync(MicroFarmDbContext db, CancellationToken cancellationToken)
-    {
-        var byFacility = await db.Facilities.AsNoTracking()
-            .ToDictionaryAsync(f => f.Id, f => (string?)f.Timezone, cancellationToken)
-            .ConfigureAwait(false);
-        var organization = await EndpointHelpers.FarmTimeZoneAsync(db, cancellationToken).ConfigureAwait(false);
-        return new FacilityZones(byFacility, organization);
-    }
-
     private static readonly TaskCategory[] BatchAdvancingCategories =
         [TaskCategory.Seeding, TaskCategory.Germination, TaskCategory.LightCycle, TaskCategory.Harvest];
 
     private static readonly TimeOnly DefaultStartTime = new(8, 0);
 
-    private static async Task<string?> FacilityTimeZoneAsync(MicroFarmDbContext db, Guid facilityId, CancellationToken cancellationToken)
-    {
-        var zone = await db.Facilities.AsNoTracking()
-            .Where(f => f.Id == facilityId)
-            .Select(f => f.Timezone)
-            .FirstOrDefaultAsync(cancellationToken)
-            .ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(zone)
-            ? await db.Organizations.AsNoTracking()
-                .Select(o => o.Timezone)
-                .FirstOrDefaultAsync(cancellationToken)
-                .ConfigureAwait(false)
-            : zone;
-    }
+    private static async Task<string?> FacilityTimeZoneAsync(MicroFarmDbContext db, Guid facilityId, CancellationToken cancellationToken) =>
+        (await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false)).For(facilityId);
 
     private static readonly string[] CompletePermissions = ["tasks:complete", "production:batch_edit", "production:yield_record"];
 
