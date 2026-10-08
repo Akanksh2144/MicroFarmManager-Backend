@@ -14,7 +14,7 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
     private const string ApiSecret = "shpss_integration_secret";
     private const string ShopifyOrdersSql = """
         select count(*) from public.sales_orders
-        where organization_id = @id and order_number ~ '^s[0-9]{4}-[a-z0-9]{3}$'
+        where organization_id = @id and order_number ~ '^s[0-9]{6}-[a-z0-9]{3}$'
         """;
 
     [IntegrationFact]

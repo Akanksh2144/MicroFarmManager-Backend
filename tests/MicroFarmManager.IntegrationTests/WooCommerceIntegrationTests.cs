@@ -16,7 +16,7 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
     private const string WebOrigin = "http://localhost:3000";
     private const string WooOrdersSql = """
         select count(*) from public.sales_orders
-        where organization_id = @id and order_number ~ '^w[0-9]{4}-[a-z0-9]{3}$'
+        where organization_id = @id and order_number ~ '^w[0-9]{6}-[a-z0-9]{3}$'
         """;
 
     [IntegrationFact]

@@ -41,7 +41,7 @@ public sealed class ShopifyOAuthIntegrationTests(ApiFactory factory)
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
             select count(*) from public.sales_orders so
             join public.integration_order_imports i on i.sales_order_id = so.id and i.organization_id = so.organization_id
-            where so.organization_id = @id and i.external_order_name = '#5001' and so.order_number ~ '^s[0-9]{4}-[a-z0-9]{3}$'
+            where so.organization_id = @id and i.external_order_name = '#5001' and so.order_number ~ '^s[0-9]{6}-[a-z0-9]{3}$'
             """, farm.OrganizationId));
 
         var uninstalled = JsonDocument.Parse($$"""{"domain":"{{domain}}"}""").RootElement;

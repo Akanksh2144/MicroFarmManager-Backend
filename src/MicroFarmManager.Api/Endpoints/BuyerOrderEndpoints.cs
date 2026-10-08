@@ -3,7 +3,9 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Json;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -521,7 +523,7 @@ public static partial class BuyerOrderEndpoints
                 RazorpayAmounts.ToMinor(link.Amount),
                 link.Currency,
                 order.FarmName,
-                $"Order {order.Number}",
+                $"Order {order.Number.ToUpperInvariant()}",
                 contact.Name,
                 contact.Email,
                 contact.Phone,
@@ -539,7 +541,7 @@ public static partial class BuyerOrderEndpoints
                 created = await stripe.CreateCheckoutSessionAsync(stripeAccount.Credentials, new StripeCheckoutRequest(
                     due,
                     order.Currency,
-                    $"{order.FarmName}: order {order.Number}",
+                    $"{order.FarmName}: order {order.Number.ToUpperInvariant()}",
                     receipt,
                     contact.Email,
                     success,
@@ -564,7 +566,7 @@ public static partial class BuyerOrderEndpoints
             StripeAmounts.ToMinor(link.Amount, link.Currency),
             link.Currency,
             order.FarmName,
-            $"Order {order.Number}",
+            $"Order {order.Number.ToUpperInvariant()}",
             contact.Name,
             contact.Email,
             contact.Phone,
@@ -1332,7 +1334,7 @@ public sealed record BuyerOrderLineResponse(
 /// <param name="TraysCollected">Empties the driver took back on that delivery.</param>
 public sealed record BuyerOrderResponse(
     Guid Id,
-    string Number,
+    [property: JsonConverter(typeof(OrderNumberJsonConverter))] string Number,
     Guid FarmId,
     string FarmName,
     Guid LocationId,

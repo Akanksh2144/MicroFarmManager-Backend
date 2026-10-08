@@ -110,7 +110,7 @@ public sealed class OrderTools(McpFarm farm)
 
         var rows = await farm.QueryAsync(
             $"""
-            select o.order_number, o.status::text, o.fulfillment_status::text, o.payment_status::text,
+            select upper(o.order_number), o.status::text, o.fulfillment_status::text, o.payment_status::text,
                    o.target_delivery_date, coalesce(c.name, o.delivery_recipient_name), o.currency, o.total_amount,
                    (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
                       from public.sales_order_lines l
@@ -151,7 +151,7 @@ public sealed class OrderTools(McpFarm farm)
 
         var found = await farm.QueryAsync(
             $"""
-            select o.id, o.order_number, o.status::text, o.fulfillment_status::text, o.payment_status::text,
+            select o.id, upper(o.order_number), o.status::text, o.fulfillment_status::text, o.payment_status::text,
                    o.order_date, o.target_delivery_date, o.actual_delivery_date, f.name,
                    c.name, c.phone, c.email, o.delivery_recipient_name, o.delivery_phone,
                    nullif(concat_ws(', ', o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
@@ -306,7 +306,7 @@ public sealed class OrderTools(McpFarm farm)
 
         var recent = await farm.QueryAsync(
             $"""
-            select o.order_number, o.status::text, o.fulfillment_status::text, o.payment_status::text,
+            select upper(o.order_number), o.status::text, o.fulfillment_status::text, o.payment_status::text,
                    o.target_delivery_date, c.name, o.currency, o.total_amount,
                    (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
                       from public.sales_order_lines l

@@ -164,7 +164,7 @@ public static class PaymentLinkEndpoints
                         amount,
                         order.Currency,
                         reference,
-                        $"Order {order.OrderNumber}",
+                        $"Order {order.OrderNumber.ToUpperInvariant()}",
                         Clip(order.CustomerName, 100),
                         order.CustomerEmail,
                         order.CustomerPhone,
@@ -189,7 +189,7 @@ public static class PaymentLinkEndpoints
                     created = await stripe.CreateCheckoutSessionAsync(stripeAccount.Credentials, new StripeCheckoutRequest(
                         amount,
                         order.Currency,
-                        $"Order {order.OrderNumber}",
+                        $"Order {order.OrderNumber.ToUpperInvariant()}",
                         reference,
                         order.CustomerEmail,
                         success,

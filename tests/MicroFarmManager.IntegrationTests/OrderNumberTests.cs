@@ -8,7 +8,7 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class OrderNumberTests(ApiFactory factory)
 {
     private const string FarmDaySql = """
-        select to_char(now() at time zone coalesce(nullif(timezone, ''), 'UTC'), 'MMDD')
+        select to_char(now() at time zone coalesce(nullif(timezone, ''), 'UTC'), 'YYMMDD')
         from public.organizations where id = @id
         """;
 
@@ -38,9 +38,11 @@ public sealed class OrderNumberTests(ApiFactory factory)
             numbers.Add(await PlaceAsync());
         }
 
-        Assert.All(numbers, n => Assert.Matches($"^f{day}-[23456789abcdefghjkmnpqrstuvwxyz]{{3}}$", n));
+        Assert.All(numbers, n => Assert.Matches($"^F{day}-[23456789BCDFGHJKMNPQRSTVWXZ]{{3}}$", n));
         Assert.Equal(numbers.Count, numbers.Distinct().Count());
-        Assert.Equal("so-1002", await PlaceAsync("SO-1002"));
+        Assert.Equal("SO-1002", await PlaceAsync("so-1002"));
+        Assert.Equal("so-1002", await IntegrationDatabase.ScalarAsync<string>(
+            "select order_number from public.sales_orders where organization_id = @id and order_number like 'so-%'", farm.OrganizationId));
     }
 
     [IntegrationFact]
@@ -53,7 +55,7 @@ public sealed class OrderNumberTests(ApiFactory factory)
         {
             var number = await IntegrationDatabase.ScalarAsync<string>(
                 $"select public.next_order_number(@id, '{prefix}')", farm.OrganizationId);
-            Assert.Matches($"^{letter}{day}-[a-z0-9]{{3}}$", number);
+            Assert.Matches($"^{letter}{day}-[23456789bcdfghjkmnpqrstvwxz]{{3}}$", number);
         }
 
         await Assert.ThrowsAsync<Npgsql.PostgresException>(() =>

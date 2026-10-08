@@ -297,7 +297,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
             r => new
             {
                 Id = r.GetGuid(0),
-                Number = r.GetString(1),
+                Number = r.GetString(1).ToUpperInvariant(),
                 Day = r.GetFieldValue<DateOnly>(2),
                 Stop = r.Int(3),
                 Status = r.GetString(4),
@@ -355,7 +355,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
             r => new
             {
                 Day = r.GetFieldValue<DateOnly>(0),
-                Number = r.GetString(1),
+                Number = r.GetString(1).ToUpperInvariant(),
                 Customer = r.Str(2) ?? "Customer",
                 Status = r.GetString(3),
                 City = r.Str(4),

@@ -306,7 +306,7 @@ public sealed class MoneyTools(McpFarm farm)
 
         var rows = await farm.QueryAsync(
             $"""
-            select o.order_number, coalesce(c.name, o.delivery_recipient_name), coalesce(c.phone, o.delivery_phone),
+            select upper(o.order_number), coalesce(c.name, o.delivery_recipient_name), coalesce(c.phone, o.delivery_phone),
                    o.status::text, o.payment_status::text, o.order_date, o.target_delivery_date, o.currency, o.total_amount,
                    {OrderPayments.PaidSql("o")}
             from public.sales_orders o
@@ -334,7 +334,7 @@ public sealed class MoneyTools(McpFarm farm)
         var take = McpArgs.Limit(limit);
         var rows = await farm.QueryAsync(
             $"""
-            select o.order_number, coalesce(c.name, o.delivery_recipient_name), pl.provider, pl.kind, pl.status, pl.currency,
+            select upper(o.order_number), coalesce(c.name, o.delivery_recipient_name), pl.provider, pl.kind, pl.status, pl.currency,
                    pl.amount, pl.amount_paid, pl.short_url, pl.created_at, pl.expires_at
             from public.payment_links pl
             join public.sales_orders o on o.id = pl.sales_order_id and o.organization_id = pl.organization_id
