@@ -35,7 +35,7 @@ public sealed class BuyerStandingOrderIntegrationTests(ApiFactory factory)
         var placed = await buyer.GetExpectingOkAsync($"{Standing}/{id}");
         var dates = placed.GetProperty("upcoming").EnumerateArray().ToList();
         Assert.Equal(("placed", "skipped", "open"), (dates[0].Text("status"), dates[1].Text("status"), dates[2].Text("status")));
-        Assert.StartsWith("TS-", dates[0].Text("orderNumber"));
+        Assert.Matches("^T[0-9]{6}-[A-Z0-9]{3}$", dates[0].Text("orderNumber"));
         var orderId = dates[0].GetProperty("orderId").GetGuid();
 
         var order = await buyer.GetExpectingOkAsync($"/api/v1/buyer/orders/{orderId}");

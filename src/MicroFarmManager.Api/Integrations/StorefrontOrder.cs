@@ -28,12 +28,10 @@ public sealed record StorefrontLine(
 /// <summary>An online store order, read by the store's own parser into what the import needs.</summary>
 /// <param name="Id">The store's order id; imports are keyed on it.</param>
 /// <param name="Name">What the store calls the order, e.g. <c>#1001</c>.</param>
-/// <param name="SalesOrderNumber">The farm's sales order number, e.g. <c>shopify-1001</c>.</param>
 /// <param name="PaymentStatus">An <c>order_payment_status</c> value.</param>
 public sealed record StorefrontOrder(
     string Id,
     string Name,
-    string SalesOrderNumber,
     DateTimeOffset CreatedAt,
     string Currency,
     string PaymentStatus,

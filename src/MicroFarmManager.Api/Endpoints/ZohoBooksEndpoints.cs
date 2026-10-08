@@ -477,8 +477,8 @@ public static class ZohoBooksEndpoints
             cmd.CommandText = """
                 select r.entity_type, r.local_id, r.last_error, r.attempts, r.updated_at,
                        case r.entity_type
-                           when 'invoice' then (select o.order_number from public.sales_orders o where o.id = r.local_id)
-                           when 'order_payment' then (select o.order_number from public.sales_orders o where o.id = r.local_id)
+                           when 'invoice' then (select upper(o.order_number) from public.sales_orders o where o.id = r.local_id)
+                           when 'order_payment' then (select upper(o.order_number) from public.sales_orders o where o.id = r.local_id)
                            when 'payment' then (select p.payment_number from public.payments p where p.id = r.local_id)
                            when 'customer' then (select c.name from public.customers c where c.id = r.local_id)
                            when 'item' then coalesce((select p.name from public.products p where p.id = r.local_id), 'Delivery fee')

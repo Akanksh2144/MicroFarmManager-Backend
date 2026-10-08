@@ -1,4 +1,5 @@
 ﻿using System.IO.Compression;
+using System.Text.Json.Serialization.Metadata;
 using MicroFarmManager.Api.Calendar;
 using MicroFarmManager.Api.Contracts;
 using MicroFarmManager.Api.Endpoints;
@@ -81,7 +82,11 @@ builder.Services.Configure<HostOptions>(options =>
 builder.Services.AddOpenApi();
 builder.Services.AddProblemDetails();
 builder.Services.ConfigureHttpJsonOptions(options =>
-    options.SerializerOptions.Converters.Add(new UtcDateTimeOffsetConverter()));
+{
+    options.SerializerOptions.Converters.Add(new UtcDateTimeOffsetConverter());
+    options.SerializerOptions.TypeInfoResolver = (options.SerializerOptions.TypeInfoResolver ?? new DefaultJsonTypeInfoResolver())
+        .WithAddedModifier(OrderNumberJson.Apply);
+});
 builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 builder.Services.AddSupabaseAuthentication(builder.Configuration, builder.Environment);
 builder.Services.AddMcpTokenAuthentication();

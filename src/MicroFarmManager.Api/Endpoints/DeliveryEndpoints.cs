@@ -82,7 +82,7 @@ public static class DeliveryEndpoints
                      or (o.target_delivery_date < @day and o.status in ('packed', 'out_for_delivery'))
                   )
                   and (@see_all or o.assigned_driver_user_id = @user_id or o.assigned_driver_user_id is null)
-                order by o.delivery_stop_sequence nulls last, o.delivery_postal_code, o.order_number
+                order by o.delivery_stop_sequence nulls last, o.delivery_postal_code, o.created_at, o.id
                 limit @limit
                 """);
             command.Parameters.AddWithValue("limit", MaxStops + 1);

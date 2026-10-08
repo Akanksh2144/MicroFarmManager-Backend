@@ -339,7 +339,7 @@ public sealed class QuickBooksSync(
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            select o.id, o.order_number, coalesce(o.actual_delivery_date, o.target_delivery_date), o.currency, o.customer_id,
+            select o.id, upper(o.order_number), coalesce(o.actual_delivery_date, o.target_delivery_date), o.currency, o.customer_id,
                    c.payment_terms_days, coalesce(nullif(btrim(o.delivery_email), ''), nullif(btrim(c.billing_email), ''), nullif(btrim(c.email), '')),
                    o.delivery_address_line1, o.delivery_address_line2, o.delivery_city, o.delivery_state_province,
                    o.delivery_postal_code, o.delivery_country
@@ -351,7 +351,7 @@ public sealed class QuickBooksSync(
               and o.status = 'delivered'
               and coalesce(o.actual_delivery_date, o.target_delivery_date) >= @from
               and (r.id is null or (r.status = 'failed' and r.attempts < @max))
-            order by coalesce(o.actual_delivery_date, o.target_delivery_date), o.order_number
+            order by coalesce(o.actual_delivery_date, o.target_delivery_date), o.created_at, o.id
             limit @take
             """;
         cmd.Parameters.AddWithValue("conn", NpgsqlDbType.Uuid, connection.Id);
@@ -378,7 +378,7 @@ public sealed class QuickBooksSync(
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             select p.id, 'payment', p.payment_number, p.amount, p.payment_date,
-                   concat_ws(' ', 'MicroFarm Manager payment for order ' || o.order_number,
+                   concat_ws(' ', 'MicroFarm Manager payment for order ' || upper(o.order_number),
                              case when p.gateway_provider is not null then 'via ' || p.gateway_provider end),
                    inv.remote_id, o.customer_id
             from public.payments p
@@ -392,8 +392,8 @@ public sealed class QuickBooksSync(
               and p.amount > 0
               and (r.id is null or (r.status = 'failed' and r.attempts < @max))
             union all
-            select o.id, 'order_payment', o.order_number, o.total_amount, coalesce(o.actual_delivery_date, o.target_delivery_date),
-                   'Order ' || o.order_number || ' marked paid in MicroFarm Manager',
+            select o.id, 'order_payment', upper(o.order_number), o.total_amount, coalesce(o.actual_delivery_date, o.target_delivery_date),
+                   'Order ' || upper(o.order_number) || ' marked paid in MicroFarm Manager',
                    inv.remote_id, o.customer_id
             from public.sales_orders o
             join public.quickbooks_sync_records inv

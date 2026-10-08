@@ -75,6 +75,7 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("organizations");
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Currency).HasColumnType("character(3)");
+            entity.Property(record => record.OrderCode).ValueGeneratedOnAdd();
             entity.HasQueryFilter(record => record.Id == _tenant.FarmId.Value);
         });
 

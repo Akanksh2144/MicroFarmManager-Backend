@@ -41,7 +41,6 @@ public static class WooCommerceOrder
         return new(
             id,
             $"#{number}",
-            EndpointHelpers.ToCode($"woo-{number}"),
             CreatedAt(order),
             (Text(order, "currency") ?? "USD").ToUpperInvariant(),
             status == "refunded" ? "refunded" : (Text(order, "date_paid_gmt") ?? Text(order, "date_paid")) is not null ? "paid" : "pending",

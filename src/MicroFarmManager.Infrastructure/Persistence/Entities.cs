@@ -30,6 +30,9 @@ public sealed class OrganizationRecord
     /// <summary>GSTIN or PAN in India, or the local tax registration elsewhere; stored upper-case.</summary>
     public string? TaxId { get; set; }
 
+    /// <summary>Short farm code that starts invoice numbers, e.g. mdm; the database picks one for a new farm.</summary>
+    public string? OrderCode { get; set; }
+
     public string Currency { get; set; } = "USD";
 
     public string MeasurementSystem { get; set; } = "metric";

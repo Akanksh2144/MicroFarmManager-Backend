@@ -16,7 +16,7 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
     private const string WebOrigin = "http://localhost:3000";
     private const string WooOrdersSql = """
         select count(*) from public.sales_orders
-        where organization_id = @id and order_number like 'woo-%'
+        where organization_id = @id and order_number ~ '^w[0-9]{6}-[a-z0-9]{3}$'
         """;
 
     [IntegrationFact]
@@ -118,7 +118,8 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
         Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>("""
             select payment_status::text from public.sales_orders
-            where organization_id = @id and order_number = 'woo-7001'
+            where organization_id = @id and id = (select sales_order_id from public.integration_order_imports
+                                                  where organization_id = @id and external_order_name = '#7001')
             """, farm.OrganizationId));
 
         var status = await farm.Client.GetExpectingOkAsync(Path);
