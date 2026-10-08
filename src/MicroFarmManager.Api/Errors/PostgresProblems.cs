@@ -26,6 +26,7 @@ internal static class PostgresProblems
 
     private static readonly Dictionary<string, string> UniqueMessages = new(StringComparer.Ordinal)
     {
+        ["uq_organizations_order_code"] = "Another farm already uses this code. Pick a different one.",
         ["uq_products_org_sku"] = "A product with this SKU already exists.",
         ["uq_products_org_name"] = "A product with this name already exists.",
         ["uq_crop_varieties_org_sku"] = "A variety with this SKU already exists.",

@@ -135,8 +135,8 @@ public static class OperationalAlertScanner
                 o.FacilityId,
                 OrderCutoff,
                 "warning",
-                $"Approaching Delivery Cutoff: {o.OrderNumber}",
-                $"Sales order {o.OrderNumber} is scheduled for delivery on {o.TargetDeliveryDate:yyyy-MM-dd}. Verify harvest allocations and packaging status.",
+                $"Approaching Delivery Cutoff: {o.OrderNumber.ToUpperInvariant()}",
+                $"Sales order {o.OrderNumber.ToUpperInvariant()} is scheduled for delivery on {o.TargetDeliveryDate:yyyy-MM-dd}. Verify harvest allocations and packaging status.",
                 "order",
                 o.Id,
                 now));

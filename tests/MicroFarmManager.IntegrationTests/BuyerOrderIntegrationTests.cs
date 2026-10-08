@@ -38,7 +38,7 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
 
         var key = Guid.NewGuid();
         var placed = await PlaceAsync(buyer, body, key, HttpStatusCode.Created);
-        Assert.StartsWith("ts-", placed.Text("number"), StringComparison.Ordinal);
+        Assert.Matches("^T[0-9]{6}-[A-Z0-9]{3}$", placed.Text("number"));
         Assert.Equal("draft", placed.Text("status"));
         Assert.Equal(600m, placed.GetProperty("subtotal").GetDecimal());
         Assert.Equal(50m, placed.GetProperty("deliveryFee").GetDecimal());

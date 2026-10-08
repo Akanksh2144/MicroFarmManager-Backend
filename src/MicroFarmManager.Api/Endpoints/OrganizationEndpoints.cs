@@ -195,6 +195,11 @@ public static partial class OrganizationEndpoints
             organization.TaxId = EndpointHelpers.TrimOrNull(request.TaxId)?.ToUpperInvariant();
         }
 
+        if (request.OrderCode is not null)
+        {
+            organization.OrderCode = request.OrderCode.Trim().ToLowerInvariant();
+        }
+
         if (OrganizationAuthorization.CallerId(user) is { } userId)
         {
             organization.UpdatedByUserId = userId;
@@ -1347,6 +1352,11 @@ public static partial class OrganizationSettingsValidator
             errors[nameof(request.TaxId)] = ["Enter a GSTIN, PAN or tax number using letters, digits, spaces, / or -."];
         }
 
+        if (request.OrderCode is not null && !OrderCodePattern().IsMatch(request.OrderCode.Trim().ToLowerInvariant()))
+        {
+            errors[nameof(request.OrderCode)] = ["Use 2 to 4 letters or digits, starting with a letter, like GRN."];
+        }
+
         return errors;
     }
 
@@ -1363,6 +1373,9 @@ public static partial class OrganizationSettingsValidator
 
     [System.Text.RegularExpressions.GeneratedRegex(@"^[A-Z0-9][A-Z0-9 /-]{2,29}$")]
     private static partial System.Text.RegularExpressions.Regex TaxIdPattern();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^[a-z][a-z0-9]{1,3}$")]
+    private static partial System.Text.RegularExpressions.Regex OrderCodePattern();
 }
 
 public sealed record UpdateOrganizationRequest
@@ -1392,6 +1405,9 @@ public sealed record UpdateOrganizationRequest
 
     /// <summary>GSTIN, PAN or local tax number; stored upper-case; an empty string removes it.</summary>
     public string? TaxId { get; init; }
+
+    /// <summary>2 to 4 letters or digits starting with a letter; starts every new invoice number. Unique across farms (409 when taken).</summary>
+    public string? OrderCode { get; init; }
 }
 
 public sealed record OrganizationResponse(
@@ -1409,7 +1425,8 @@ public sealed record OrganizationResponse(
     string? Tagline = null,
     string? ContactPhone = null,
     string? ContactEmail = null,
-    string? TaxId = null)
+    string? TaxId = null,
+    string? OrderCode = null)
 {
     public static OrganizationResponse From(OrganizationRecord record) => new(
         record.Id,
@@ -1426,7 +1443,8 @@ public sealed record OrganizationResponse(
         record.Tagline,
         record.ContactPhone,
         record.ContactEmail,
-        record.TaxId);
+        record.TaxId,
+        record.OrderCode);
 }
 
 public sealed record OrgMemberResponse(

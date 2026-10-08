@@ -76,7 +76,7 @@ public static partial class BuyerOrderEndpoints
 
             orgId = reader.GetGuid(0);
             locationId = reader.GetGuid(1);
-            number = reader.GetString(2);
+            number = reader.GetString(2).ToUpperInvariant();
             status = reader.GetString(3);
             paid = reader.GetDecimal(4);
             started = reader.GetBoolean(5);

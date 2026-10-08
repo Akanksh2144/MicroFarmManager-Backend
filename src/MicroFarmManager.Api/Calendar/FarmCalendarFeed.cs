@@ -285,7 +285,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
               and o.assigned_driver_user_id = @me
               and o.status in {LiveOrders}
               and o.target_delivery_date between @from and @to
-            order by o.target_delivery_date, o.delivery_stop_sequence nulls last, o.order_number
+            order by o.target_delivery_date, o.delivery_stop_sequence nulls last, o.created_at, o.id
             limit {MaxRows}
             """,
             p =>
@@ -297,7 +297,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
             r => new
             {
                 Id = r.GetGuid(0),
-                Number = r.GetString(1),
+                Number = r.GetString(1).ToUpperInvariant(),
                 Day = r.GetFieldValue<DateOnly>(2),
                 Stop = r.Int(3),
                 Status = r.GetString(4),
@@ -344,7 +344,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
               and {McpFarm.InScope("o.facility_id")}
               and o.status in {LiveOrders}
               and o.target_delivery_date between @from and @to
-            order by o.target_delivery_date, o.delivery_route_code nulls last, o.delivery_stop_sequence nulls last, o.order_number
+            order by o.target_delivery_date, o.delivery_route_code nulls last, o.delivery_stop_sequence nulls last, o.created_at, o.id
             limit {MaxRows}
             """,
             p =>
@@ -355,7 +355,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
             r => new
             {
                 Day = r.GetFieldValue<DateOnly>(0),
-                Number = r.GetString(1),
+                Number = r.GetString(1).ToUpperInvariant(),
                 Customer = r.Str(2) ?? "Customer",
                 Status = r.GetString(3),
                 City = r.Str(4),

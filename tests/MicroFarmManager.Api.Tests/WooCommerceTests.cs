@@ -36,7 +36,6 @@ public sealed class WooCommerceOrderTests
 
         Assert.Equal("727", order.Id);
         Assert.Equal("#727", order.Name);
-        Assert.Equal("woo-727", order.SalesOrderNumber);
         Assert.Equal(new DateTimeOffset(2026, 10, 1, 9, 30, 0, TimeSpan.Zero), order.CreatedAt);
         Assert.Equal("INR", order.Currency);
         Assert.Equal("paid", order.PaymentStatus);

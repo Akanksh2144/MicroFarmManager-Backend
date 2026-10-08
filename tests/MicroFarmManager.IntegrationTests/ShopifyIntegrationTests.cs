@@ -14,7 +14,7 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
     private const string ApiSecret = "shpss_integration_secret";
     private const string ShopifyOrdersSql = """
         select count(*) from public.sales_orders
-        where organization_id = @id and order_number like 'shopify-%'
+        where organization_id = @id and order_number ~ '^s[0-9]{6}-[a-z0-9]{3}$'
         """;
 
     [IntegrationFact]
@@ -82,11 +82,13 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(ShopifyOrdersSql, farm.OrganizationId));
         Assert.Equal("confirmed", await IntegrationDatabase.ScalarAsync<string>("""
             select status::text from public.sales_orders
-            where organization_id = @id and order_number = 'shopify-1001'
+            where organization_id = @id and id = (select sales_order_id from public.integration_order_imports
+                                                  where organization_id = @id and external_order_name = '#1001')
             """, farm.OrganizationId));
         Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>("""
             select payment_status::text from public.sales_orders
-            where organization_id = @id and order_number = 'shopify-1001'
+            where organization_id = @id and id = (select sales_order_id from public.integration_order_imports
+                                                  where organization_id = @id and external_order_name = '#1001')
             """, farm.OrganizationId));
 
         var status = await farm.Client.GetExpectingOkAsync("/api/v1/integrations/shopify");
@@ -139,7 +141,8 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
 
         Assert.Equal("draft", await IntegrationDatabase.ScalarAsync<string>("""
             select status::text from public.sales_orders
-            where organization_id = @id and order_number = 'shopify-2002'
+            where organization_id = @id and id = (select sales_order_id from public.integration_order_imports
+                                                  where organization_id = @id and external_order_name = '#2002')
             """, farm.OrganizationId));
 
         Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, domain, Order(2003, "shop-peas-100"), ApiSecret));
