@@ -12,8 +12,9 @@ namespace MicroFarmManager.Infrastructure.Persistence;
 /// Only writes read the claim: mfm_api bypasses RLS, and no view or LINQ query
 /// calls auth.uid(). So the claim is set once per connection open, right before
 /// the first command that may write: anything EF did not generate from a LINQ
-/// query (SaveChanges, ExecuteUpdate/ExecuteDelete, raw SQL), or the start of a
-/// transaction, since raw Npgsql writes on the EF connection run inside one.
+/// query (SaveChanges, ExecuteUpdate/ExecuteDelete, raw SQL not starting with
+/// <see cref="ReadOnlyTag"/>), or the start of a transaction, since raw Npgsql
+/// writes on the EF connection run inside one.
 /// Plain LINQ reads skip that extra database round trip, which was about 30% of
 /// the API's round trips and costs a full Singapore-to-Mumbai trip each.
 /// </para>
@@ -25,6 +26,9 @@ namespace MicroFarmManager.Infrastructure.Persistence;
 public sealed class CallerClaimInterceptor(ICallerContext caller)
     : DbConnectionInterceptor, IDbCommandInterceptor, IDbTransactionInterceptor
 {
+    /// <summary>First line of raw SQL that only reads, so it skips the claim like a LINQ read.</summary>
+    public const string ReadOnlyTag = "-- read-only";
+
     private DbConnection? _claimedConnection;
 
     public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData) =>
@@ -127,16 +131,20 @@ public sealed class CallerClaimInterceptor(ICallerContext caller)
 
     private void EnsureClaimBeforeWrite(DbCommand command, CommandEventData eventData)
     {
-        if (eventData.CommandSource != CommandSource.LinqQuery && command.Connection is { } connection)
+        if (MayWrite(command, eventData) && command.Connection is { } connection)
         {
             EnsureClaim(connection);
         }
     }
 
     private Task EnsureClaimBeforeWriteAsync(DbCommand command, CommandEventData eventData, CancellationToken cancellationToken) =>
-        eventData.CommandSource != CommandSource.LinqQuery && command.Connection is { } connection
+        MayWrite(command, eventData) && command.Connection is { } connection
             ? EnsureClaimAsync(connection, cancellationToken)
             : Task.CompletedTask;
+
+    private static bool MayWrite(DbCommand command, CommandEventData eventData) =>
+        eventData.CommandSource != CommandSource.LinqQuery
+        && !command.CommandText.StartsWith(ReadOnlyTag, StringComparison.Ordinal);
 
     private void EnsureClaim(DbConnection connection)
     {

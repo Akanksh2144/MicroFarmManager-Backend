@@ -240,6 +240,7 @@ internal static class OrderChannels
         var rows = await db.Database
             .SqlQueryRaw<OrderChannelRow>(
                 $"""
+                {CallerClaimInterceptor.ReadOnlyTag}
                 select so.id as "OrderId", {ChannelSql} as "Channel", imp.external_order_name as "ExternalOrderName"
                 from public.sales_orders so
                 {ImportJoin}
