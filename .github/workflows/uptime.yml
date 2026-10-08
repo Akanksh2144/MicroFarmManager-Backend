@@ -1,6 +1,7 @@
 name: Uptime check
 
-# A failed scheduled run emails the repository owner, which is the alert.
+# Fallback only: GitHub delays scheduled runs by hours. The primary monitor is the
+# external /health check described in docs/operations.md. A failed run emails the owner.
 on:
   schedule:
     - cron: '*/10 * * * *'
