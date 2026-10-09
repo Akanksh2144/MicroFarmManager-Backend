@@ -160,6 +160,54 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task TappingSendLinkSeveralTimesAtOnceCreatesOneLink()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-race");
+        await ConnectAsync(farm);
+        var orderId = await CreateOrderAsync(farm);
+        var linksPath = $"/api/v1/orders/{orderId}/payment-links";
+
+        var responses = await Task.WhenAll(Enumerable.Range(0, 5).Select(async _ =>
+        {
+            using var response = await farm.Client.PostAsync(linksPath, JsonContent(new { }));
+            return (response.StatusCode, Body: JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.Clone());
+        }));
+
+        Assert.Single(responses, r => r.StatusCode == HttpStatusCode.Created);
+        Assert.All(responses, r => Assert.Contains(r.StatusCode, new[] { HttpStatusCode.Created, HttpStatusCode.OK }));
+        Assert.Single(responses.Select(r => r.Body.Id()).Distinct());
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.payment_links where organization_id = @id", farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task ARetriedLinkRequestWithTheSameKeyGetsTheFirstAnswer()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-idem");
+        await ConnectAsync(farm);
+        var orderId = await CreateOrderAsync(farm);
+        var linksPath = $"/api/v1/orders/{orderId}/payment-links";
+        var key = Guid.NewGuid().ToString();
+
+        async Task<(HttpStatusCode Status, Guid Id)> SendAsync()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, linksPath) { Content = JsonContent(new { }) };
+            request.Headers.Add("Idempotency-Key", key);
+            using var response = await farm.Client.SendAsync(request);
+            return (response.StatusCode, JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.Id());
+        }
+
+        var first = await SendAsync();
+        var retried = await SendAsync();
+
+        Assert.Equal(HttpStatusCode.Created, first.Status);
+        Assert.Equal(first, retried);
+    }
+
+    private static StringContent JsonContent(object body) =>
+        new(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+
+    [IntegrationFact]
     public async Task PaymentLinksNeedRazorpayConnected()
     {
         var farm = await factory.CreateFarmAsync("rzp-none");

@@ -154,6 +154,53 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task WaitingOrdersCanBeRetriedOrSkippedOnlyByTheirFarm()
+    {
+        var farm = await factory.CreateFarmAsync("woo-queue");
+        var productId = await CreateProductWithSkuAsync(farm, "pea-shoots");
+        var store = NewStore();
+        await ConnectAsync(farm, store);
+        factory.WooCommerce.AddOrder(store, Order(8201, "", "processing", productId: 71));
+        factory.WooCommerce.AddOrder(store, Order(8202, "", "processing", productId: 72));
+        await farm.Client.PostExpectingAsync($"{Path}/sync", new { }, HttpStatusCode.OK);
+
+        var waiting = (await farm.Client.GetExpectingOkAsync($"{Path}/imports")).EnumerateArray().ToList();
+        Assert.Equal(2, waiting.Count);
+        var (toRetry, toSkip) = (waiting.Single(w => w.Text("externalOrderName") == "#8201").Id(), waiting.Single(w => w.Text("externalOrderName") == "#8202").Id());
+        await farm.Client.SendExpectingAsync(HttpMethod.Get, $"{Path}/imports?status=everything", null, HttpStatusCode.BadRequest);
+
+        var other = await factory.CreateFarmAsync("woo-queue-other");
+        await other.Client.PostExpectingAsync($"{Path}/imports/{toSkip}/skip", new { }, HttpStatusCode.NotFound);
+        await other.Client.PostExpectingAsync($"{Path}/mappings", new
+        {
+            mappings = new[] { new { externalKey = "product-71", externalTitle = "Pea shoots", productId } },
+        }, HttpStatusCode.NotFound);
+        await ConnectAsync(other, NewStore());
+        await other.Client.PostExpectingAsync($"{Path}/imports/{toSkip}/skip", new { }, HttpStatusCode.NotFound);
+        await other.Client.PostExpectingAsync($"{Path}/mappings", new
+        {
+            mappings = new[] { new { externalKey = "product-71", externalTitle = "Pea shoots", productId } },
+        }, HttpStatusCode.BadRequest);
+
+        await farm.Client.PostExpectingAsync($"{Path}/mappings", new { mappings = Array.Empty<object>() }, HttpStatusCode.BadRequest);
+
+        var stillWaiting = await farm.Client.PostExpectingAsync($"{Path}/imports/{toRetry}/retry", new { }, HttpStatusCode.OK);
+        Assert.Equal((1, 0, 1), (stillWaiting.GetProperty("attempted").GetInt32(), stillWaiting.GetProperty("imported").GetInt32(), stillWaiting.GetProperty("needsMapping").GetInt32()));
+
+        await farm.Client.PostExpectingAsync($"{Path}/imports/{toSkip}/skip", new { }, HttpStatusCode.NoContent);
+        await farm.Client.PostExpectingAsync($"{Path}/imports/{toSkip}/skip", new { }, HttpStatusCode.NotFound);
+        await farm.Client.PostExpectingAsync($"{Path}/imports/{toSkip}/retry", new { }, HttpStatusCode.NotFound);
+        Assert.Equal("#8202", Assert.Single((await farm.Client.GetExpectingOkAsync($"{Path}/imports?status=skipped")).EnumerateArray()).Text("externalOrderName"));
+
+        var mapped = await farm.Client.PostExpectingAsync($"{Path}/mappings", new
+        {
+            mappings = new[] { new { externalKey = "product-71", externalTitle = "Pea shoots", productId } },
+        }, HttpStatusCode.OK);
+        Assert.Equal(1, mapped.GetProperty("imported").GetInt32());
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
+    }
+
+    [IntegrationFact]
     public async Task SyncStopsAtItsTimeBudgetAndSaysMoreIsWaiting()
     {
         var farm = await factory.CreateFarmAsync("woo-budget");
