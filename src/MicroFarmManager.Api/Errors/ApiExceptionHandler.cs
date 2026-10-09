@@ -1,3 +1,4 @@
+using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -39,7 +40,7 @@ internal sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) :
 
         if (result is null)
         {
-            logger.LogError(exception, "Unhandled exception for {Method} {Path}.", context.Request.Method, context.Request.Path);
+            logger.LogError(exception, "Unhandled exception for {Method} {Path}.", context.Request.Method, TelemetryRedaction.Redact(context.Request.Path.Value));
             result = Results.Problem(
                 title: "Something went wrong",
                 detail: "The server hit an unexpected error. It has been reported; try again in a moment.",

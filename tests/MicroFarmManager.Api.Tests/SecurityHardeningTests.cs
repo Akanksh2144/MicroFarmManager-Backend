@@ -54,6 +54,9 @@ public sealed class TelemetryRedactionTests
     [InlineData("?hub.mode=subscribe&hub.verify_token=abc&hub.challenge=1", "?hub.mode=subscribe&hub.verify_token=[Filtered]&hub.challenge=1")]
     [InlineData("/api/v1/whatsapp/webhook?hub%2Everify_token=abc", "/api/v1/whatsapp/webhook?hub%2Everify_token=[Filtered]")]
     [InlineData("?hubXverify_token=keep", "?hubXverify_token=keep")]
+    [InlineData("/calendar/mfm_cal_AbC-12_x.ics", "/calendar/mfm_cal_[Filtered].ics")]
+    [InlineData("https://api.example.com/calendar/MFM_CAL_secret.ics?x=1", "https://api.example.com/calendar/MFM_CAL_[Filtered].ics?x=1")]
+    [InlineData("/calendar/feeds", "/calendar/feeds")]
     public void SecretQueryValuesAreRedacted(string input, string expected)
     {
         Assert.Equal(expected, TelemetryRedaction.Redact(input));

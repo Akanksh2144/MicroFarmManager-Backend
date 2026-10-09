@@ -55,6 +55,11 @@ if (!string.IsNullOrWhiteSpace(sentryDsn))
                 options.Filter = context => !context.Request.Path.StartsWithSegments("/health");
                 options.EnrichWithHttpRequest = (activity, request) =>
                 {
+                    if (request.Path.StartsWithSegments(CalendarFeeds.Path))
+                    {
+                        activity.SetTag("url.path", TelemetryRedaction.Redact(request.Path.Value));
+                    }
+
                     if (request.QueryString.HasValue)
                     {
                         activity.SetTag("url.query", TelemetryRedaction.Redact(request.QueryString.Value));
@@ -165,6 +170,8 @@ if (allowedOrigins.Length == 0 && !builder.Environment.IsDevelopment())
         "Cors:AllowedOrigins is empty. Set Cors__AllowedOrigins__0 (and __1, ...) to the web app origins, " +
         "e.g. https://app.microfarmmanager.com.");
 }
+
+PublicAddress.Apply(builder.Configuration, builder.Environment);
 
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy =>
 {
