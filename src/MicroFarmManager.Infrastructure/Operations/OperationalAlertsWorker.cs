@@ -15,22 +15,28 @@ namespace MicroFarmManager.Infrastructure.Operations;
 public sealed class OperationalAlertsWorker(
     ILogger<OperationalAlertsWorker> logger,
     IServiceScopeFactory scopeFactory,
-    IRealtimeEventService realtime) : BackgroundService
+    IRealtimeEventService realtime,
+    WorkerHeartbeats? heartbeats = null) : BackgroundService
 {
+    private const string Name = "OperationalAlerts";
     private static readonly TimeSpan Interval = TimeSpan.FromMinutes(5);
+    private readonly WorkerHeartbeats _heartbeats = heartbeats ?? new WorkerHeartbeats(TimeProvider.System);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         logger.LogInformation("Operational alerts worker started.");
+        _heartbeats.Expect(Name, Interval * 4);
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 await PerformOperationalCheckAsync(stoppingToken).ConfigureAwait(false);
+                _heartbeats.Succeeded(Name);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
+                _heartbeats.Failed(Name);
                 logger.LogError(ex, "Error occurred during operational worker pass.");
             }
 

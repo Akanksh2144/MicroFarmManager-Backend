@@ -1,3 +1,4 @@
+using MicroFarmManager.Infrastructure.Operations;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -12,8 +13,12 @@ namespace MicroFarmManager.Infrastructure.Realtime;
 public sealed class RealtimeNotifyListener(
     RealtimeEventHub hub,
     NpgsqlDataSource dataSource,
-    ILogger<RealtimeNotifyListener> logger) : BackgroundService
+    ILogger<RealtimeNotifyListener> logger,
+    WorkerHeartbeats? heartbeats = null) : BackgroundService
 {
+    private const string Name = "RealtimeListener";
+    private readonly WorkerHeartbeats _heartbeats = heartbeats ?? new WorkerHeartbeats(TimeProvider.System);
+
     private static readonly TimeSpan IdleProbeInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(30);
 
@@ -35,6 +40,7 @@ public sealed class RealtimeNotifyListener(
 
                 logger.LogInformation("Listening for realtime events on channel {Channel}.", RealtimeNotification.Channel);
                 retryDelay = TimeSpan.FromSeconds(1);
+                _heartbeats.Succeeded(Name);
 
                 while (!stoppingToken.IsCancellationRequested)
                 {
@@ -53,7 +59,7 @@ public sealed class RealtimeNotifyListener(
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Realtime listener connection lost; reconnecting in {Delay}.", retryDelay);
+                logger.LogWorkerFailure(_heartbeats, Name, ex, $"Realtime listener connection lost; reconnecting in {retryDelay}.");
 
                 try
                 {

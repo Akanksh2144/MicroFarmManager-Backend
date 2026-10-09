@@ -1,4 +1,5 @@
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Operations;
 using Npgsql;
 
 namespace MicroFarmManager.Api.Endpoints;
@@ -10,12 +11,15 @@ namespace MicroFarmManager.Api.Endpoints;
 public sealed class StandingOrderWorker(
     ILogger<StandingOrderWorker> logger,
     NpgsqlDataSource dataSource,
-    IRealtimeEventService realtime) : BackgroundService
+    IRealtimeEventService realtime,
+    WorkerHeartbeats heartbeats) : BackgroundService
 {
+    private const string Name = "StandingOrders";
     private static readonly TimeSpan Interval = TimeSpan.FromMinutes(10);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        heartbeats.Expect(Name, Interval * 3);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -25,9 +29,12 @@ public sealed class StandingOrderWorker(
                 {
                     logger.LogInformation("Standing orders: tried {Count} deliveries.", tried);
                 }
+
+                heartbeats.Succeeded(Name);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
+                heartbeats.Failed(Name);
                 logger.LogError(ex, "Standing order pass failed.");
             }
 

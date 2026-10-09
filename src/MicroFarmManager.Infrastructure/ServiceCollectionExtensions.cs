@@ -5,6 +5,7 @@ using MicroFarmManager.Infrastructure.Realtime;
 using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 
 namespace MicroFarmManager.Infrastructure;
@@ -78,6 +79,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<MicroFarmManager.Application.Planning.IPlanningDataProvider, MicroFarmManager.Infrastructure.Planning.EfPlanningDataProvider>();
         services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanStore, MicroFarmManager.Infrastructure.Planning.EfProductionPlanStore>();
         services.AddScoped<MicroFarmManager.Application.Planning.IProductionPlanningService, MicroFarmManager.Application.Planning.ProductionPlanningService>();
+
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddSingleton<Operations.WorkerHeartbeats>();
 
         services.AddSingleton<RealtimeEventHub>();
         services.AddSingleton<PostgresRealtimeEventService>();

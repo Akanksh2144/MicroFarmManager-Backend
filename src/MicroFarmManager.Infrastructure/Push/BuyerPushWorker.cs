@@ -1,4 +1,5 @@
 using System.Text.Json;
+using MicroFarmManager.Infrastructure.Operations;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -13,25 +14,33 @@ namespace MicroFarmManager.Infrastructure.Push;
 /// <c>claimed_until</c> by one auto-committed claim, so replicas never send the same
 /// row twice and no lock or transaction is held while FCM is called.
 /// </summary>
-public sealed class BuyerPushWorker(NpgsqlDataSource dataSource, IPushSender sender, ILogger<BuyerPushWorker> logger) : BackgroundService
+public sealed class BuyerPushWorker(
+    NpgsqlDataSource dataSource,
+    IPushSender sender,
+    ILogger<BuyerPushWorker> logger,
+    WorkerHeartbeats? heartbeats = null) : BackgroundService
 {
+    private const string Name = "BuyerPush";
     private const int BatchSize = 20;
     private const int MaxAttempts = 5;
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(5);
+    private readonly WorkerHeartbeats _heartbeats = heartbeats ?? new WorkerHeartbeats(TimeProvider.System);
 
     private static readonly IReadOnlyDictionary<string, string[]> Roles = BuyerNoticeKinds.AudienceRoles;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        _heartbeats.Expect(Name, TimeSpan.FromMinutes(5));
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 await DrainAsync(stoppingToken).ConfigureAwait(false);
+                _heartbeats.Succeeded(Name);
             }
             catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
             {
-                logger.LogWarning(ex, "Buyer push outbox could not be drained.");
+                logger.LogWorkerFailure(_heartbeats, Name, ex, "Buyer push outbox could not be drained.");
             }
 
             try
