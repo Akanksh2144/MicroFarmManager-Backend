@@ -55,15 +55,18 @@ shows "Request failed with status 401".
 
 | What | Where | Alerts when |
 | --- | --- | --- |
-| API up | External uptime monitor on `GET /health` (UptimeRobot or Better Stack, 1–5 minute interval) | Status is not 200, or the body lacks `"status":"healthy"` |
-| Background workers | Sentry cron monitor `api-workers` (created on the first check-in) | Two error check-ins in a row, or a missed check-in (API down or frozen) |
+| API up | Sentry cron monitor `api-workers` (created on the first check-in, every 5 minutes) | A missed check-in: the API is down or frozen |
+| API reachable | External keyword monitor on `GET /health` (UptimeRobot or Better Stack) | Status is not 200, or the body lacks `"status":"healthy"` |
+| Web app up | Sentry uptime monitor "Web app" on `https://microfarmmanager.com` (project `microfarmmanager-web`, every minute) | 3 failed checks in a row |
+| Background workers | Sentry cron monitor `api-workers` | Two error check-ins in a row |
 | Background workers | `GET /health` field `workers` | `"failing"`; the probe itself stays 200 |
 | Errors | Sentry projects for the API, web, Ops, Shiso and Tatsoi | New issues, and worker failures repeated 3 times in a row |
 
 GitHub's scheduled `uptime.yml` stays as a fallback only: GitHub delays scheduled runs by
 hours, so it cannot be the primary monitor.
 
-Setting up the external monitor (once):
+Sentry refuses uptime monitors on `*.railway.app` (the shared domain is over its limit), so
+the API's HTTP check lives elsewhere until the API has its own domain:
 
 1. Create a free UptimeRobot or Better Stack account.
 2. Add an HTTP keyword monitor for
@@ -71,7 +74,6 @@ Setting up the external monitor (once):
    `"status":"healthy"`, every 1–5 minutes, alerting your email and phone.
 3. Add a second keyword monitor on the same URL with keyword `"workers":"ok"` and a
    lower-urgency alert.
-4. Add a monitor for `https://www.microfarmmanager.com` (any status below 500).
 
 ## Restoring the database
 
