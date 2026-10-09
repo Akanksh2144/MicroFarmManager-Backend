@@ -75,6 +75,20 @@ the API's HTTP check lives elsewhere until the API has its own domain:
 3. Add a second keyword monitor on the same URL with keyword `"workers":"ok"` and a
    lower-urgency alert.
 
+## Run one API replica
+
+Keep the Railway service at **one replica**. Scaling out needs code changes first:
+
+- **Push notifications**: every replica's `PushDispatcher` and realtime observers act on each
+  event, so two replicas send every phone notification twice.
+- **Rate limits** (API calls, MCP, calendar feeds, webhooks, open realtime streams) are
+  counted in memory per process, so each replica would allow the full quota again.
+
+Safe to run on every replica already: the sync, standing-order and alert workers (advisory
+locks or claimed rows), payment-link creation (advisory lock per order), idempotency keys
+and the realtime stream (Postgres `NOTIFY`). For more capacity, raise the replica's CPU
+and memory instead.
+
 ## Restoring the database
 
 The nightly `Database backup` workflow in the web repo stores
