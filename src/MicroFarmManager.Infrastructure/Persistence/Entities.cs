@@ -15,6 +15,9 @@ public sealed class OrganizationRecord
 
     public string? LogoUrl { get; set; }
 
+    /// <summary>Public URL of the wide photo shown with the farm. Null hides it.</summary>
+    public string? HeroImageUrl { get; set; }
+
     /// <summary>UPI ID buyers can pay directly and then report in Tatsoi.</summary>
     public string? UpiId { get; set; }
 
