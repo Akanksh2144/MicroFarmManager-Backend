@@ -65,6 +65,7 @@ public sealed class StartupTests : IClassFixture<StartupTests.OfflineApiFactory>
             builder.UseSetting("Supabase:Url", "http://supabase.startup.test");
             builder.UseSetting("Supabase:JwtSecret", "startup-tests-signing-secret-0123456789abcdef");
             builder.UseSetting("Cors:AllowedOrigins:0", "http://localhost:3000");
+            builder.UseSetting("Integrations:PublicBaseUrl", "https://api.startup.test");
         }
     }
 }
