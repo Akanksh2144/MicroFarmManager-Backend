@@ -261,26 +261,36 @@ public sealed class BuyerStatementWorker(
                 }
             }
 
-            var lines = await LinesAsync(dataSource, userId, period, today, cancellationToken);
-            if (lines.Count == 0)
-            {
-                continue;
-            }
-
-            var month = period.ToString("MMMM yyyy", CultureInfo.InvariantCulture);
+            // The claim is kept only once the email is out (or there was nothing to send).
+            var done = false;
             try
             {
+                var lines = await LinesAsync(dataSource, userId, period, today, cancellationToken);
+                if (lines.Count == 0)
+                {
+                    done = true;
+                    continue;
+                }
+
+                var month = period.ToString("MMMM yyyy", CultureInfo.InvariantCulture);
                 await email.SendAsync(address, $"Your Tatsoi statement for {month}", Html(month, lines), Text(month, lines), cancellationToken);
+                done = true;
                 heartbeats.Succeeded("BuyerStatementEmail");
                 sent++;
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 logger.LogWorkerFailure(heartbeats, "BuyerStatementEmail", ex, "A buyer statement could not be emailed.");
-                await using var release = dataSource.CreateCommand("delete from public.buyer_statement_sends where user_id = @user_id and period = @period");
-                release.Parameters.AddWithValue("user_id", userId);
-                release.Parameters.AddWithValue("period", period);
-                await release.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            finally
+            {
+                if (!done)
+                {
+                    await using var release = dataSource.CreateCommand("delete from public.buyer_statement_sends where user_id = @user_id and period = @period");
+                    release.Parameters.AddWithValue("user_id", userId);
+                    release.Parameters.AddWithValue("period", period);
+                    await release.ExecuteNonQueryAsync(CancellationToken.None);
+                }
             }
         }
 
