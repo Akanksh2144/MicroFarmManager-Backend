@@ -27,6 +27,28 @@ public sealed class RazorpayTests
     }
 
     [Fact]
+    public void WebhookDedupeKeyComesFromTheSignedBody()
+    {
+        static string Key(string json)
+        {
+            var bytes = Encoding.UTF8.GetBytes(json);
+            using var document = JsonDocument.Parse(bytes);
+            var eventType = document.RootElement.GetProperty("event").GetString()!;
+            return RazorpayEndpoints.WebhookDedupeKey(eventType, document.RootElement, bytes);
+        }
+
+        var paid = """{"event":"payment_link.paid","payload":{"payment":{"entity":{"id":"pay_123"}}}}""";
+        Assert.Equal("payment_link.paid:pay_123", Key(paid));
+        Assert.Equal("order.paid:pay_123", Key(paid.Replace("payment_link.paid", "order.paid")));
+
+        var cancelled = """{"event":"payment_link.cancelled","payload":{"payment_link":{"entity":{"id":"plink_1"}}}}""";
+        Assert.StartsWith("sha256:", Key(cancelled));
+        Assert.Equal(Key(cancelled), Key(cancelled));
+        Assert.NotEqual(Key(cancelled), Key(cancelled.Replace("plink_1", "plink_2")));
+        Assert.True(Key(cancelled).Length <= 100);
+    }
+
+    [Fact]
     public void CheckoutSignatureCoversOrderAndPaymentIds()
     {
         var signature = Hex("key_secret", "order_ABC|pay_XYZ");
