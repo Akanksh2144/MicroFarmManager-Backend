@@ -429,7 +429,7 @@ public static partial class OrderEndpoints
                 DeliveryCity = city,
                 DeliveryStateProvince = state,
                 DeliveryPostalCode = postal,
-                DeliveryCountry = country.Length == 2 ? country : "US",
+                DeliveryCountry = country.Length == 2 ? country : await FarmCountry.DefaultAsync(db, facilityId, cancellationToken),
                 DeliveryInstructions = request.DeliveryInstructions ?? (site is null ? customer.DeliveryInstructions : site.Instructions),
                 CustomerNotes = request.CustomerNotes?.Trim(),
                 InternalNotes = request.InternalNotes?.Trim(),
@@ -498,6 +498,11 @@ public static partial class OrderEndpoints
                     title: "Order cannot be modified",
                     detail: $"An order in '{PgEnum.Label(order.Status)}' status cannot be edited.",
                     statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (EndpointHelpers.StaleCopy(request.ExpectedUpdatedAt, order.UpdatedAt) is { } stale)
+            {
+                return stale;
             }
 
             if (ValidateOrderUpdate(request, order.OrderDate) is { } invalid)
@@ -1204,6 +1209,9 @@ public sealed record UpdateOrderRequest
     public string? DeliveryInstructions { get; init; }
     public string? CustomerNotes { get; init; }
     public string? InternalNotes { get; init; }
+
+    /// <summary>The order's updatedAt when the caller loaded it; a newer stored copy is a 409.</summary>
+    public DateTimeOffset? ExpectedUpdatedAt { get; init; }
 }
 
 public sealed record UpdateOrderStatusRequest
@@ -1251,6 +1259,9 @@ public sealed record OrderSummaryResponse(
     /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>
     public string? ExternalOrderName { get; init; }
 
+    /// <summary>Send back as expectedUpdatedAt when editing, so a change made meanwhile isn't overwritten.</summary>
+    public DateTimeOffset UpdatedAt { get; init; }
+
     public static OrderSummaryResponse From(
         SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m, int linesSetAside = 0) => new(
         record.Id,
@@ -1275,7 +1286,10 @@ public sealed record OrderSummaryResponse(
         record.CreatedAt,
         lineCount,
         deliveryFee,
-        linesSetAside);
+        linesSetAside)
+    {
+        UpdatedAt = record.UpdatedAt,
+    };
 }
 
 /// <summary>A product line. The delivery fee line is never sent as a line; it is the order's <c>DeliveryFee</c>.</summary>

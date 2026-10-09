@@ -150,15 +150,20 @@ public static class ProductEndpoints
             {
                 string productType;
                 await using (var lookup = EndpointHelpers.Sql(connection, transaction,
-                    "select product_type::text from public.products where id = @id and organization_id = @org_id for update"))
+                    "select product_type::text, updated_at from public.products where id = @id and organization_id = @org_id for update"))
                 {
                     lookup.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-                    if (await lookup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not string existingType)
+                    await using var reader = await lookup.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                    if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                     {
                         return EndpointHelpers.NotFound("Product not found.");
                     }
 
-                    productType = existingType;
+                    productType = reader.GetString(0);
+                    if (EndpointHelpers.StaleCopy(request.ExpectedUpdatedAt, reader.GetFieldValue<DateTimeOffset>(1)) is { } stale)
+                    {
+                        return stale;
+                    }
                 }
 
                 if (request.BlendItems is not null && productType != "blend_mix_cut")
@@ -437,7 +442,7 @@ public static class ProductEndpoints
                                   'notes', i.notes) order by i.percentage desc)::text
                        from public.product_recipe_items i
                        where i.product_id = p.id and i.organization_id = p.organization_id), '[]'),
-                   p.tax_rate_percent, p.hsn_sac_code
+                   p.tax_rate_percent, p.hsn_sac_code, p.updated_at
             from public.products p
             left join public.crop_varieties v on v.id = p.crop_variety_id and v.organization_id = p.organization_id
             where p.organization_id = @org_id and {filter}
@@ -466,7 +471,10 @@ public static class ProductEndpoints
                 reader.IsDBNull(10) ? null : reader.GetString(10),
                 reader.GetBoolean(11),
                 JsonSerializer.Deserialize<List<ProductBlendItem>>(reader.GetString(12), BlendJson) ?? [],
-                reader.IsDBNull(14) ? null : reader.GetString(14)));
+                reader.IsDBNull(14) ? null : reader.GetString(14))
+            {
+                UpdatedAt = reader.GetFieldValue<DateTimeOffset>(15),
+            });
         }
 
         return products;
@@ -492,7 +500,11 @@ public sealed record ProductResponse(
     string? Description,
     bool IsActive,
     IReadOnlyList<ProductBlendItem> BlendItems,
-    string? HsnSacCode);
+    string? HsnSacCode)
+{
+    /// <summary>Send back as expectedUpdatedAt when editing, so a change made meanwhile isn't overwritten.</summary>
+    public DateTimeOffset UpdatedAt { get; init; }
+}
 
 public sealed record CreateProductRequest
 {
@@ -522,6 +534,9 @@ public sealed record UpdateProductRequest
 
     /// <summary>Null leaves the code as it is; an empty string clears it.</summary>
     public string? HsnSacCode { get; init; }
+
+    /// <summary>The product's updatedAt when the caller loaded it; a newer stored copy is a 409.</summary>
+    public DateTimeOffset? ExpectedUpdatedAt { get; init; }
 }
 
 public sealed record DeleteProductResponse(Guid Id, string Outcome);

@@ -120,13 +120,17 @@ public static class CustomerEndpoints
                 return EndpointHelpers.Invalid(nameof(request.PreferredDeliveryDays), daysError);
             }
 
-            var currency = string.IsNullOrWhiteSpace(request.Currency) ? "USD" : request.Currency.Trim().ToUpperInvariant();
+            var currency = string.IsNullOrWhiteSpace(request.Currency)
+                ? (await db.Organizations.AsNoTracking().Select(o => o.Currency).FirstOrDefaultAsync(cancellationToken))?.Trim() ?? "USD"
+                : request.Currency.Trim().ToUpperInvariant();
             if (currency.Length != 3)
             {
                 return EndpointHelpers.Invalid(nameof(request.Currency), "Currency must be a 3-letter ISO code.");
             }
 
-            var deliveryCountry = string.IsNullOrWhiteSpace(request.DeliveryCountry) ? "US" : request.DeliveryCountry.Trim().ToUpperInvariant();
+            var deliveryCountry = string.IsNullOrWhiteSpace(request.DeliveryCountry)
+                ? await FarmCountry.DefaultAsync(db, null, cancellationToken)
+                : request.DeliveryCountry.Trim().ToUpperInvariant();
             if (deliveryCountry.Length != 2)
             {
                 return EndpointHelpers.Invalid(nameof(request.DeliveryCountry), "Delivery country must be a 2-letter ISO code.");
@@ -211,6 +215,11 @@ public static class CustomerEndpoints
             if (customer is null)
             {
                 return Results.NotFound();
+            }
+
+            if (EndpointHelpers.StaleCopy(request.ExpectedUpdatedAt, customer.UpdatedAt) is { } stale)
+            {
+                return stale;
             }
 
             if (request.Name is not null)
@@ -539,6 +548,9 @@ public sealed record UpdateCustomerRequest
     public string? Notes { get; init; }
     public bool? IsActive { get; init; }
     public List<int>? PreferredDeliveryDays { get; init; }
+
+    /// <summary>The customer's updatedAt when the caller loaded it; a newer stored copy is a 409.</summary>
+    public DateTimeOffset? ExpectedUpdatedAt { get; init; }
 }
 
 public sealed record CustomerResponse(
@@ -578,6 +590,9 @@ public sealed record CustomerResponse(
     string? BillingCountry,
     IReadOnlyList<int> PreferredDeliveryDays)
 {
+    /// <summary>Send back as expectedUpdatedAt when editing, so a change made meanwhile isn't overwritten.</summary>
+    public DateTimeOffset UpdatedAt { get; init; }
+
     public static CustomerResponse From(CustomerRecord record) => new(
         record.Id,
         record.Name,
@@ -613,5 +628,8 @@ public sealed record CustomerResponse(
         record.BillingStateProvince,
         record.BillingPostalCode,
         record.BillingCountry,
-        record.PreferredDeliveryDays?.Select(day => (int)day).Order().ToArray() ?? []);
+        record.PreferredDeliveryDays?.Select(day => (int)day).Order().ToArray() ?? [])
+    {
+        UpdatedAt = record.UpdatedAt,
+    };
 }

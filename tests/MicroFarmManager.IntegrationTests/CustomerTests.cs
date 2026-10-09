@@ -53,6 +53,28 @@ public sealed class CustomerTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AnEditFromAnOutdatedCopyIsRefused()
+    {
+        var farm = await factory.CreateFarmAsync("customerstale");
+        var customerId = await CreateCustomerAsync(farm, "Stale Cafe");
+        var opened = await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}");
+        var seen = opened.GetProperty("updatedAt").GetDateTimeOffset();
+
+        var first = await farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/customers/{customerId}", new { name = "Fresh Cafe", expectedUpdatedAt = seen }, HttpStatusCode.OK);
+        Assert.NotEqual(seen, first.GetProperty("updatedAt").GetDateTimeOffset());
+
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/customers/{customerId}", new { name = "Stale Bistro", expectedUpdatedAt = seen }, HttpStatusCode.Conflict);
+        Assert.Equal("Fresh Cafe", await IntegrationDatabase.ScalarAsync<string>(
+            "select name from public.customers where id = @id", customerId));
+
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/customers/{customerId}",
+            new { name = "Fresh Bistro", expectedUpdatedAt = first.GetProperty("updatedAt").GetDateTimeOffset() }, HttpStatusCode.OK);
+    }
+
+    [IntegrationFact]
     public async Task PreferredDeliveryDaysAreSavedSortedKeptOnOtherEditsAndClearable()
     {
         var farm = await factory.CreateFarmAsync("deliverydays");

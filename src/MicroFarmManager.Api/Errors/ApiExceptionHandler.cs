@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
@@ -45,12 +46,18 @@ internal sealed class ApiExceptionHandler(ILogger<ApiExceptionHandler> logger) :
                 title: "Something went wrong",
                 detail: "The server hit an unexpected error. It has been reported; try again in a moment.",
                 statusCode: StatusCodes.Status500InternalServerError,
-                extensions: new Dictionary<string, object?> { ["traceId"] = context.TraceIdentifier });
+                extensions: new Dictionary<string, object?> { ["traceId"] = TraceId(context) });
         }
 
         await result.ExecuteAsync(context).ConfigureAwait(false);
         return true;
     }
+
+    /// <summary>The W3C trace id Sentry and the logs are indexed by; the request id when no trace is running.</summary>
+    internal static string TraceId(HttpContext context) =>
+        Activity.Current is { } activity && activity.TraceId != default
+            ? activity.TraceId.ToHexString()
+            : context.TraceIdentifier;
 
     private static PostgresException? FindPostgres(Exception exception)
     {

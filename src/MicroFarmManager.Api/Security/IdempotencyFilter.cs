@@ -92,17 +92,27 @@ public static class IdempotencyFilter
             }
 
             var statusCode = (result as IStatusCodeHttpResult)?.StatusCode ?? StatusCodes.Status200OK;
-            if (statusCode is >= 200 and < 300)
+            try
             {
-                var jsonOptions = http.RequestServices.GetRequiredService<IOptions<JsonOptions>>().Value.SerializerOptions;
-                var value = (result as IValueHttpResult)?.Value;
-                var body = value is null ? null : JsonSerializer.Serialize(value, value.GetType(), jsonOptions);
-                await CompleteAsync(dataSource, organizationId, userId, key, statusCode, body, CancellationToken.None).ConfigureAwait(false);
+                if (statusCode is >= 200 and < 300)
+                {
+                    var jsonOptions = http.RequestServices.GetRequiredService<IOptions<JsonOptions>>().Value.SerializerOptions;
+                    var value = (result as IValueHttpResult)?.Value;
+                    var body = value is null ? null : JsonSerializer.Serialize(value, value.GetType(), jsonOptions);
+                    await CompleteAsync(dataSource, organizationId, userId, key, statusCode, body, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    // Failures are not stored, so the client may fix the cause and retry with the same key.
+                    await ReleaseAsync(dataSource, organizationId, userId, key, CancellationToken.None).ConfigureAwait(false);
+                }
             }
-            else
+            catch (Exception exception) when (exception is NpgsqlException or JsonException or NotSupportedException)
             {
-                // Failures are not stored, so the client may fix the cause and retry with the same key.
-                await ReleaseAsync(dataSource, organizationId, userId, key, CancellationToken.None).ConfigureAwait(false);
+                // The write already happened; the key stays unfinished and is reclaimable after AbandonedAfter.
+                http.RequestServices.GetRequiredService<ILoggerFactory>()
+                    .CreateLogger(typeof(IdempotencyFilter))
+                    .LogError(exception, "Could not record idempotency key {Key} for {Method} {Path}", key, method, TelemetryRedaction.Redact(path));
             }
 
             return result;
