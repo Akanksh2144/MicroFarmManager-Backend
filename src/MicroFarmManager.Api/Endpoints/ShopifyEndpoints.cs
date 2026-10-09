@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -485,6 +486,7 @@ public static partial class ShopifyEndpoints
             [FromServices] SecretBox secrets,
             [FromServices] ShopifyOAuth oauth,
             [FromServices] ShopifyAccessTokens tokens,
+            [FromServices] IShopifyClient shopify,
             [FromServices] StorefrontOrderImporter importer,
             [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
@@ -534,6 +536,17 @@ public static partial class ShopifyEndpoints
             if (string.Equals(topic, UninstalledTopic, StringComparison.OrdinalIgnoreCase))
             {
                 tokens.Forget(connection.Id);
+                switch (await StillInstalledAsync(new TokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken))
+                {
+                    case true:
+                        loggerFactory.CreateLogger(typeof(ShopifyEndpoints)).LogWarning(
+                            "Ignored app/uninstalled for connection {ConnectionId}: Shopify still accepts its token.", connection.Id);
+                        return Results.Ok();
+                    case null:
+                        // Shopify retries webhooks for hours, so a later delivery can confirm the uninstall.
+                        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+                }
+
                 await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
                 return Results.Ok();
             }
@@ -891,6 +904,34 @@ public static partial class ShopifyEndpoints
             // The farm can still remove the app from Shopify's admin; disconnecting here must not fail.
             loggerFactory.CreateLogger(typeof(ShopifyEndpoints)).LogWarning(
                 exception, "Could not uninstall the Shopify app for connection {ConnectionId}.", connection.Id);
+        }
+    }
+
+    /// <summary>
+    /// Shopify's HMAC covers the body but not the topic header, so any signed delivery could be
+    /// replayed as app/uninstalled. An uninstall is believed only once Shopify stops accepting the
+    /// connection's token. Null when Shopify couldn't be asked.
+    /// </summary>
+    private static async Task<bool?> StillInstalledAsync(TokenSource source, ConnectionRow connection, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var token = await AccessTokenAsync(source, connection, cancellationToken);
+            await source.Shopify.GetShopAsync(connection.ShopDomain, token, cancellationToken);
+            return true;
+        }
+        catch (ShopifyApiException exception) when (exception.Status is
+            HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
+        catch (ShopifyApiException)
+        {
+            return null;
         }
     }
 

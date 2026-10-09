@@ -27,9 +27,16 @@ public sealed class FakeShopifyClient : IShopifyClient
         _orders.GetOrAdd(shopDomain, _ => []).Add(order);
 
     public Task<ShopifyShop> GetShopAsync(string shopDomain, string accessToken, CancellationToken cancellationToken) =>
-        accessToken == ValidToken
-            ? Task.FromResult(new ShopifyShop($"Shop {shopDomain}", "INR"))
-            : throw new ShopifyApiException("Shopify did not accept the access token.");
+        _uninstalled.ContainsKey(shopDomain)
+            ? throw new ShopifyApiException("Shopify rejected the Admin API access token.", System.Net.HttpStatusCode.Unauthorized)
+            : accessToken == ValidToken
+                ? Task.FromResult(new ShopifyShop($"Shop {shopDomain}", "INR"))
+                : throw new ShopifyApiException("Shopify did not accept the access token.");
+
+    private readonly ConcurrentDictionary<string, bool> _uninstalled = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The merchant removed the app in Shopify's admin: its tokens stop working.</summary>
+    public void Uninstall(string shopDomain) => _uninstalled[shopDomain] = true;
 
     private readonly ConcurrentDictionary<string, (int PageSize, TimeSpan Delay)> _paging = new(StringComparer.OrdinalIgnoreCase);
 

@@ -44,6 +44,11 @@ public sealed class ShopifyOAuthIntegrationTests(ApiFactory factory)
             where so.organization_id = @id and i.external_order_name = '#5001' and so.order_number ~ '^s[0-9]{6}-[a-z0-9]{3}$'
             """, farm.OrganizationId));
 
+        // The topic header is not signed: a replayed order body sent as app/uninstalled keeps the connection.
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, domain, "app/uninstalled", order, ApiFactory.ShopifyAppClientSecret));
+        Assert.True((await farm.Client.GetExpectingOkAsync(Path)).GetProperty("connected").GetBoolean());
+
+        factory.Shopify.Uninstall(domain);
         var uninstalled = JsonDocument.Parse($$"""{"domain":"{{domain}}"}""").RootElement;
         Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, domain, "app/uninstalled", uninstalled, ApiFactory.ShopifyAppClientSecret));
         var after = await farm.Client.GetExpectingOkAsync(Path);
