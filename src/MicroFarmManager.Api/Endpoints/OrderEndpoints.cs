@@ -429,7 +429,7 @@ public static partial class OrderEndpoints
                 DeliveryCity = city,
                 DeliveryStateProvince = state,
                 DeliveryPostalCode = postal,
-                DeliveryCountry = country.Length == 2 ? country : "US",
+                DeliveryCountry = country.Length == 2 ? country : await FarmCountry.DefaultAsync(db, facilityId, cancellationToken),
                 DeliveryInstructions = request.DeliveryInstructions ?? (site is null ? customer.DeliveryInstructions : site.Instructions),
                 CustomerNotes = request.CustomerNotes?.Trim(),
                 InternalNotes = request.InternalNotes?.Trim(),

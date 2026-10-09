@@ -120,13 +120,17 @@ public static class CustomerEndpoints
                 return EndpointHelpers.Invalid(nameof(request.PreferredDeliveryDays), daysError);
             }
 
-            var currency = string.IsNullOrWhiteSpace(request.Currency) ? "USD" : request.Currency.Trim().ToUpperInvariant();
+            var currency = string.IsNullOrWhiteSpace(request.Currency)
+                ? (await db.Organizations.AsNoTracking().Select(o => o.Currency).FirstOrDefaultAsync(cancellationToken))?.Trim() ?? "USD"
+                : request.Currency.Trim().ToUpperInvariant();
             if (currency.Length != 3)
             {
                 return EndpointHelpers.Invalid(nameof(request.Currency), "Currency must be a 3-letter ISO code.");
             }
 
-            var deliveryCountry = string.IsNullOrWhiteSpace(request.DeliveryCountry) ? "US" : request.DeliveryCountry.Trim().ToUpperInvariant();
+            var deliveryCountry = string.IsNullOrWhiteSpace(request.DeliveryCountry)
+                ? await FarmCountry.DefaultAsync(db, null, cancellationToken)
+                : request.DeliveryCountry.Trim().ToUpperInvariant();
             if (deliveryCountry.Length != 2)
             {
                 return EndpointHelpers.Invalid(nameof(request.DeliveryCountry), "Delivery country must be a 2-letter ISO code.");
