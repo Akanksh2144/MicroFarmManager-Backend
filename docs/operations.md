@@ -106,7 +106,9 @@ Restore into a **new** Supabase project (or a local stack), never over productio
    `gpg --decrypt microfarm-db-<timestamp>.tar.gz.gpg > backup.tar.gz` (asks for the
    passphrase), then `tar -xzf backup.tar.gz`.
 3. Create the target project in Supabase (same region, Postgres 17) and copy its session
-   pooler connection string (port 5432).
+   pooler connection string (port 5432). For a local drill, run `supabase start` in an empty
+   folder rather than starting only the database container: the auth service has to run
+   once so its tables have every column the backup carries.
 4. Load everything in one transaction:
 
    ```
@@ -123,7 +125,12 @@ Restore into a **new** Supabase project (or a local stack), never over productio
 5. Check the restore: compare row counts of `auth.users`, `public.organizations`,
    `public.sales_orders` and `public.batches` against the backup's date, and sign in with
    a known account.
-6. To switch production to the restored project, follow the settings table at the top:
+6. The backup has no migration history, so the new project looks as if no migration ran.
+   From a MicroFarmManager-DB checkout, mark them applied:
+   `supabase migration repair --db-url "<target connection string>" --status applied $(ls supabase/migrations | cut -d_ -f1)`
+   (add `?sslmode=disable` to a local stack's connection string). Without this, the next
+   `apply_migration` works but `supabase migration list` disagrees with production.
+7. To switch production to the restored project, follow the settings table at the top:
    `ConnectionStrings__Postgres` and `Supabase__Url` on Railway, `NEXT_PUBLIC_SUPABASE_URL`
    on Vercel, the app configs, and the auth hook and custom domain in Supabase.
 
@@ -131,3 +138,4 @@ Run a restore drill into a local stack every quarter, and record the date below.
 
 | Date | Source | Result |
 | --- | --- | --- |
+| 2026-10-09 | Dump of the local stack, taken with the nightly workflow's commands | Restored in 23 s; row counts matched (8,722 users, 5,933 farms, 14,767 orders, 1,931 batches) and a restored account signed in. Found and fixed: the data dump must skip `storage.buckets_vectors` and `storage.vector_indexes`, which `postgres` can't write, and the target needs the auth service started (step 3). Migration history isn't in the backup (step 6). |
