@@ -80,6 +80,8 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
         Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, body, firstEvent, secret));
         Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, body, secondEvent, secret));
 
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.payment_webhook_events where organization_id = @id and provider = 'razorpay'", farm.OrganizationId));
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
             select count(*) from public.payments
             where organization_id = @id and gateway_provider = 'razorpay' and payment_method = 'digital_wallet'

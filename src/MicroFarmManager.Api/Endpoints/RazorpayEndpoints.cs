@@ -268,7 +268,7 @@ public static partial class RazorpayEndpoints
             var eventType = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("event", out var e) && e.ValueKind == JsonValueKind.String
                 ? e.GetString() ?? ""
                 : "";
-            var eventId = EndpointHelpers.TrimOrNull(http.Request.Headers["X-Razorpay-Event-Id"].ToString());
+            var eventId = WebhookDedupeKey(eventType, payload, body);
 
             GatewayPayments.Outcome? outcome = null;
             Guid? orderId = null;
@@ -283,15 +283,14 @@ public static partial class RazorpayEndpoints
                     await verified.ExecuteNonQueryAsync(cancellationToken);
                 }
 
-                var fresh = true;
-                if (eventId is not null)
+                bool fresh;
+                await using (var seen = new NpgsqlCommand("""
+                    insert into public.payment_webhook_events (provider, event_id, organization_id)
+                    values ('razorpay', @event_id, @org_id)
+                    on conflict do nothing
+                    """, conn, tx))
                 {
-                    await using var seen = new NpgsqlCommand("""
-                        insert into public.payment_webhook_events (provider, event_id, organization_id)
-                        values ('razorpay', @event_id, @org_id)
-                        on conflict do nothing
-                        """, conn, tx);
-                    seen.Parameters.AddWithValue("event_id", eventId.Length > 100 ? eventId[..100] : eventId);
+                    seen.Parameters.AddWithValue("event_id", eventId);
                     seen.Parameters.AddWithValue("org_id", connection.OrganizationId);
                     fresh = await seen.ExecuteNonQueryAsync(cancellationToken) > 0;
                 }
@@ -343,6 +342,28 @@ public static partial class RazorpayEndpoints
 
         var expected = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), body);
         return CryptographicOperations.FixedTimeEquals(expected, provided);
+    }
+
+    /// <summary>
+    /// Identifies a webhook delivery from the signed body only: X-Razorpay-Event-Id is not signed, so a
+    /// replayed body under a new header would otherwise count as a new event. The event name plus the
+    /// payment id when there is one, else a hash of the body; at most 100 characters.
+    /// </summary>
+    public static string WebhookDedupeKey(string eventType, JsonElement payload, byte[] body)
+    {
+        if (payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("payload", out var inner)
+            && inner.ValueKind == JsonValueKind.Object
+            && Entity(inner, "payment") is { } payment
+            && payment.TryGetProperty("id", out var id)
+            && id.ValueKind == JsonValueKind.String
+            && id.GetString() is { Length: > 0 } paymentId)
+        {
+            var key = $"{eventType}:{paymentId}";
+            return key.Length > 100 ? key[..100] : key;
+        }
+
+        return $"sha256:{Convert.ToHexStringLower(SHA256.HashData(body))}";
     }
 
     /// <summary>The Checkout handler's signature: HMAC-SHA256 of <c>order_id|payment_id</c> with the Key Secret, hex.</summary>
