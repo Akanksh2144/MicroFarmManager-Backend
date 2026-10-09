@@ -58,7 +58,13 @@ public static class IndianStates
     /// <summary>ISO 3166-2:IN codes that differ from Zoho's.</summary>
     private static readonly Dictionary<string, string> IsoAliases = new(StringComparer.Ordinal)
     {
-        ["AP"] = "AD", ["TG"] = "TS", ["UT"] = "UK", ["CT"] = "CG", ["OR"] = "OD", ["DH"] = "DN", ["DD"] = "DN",
+        ["AP"] = "AD",
+        ["TG"] = "TS",
+        ["UT"] = "UK",
+        ["CT"] = "CG",
+        ["OR"] = "OD",
+        ["DH"] = "DN",
+        ["DD"] = "DN",
     };
 
     private static readonly Dictionary<string, string> ByName = BuildNames();

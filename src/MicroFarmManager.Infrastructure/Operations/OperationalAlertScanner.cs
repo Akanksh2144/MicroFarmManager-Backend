@@ -177,19 +177,19 @@ public static class OperationalAlertScanner
         string entityType,
         Guid entityId,
         DateTimeOffset now) => new()
-    {
-        Id = Guid.NewGuid(),
-        OrganizationId = organizationId,
-        FacilityId = facilityId,
-        AlertType = alertType,
-        Severity = severity,
-        Title = title,
-        Message = message,
-        EntityType = entityType,
-        EntityId = entityId,
-        IsRead = false,
-        IsDismissed = false,
-        CreatedAt = now,
-        UpdatedAt = now,
-    };
+        {
+            Id = Guid.NewGuid(),
+            OrganizationId = organizationId,
+            FacilityId = facilityId,
+            AlertType = alertType,
+            Severity = severity,
+            Title = title,
+            Message = message,
+            EntityType = entityType,
+            EntityId = entityId,
+            IsRead = false,
+            IsDismissed = false,
+            CreatedAt = now,
+            UpdatedAt = now,
+        };
 }

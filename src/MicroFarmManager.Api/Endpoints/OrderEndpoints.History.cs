@@ -182,10 +182,10 @@ public static partial class OrderEndpoints
                 lineTotals.GetValueOrDefault(order.Id)?.Count ?? 0,
                 lineTotals.GetValueOrDefault(order.Id)?.DeliveryFee ?? 0m,
                 lineTotals.GetValueOrDefault(order.Id)?.SetAside ?? 0) with
-            {
-                Channel = channels.GetValueOrDefault(order.Id)?.Channel ?? OrderChannels.Farm,
-                ExternalOrderName = channels.GetValueOrDefault(order.Id)?.ExternalOrderName,
-            }).ToList();
+        {
+            Channel = channels.GetValueOrDefault(order.Id)?.Channel ?? OrderChannels.Farm,
+            ExternalOrderName = channels.GetValueOrDefault(order.Id)?.ExternalOrderName,
+        }).ToList();
     }
 }
 

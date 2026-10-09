@@ -1,10 +1,9 @@
 using System.Security.Claims;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-
-using MicroFarmManager.Api.Security;
 
 namespace MicroFarmManager.Api.Endpoints;
 

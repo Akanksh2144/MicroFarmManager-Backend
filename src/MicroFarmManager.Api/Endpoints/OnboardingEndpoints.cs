@@ -471,7 +471,7 @@ public static class OnboardingEndpoints
                 if (root.TryGetProperty("farm_setup", out var fs)) farmSetup = fs.GetString();
                 if (root.TryGetProperty("referral", out var refProp)) referral = refProp.GetString();
             }
-            catch {}
+            catch { }
         }
 
         foreach (var crop in existingCrops)
@@ -554,7 +554,7 @@ public static class OnboardingEndpoints
                     }
                 }
             }
-            catch {}
+            catch { }
         }
 
         var response = new OnboardingStateResponse(
@@ -635,8 +635,8 @@ public static class OnboardingEndpoints
                     .Contains("organization:manage");
 
             var farmName = string.IsNullOrWhiteSpace(request.Farm.Name) ? "My Micro Farm" : request.Farm.Name.Trim();
-            var farmSlug = string.IsNullOrWhiteSpace(request.Farm.Handle) 
-                ? "my-farm-" + Guid.NewGuid().ToString("N")[..6] 
+            var farmSlug = string.IsNullOrWhiteSpace(request.Farm.Handle)
+                ? "my-farm-" + Guid.NewGuid().ToString("N")[..6]
                 : request.Farm.Handle.Trim().ToLowerInvariant();
             var timezone = FarmCalendar.IsKnownTimeZone(request.Farm.Timezone) ? request.Farm.Timezone!.Trim() : "UTC";
             var units = request.Farm.Units?.Trim().ToLowerInvariant() == "imperial" ? "imperial" : "metric";

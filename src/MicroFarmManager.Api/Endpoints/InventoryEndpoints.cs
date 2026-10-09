@@ -1175,71 +1175,71 @@ public static class InventoryEndpoints
             switch (type)
             {
                 case InventoryTransactionType.CycleCountAdjustment:
-                {
-                    await using (var lockBalance = EndpointHelpers.Sql(connection, transaction,
-                        "select quantity_on_hand from public.inventory_balances where id = @id and organization_id = @org_id for update"))
                     {
-                        lockBalance.Parameters.AddTyped("id", NpgsqlDbType.Uuid, balance.Id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-                        if (await lockBalance.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is decimal lockedOnHand)
+                        await using (var lockBalance = EndpointHelpers.Sql(connection, transaction,
+                            "select quantity_on_hand from public.inventory_balances where id = @id and organization_id = @org_id for update"))
                         {
-                            balance = balance with { QuantityOnHand = lockedOnHand };
+                            lockBalance.Parameters.AddTyped("id", NpgsqlDbType.Uuid, balance.Id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                            if (await lockBalance.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is decimal lockedOnHand)
+                            {
+                                balance = balance with { QuantityOnHand = lockedOnHand };
+                            }
                         }
-                    }
 
-                    var counted = request.CountedQuantity ?? balance.QuantityOnHand + request.QuantityDelta;
-                    if (counted < 0)
-                    {
-                        return EndpointHelpers.Invalid(
-                            nameof(request.QuantityDelta),
-                            $"The adjustment would make stock negative ({balance.QuantityOnHand} on hand at this location).");
-                    }
+                        var counted = request.CountedQuantity ?? balance.QuantityOnHand + request.QuantityDelta;
+                        if (counted < 0)
+                        {
+                            return EndpointHelpers.Invalid(
+                                nameof(request.QuantityDelta),
+                                $"The adjustment would make stock negative ({balance.QuantityOnHand} on hand at this location).");
+                        }
 
-                    await using var count = EndpointHelpers.Sql(connection, transaction,
-                        "select public.record_inventory_cycle_count(@org_id, @balance_id, @counted, @reason, @notes, null)::text");
-                    count.Parameters
-                        .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                        .AddTyped("balance_id", NpgsqlDbType.Uuid, balance.Id)
-                        .AddTyped("counted", NpgsqlDbType.Numeric, counted)
-                        .AddTyped("reason", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Reason))
-                        .AddTyped("notes", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Notes));
-                    var json = (string)(await count.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
-                    using var document = JsonDocument.Parse(json);
-                    transactionId = document.RootElement.TryGetProperty("transaction_id", out var tx) && tx.ValueKind == JsonValueKind.String
-                        ? tx.GetGuid()
-                        : null;
-                    break;
-                }
+                        await using var count = EndpointHelpers.Sql(connection, transaction,
+                            "select public.record_inventory_cycle_count(@org_id, @balance_id, @counted, @reason, @notes, null)::text");
+                        count.Parameters
+                            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                            .AddTyped("balance_id", NpgsqlDbType.Uuid, balance.Id)
+                            .AddTyped("counted", NpgsqlDbType.Numeric, counted)
+                            .AddTyped("reason", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Reason))
+                            .AddTyped("notes", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Notes));
+                        var json = (string)(await count.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+                        using var document = JsonDocument.Parse(json);
+                        transactionId = document.RootElement.TryGetProperty("transaction_id", out var tx) && tx.ValueKind == JsonValueKind.String
+                            ? tx.GetGuid()
+                            : null;
+                        break;
+                    }
                 case InventoryTransactionType.SpoilageWaste:
-                {
-                    await using var waste = EndpointHelpers.Sql(connection, transaction,
-                        "select public.record_inventory_waste(@org_id, @balance_id, @quantity, @reason, @notes, null)");
-                    waste.Parameters
-                        .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                        .AddTyped("balance_id", NpgsqlDbType.Uuid, balance.Id)
-                        .AddTyped("quantity", NpgsqlDbType.Numeric, magnitude)
-                        .AddTyped("reason", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Reason) ?? "Spoilage")
-                        .AddTyped("notes", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Notes));
-                    transactionId = await waste.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as Guid?;
-                    break;
-                }
+                    {
+                        await using var waste = EndpointHelpers.Sql(connection, transaction,
+                            "select public.record_inventory_waste(@org_id, @balance_id, @quantity, @reason, @notes, null)");
+                        waste.Parameters
+                            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                            .AddTyped("balance_id", NpgsqlDbType.Uuid, balance.Id)
+                            .AddTyped("quantity", NpgsqlDbType.Numeric, magnitude)
+                            .AddTyped("reason", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Reason) ?? "Spoilage")
+                            .AddTyped("notes", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Notes));
+                        transactionId = await waste.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as Guid?;
+                        break;
+                    }
                 default:
-                {
-                    await using var consume = EndpointHelpers.Sql(connection, transaction,
-                        "select public.record_batch_material_consumption(@org_id, @batch_id, @balance_id, @quantity, @notes, null)");
-                    consume.Parameters
-                        .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                        .AddTyped("batch_id", NpgsqlDbType.Uuid, request.BatchId!.Value)
-                        .AddTyped("balance_id", NpgsqlDbType.Uuid, balance.Id)
-                        .AddTyped("quantity", NpgsqlDbType.Numeric, magnitude)
-                        .AddTyped("notes", NpgsqlDbType.Text, NotesWithReason(request));
-                    var consumptionId = (Guid)(await consume.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+                    {
+                        await using var consume = EndpointHelpers.Sql(connection, transaction,
+                            "select public.record_batch_material_consumption(@org_id, @batch_id, @balance_id, @quantity, @notes, null)");
+                        consume.Parameters
+                            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                            .AddTyped("batch_id", NpgsqlDbType.Uuid, request.BatchId!.Value)
+                            .AddTyped("balance_id", NpgsqlDbType.Uuid, balance.Id)
+                            .AddTyped("quantity", NpgsqlDbType.Numeric, magnitude)
+                            .AddTyped("notes", NpgsqlDbType.Text, NotesWithReason(request));
+                        var consumptionId = (Guid)(await consume.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
 
-                    await using var lookup = EndpointHelpers.Sql(connection, transaction,
-                        "select inventory_transaction_id from public.batch_material_consumptions where id = @id and organization_id = @org_id");
-                    lookup.Parameters.AddTyped("id", NpgsqlDbType.Uuid, consumptionId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-                    transactionId = await lookup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as Guid?;
-                    break;
-                }
+                        await using var lookup = EndpointHelpers.Sql(connection, transaction,
+                            "select inventory_transaction_id from public.batch_material_consumptions where id = @id and organization_id = @org_id");
+                        lookup.Parameters.AddTyped("id", NpgsqlDbType.Uuid, consumptionId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                        transactionId = await lookup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as Guid?;
+                        break;
+                    }
             }
         }
 
