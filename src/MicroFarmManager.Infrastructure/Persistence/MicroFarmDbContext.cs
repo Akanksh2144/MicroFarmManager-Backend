@@ -123,6 +123,7 @@ public sealed class MicroFarmDbContext : DbContext
         modelBuilder.Entity<CustomerRecord>(entity =>
         {
             entity.ToTable("customers");
+            entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.Property(record => record.DeliveryCountry).HasColumnType("character(2)");
@@ -132,6 +133,7 @@ public sealed class MicroFarmDbContext : DbContext
         modelBuilder.Entity<SalesOrderRecord>(entity =>
         {
             entity.ToTable("sales_orders");
+            entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.Property(record => record.DeliveryCountry).HasColumnType("character(2)");

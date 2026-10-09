@@ -217,6 +217,11 @@ public static class CustomerEndpoints
                 return Results.NotFound();
             }
 
+            if (EndpointHelpers.StaleCopy(request.ExpectedUpdatedAt, customer.UpdatedAt) is { } stale)
+            {
+                return stale;
+            }
+
             if (request.Name is not null)
             {
                 if (string.IsNullOrWhiteSpace(request.Name))
@@ -543,6 +548,9 @@ public sealed record UpdateCustomerRequest
     public string? Notes { get; init; }
     public bool? IsActive { get; init; }
     public List<int>? PreferredDeliveryDays { get; init; }
+
+    /// <summary>The customer's updatedAt when the caller loaded it; a newer stored copy is a 409.</summary>
+    public DateTimeOffset? ExpectedUpdatedAt { get; init; }
 }
 
 public sealed record CustomerResponse(
@@ -582,6 +590,9 @@ public sealed record CustomerResponse(
     string? BillingCountry,
     IReadOnlyList<int> PreferredDeliveryDays)
 {
+    /// <summary>Send back as expectedUpdatedAt when editing, so a change made meanwhile isn't overwritten.</summary>
+    public DateTimeOffset UpdatedAt { get; init; }
+
     public static CustomerResponse From(CustomerRecord record) => new(
         record.Id,
         record.Name,
@@ -617,5 +628,8 @@ public sealed record CustomerResponse(
         record.BillingStateProvince,
         record.BillingPostalCode,
         record.BillingCountry,
-        record.PreferredDeliveryDays?.Select(day => (int)day).Order().ToArray() ?? []);
+        record.PreferredDeliveryDays?.Select(day => (int)day).Order().ToArray() ?? [])
+    {
+        UpdatedAt = record.UpdatedAt,
+    };
 }

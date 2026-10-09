@@ -500,6 +500,11 @@ public static partial class OrderEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
+            if (EndpointHelpers.StaleCopy(request.ExpectedUpdatedAt, order.UpdatedAt) is { } stale)
+            {
+                return stale;
+            }
+
             if (ValidateOrderUpdate(request, order.OrderDate) is { } invalid)
             {
                 return invalid;
@@ -1204,6 +1209,9 @@ public sealed record UpdateOrderRequest
     public string? DeliveryInstructions { get; init; }
     public string? CustomerNotes { get; init; }
     public string? InternalNotes { get; init; }
+
+    /// <summary>The order's updatedAt when the caller loaded it; a newer stored copy is a 409.</summary>
+    public DateTimeOffset? ExpectedUpdatedAt { get; init; }
 }
 
 public sealed record UpdateOrderStatusRequest

@@ -40,6 +40,16 @@ internal static class EndpointHelpers
     }
 
     /// <summary>
+    /// A 409 when the caller edited a copy older than the stored row (their <c>expectedUpdatedAt</c>
+    /// is the <c>updatedAt</c> they loaded); null when it matches or they sent none.
+    /// Postgres keeps microseconds, so anything finer is ignored.
+    /// </summary>
+    public static IResult? StaleCopy(DateTimeOffset? expectedUpdatedAt, DateTimeOffset storedUpdatedAt) =>
+        expectedUpdatedAt is { } seen && Math.Abs((seen - storedUpdatedAt).Ticks) >= TimeSpan.TicksPerMicrosecond
+            ? PostgresProblems.Concurrency()
+            : null;
+
+    /// <summary>
     /// Saves pending deletes. Returns false when the rows are still referenced
     /// (a restricting foreign key, or a trigger such as the blend-total check),
     /// leaving the context empty so the caller can archive instead.
