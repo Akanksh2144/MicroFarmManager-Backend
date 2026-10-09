@@ -1259,6 +1259,9 @@ public sealed record OrderSummaryResponse(
     /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>
     public string? ExternalOrderName { get; init; }
 
+    /// <summary>Send back as expectedUpdatedAt when editing, so a change made meanwhile isn't overwritten.</summary>
+    public DateTimeOffset UpdatedAt { get; init; }
+
     public static OrderSummaryResponse From(
         SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m, int linesSetAside = 0) => new(
         record.Id,
@@ -1283,7 +1286,10 @@ public sealed record OrderSummaryResponse(
         record.CreatedAt,
         lineCount,
         deliveryFee,
-        linesSetAside);
+        linesSetAside)
+    {
+        UpdatedAt = record.UpdatedAt,
+    };
 }
 
 /// <summary>A product line. The delivery fee line is never sent as a line; it is the order's <c>DeliveryFee</c>.</summary>
