@@ -1287,9 +1287,9 @@ public sealed record OrderSummaryResponse(
         lineCount,
         deliveryFee,
         linesSetAside)
-    {
-        UpdatedAt = record.UpdatedAt,
-    };
+        {
+            UpdatedAt = record.UpdatedAt,
+        };
 }
 
 /// <summary>A product line. The delivery fee line is never sent as a line; it is the order's <c>DeliveryFee</c>.</summary>

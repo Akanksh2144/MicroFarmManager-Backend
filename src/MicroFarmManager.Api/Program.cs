@@ -1,4 +1,4 @@
-﻿using System.IO.Compression;
+using System.IO.Compression;
 using System.Text.Json.Serialization.Metadata;
 using MicroFarmManager.Api.Calendar;
 using MicroFarmManager.Api.Contracts;
@@ -9,13 +9,13 @@ using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Json;
 using MicroFarmManager.Api.Mcp;
 using MicroFarmManager.Api.Security;
-using Microsoft.AspNetCore.Http.Timeouts;
-using Microsoft.AspNetCore.HttpOverrides;
-using Microsoft.AspNetCore.ResponseCompression;
 using MicroFarmManager.Domain.Scheduling;
 using MicroFarmManager.Infrastructure;
 using MicroFarmManager.Infrastructure.Operations;
 using MicroFarmManager.Infrastructure.Push;
+using Microsoft.AspNetCore.Http.Timeouts;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.ResponseCompression;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 

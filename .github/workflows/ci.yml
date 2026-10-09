@@ -40,6 +40,12 @@ jobs:
           set -o pipefail
           dotnet build MicroFarmManager.sln --configuration Release --no-restore 2>&1 | tee -a build.log
 
+      - name: Check formatting
+        run: |
+          set -o pipefail
+          dotnet format MicroFarmManager.sln --verify-no-changes --no-restore 2>&1 | tee -a build.log \
+            || { echo "::error::Code isn't formatted; run 'dotnet format MicroFarmManager.sln' and commit the result."; exit 1; }
+
       - name: Test
         run: |
           set -o pipefail

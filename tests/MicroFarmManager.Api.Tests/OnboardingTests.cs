@@ -1,7 +1,7 @@
 using System.Security.Claims;
 using MicroFarmManager.Api.Endpoints;
-using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Tenancy;
 using Microsoft.AspNetCore.Http;
 using Xunit;
