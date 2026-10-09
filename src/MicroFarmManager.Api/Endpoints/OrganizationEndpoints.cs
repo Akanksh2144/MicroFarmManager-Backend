@@ -170,6 +170,11 @@ public static partial class OrganizationEndpoints
             organization.LogoUrl = string.IsNullOrWhiteSpace(request.LogoUrl) ? null : request.LogoUrl.Trim();
         }
 
+        if (request.HeroImageUrl is not null)
+        {
+            organization.HeroImageUrl = string.IsNullOrWhiteSpace(request.HeroImageUrl) ? null : request.HeroImageUrl.Trim();
+        }
+
         if (request.UpiId is not null)
         {
             organization.UpiId = string.IsNullOrWhiteSpace(request.UpiId) ? null : request.UpiId.Trim();
@@ -1326,6 +1331,14 @@ public static partial class OrganizationSettingsValidator
             errors[nameof(request.LogoUrl)] = ["Logo URL must be an absolute http or https URL."];
         }
 
+        if (!string.IsNullOrWhiteSpace(request.HeroImageUrl)
+            && (request.HeroImageUrl.Trim().Length > 2048
+                || !Uri.TryCreate(request.HeroImageUrl.Trim(), UriKind.Absolute, out var hero)
+                || hero.Scheme is not ("http" or "https")))
+        {
+            errors[nameof(request.HeroImageUrl)] = ["Hero image URL must be an absolute http or https URL."];
+        }
+
         if (!string.IsNullOrWhiteSpace(request.UpiId) && !UpiIdPattern().IsMatch(request.UpiId.Trim()))
         {
             errors[nameof(request.UpiId)] = ["Enter a UPI ID like greens@okicici."];
@@ -1391,6 +1404,9 @@ public sealed record UpdateOrganizationRequest
     /// <summary>Absolute http(s) URL; an empty string clears the logo.</summary>
     public string? LogoUrl { get; init; }
 
+    /// <summary>Absolute http(s) URL of the wide farm photo; an empty string clears it.</summary>
+    public string? HeroImageUrl { get; init; }
+
     /// <summary>The UPI ID buyers pay directly, e.g. greens@okicici; an empty string removes it.</summary>
     public string? UpiId { get; init; }
 
@@ -1426,7 +1442,8 @@ public sealed record OrganizationResponse(
     string? ContactPhone = null,
     string? ContactEmail = null,
     string? TaxId = null,
-    string? OrderCode = null)
+    string? OrderCode = null,
+    string? HeroImageUrl = null)
 {
     public static OrganizationResponse From(OrganizationRecord record) => new(
         record.Id,
@@ -1444,7 +1461,8 @@ public sealed record OrganizationResponse(
         record.ContactPhone,
         record.ContactEmail,
         record.TaxId,
-        record.OrderCode);
+        record.OrderCode,
+        record.HeroImageUrl);
 }
 
 public sealed record OrgMemberResponse(
