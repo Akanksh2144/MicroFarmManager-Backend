@@ -32,6 +32,8 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
     public FakeRazorpayClient Razorpay { get; } = new();
 
+    public FakeGoogleRoutes GoogleRoutes { get; } = new();
+
     public FakeStripeClient Stripe { get; } = new();
 
     public FakeWhatsAppClient WhatsApp { get; } = new();
@@ -120,6 +122,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 
             services.RemoveAll<IRazorpayClient>();
             services.AddSingleton<IRazorpayClient>(Razorpay);
+
+            services.RemoveAll<IGoogleRoutes>();
+            services.AddSingleton<IGoogleRoutes>(GoogleRoutes);
 
             services.RemoveAll<IStripeClient>();
             services.AddSingleton<IStripeClient>(Stripe);

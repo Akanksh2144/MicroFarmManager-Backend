@@ -1,0 +1,170 @@
+using System.Net;
+using System.Net.Http.Json;
+using MicroFarmManager.IntegrationTests.Infrastructure;
+using Xunit;
+
+namespace MicroFarmManager.IntegrationTests;
+
+[Collection(ApiCollection.Name)]
+public sealed class DeliveryRouteTests(ApiFactory factory)
+{
+    [IntegrationFact]
+    public async Task OptimizeOrdersFromTheDriverAndLeavesTheRest()
+    {
+        var farm = await factory.CreateFarmAsync("route");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(2);
+        var (driver, driverId) = await InviteAsync(farm);
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var customerId = await farm.CreateCustomerAsync();
+        var ids = new List<Guid>();
+        for (var i = 1; i <= 26; i++)
+        {
+            var id = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+            await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{id}/assign", new { driverUserId = driverId, stopSequence = i }, HttpStatusCode.NoContent);
+            await IntegrationDatabase.ExecuteAsync(
+                "update public.sales_orders set delivery_address_line1 = @line where id = @id",
+                ("line", FormattableString.Invariant($"pin:{i},77.5")),
+                ("id", id));
+            ids.Add(id);
+        }
+
+        var before = factory.GoogleRoutes.GeocodeCalls;
+        var origin = new { latitude = 0d, longitude = 77.5d };
+        var ordered = await driver.PostExpectingAsync("/api/v1/deliveries/optimize", new { date = day, origin }, HttpStatusCode.OK);
+        Assert.Equal(25, ordered.GetProperty("ordered").GetInt32());
+        Assert.Equal(1, ordered.GetProperty("leftAfter").GetInt32());
+        Assert.Equal(26, factory.GoogleRoutes.GeocodeCalls - before);
+
+        var drive = factory.GoogleRoutes.Drives.First(call => call.Origin.Longitude == 77.5 && call.Origin.Latitude == 0);
+        Assert.Equal(24, drive.Waypoints.Count);
+        Assert.Equal(25, drive.Destination.Latitude, 3);
+
+        var sequences = ordered.GetProperty("stops").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetGuid(), s => s.GetProperty("sequence").GetInt32());
+        Assert.Equal(26, sequences[ids[25]]);
+        Assert.Equal(25, sequences[ids[24]]);
+        Assert.Equal(480, ordered.GetProperty("stops").EnumerateArray().First().GetProperty("legSeconds").GetInt32());
+
+        var again = factory.GoogleRoutes.GeocodeCalls;
+        await driver.PostExpectingAsync("/api/v1/deliveries/optimize", new { date = day, origin }, HttpStatusCode.OK);
+        Assert.Equal(again, factory.GoogleRoutes.GeocodeCalls);
+
+        using var missingOrigin = await driver.PostAsJsonAsync("/api/v1/deliveries/optimize", new { date = day });
+        await missingOrigin.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        var (_, otherId) = await InviteAsync(farm);
+        using var colleague = await driver.PostAsJsonAsync("/api/v1/deliveries/optimize", new { date = day, origin, driverUserId = otherId });
+        await colleague.AssertStatusAsync(HttpStatusCode.Forbidden);
+    }
+
+    [IntegrationFact]
+    public async Task PartialMatchIsFlaggedAndAMissingPinIsNamed()
+    {
+        var farm = await factory.CreateFarmAsync("partial");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(3);
+        var (driver, driverId) = await InviteAsync(farm);
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var customerId = await farm.CreateCustomerAsync();
+        var placed = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        var fuzzy = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        var missing = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        foreach (var (id, line) in new[] { (placed, "pin:12.1,77.1"), (fuzzy, "pin:12.2,77.2 partial"), (missing, "somewhere unknown") })
+        {
+            await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{id}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+            await IntegrationDatabase.ExecuteAsync(
+                "update public.sales_orders set delivery_address_line1 = @line where id = @id",
+                ("line", line),
+                ("id", id));
+        }
+
+        var ordered = await driver.PostExpectingAsync(
+            "/api/v1/deliveries/optimize",
+            new { date = day, origin = new { latitude = 12d, longitude = 77d } },
+            HttpStatusCode.OK);
+        var stops = ordered.GetProperty("stops").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetGuid());
+        Assert.False(stops[placed].GetProperty("checkAddress").GetBoolean());
+        Assert.True(stops[fuzzy].GetProperty("checkAddress").GetBoolean());
+        Assert.StartsWith("Understood", stops[fuzzy].GetProperty("geocodedPlace").GetString());
+        var missingNumber = await IntegrationDatabase.ScalarAsync<string>("select order_number from public.sales_orders where id = @id", missing);
+        Assert.Contains(missingNumber, ordered.GetProperty("unplaced").EnumerateArray().Select(item => item.GetString()));
+        Assert.True(stops[missing].GetProperty("sequence").GetInt32() > stops[placed].GetProperty("sequence").GetInt32());
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>("select delivery_geocode_partial from public.sales_orders where id = @id", fuzzy));
+    }
+
+    [IntegrationFact]
+    public async Task DragSavesTheOrderTheDriverChose()
+    {
+        var farm = await factory.CreateFarmAsync("drag");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(4);
+        var (driver, driverId) = await InviteAsync(farm);
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var customerId = await farm.CreateCustomerAsync();
+        var first = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        var second = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{first}/assign", new { driverUserId = driverId, stopSequence = 1 }, HttpStatusCode.NoContent);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{second}/assign", new { driverUserId = driverId, stopSequence = 2 }, HttpStatusCode.NoContent);
+
+        await driver.SendExpectingAsync(HttpMethod.Post, "/api/v1/deliveries/order", new { stopIds = new[] { second, first } }, HttpStatusCode.NoContent);
+        Assert.Equal((short)1, await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", second));
+        Assert.Equal((short)2, await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", first));
+    }
+
+    [IntegrationFact]
+    public async Task SkipKeepsTheStopAndBringBackReturnsItPacked()
+    {
+        var farm = await factory.CreateFarmAsync("attempt");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(5);
+        var (driver, driverId) = await InviteAsync(farm);
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var customerId = await farm.CreateCustomerAsync();
+        var skipped = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        var broughtBack = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        foreach (var id in new[] { skipped, broughtBack })
+        {
+            await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{id}/assign", new { driverUserId = driverId, stopSequence = 1 }, HttpStatusCode.NoContent);
+            await IntegrationDatabase.ExecuteAsync("update public.sales_orders set status = 'packed' where id = @id", ("id", id));
+            await IntegrationDatabase.ExecuteAsync("update public.sales_order_lines set quantity_allocated = 2 where sales_order_id = @id", ("id", id));
+            await driver.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{id}/start", new { }, HttpStatusCode.NoContent);
+        }
+
+        await driver.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{skipped}/attempt", new { outcome = "skip", reason = "not_home" }, HttpStatusCode.NoContent);
+        Assert.Equal("out_for_delivery", await IntegrationDatabase.ScalarAsync<string>("select status::text from public.sales_orders where id = @id", skipped));
+        Assert.Equal(driverId, await IntegrationDatabase.ScalarAsync<Guid>("select assigned_driver_user_id from public.sales_orders where id = @id", skipped));
+        Assert.Equal("skip", await IntegrationDatabase.ScalarAsync<string>("select outcome from public.delivery_attempts where sales_order_id = @id", skipped));
+
+        var listed = (await driver.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}")).EnumerateArray().Single(s => s.GetProperty("id").GetGuid() == skipped);
+        Assert.Equal("skip", listed.GetProperty("attemptOutcome").GetString());
+
+        await driver.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{broughtBack}/attempt", new { outcome = "failed", reason = "refused" }, HttpStatusCode.NoContent);
+        Assert.Equal("packed", await IntegrationDatabase.ScalarAsync<string>("select status::text from public.sales_orders where id = @id", broughtBack));
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>("select count(*) from public.sales_orders where id = @id and assigned_driver_user_id is not null", broughtBack));
+        Assert.Equal(2, await IntegrationDatabase.ScalarAsync<int>("select quantity_allocated from public.sales_order_lines where sales_order_id = @id", broughtBack));
+        Assert.Equal("failed", await IntegrationDatabase.ScalarAsync<string>("select outcome from public.delivery_attempts where sales_order_id = @id", broughtBack));
+    }
+
+    private static async Task<Guid> CreateConfirmedOrderAsync(TestFarm farm, DateOnly day, Guid productId, Guid customerId)
+    {
+        var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
+        {
+            customerId,
+            facilityId = farm.RequireFacility(),
+            status = "confirmed",
+            targetDeliveryDate = day,
+            lines = new[] { new { productId, quantityOrdered = 4 } },
+        }, HttpStatusCode.Created);
+        return order.Id();
+    }
+
+    private async Task<(HttpClient Client, Guid UserId)> InviteAsync(TestFarm farm)
+    {
+        var email = $"driver-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var invite = await farm.Client.PostExpectingAsync("/api/v1/organization/members", new { email, displayName = "Ravi", areas = new Dictionary<string, string> { ["deliveries"] = "edit" } }, HttpStatusCode.Created);
+        var membershipId = invite.Id();
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        using (var preTenant = factory.CreateClient(TestTokens.Issue(userId, email)))
+        {
+            await preTenant.PostExpectingAsync($"/api/v1/me/invitations/{membershipId}/accept", new { }, HttpStatusCode.OK);
+        }
+
+        return (factory.CreateClient(TestTokens.Issue(userId, email, farm.OrganizationId, membershipId)), userId);
+    }
+}
