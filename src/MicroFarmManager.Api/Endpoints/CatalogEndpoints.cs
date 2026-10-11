@@ -997,7 +997,14 @@ public static class CatalogEndpoints
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            return Results.Ok(recipes.Select(RecipeResponse.From).ToList());
+            var stages = recipes.Count == 0
+                ? new Dictionary<Guid, List<GrowStageDto>>()
+                : await GrowStages.ReadForRecipesAsync(db, recipes[0].OrganizationId, cancellationToken).ConfigureAwait(false);
+
+            return Results.Ok(recipes.Select(recipe => RecipeResponse.From(recipe) with
+            {
+                Stages = stages.TryGetValue(recipe.Id, out var list) ? list : [],
+            }).ToList());
         })
         .WithName("ListRecipes")
         .RequirePermission(RecipeViewPermissions);
@@ -1018,7 +1025,8 @@ public static class CatalogEndpoints
             }
 
             var seedMix = await ReadSeedMixAsync(db, recipe.OrganizationId, id, cancellationToken).ConfigureAwait(false);
-            return Results.Ok(RecipeResponse.From(recipe) with { SeedMix = seedMix });
+            var stages = await GrowStages.ReadForRecipeAsync(db, recipe.OrganizationId, id, cancellationToken).ConfigureAwait(false);
+            return Results.Ok(RecipeResponse.From(recipe) with { SeedMix = seedMix, Stages = stages });
         })
         .WithName("GetRecipe")
         .RequirePermission(RecipeViewPermissions);
@@ -1047,6 +1055,11 @@ public static class CatalogEndpoints
             if (request.SoakHours is < 0 or > 168)
             {
                 return EndpointHelpers.Invalid(nameof(request.SoakHours), "Soak hours must be between 0 and 168.");
+            }
+
+            if (GrowStages.Validate(request.Stages) is { } stageError)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Stages), stageError);
             }
 
             if (!PgEnum.TryParse<TraySize>(request.TraySize ?? "1020_shallow", out var traySize))
@@ -1093,12 +1106,31 @@ public static class CatalogEndpoints
                 RecipeType = recipeType,
             };
 
+            if (request.Stages is { } createStages)
+            {
+                GrowStages.ApplyLegacyColumns(recipe, createStages);
+            }
+
             db.GrowingRecipes.Add(recipe);
 
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () => Results.Created($"/api/v1/recipes/{recipe.Id}", RecipeResponse.From(recipe)),
-                cancellationToken).ConfigureAwait(false);
+            var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
+            if (!EndpointHelpers.IsSuccess(saved))
+            {
+                return saved;
+            }
+
+            if (request.Stages is { } stagesToSave)
+            {
+                await GrowStages.ReplaceRecipeAsync(db, recipe.OrganizationId, recipe.Id, stagesToSave, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            var createdStages = request.Stages is null
+                ? []
+                : await GrowStages.ReadForRecipeAsync(db, recipe.OrganizationId, recipe.Id, cancellationToken).ConfigureAwait(false);
+            return Results.Created(
+                $"/api/v1/recipes/{recipe.Id}",
+                RecipeResponse.From(recipe) with { Stages = createdStages });
         })
         .WithName("CreateRecipe")
         .RequirePermission("recipes:create");
@@ -1119,7 +1151,16 @@ public static class CatalogEndpoints
                 return EndpointHelpers.NotFound("Recipe not found.");
             }
 
+            if (GrowStages.Validate(request.Stages) is { } stageError)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Stages), stageError);
+            }
+
             var errors = ApplyRecipeUpdate(recipe, request);
+            if (request.Stages is { } incomingStages)
+            {
+                GrowStages.ApplyLegacyColumns(recipe, incomingStages);
+            }
             if (errors.Count > 0)
             {
                 return Results.ValidationProblem(errors);
@@ -1153,6 +1194,11 @@ public static class CatalogEndpoints
                         cancellationToken).ConfigureAwait(false);
                 }
 
+                if (request.Stages is { } stagesToSave)
+                {
+                    await GrowStages.ReplaceRecipeAsync(db, orgId, id, stagesToSave, cancellationToken).ConfigureAwait(false);
+                }
+
                 foreach (var component in request.SeedMix ?? [])
                 {
                     var density = Math.Round(recipe.SeedDensityGrams * component.Percentage / 100m, 2);
@@ -1173,7 +1219,8 @@ public static class CatalogEndpoints
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
             var seedMix = await ReadSeedMixAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
-            return Results.Ok(RecipeResponse.From(recipe) with { SeedMix = seedMix });
+            var stages = await GrowStages.ReadForRecipeAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
+            return Results.Ok(RecipeResponse.From(recipe) with { SeedMix = seedMix, Stages = stages });
         })
         .WithName("UpdateRecipe")
         .RequirePermission("recipes:edit");
@@ -1438,6 +1485,7 @@ public sealed record UpdateRecipeRequest
     public bool? IsDefault { get; init; }
     public bool? IsActive { get; init; }
     public IReadOnlyList<RecipeSeedMixItem>? SeedMix { get; init; }
+    public IReadOnlyList<GrowStageDto>? Stages { get; init; }
 }
 
 public sealed record CreateFacilityRequest
@@ -1651,6 +1699,8 @@ public sealed record CreateRecipeRequest
     public string? Instructions { get; init; }
 
     public bool IsDefault { get; init; }
+
+    public IReadOnlyList<GrowStageDto>? Stages { get; init; }
 }
 
 public sealed record RecipeResponse(
@@ -1669,7 +1719,8 @@ public sealed record RecipeResponse(
     bool IsDefault,
     bool IsActive,
     string? Description = null,
-    IReadOnlyList<RecipeSeedMixItem>? SeedMix = null)
+    IReadOnlyList<RecipeSeedMixItem>? SeedMix = null,
+    IReadOnlyList<GrowStageDto>? Stages = null)
 {
     public static RecipeResponse From(GrowingRecipeRecord record) => new(
         record.Id,
