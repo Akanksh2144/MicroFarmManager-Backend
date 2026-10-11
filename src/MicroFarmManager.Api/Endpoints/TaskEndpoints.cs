@@ -156,9 +156,11 @@ public static class TaskEndpoints
                     .Select(x => new
                     {
                         x.Batch.Id,
+                        x.Batch.OrganizationId,
                         x.Batch.FacilityId,
                         x.Batch.BatchNumber,
                         x.Batch.Status,
+                        x.Batch.GrowStageIndex,
                         x.Batch.RecipeName,
                         x.Batch.ProductionType,
                         x.Batch.TrayCountPlanned,
@@ -183,6 +185,13 @@ public static class TaskEndpoints
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false);
                 activeBatches = EndpointPaging.Truncate(http, activeBatches, MaxListRows);
+                var stageMap = activeBatches.Count == 0
+                    ? new Dictionary<Guid, List<GrowStageDto>>()
+                    : await GrowStages.ReadForBatchesAsync(
+                        db,
+                        activeBatches[0].OrganizationId,
+                        activeBatches.Select(batch => batch.Id).ToList(),
+                        cancellationToken).ConfigureAwait(false);
 
                 // Check which batch tasks already have persistent records
                 var existingBatchCategories = storedTasks
@@ -200,6 +209,44 @@ public static class TaskEndpoints
                         ? FarmClock.DateInZone(b.ActualSowAt.Value, zone).ToString("MMM d", CultureInfo.InvariantCulture)
                         : (b.PlannedSowAt != default ? FarmClock.DateInZone(b.PlannedSowAt, zone).ToString("MMM d", CultureInfo.InvariantCulture) : "-");
                     var harvestDateStr = FarmClock.DateInZone(b.PlannedHarvestAt, zone).ToString("MMM d", CultureInfo.InvariantCulture);
+
+                    if (stageMap.TryGetValue(b.Id, out var growStages) && growStages.Count > 0)
+                    {
+                        if (b.GrowStageIndex >= 0 && b.GrowStageIndex < growStages.Count)
+                        {
+                            var stage = growStages[b.GrowStageIndex];
+                            var dueAt = GrowStages.DueAt(growStages, b.GrowStageIndex, b.PlannedHarvestAt);
+                            var dueDate = FarmClock.DateInZone(dueAt, zone);
+                            var stageCategory = GrowStages.CategoryLabel(stage, b.GrowStageIndex);
+                            var alreadyStored = PgEnum.TryParse<TaskCategory>(stageCategory, out var categoryEnum)
+                                && existingBatchCategories.Contains((b.Id, categoryEnum));
+                            if (dueDate <= horizon && !alreadyStored)
+                            {
+                                taskItems.Add(new TaskResponse(
+                                    Id: b.Id,
+                                    BatchId: b.Id,
+                                    BatchNumber: b.BatchNumber,
+                                    TaskNumber: $"tsk-{dueDate:yyyyMMdd}-{EndpointHelpers.ToCode(EndpointHelpers.Tail(b.BatchNumber, 4))}",
+                                    Name: stage.Name,
+                                    Category: stageCategory,
+                                    Priority: b.GrowStageIndex == growStages.Count - 1 ? "high" : "medium",
+                                    Trays: b.TrayCountStarted ?? b.TrayCountPlanned,
+                                    Crop: cropName,
+                                    IsBlend: isBlend,
+                                    DueDate: dueDate,
+                                    DueAt: dueAt,
+                                    DateStr: dueDate.ToString("ddd, MMM d", CultureInfo.InvariantCulture),
+                                    DateType: TaskDateWindow.Classify(dueDate, today),
+                                    PlantedDate: plantedDateStr,
+                                    HarvestDate: harvestDateStr,
+                                    RackLocation: stageCategory == "seeding" ? "Soak Area" : stageCategory == "germination" ? "Germination Stack" : "Light Rack",
+                                    Completed: false,
+                                    Description: b.Notes));
+                            }
+                        }
+
+                        continue;
+                    }
 
                     // 1. Soak task (if recipe requires soaking)
                     if (b.Status == BatchStatus.Planned && b.PlannedSoakAt.HasValue && !b.ActualSoakAt.HasValue)
@@ -305,7 +352,7 @@ public static class TaskEndpoints
                                 BatchId: b.Id,
                                 BatchNumber: b.BatchNumber,
                                 TaskNumber: $"tsk-{harvestDate:yyyyMMdd}-{EndpointHelpers.ToCode(EndpointHelpers.Tail(b.BatchNumber, 4))}",
-                                Name: "Harvest",
+                                Name: "To cut",
                                 Category: "harvest",
                                 Priority: "high",
                                 Trays: trays,
@@ -656,7 +703,42 @@ public static class TaskEndpoints
                 else
                 {
                     var step = task is null ? NextBatchStep(batch) : task.Category;
-                    switch (step)
+                    var growStages = task is null
+                        ? await GrowStages.ReadForBatchAsync(db, organizationId, batch.Id, cancellationToken).ConfigureAwait(false)
+                        : [];
+                    if (task is null && growStages.Count > 0)
+                    {
+                        if (batch.GrowStageIndex < 0 || batch.GrowStageIndex >= growStages.Count)
+                        {
+                            return TaskConflict("This batch is already at To cut.");
+                        }
+
+                        var stage = growStages[batch.GrowStageIndex];
+                        if (string.Equals(stage.Unit, "hours", StringComparison.OrdinalIgnoreCase) && batch.ActualSoakAt is null)
+                        {
+                            batch.Status = BatchStatus.Soaking;
+                            batch.ActualSoakAt = completedAt;
+                        }
+                        else if (batch.ActualSowAt is null)
+                        {
+                            batch.Status = BatchStatus.Germinating;
+                            batch.ActualSowAt = completedAt;
+                            batch.TrayCountStarted ??= batch.TrayCountPlanned;
+                        }
+                        else if (batch.GrowStageIndex < growStages.Count - 1)
+                        {
+                            batch.Status = BatchStatus.Growing;
+                            batch.ActualLightAt ??= completedAt;
+                        }
+
+                        batch.GrowStageIndex++;
+                        if (batch.GrowStageIndex >= growStages.Count)
+                        {
+                            batch.Status = BatchStatus.Harvesting;
+                            batch.ActualHarvestAt ??= completedAt;
+                        }
+                    }
+                    else switch (step)
                     {
                         case TaskCategory.Seeding when batch.Status == BatchStatus.Planned:
                             batch.Status = BatchStatus.Soaking;
@@ -1203,7 +1285,7 @@ public static class TaskEndpoints
             TaskCategory.Seeding => ("Pre-soak seed", TaskPriority.Medium, batch.PlannedSoakAt),
             TaskCategory.Germination => ("Plant and humidity dome", TaskPriority.High, batch.PlannedSowAt),
             TaskCategory.LightCycle => ("Under lights", TaskPriority.Medium, batch.PlannedLightAt),
-            TaskCategory.Harvest => ("Harvest", TaskPriority.High, batch.PlannedHarvestAt),
+            TaskCategory.Harvest => ("To cut", TaskPriority.High, batch.PlannedHarvestAt),
             _ => (string.Empty, TaskPriority.Medium, null),
         };
 

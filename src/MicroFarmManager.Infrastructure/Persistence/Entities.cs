@@ -417,6 +417,9 @@ public sealed class BatchRecord
 
     public BatchStatus Status { get; set; } = BatchStatus.Planned;
 
+    /// <summary>Open grow stage. Matches the stage count once the batch is at To cut.</summary>
+    public int GrowStageIndex { get; set; }
+
     public int TrayCountPlanned { get; set; }
 
     public int? TrayCountStarted { get; set; }
