@@ -70,10 +70,20 @@ public static class DeliveryEndpoints
                        (select count(*) from public.delivery_proofs p where p.sales_order_id = o.id)::int,
                        o.delivery_handback_reason, o.delivery_handback_at,
                        o.total_amount, o.currency, o.payment_status::text, {OrderPayments.PaidSql("o")},
-                       {string.Format(CultureInfo.InvariantCulture, TrayMovements.LiveTraysSql, "o")}, tm.dropped, tm.collected
+                       {string.Format(CultureInfo.InvariantCulture, TrayMovements.LiveTraysSql, "o")}, tm.dropped, tm.collected,
+                       o.delivery_latitude, o.delivery_longitude, o.delivery_geocode_partial, o.delivery_geocoded_place,
+                       o.delivery_leg_seconds, o.delivery_leg_meters,
+                       attempt.outcome, attempt.reason, attempt.driver_user_id
                 from public.sales_orders o
                 join public.customers c on c.id = o.customer_id
                 left join public.customer_tray_movements tm on tm.sales_order_id = o.id
+                left join lateral (
+                    select a.outcome, a.reason, a.driver_user_id
+                    from public.delivery_attempts a
+                    where a.sales_order_id = o.id and a.organization_id = o.organization_id
+                    order by a.created_at desc
+                    limit 1
+                ) attempt on true
                 where o.organization_id = @org_id
                   and (@all_facilities or o.facility_id = any(@facility_ids))
                   and (@facility_id is null or o.facility_id = @facility_id)
@@ -131,7 +141,16 @@ public static class DeliveryEndpoints
                     reader.GetDecimal(28),
                     reader.GetInt32(29),
                     reader.IsDBNull(30) ? null : reader.GetInt32(30),
-                    reader.IsDBNull(31) ? null : reader.GetInt32(31)));
+                    reader.IsDBNull(31) ? null : reader.GetInt32(31),
+                    reader.IsDBNull(32) ? null : reader.GetDouble(32),
+                    reader.IsDBNull(33) ? null : reader.GetDouble(33),
+                    reader.GetBoolean(34),
+                    Text(35),
+                    reader.IsDBNull(36) ? null : reader.GetInt32(36),
+                    reader.IsDBNull(37) ? null : reader.GetInt32(37),
+                    Text(38),
+                    Text(39),
+                    reader.IsDBNull(40) ? null : reader.GetGuid(40)));
             }
 
             return Results.Ok(EndpointPaging.Truncate(http, stops, MaxStops));
@@ -618,6 +637,7 @@ public static class DeliveryEndpoints
         .WithName("CorrectDeliveryTrays")
         .RequirePermission("orders:edit");
 
+        DeliveryRouting.Map(group);
         return app;
     }
 
@@ -717,7 +737,16 @@ public sealed record DeliveryStopResponse(
     decimal AmountPaid,
     int LiveTrays = 0,
     int? TraysDropped = null,
-    int? TraysCollected = null);
+    int? TraysCollected = null,
+    double? Latitude = null,
+    double? Longitude = null,
+    bool CheckAddress = false,
+    string? GeocodedPlace = null,
+    int? LegSeconds = null,
+    int? LegMeters = null,
+    string? AttemptOutcome = null,
+    string? AttemptReason = null,
+    Guid? AttemptByUserId = null);
 
 public sealed record DriverResponse(Guid UserId, string Name);
 
