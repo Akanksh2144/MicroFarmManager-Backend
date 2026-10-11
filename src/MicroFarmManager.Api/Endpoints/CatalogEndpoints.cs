@@ -1125,9 +1125,12 @@ public static class CatalogEndpoints
                     .ConfigureAwait(false);
             }
 
+            var createdStages = request.Stages is null
+                ? []
+                : await GrowStages.ReadForRecipeAsync(db, recipe.OrganizationId, recipe.Id, cancellationToken).ConfigureAwait(false);
             return Results.Created(
                 $"/api/v1/recipes/{recipe.Id}",
-                RecipeResponse.From(recipe) with { Stages = request.Stages ?? [] });
+                RecipeResponse.From(recipe) with { Stages = createdStages });
         })
         .WithName("CreateRecipe")
         .RequirePermission("recipes:create");
@@ -1216,7 +1219,7 @@ public static class CatalogEndpoints
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
 
             var seedMix = await ReadSeedMixAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
-            var stages = request.Stages ?? await GrowStages.ReadForRecipeAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
+            var stages = await GrowStages.ReadForRecipeAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
             return Results.Ok(RecipeResponse.From(recipe) with { SeedMix = seedMix, Stages = stages });
         })
         .WithName("UpdateRecipe")

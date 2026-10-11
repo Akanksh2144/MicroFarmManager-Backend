@@ -34,6 +34,7 @@ public static class GrowStages
             return $"A crop needs between 1 and {MaxStages} grow stages.";
         }
 
+        var colors = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var stage in stages)
         {
             var name = stage.Name?.Trim() ?? "";
@@ -65,6 +66,14 @@ public static class GrowStages
             {
                 return "Each grow stage needs a color like #65a30d.";
             }
+
+            var key = name.ToLowerInvariant();
+            if (colors.TryGetValue(key, out var existing) && existing != color)
+            {
+                return $"\"{name}\" can only have one color.";
+            }
+
+            colors[key] = color;
         }
 
         return null;
@@ -110,6 +119,52 @@ public static class GrowStages
                 cancellationToken).ConfigureAwait(false);
             position++;
         }
+
+        await SyncSharedColorsAsync(db, organizationId, stages, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The color belongs to the stage name for the farm. Saving one crop repaints every
+    /// recipe and batch that uses that name.
+    /// </summary>
+    public static async Task SyncSharedColorsAsync(
+        MicroFarmDbContext db,
+        Guid organizationId,
+        IReadOnlyList<GrowStageDto> stages,
+        CancellationToken cancellationToken)
+    {
+        var colors = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var stage in stages)
+        {
+            colors[stage.Name.Trim().ToLowerInvariant()] = stage.Color.Trim().ToLowerInvariant();
+        }
+
+        foreach (var (nameKey, color) in colors)
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                insert into public.grow_stage_colors (organization_id, name_key, color)
+                values ({organizationId}, {nameKey}, {color})
+                on conflict (organization_id, name_key) do update set color = excluded.color
+                """,
+                cancellationToken).ConfigureAwait(false);
+
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                update public.growing_recipe_stages
+                set color = {color}
+                where organization_id = {organizationId} and lower(btrim(name)) = {nameKey}
+                """,
+                cancellationToken).ConfigureAwait(false);
+
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                update public.batch_grow_stages
+                set color = {color}
+                where organization_id = {organizationId} and lower(btrim(name)) = {nameKey}
+                """,
+                cancellationToken).ConfigureAwait(false);
+        }
     }
 
     public static async Task CopyRecipeToBatchAsync(
@@ -138,11 +193,15 @@ public static class GrowStages
     {
         var rows = await db.Database.SqlQuery<StoredGrowStage>(
             $"""
-            select growing_recipe_id as "ParentId", position as "Position", name as "Name",
-                   amount as "Amount", unit as "Unit", color as "Color"
-            from public.growing_recipe_stages
-            where organization_id = {organizationId}
-            order by growing_recipe_id, position
+            select stage.growing_recipe_id as "ParentId", stage.position as "Position", stage.name as "Name",
+                   stage.amount as "Amount", stage.unit as "Unit",
+                   coalesce(legend.color, stage.color) as "Color"
+            from public.growing_recipe_stages as stage
+            left join public.grow_stage_colors as legend
+              on legend.organization_id = stage.organization_id
+             and legend.name_key = lower(btrim(stage.name))
+            where stage.organization_id = {organizationId}
+            order by stage.growing_recipe_id, stage.position
             """)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -158,11 +217,15 @@ public static class GrowStages
     {
         var rows = await db.Database.SqlQuery<StoredGrowStage>(
             $"""
-            select growing_recipe_id as "ParentId", position as "Position", name as "Name",
-                   amount as "Amount", unit as "Unit", color as "Color"
-            from public.growing_recipe_stages
-            where growing_recipe_id = {recipeId} and organization_id = {organizationId}
-            order by position
+            select stage.growing_recipe_id as "ParentId", stage.position as "Position", stage.name as "Name",
+                   stage.amount as "Amount", stage.unit as "Unit",
+                   coalesce(legend.color, stage.color) as "Color"
+            from public.growing_recipe_stages as stage
+            left join public.grow_stage_colors as legend
+              on legend.organization_id = stage.organization_id
+             and legend.name_key = lower(btrim(stage.name))
+            where stage.growing_recipe_id = {recipeId} and stage.organization_id = {organizationId}
+            order by stage.position
             """)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -178,11 +241,15 @@ public static class GrowStages
     {
         var rows = await db.Database.SqlQuery<StoredGrowStage>(
             $"""
-            select batch_id as "ParentId", position as "Position", name as "Name",
-                   amount as "Amount", unit as "Unit", color as "Color"
-            from public.batch_grow_stages
-            where batch_id = {batchId} and organization_id = {organizationId}
-            order by position
+            select stage.batch_id as "ParentId", stage.position as "Position", stage.name as "Name",
+                   stage.amount as "Amount", stage.unit as "Unit",
+                   coalesce(legend.color, stage.color) as "Color"
+            from public.batch_grow_stages as stage
+            left join public.grow_stage_colors as legend
+              on legend.organization_id = stage.organization_id
+             and legend.name_key = lower(btrim(stage.name))
+            where stage.batch_id = {batchId} and stage.organization_id = {organizationId}
+            order by stage.position
             """)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -204,11 +271,15 @@ public static class GrowStages
         var wanted = batchIds.ToHashSet();
         var rows = await db.Database.SqlQuery<StoredGrowStage>(
             $"""
-            select batch_id as "ParentId", position as "Position", name as "Name",
-                   amount as "Amount", unit as "Unit", color as "Color"
-            from public.batch_grow_stages
-            where organization_id = {organizationId}
-            order by batch_id, position
+            select stage.batch_id as "ParentId", stage.position as "Position", stage.name as "Name",
+                   stage.amount as "Amount", stage.unit as "Unit",
+                   coalesce(legend.color, stage.color) as "Color"
+            from public.batch_grow_stages as stage
+            left join public.grow_stage_colors as legend
+              on legend.organization_id = stage.organization_id
+             and legend.name_key = lower(btrim(stage.name))
+            where stage.organization_id = {organizationId}
+            order by stage.batch_id, stage.position
             """)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
