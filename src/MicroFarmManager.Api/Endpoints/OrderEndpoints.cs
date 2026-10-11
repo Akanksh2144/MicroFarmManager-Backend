@@ -217,7 +217,29 @@ public static partial class OrderEndpoints
                 return Results.NotFound();
             }
 
-            return Results.Ok(OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines));
+            var channel = (await OrderChannels.LoadAsync(db, [id], cancellationToken).ConfigureAwait(false)).GetValueOrDefault(id);
+            var proofs = await db.Database.SqlQuery<DeliveryProofRow>(
+                $"""
+                select proof_type as "ProofType", storage_path as "StoragePath", recipient_name as "RecipientName",
+                       notes as "Notes", captured_at as "CapturedAt"
+                from public.delivery_proofs
+                where sales_order_id = {id} and organization_id = {found.Order.OrganizationId}
+                order by captured_at
+                """)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            return Results.Ok(OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines) with
+            {
+                Channel = channel?.Channel ?? OrderChannels.Farm,
+                ExternalOrderName = channel?.ExternalOrderName,
+                Proofs = proofs.Select(proof => new DeliveryProofResponse(
+                    proof.ProofType,
+                    proof.StoragePath,
+                    proof.RecipientName,
+                    proof.Notes,
+                    proof.CapturedAt)).ToList(),
+            });
         })
         .WithName("GetOrder")
         .RequirePermission("orders:view");
@@ -1355,6 +1377,15 @@ public sealed record OrderDetailResponse(
     /// <summary>Set when an order is created: delivery day, minimum or credit concerns. None of them blocked the order.</summary>
     public IReadOnlyList<string>? Warnings { get; init; }
 
+    /// <summary>farm, tatsoi, shiso, shopify or woocommerce.</summary>
+    public string Channel { get; init; } = "farm";
+
+    /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>
+    public string? ExternalOrderName { get; init; }
+
+    /// <summary>Photos and signatures captured at the door. Empty until a driver records one.</summary>
+    public IReadOnlyList<DeliveryProofResponse> Proofs { get; init; } = [];
+
     public static OrderDetailResponse From(
         SalesOrderRecord record,
         string customerName,
@@ -1393,4 +1424,24 @@ public sealed record OrderDetailResponse(
         record.CreatedAt,
         record.UpdatedAt,
         record.CustomerLocationId);
+}
+
+public sealed record DeliveryProofResponse(
+    string ProofType,
+    string StoragePath,
+    string? RecipientName,
+    string? Notes,
+    DateTimeOffset CapturedAt);
+
+public sealed class DeliveryProofRow
+{
+    public string ProofType { get; set; } = string.Empty;
+
+    public string StoragePath { get; set; } = string.Empty;
+
+    public string? RecipientName { get; set; }
+
+    public string? Notes { get; set; }
+
+    public DateTimeOffset CapturedAt { get; set; }
 }

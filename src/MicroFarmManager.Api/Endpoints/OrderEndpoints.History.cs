@@ -197,10 +197,11 @@ internal static class OrderChannels
 {
     public const string Farm = "farm";
     public const string Tatsoi = "tatsoi";
+    public const string Shiso = "shiso";
     public const string Shopify = "shopify";
     public const string WooCommerce = "woocommerce";
 
-    public static readonly string[] All = [Farm, Tatsoi, Shopify, WooCommerce];
+    public static readonly string[] All = [Farm, Tatsoi, Shiso, Shopify, WooCommerce];
 
     /// <summary>Joins the storefront import, if any, as <c>imp</c> for an order aliased <c>so</c>.</summary>
     public const string ImportJoin = """
@@ -222,8 +223,11 @@ internal static class OrderChannels
     public const string ChannelSql = """
         (case when exists (select 1 from public.buyer_orders bo
                             where bo.sales_order_id = so.id and bo.organization_id = so.organization_id) then 'tatsoi'
+              when exists (select 1 from public.shiso_orders sho
+                            where sho.sales_order_id = so.id and sho.organization_id = so.organization_id) then 'shiso'
               when imp.provider in ('shopify', 'woocommerce') then imp.provider
               when so.order_number ~ '^(ts-|t[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'tatsoi'
+              when so.order_number ~ '^(h[0-9][0-9][0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'shiso'
               when so.order_number ~ '^(shopify-|shpf-|s[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'shopify'
               when so.order_number ~ '^(woo-|w[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'woocommerce'
               else 'farm' end)
