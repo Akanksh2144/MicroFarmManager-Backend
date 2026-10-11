@@ -207,10 +207,21 @@ public static class BatchEndpoints
 
             db.Batches.Add(batch);
 
-            return await EndpointHelpers.SaveAsync(
+            var saved = await EndpointHelpers.SaveAsync(
                 db,
                 () => Results.Created($"/api/v1/batches/{batch.Id}", BatchResponse.From(batch)),
                 cancellationToken).ConfigureAwait(false);
+            if (EndpointHelpers.IsSuccess(saved))
+            {
+                await GrowStages.CopyRecipeToBatchAsync(
+                    db,
+                    tenant.FarmId.Value,
+                    recipe.Id,
+                    batch.Id,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            return saved;
         })
         .WithName("CreateBatch")
         .RequirePermission("production:batch_create")

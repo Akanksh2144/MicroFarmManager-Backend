@@ -15,6 +15,9 @@ public sealed class OrganizationRecord
 
     public string? LogoUrl { get; set; }
 
+    /// <summary>Public URL of the wide photo shown with the farm. Null hides it.</summary>
+    public string? HeroImageUrl { get; set; }
+
     /// <summary>UPI ID buyers can pay directly and then report in Tatsoi.</summary>
     public string? UpiId { get; set; }
 
@@ -398,6 +401,24 @@ public sealed class SalesOrderLineRecord
     public Guid? UpdatedByUserId { get; set; }
 }
 
+/// <summary>One copied grow stage on a batch. The task list reads it with the batch, so it stays one query.</summary>
+public sealed class BatchGrowStageRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid BatchId { get; set; }
+
+    public short Position { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public decimal Amount { get; set; }
+
+    public string Unit { get; set; } = "days";
+}
+
 public sealed class BatchRecord
 {
     public Guid Id { get; set; }
@@ -413,6 +434,9 @@ public sealed class BatchRecord
     public string BatchNumber { get; set; } = string.Empty;
 
     public BatchStatus Status { get; set; } = BatchStatus.Planned;
+
+    /// <summary>Open grow stage. Matches the stage count once the batch is at To cut.</summary>
+    public int GrowStageIndex { get; set; }
 
     public int TrayCountPlanned { get; set; }
 

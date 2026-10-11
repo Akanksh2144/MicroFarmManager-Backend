@@ -38,6 +38,8 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<BatchRecord> Batches => Set<BatchRecord>();
 
+    public DbSet<BatchGrowStageRecord> BatchGrowStages => Set<BatchGrowStageRecord>();
+
     public DbSet<TaskRecord> Tasks => Set<TaskRecord>();
 
     public DbSet<ConsumableItemRecord> ConsumableItems => Set<ConsumableItemRecord>();
@@ -165,6 +167,14 @@ public sealed class MicroFarmDbContext : DbContext
             entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
             entity.Property(record => record.WasteGrams).HasDefaultValueSql("0.0");
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<BatchGrowStageRecord>(entity =>
+        {
+            entity.ToTable("batch_grow_stages");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.Amount).HasColumnType("numeric(6,1)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
