@@ -401,6 +401,24 @@ public sealed class SalesOrderLineRecord
     public Guid? UpdatedByUserId { get; set; }
 }
 
+/// <summary>One copied grow stage on a batch. The task list reads it with the batch, so it stays one query.</summary>
+public sealed class BatchGrowStageRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid BatchId { get; set; }
+
+    public short Position { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public decimal Amount { get; set; }
+
+    public string Unit { get; set; } = "days";
+}
+
 public sealed class BatchRecord
 {
     public Guid Id { get; set; }

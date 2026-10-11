@@ -174,6 +174,21 @@ public static class TaskEndpoints
                         x.Batch.ActualSowAt,
                         x.Batch.ActualLightAt,
                         x.Batch.ActualHarvestAt,
+                        StageCount = db.BatchGrowStages.Count(stage => stage.BatchId == x.Batch.Id),
+                        CurrentName = db.BatchGrowStages
+                            .Where(stage => stage.BatchId == x.Batch.Id && stage.Position == x.Batch.GrowStageIndex + 1)
+                            .Select(stage => stage.Name)
+                            .FirstOrDefault(),
+                        CurrentUnit = db.BatchGrowStages
+                            .Where(stage => stage.BatchId == x.Batch.Id && stage.Position == x.Batch.GrowStageIndex + 1)
+                            .Select(stage => stage.Unit)
+                            .FirstOrDefault(),
+                        LaterHours = db.BatchGrowStages
+                            .Where(stage => stage.BatchId == x.Batch.Id && stage.Position > x.Batch.GrowStageIndex + 1 && stage.Unit == "hours")
+                            .Sum(stage => (decimal?)stage.Amount) ?? 0m,
+                        LaterDays = db.BatchGrowStages
+                            .Where(stage => stage.BatchId == x.Batch.Id && stage.Position > x.Batch.GrowStageIndex + 1 && stage.Unit == "days")
+                            .Sum(stage => (decimal?)stage.Amount) ?? 0m,
                         Crop = db.CropVarieties.Where(v => v.Id == x.Batch.CropVarietyId)
                             .Join(db.Crops, v => v.CropId, c => c.Id, (v, c) => c.Name)
                             .FirstOrDefault(),
@@ -185,13 +200,6 @@ public static class TaskEndpoints
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false);
                 activeBatches = EndpointPaging.Truncate(http, activeBatches, MaxListRows);
-                var stageMap = activeBatches.Count == 0
-                    ? new Dictionary<Guid, List<GrowStageDto>>()
-                    : await GrowStages.ReadForBatchesAsync(
-                        db,
-                        activeBatches[0].OrganizationId,
-                        activeBatches.Select(batch => batch.Id).ToList(),
-                        cancellationToken).ConfigureAwait(false);
 
                 // Check which batch tasks already have persistent records
                 var existingBatchCategories = storedTasks
@@ -210,14 +218,17 @@ public static class TaskEndpoints
                         : (b.PlannedSowAt != default ? FarmClock.DateInZone(b.PlannedSowAt, zone).ToString("MMM d", CultureInfo.InvariantCulture) : "-");
                     var harvestDateStr = FarmClock.DateInZone(b.PlannedHarvestAt, zone).ToString("MMM d", CultureInfo.InvariantCulture);
 
-                    if (stageMap.TryGetValue(b.Id, out var growStages) && growStages.Count > 0)
+                    if (b.StageCount > 0)
                     {
-                        if (b.GrowStageIndex >= 0 && b.GrowStageIndex < growStages.Count)
+                        if (b.GrowStageIndex >= 0 && b.GrowStageIndex < b.StageCount && b.CurrentName is not null)
                         {
-                            var stage = growStages[b.GrowStageIndex];
-                            var dueAt = GrowStages.DueAt(growStages, b.GrowStageIndex, b.PlannedHarvestAt);
+                            var dueAt = b.PlannedHarvestAt
+                                - TimeSpan.FromHours((double)b.LaterHours)
+                                - TimeSpan.FromDays((double)b.LaterDays);
                             var dueDate = FarmClock.DateInZone(dueAt, zone);
-                            var stageCategory = GrowStages.CategoryLabel(stage, b.GrowStageIndex);
+                            var stageCategory = string.Equals(b.CurrentUnit, "hours", StringComparison.OrdinalIgnoreCase)
+                                ? "seeding"
+                                : b.GrowStageIndex == 0 ? "germination" : "light_cycle";
                             var alreadyStored = PgEnum.TryParse<TaskCategory>(stageCategory, out var categoryEnum)
                                 && existingBatchCategories.Contains((b.Id, categoryEnum));
                             if (dueDate <= horizon && !alreadyStored)
@@ -227,9 +238,9 @@ public static class TaskEndpoints
                                     BatchId: b.Id,
                                     BatchNumber: b.BatchNumber,
                                     TaskNumber: $"tsk-{dueDate:yyyyMMdd}-{EndpointHelpers.ToCode(EndpointHelpers.Tail(b.BatchNumber, 4))}",
-                                    Name: stage.Name,
+                                    Name: b.CurrentName,
                                     Category: stageCategory,
-                                    Priority: b.GrowStageIndex == growStages.Count - 1 ? "high" : "medium",
+                                    Priority: b.GrowStageIndex == b.StageCount - 1 ? "high" : "medium",
                                     Trays: b.TrayCountStarted ?? b.TrayCountPlanned,
                                     Crop: cropName,
                                     IsBlend: isBlend,
