@@ -99,6 +99,40 @@ public static class DeliveryPickup
 
         var row = loaded.Row!;
         var address = request.Address?.Trim();
+        if (request.Forget)
+        {
+            await SaveAsync(dataSource, tenant.FarmId.Value, row.Id, null, null, null, isOverride: false, cancellationToken)
+                .ConfigureAwait(false);
+            var collected = await PickedUpAsync(dataSource, tenant.FarmId.Value, row.Id, userId, day, cancellationToken)
+                .ConfigureAwait(false);
+            return Results.Ok(new PickupPointResponse(row.Id, row.Name, null, null, null, false, collected));
+        }
+
+        if (request.Latitude is double latitude && request.Longitude is double longitude)
+        {
+            if (latitude is < -90 or > 90 || longitude is < -180 or > 180)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Latitude), "Location is out of range.");
+            }
+
+            if (address is { Length: > MaxLabel })
+            {
+                return EndpointHelpers.Invalid(nameof(request.Address), "The pickup place must be 200 characters or fewer.");
+            }
+
+            var isOverride = request.IsOverride ?? !string.IsNullOrEmpty(address);
+            var label = !string.IsNullOrEmpty(address)
+                ? address
+                : isOverride
+                    ? row.Label ?? HubLabel(row)
+                    : HubLabel(row);
+            await SaveAsync(dataSource, tenant.FarmId.Value, row.Id, latitude, longitude, label, isOverride, cancellationToken)
+                .ConfigureAwait(false);
+            var collected = await PickedUpAsync(dataSource, tenant.FarmId.Value, row.Id, userId, day, cancellationToken)
+                .ConfigureAwait(false);
+            return Results.Ok(new PickupPointResponse(row.Id, row.Name, label, latitude, longitude, isOverride, collected));
+        }
+
         if (request.Clear || string.IsNullOrEmpty(address))
         {
             await SaveAsync(dataSource, tenant.FarmId.Value, row.Id, null, null, null, isOverride: false, cancellationToken)
@@ -131,6 +165,44 @@ public static class DeliveryPickup
             .ConfigureAwait(false);
         var pickedUp = await PickedUpAsync(dataSource, tenant.FarmId.Value, row.Id, userId, day, cancellationToken).ConfigureAwait(false);
         return Results.Ok(new PickupPointResponse(row.Id, row.Name, address, hit.Latitude, hit.Longitude, true, pickedUp));
+    }
+
+    /// <summary>Forward geocode of an address, or the street under a pin. The key stays here.</summary>
+    public static async Task<IResult> PlaceAsync(
+        string? address,
+        double? latitude,
+        double? longitude,
+        [FromServices] IGoogleRoutes google,
+        CancellationToken cancellationToken)
+    {
+        var typed = address?.Trim();
+        var hasPin = latitude is not null || longitude is not null;
+        if (string.IsNullOrEmpty(typed) && !hasPin)
+        {
+            return EndpointHelpers.Invalid(nameof(address), "Enter a place or a pin.");
+        }
+
+        if (hasPin && (latitude is null or < -90 or > 90 || longitude is null or < -180 or > 180))
+        {
+            return EndpointHelpers.Invalid(nameof(latitude), "Location is out of range.");
+        }
+
+        try
+        {
+            var hit = hasPin
+                ? await google.ReverseGeocodeAsync(new GeoPoint(latitude!.Value, longitude!.Value), cancellationToken).ConfigureAwait(false)
+                : await google.GeocodeAsync(typed!, cancellationToken).ConfigureAwait(false);
+            if (hit is null)
+            {
+                return EndpointHelpers.Invalid(nameof(address), "That place could not be found on the map.");
+            }
+
+            return Results.Ok(new PlaceResponse(hit.Latitude, hit.Longitude, hit.Place));
+        }
+        catch (GoogleRoutesException ex)
+        {
+            return GoogleProblem(ex);
+        }
     }
 
     public static async Task<IResult> TraceAsync(
@@ -353,6 +425,9 @@ public static class DeliveryPickup
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    private static string HubLabel(FacilityRow row) =>
+        row.Name.Length <= MaxLabel ? row.Name : row.Name[..MaxLabel];
+
     private static string AddressOf(FacilityRow row) =>
         string.Join(", ", new[] { row.Line1, row.Line2, row.City, row.State, row.Postal, row.Country }
             .Where(part => !string.IsNullOrWhiteSpace(part))
@@ -383,7 +458,16 @@ public static class DeliveryPickup
 
 public sealed record PickupDayRequest(DateOnly? Date, Guid? FacilityId);
 
-public sealed record SetPickupPointRequest(Guid? FacilityId, string? Address, bool Clear);
+public sealed record SetPickupPointRequest(
+    Guid? FacilityId,
+    string? Address,
+    bool Clear = false,
+    double? Latitude = null,
+    double? Longitude = null,
+    bool Forget = false,
+    bool? IsOverride = null);
+
+public sealed record PlaceResponse(double Latitude, double Longitude, string Place);
 
 public sealed record TracePathRequest(IReadOnlyList<RouteOrigin>? Points);
 

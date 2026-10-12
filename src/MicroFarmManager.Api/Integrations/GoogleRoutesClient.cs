@@ -26,6 +26,8 @@ public interface IGoogleRoutes
 {
     Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken);
 
+    Task<GeocodeHit?> ReverseGeocodeAsync(GeoPoint pin, CancellationToken cancellationToken);
+
     Task<DrivePath> DriveAsync(GeoPoint origin, GeoPoint destination, IReadOnlyList<GeoPoint> waypoints, CancellationToken cancellationToken);
 
     /// <summary>The driving road through these places, in the order given. An encoded overview polyline.</summary>
@@ -36,11 +38,15 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
 {
     private static readonly Uri BaseUri = new("https://maps.googleapis.com/maps/api/");
 
-    public async Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken)
+    public Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken) =>
+        LookupAsync("geocode/json?address=" + Uri.EscapeDataString(address) + "&key=" + Uri.EscapeDataString(Key()), address, cancellationToken);
+
+    public Task<GeocodeHit?> ReverseGeocodeAsync(GeoPoint pin, CancellationToken cancellationToken) =>
+        LookupAsync("geocode/json?latlng=" + Format(pin) + "&key=" + Uri.EscapeDataString(Key()), "Pinned place", cancellationToken);
+
+    private async Task<GeocodeHit?> LookupAsync(string path, string fallback, CancellationToken cancellationToken)
     {
-        using var json = await GetAsync(
-            "geocode/json?address=" + Uri.EscapeDataString(address) + "&key=" + Uri.EscapeDataString(Key()),
-            cancellationToken).ConfigureAwait(false);
+        using var json = await GetAsync(path, cancellationToken).ConfigureAwait(false);
         var status = json.RootElement.GetProperty("status").GetString();
         if (status is "ZERO_RESULTS")
         {
@@ -58,7 +64,7 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             location.GetProperty("lat").GetDouble(),
             location.GetProperty("lng").GetDouble(),
             result.TryGetProperty("partial_match", out var partial) && partial.GetBoolean(),
-            result.GetProperty("formatted_address").GetString() ?? address);
+            result.GetProperty("formatted_address").GetString() ?? fallback);
     }
 
     public async Task<DrivePath> DriveAsync(
