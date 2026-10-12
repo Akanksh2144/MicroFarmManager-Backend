@@ -141,6 +141,72 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.Equal("failed", await IntegrationDatabase.ScalarAsync<string>("select outcome from public.delivery_attempts where sales_order_id = @id", broughtBack));
     }
 
+    [IntegrationFact]
+    public async Task PickupPointOrdersTheDayAndRemembersItWasCollected()
+    {
+        var farm = await factory.CreateFarmAsync("pickup");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(6);
+        var (driver, driverId) = await InviteAsync(farm);
+        var facilityId = farm.RequireFacility();
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.facilities set address_line1 = @line where id = @id",
+            ("line", "pin:17.44,78.35"),
+            ("id", facilityId));
+
+        var before = factory.GoogleRoutes.GeocodeCalls;
+        var pickup = await driver.GetExpectingOkAsync($"/api/v1/deliveries/pickup?date={day:yyyy-MM-dd}");
+        Assert.Equal(facilityId, pickup.GetProperty("facilityId").GetGuid());
+        Assert.Equal(17.44, pickup.GetProperty("latitude").GetDouble(), 3);
+        Assert.Equal(78.35, pickup.GetProperty("longitude").GetDouble(), 3);
+        Assert.False(pickup.GetProperty("isOverride").GetBoolean());
+        Assert.False(pickup.GetProperty("pickedUp").GetBoolean());
+        Assert.Equal(before + 1, factory.GoogleRoutes.GeocodeCalls);
+
+        await driver.GetExpectingOkAsync($"/api/v1/deliveries/pickup?date={day:yyyy-MM-dd}");
+        Assert.Equal(before + 1, factory.GoogleRoutes.GeocodeCalls);
+
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var customerId = await farm.CreateCustomerAsync();
+        var orderId = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{orderId}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set delivery_address_line1 = @line where id = @id",
+            ("line", "pin:17.50,78.40"),
+            ("id", orderId));
+
+        await driver.PostExpectingAsync(
+            "/api/v1/deliveries/optimize",
+            new { date = day, origin = new { latitude = 0d, longitude = 0d } },
+            HttpStatusCode.OK);
+        var drive = factory.GoogleRoutes.Drives.Last();
+        Assert.Equal(17.44, drive.Origin.Latitude, 3);
+        Assert.Equal(78.35, drive.Origin.Longitude, 3);
+
+        var marked = await driver.PostExpectingAsync("/api/v1/deliveries/pickup", new { date = day }, HttpStatusCode.OK);
+        Assert.True(marked.GetProperty("pickedUp").GetBoolean());
+        var again = await driver.PostExpectingAsync("/api/v1/deliveries/pickup", new { date = day }, HttpStatusCode.OK);
+        Assert.True(again.GetProperty("pickedUp").GetBoolean());
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.delivery_pickups where driver_user_id = @id",
+            driverId));
+
+        var moved = await farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/deliveries/pickup-point",
+            new { address = "pin:12.90,77.60" },
+            HttpStatusCode.OK);
+        Assert.True(moved.GetProperty("isOverride").GetBoolean());
+        Assert.Equal(12.90, moved.GetProperty("latitude").GetDouble(), 3);
+
+        var cleared = await farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/deliveries/pickup-point",
+            new { clear = true },
+            HttpStatusCode.OK);
+        Assert.False(cleared.GetProperty("isOverride").GetBoolean());
+        Assert.Equal(17.44, cleared.GetProperty("latitude").GetDouble(), 3);
+    }
+
     private static async Task<Guid> CreateConfirmedOrderAsync(TestFarm farm, DateOnly day, Guid productId, Guid customerId)
     {
         var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
