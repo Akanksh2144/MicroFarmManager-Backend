@@ -20,6 +20,9 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
 
     public ConcurrentBag<DriveCall> Drives { get; } = [];
 
+    public Task<GeocodeHit?> ReverseGeocodeAsync(GeoPoint pin, CancellationToken cancellationToken) =>
+        Task.FromResult<GeocodeHit?>(new GeocodeHit(pin.Latitude, pin.Longitude, false, "Gate"));
+
     public Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref _geocodeCalls);

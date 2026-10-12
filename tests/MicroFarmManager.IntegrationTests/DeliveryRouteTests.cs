@@ -208,6 +208,35 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task APlacedPinIsKeptUntilItIsForgotten()
+    {
+        var farm = await factory.CreateFarmAsync("placed-pin");
+        var before = factory.GoogleRoutes.GeocodeCalls;
+        var placed = await farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/deliveries/pickup-point",
+            new { latitude = 17.41, longitude = 78.36 },
+            HttpStatusCode.OK);
+        Assert.False(placed.GetProperty("isOverride").GetBoolean());
+        Assert.Equal(17.41, placed.GetProperty("latitude").GetDouble(), 3);
+        Assert.Equal(78.36, placed.GetProperty("longitude").GetDouble(), 3);
+        Assert.Equal(before, factory.GoogleRoutes.GeocodeCalls);
+
+        var looked = await farm.Client.GetExpectingOkAsync("/api/v1/deliveries/place?address=pin:17.50,78.40");
+        Assert.Equal(17.50, looked.GetProperty("latitude").GetDouble(), 3);
+        var reversed = await farm.Client.GetExpectingOkAsync("/api/v1/deliveries/place?latitude=17.41&longitude=78.36");
+        Assert.Equal("Gate", reversed.GetProperty("place").GetString());
+
+        var forgotten = await farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/deliveries/pickup-point",
+            new { forget = true },
+            HttpStatusCode.OK);
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, forgotten.GetProperty("latitude").ValueKind);
+        Assert.False(forgotten.GetProperty("isOverride").GetBoolean());
+    }
+
+    [IntegrationFact]
     public async Task PathFollowsThePlacesInTheOrderTheyWereGiven()
     {
         var farm = await factory.CreateFarmAsync("path");

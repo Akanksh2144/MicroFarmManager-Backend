@@ -54,6 +54,10 @@ public static class DeliveryRouting
             .WithName("SetDeliveryPickupPoint")
             .RequirePermission("facilities:manage");
 
+        group.MapGet("/place", DeliveryPickup.PlaceAsync)
+            .WithName("PlaceDeliveryPin")
+            .RequirePermission("facilities:manage");
+
         group.MapPost("/path", DeliveryPickup.TraceAsync)
             .WithName("TraceDeliveryPath")
             .RequirePermission([.. Dispatchers, "deliveries:complete"]);
