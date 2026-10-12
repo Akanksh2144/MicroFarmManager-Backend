@@ -80,6 +80,14 @@ public sealed class FacilityRecord
 
     public bool IsActive { get; set; } = true;
 
+    public double? PickupLatitude { get; set; }
+
+    public double? PickupLongitude { get; set; }
+
+    public string? PickupLabel { get; set; }
+
+    public bool PickupIsOverride { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }

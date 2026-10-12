@@ -27,6 +27,9 @@ public interface IGoogleRoutes
     Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken);
 
     Task<DrivePath> DriveAsync(GeoPoint origin, GeoPoint destination, IReadOnlyList<GeoPoint> waypoints, CancellationToken cancellationToken);
+
+    /// <summary>The driving road through these places, in the order given. An encoded overview polyline.</summary>
+    Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken);
 }
 
 public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configuration) : IGoogleRoutes
@@ -94,6 +97,36 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             return new DriveLeg(duration.GetProperty("value").GetInt32(), leg.GetProperty("distance").GetProperty("value").GetInt32());
         }).ToList();
         return new DrivePath(order, legs);
+    }
+
+    public async Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    {
+        if (points.Count < 2)
+        {
+            throw new GoogleRoutesException("A road needs two places.");
+        }
+
+        var query = new List<string>
+        {
+            "origin=" + Format(points[0]),
+            "destination=" + Format(points[^1]),
+            "mode=driving",
+            "key=" + Uri.EscapeDataString(Key()),
+        };
+        if (points.Count > 2)
+        {
+            query.Add("waypoints=" + Uri.EscapeDataString(string.Join("|", points.Skip(1).Take(points.Count - 2).Select(Format))));
+        }
+
+        using var json = await GetAsync("directions/json?" + string.Join("&", query), cancellationToken).ConfigureAwait(false);
+        var status = json.RootElement.GetProperty("status").GetString();
+        if (status is not "OK" || json.RootElement.GetProperty("routes").GetArrayLength() == 0)
+        {
+            throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
+        }
+
+        return json.RootElement.GetProperty("routes")[0].GetProperty("overview_polyline").GetProperty("points").GetString()
+            ?? throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
     }
 
     private string Key() =>

@@ -44,5 +44,38 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
         return Task.FromResult(new DrivePath(Enumerable.Range(0, waypoints.Count).ToList(), legs));
     }
 
+    public Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken) =>
+        Task.FromResult(Encode(points));
+
+    private static string Encode(IReadOnlyList<GeoPoint> points)
+    {
+        var previousLat = 0;
+        var previousLng = 0;
+        var encoded = new System.Text.StringBuilder();
+        foreach (var point in points)
+        {
+            var lat = (int)Math.Round(point.Latitude * 1e5);
+            var lng = (int)Math.Round(point.Longitude * 1e5);
+            EncodeStep(lat - previousLat, encoded);
+            EncodeStep(lng - previousLng, encoded);
+            previousLat = lat;
+            previousLng = lng;
+        }
+
+        return encoded.ToString();
+    }
+
+    private static void EncodeStep(int value, System.Text.StringBuilder encoded)
+    {
+        var shifted = value < 0 ? ~(value << 1) : value << 1;
+        while (shifted >= 0x20)
+        {
+            encoded.Append((char)((0x20 | (shifted & 0x1f)) + 63));
+            shifted >>= 5;
+        }
+
+        encoded.Append((char)(shifted + 63));
+    }
+
     public sealed record DriveCall(GeoPoint Origin, GeoPoint Destination, IReadOnlyList<GeoPoint> Waypoints);
 }

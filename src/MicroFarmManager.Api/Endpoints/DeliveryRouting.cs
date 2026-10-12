@@ -41,6 +41,23 @@ public static class DeliveryRouting
             .RequirePermission([.. Dispatchers, "deliveries:complete"])
             .WithIdempotency();
 
+        group.MapGet("/pickup", DeliveryPickup.GetAsync)
+            .WithName("GetDeliveryPickup")
+            .RequirePermission("deliveries:view");
+
+        group.MapPost("/pickup", DeliveryPickup.MarkAsync)
+            .WithName("MarkDeliveryPickup")
+            .RequirePermission([.. Dispatchers, "deliveries:complete"])
+            .WithIdempotency();
+
+        group.MapPut("/pickup-point", DeliveryPickup.SetAsync)
+            .WithName("SetDeliveryPickupPoint")
+            .RequirePermission("facilities:manage");
+
+        group.MapPost("/path", DeliveryPickup.TraceAsync)
+            .WithName("TraceDeliveryPath")
+            .RequirePermission([.. Dispatchers, "deliveries:complete"]);
+
         return group;
     }
 
@@ -134,14 +151,22 @@ public static class DeliveryRouting
 
         var ordered = new List<RouteStop>();
         DrivePath? path = null;
+        var facilityIds = stops.Select(stop => stop.FacilityId).Distinct().Take(2).ToList();
+        var pickupOrigin = await DeliveryPickup.SavedOriginAsync(
+            dataSource,
+            orgId,
+            facilityIds.Count == 1 ? facilityIds[0] : null,
+            cancellationToken).ConfigureAwait(false);
+        var originLatitude = pickupOrigin?.Latitude ?? request.Origin.Latitude;
+        var originLongitude = pickupOrigin?.Longitude ?? request.Origin.Longitude;
         if (pool.Count > 0)
         {
-            var destination = pool.MaxBy(s => Meters(request.Origin.Latitude, request.Origin.Longitude, s.Latitude!.Value, s.Longitude!.Value))!;
+            var destination = pool.MaxBy(s => Meters(originLatitude, originLongitude, s.Latitude!.Value, s.Longitude!.Value))!;
             var waypoints = pool.Where(s => s.Id != destination.Id).ToList();
             try
             {
                 path = await google.DriveAsync(
-                    new GeoPoint(request.Origin.Latitude, request.Origin.Longitude),
+                    new GeoPoint(originLatitude, originLongitude),
                     new GeoPoint(destination.Latitude!.Value, destination.Longitude!.Value),
                     waypoints.Select(s => new GeoPoint(s.Latitude!.Value, s.Longitude!.Value)).ToList(),
                     cancellationToken).ConfigureAwait(false);

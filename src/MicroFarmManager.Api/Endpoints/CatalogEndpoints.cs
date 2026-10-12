@@ -172,11 +172,22 @@ public static class CatalogEndpoints
 
                 facility.Timezone = request.Timezone.Trim();
             }
+            var addressChanged = AddressChanged(facility.AddressLine1, request.AddressLine1)
+                || AddressChanged(facility.AddressLine2, request.AddressLine2)
+                || AddressChanged(facility.City, request.City)
+                || AddressChanged(facility.StateProvince, request.StateProvince)
+                || AddressChanged(facility.PostalCode, request.PostalCode);
             if (request.AddressLine1 is not null) facility.AddressLine1 = request.AddressLine1.Trim();
             if (request.AddressLine2 is not null) facility.AddressLine2 = request.AddressLine2.Trim();
             if (request.City is not null) facility.City = request.City.Trim();
             if (request.StateProvince is not null) facility.StateProvince = request.StateProvince.Trim();
             if (request.PostalCode is not null) facility.PostalCode = request.PostalCode.Trim();
+            if (addressChanged && !facility.PickupIsOverride)
+            {
+                facility.PickupLatitude = null;
+                facility.PickupLongitude = null;
+                facility.PickupLabel = null;
+            }
             if (request.IsPrimary == false && facility.IsPrimary)
             {
                 return EndpointHelpers.Invalid(nameof(request.IsPrimary), "Mark another facility as primary instead.");
@@ -664,6 +675,9 @@ public static class CatalogEndpoints
         environmentType = string.IsNullOrWhiteSpace(input) ? "indoor_controlled" : input.Trim().ToLowerInvariant();
         return EnvironmentTypes.Contains(environmentType);
     }
+
+    private static bool AddressChanged(string? current, string? incoming) =>
+        incoming is not null && !string.Equals(current?.Trim(), incoming.Trim(), StringComparison.Ordinal);
 
     private static async Task DemotePrimaryFacilitiesAsync(MicroFarmDbContext db, Guid organizationId, CancellationToken cancellationToken)
     {
@@ -1523,7 +1537,11 @@ public sealed record FacilityResponse(
     string? AddressLine2 = null,
     string? City = null,
     string? StateProvince = null,
-    string? PostalCode = null)
+    string? PostalCode = null,
+    double? PickupLatitude = null,
+    double? PickupLongitude = null,
+    string? PickupLabel = null,
+    bool PickupIsOverride = false)
 {
     public static FacilityResponse From(FacilityRecord record) => new(
         record.Id,
@@ -1537,7 +1555,11 @@ public sealed record FacilityResponse(
         record.AddressLine2,
         record.City,
         record.StateProvince,
-        record.PostalCode);
+        record.PostalCode,
+        record.PickupLatitude,
+        record.PickupLongitude,
+        record.PickupLabel,
+        record.PickupIsOverride);
 }
 
 public sealed record UpdateFacilityRequest
