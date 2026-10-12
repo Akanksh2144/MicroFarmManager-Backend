@@ -133,6 +133,46 @@ public static class DeliveryPickup
         return Results.Ok(new PickupPointResponse(row.Id, row.Name, address, hit.Latitude, hit.Longitude, true, pickedUp));
     }
 
+    public static async Task<IResult> TraceAsync(
+        TracePathRequest request,
+        [FromServices] IGoogleRoutes google,
+        CancellationToken cancellationToken)
+    {
+        var points = request.Points;
+        if (points is null || points.Count < 2)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Points), "A road needs two places.");
+        }
+
+        if (points.Count > 27)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Points), "That is more places than one road can hold.");
+        }
+
+        foreach (var point in points)
+        {
+            if (point.Latitude is < -90 or > 90 || point.Longitude is < -180 or > 180)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Points), "Location is out of range.");
+            }
+        }
+
+        try
+        {
+            var overview = await google.TraceAsync(
+                points.Select(point => new GeoPoint(point.Latitude, point.Longitude)).ToList(),
+                cancellationToken).ConfigureAwait(false);
+            return Results.Ok(new TracePathResponse(overview));
+        }
+        catch (GoogleRoutesException ex)
+        {
+            return Results.Problem(
+                title: "Road not drawn",
+                detail: ex.Message,
+                statusCode: ex.Status is null ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status502BadGateway);
+        }
+    }
+
     /// <summary>Coordinates already saved for this driver's stops, when the hub has been placed.</summary>
     public static async Task<GeoPoint?> SavedOriginAsync(
         NpgsqlDataSource dataSource,
@@ -344,6 +384,10 @@ public static class DeliveryPickup
 public sealed record PickupDayRequest(DateOnly? Date, Guid? FacilityId);
 
 public sealed record SetPickupPointRequest(Guid? FacilityId, string? Address, bool Clear);
+
+public sealed record TracePathRequest(IReadOnlyList<RouteOrigin>? Points);
+
+public sealed record TracePathResponse(string Overview);
 
 public sealed record PickupPointResponse(
     Guid FacilityId,

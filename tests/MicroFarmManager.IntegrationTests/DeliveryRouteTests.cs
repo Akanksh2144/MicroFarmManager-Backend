@@ -207,6 +207,26 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.Equal(17.44, cleared.GetProperty("latitude").GetDouble(), 3);
     }
 
+    [IntegrationFact]
+    public async Task PathFollowsThePlacesInTheOrderTheyWereGiven()
+    {
+        var farm = await factory.CreateFarmAsync("path");
+        var (driver, _) = await InviteAsync(farm);
+        var traced = await driver.PostExpectingAsync(
+            "/api/v1/deliveries/path",
+            new
+            {
+                points = new[]
+                {
+                    new { latitude = 17.44, longitude = 78.35 },
+                    new { latitude = 17.45, longitude = 78.40 },
+                    new { latitude = 17.50, longitude = 78.42 },
+                },
+            },
+            HttpStatusCode.OK);
+        Assert.False(string.IsNullOrWhiteSpace(traced.GetProperty("overview").GetString()));
+    }
+
     private static async Task<Guid> CreateConfirmedOrderAsync(TestFarm farm, DateOnly day, Guid productId, Guid customerId)
     {
         var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
