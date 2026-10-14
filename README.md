@@ -25,7 +25,7 @@ tests/
 ## Implemented API Surface (`/api/v1`)
 
 ### 1. Catalog & Recipes
-- `GET /api/v1/catalog/enums`: PostgreSQL enum values (tray sizes, mediums, statuses, categories).
+- `GET /api/v1/reference/enums`: PostgreSQL enum values (tray sizes, mediums, statuses, categories).
 - `GET /api/v1/catalog/crops`: Active crops and botanical names.
 - `GET /api/v1/catalog/crops/{id}/varieties`: Crop cultivars, SKU codes, and seeds per gram.
 - `GET /api/v1/catalog/recipes`: Growing recipes with soak, blackout, light, and yield profiles.
@@ -41,7 +41,7 @@ tests/
 - `GET /api/v1/orders`: Search and filter orders by status, customer, date range.
 - `GET /api/v1/orders/{id}`: Order detail with order lines and fulfillment state.
 - `POST /api/v1/orders`: Atomic sales order creation with validated line items.
-- `PATCH /api/v1/orders/{id}/status`: Lifecycle transitions (`draft` -> `confirmed` -> `in_preparation` -> `packed` -> `out_for_delivery` -> `delivered`).
+- `POST /api/v1/orders/{id}/status`: Lifecycle transitions (`draft` -> `confirmed` -> `in_preparation` -> `packed` -> `out_for_delivery` -> `delivered`).
 - `POST /api/v1/orders/{id}/cancel`: Cancellation guard.
 
 ### 4. Production Planning & Batches
@@ -52,7 +52,8 @@ tests/
 - `POST /api/v1/batches`: Manual batch scheduling.
 
 ### 5. Daily Tasks & Operations
-- `GET /api/v1/tasks/daily-dashboard`: Daily work queue (soak, sow, light, harvest) synthesized from active batches and persistent tasks, with seed preparation requirements.
+- `GET /api/v1/tasks`: Daily and upcoming work.
+- `GET /api/v1/tasks/seed-prep`: Seed preparation requirements for the tasks that need it.
 - `POST /api/v1/tasks`: Schedule operational floor tasks.
 - `POST /api/v1/tasks/{id}/complete`: Record task completion and actual yields.
 - `POST /api/v1/tasks/{id}/reschedule`: Update task due date and scheduled window.
