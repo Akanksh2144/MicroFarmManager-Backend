@@ -26,9 +26,9 @@ tests/
 
 ### 1. Catalog & Recipes
 - `GET /api/v1/reference/enums`: PostgreSQL enum values (tray sizes, mediums, statuses, categories).
-- `GET /api/v1/catalog/crops`: Active crops and botanical names.
-- `GET /api/v1/catalog/crops/{id}/varieties`: Crop cultivars, SKU codes, and seeds per gram.
-- `GET /api/v1/catalog/recipes`: Growing recipes with soak, blackout, light, and yield profiles.
+- `GET /api/v1/crops`: Active crops and botanical names.
+- `GET /api/v1/varieties?cropId=`: Crop cultivars, SKU codes, and seeds per gram.
+- `GET /api/v1/recipes`: Growing recipes with soak, blackout, light, and yield profiles.
 
 ### 2. Customers & Accounts
 - `GET /api/v1/customers`: List customers with type, search, and active filters.
