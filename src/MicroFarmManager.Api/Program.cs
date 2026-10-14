@@ -282,6 +282,8 @@ app.MapStarterCatalogEndpoints();
 app.MapCustomerEndpoints();
 app.MapOrderEndpoints();
 app.MapBatchEndpoints();
+app.MapSurplusEndpoints();
+app.MapStandingOrderEndpoints();
 app.MapPlanningEndpoints();
 app.MapTaskEndpoints();
 app.MapInventoryEndpoints();

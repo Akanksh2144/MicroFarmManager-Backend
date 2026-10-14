@@ -972,3 +972,107 @@ public sealed class ProductionPlanVersionRecord
 
     public DateTimeOffset UpdatedAt { get; set; }
 }
+
+public sealed class BatchLossRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public Guid BatchId { get; set; }
+
+    public int TraysLost { get; set; }
+
+    public string Reason { get; set; } = string.Empty;
+
+    public string? Notes { get; set; }
+
+    public bool TerminatedBatch { get; set; }
+
+    public Guid? LoggedByUserId { get; set; }
+
+    public DateTimeOffset LoggedAt { get; set; }
+}
+
+public sealed class SurplusLotRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public Guid BatchId { get; set; }
+
+    public string Kind { get; set; } = string.Empty;
+
+    public decimal Quantity { get; set; }
+
+    public string Unit { get; set; } = string.Empty;
+
+    public string? Location { get; set; }
+
+    public string Status { get; set; } = "available";
+
+    public string? Note { get; set; }
+
+    public Guid? CreatedByUserId { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
+public sealed class StandingOrderRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid CustomerId { get; set; }
+
+    public string Cadence { get; set; } = "weekly";
+
+    public string[] DeliveryDays { get; set; } = [];
+
+    public string? WindowLabel { get; set; }
+
+    public string Status { get; set; } = "active";
+
+    public DateOnly NextDeliveryDate { get; set; }
+
+    public bool AutoGenerateBatches { get; set; }
+
+    public Guid? CreatedByUserId { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+}
+
+public sealed class StandingOrderLineRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid StandingOrderId { get; set; }
+
+    public Guid? ProductId { get; set; }
+
+    public string Description { get; set; } = string.Empty;
+
+    public decimal Quantity { get; set; }
+
+    public string Unit { get; set; } = string.Empty;
+
+    public decimal UnitPrice { get; set; }
+
+    public short Position { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+}
