@@ -37,12 +37,12 @@ public static class LabelOptions
         };
 
     /// <summary>Detail lines in the order they print. The crop or product name always prints.</summary>
-    public static readonly string[] TrayFields = ["batch", "trays", "sow", "harvest", "density", "seed_lot", "location"];
+    public static readonly string[] TrayFields = ["batch", "trays", "sow", "harvest", "customer", "density", "seed_lot", "location"];
 
     public static readonly string[] PackFields = ["weight", "lot", "packed", "best_by", "harvest_lot", "farm"];
 
     public static readonly LabelSettings Defaults = new(
-        new LabelLayout("qr_text", "medium", ["batch", "trays", "sow", "harvest"]),
+        new LabelLayout("qr_text", "medium", ["batch", "trays", "sow", "harvest", "customer"]),
         new LabelLayout("qr_text", "medium", ["weight", "lot", "packed", "best_by", "farm"]),
         OnePerPage: true);
 

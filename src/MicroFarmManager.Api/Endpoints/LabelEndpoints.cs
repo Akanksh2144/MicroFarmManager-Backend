@@ -242,6 +242,12 @@ public static class LabelEndpoints
             }
         }
 
+        var customers = new Dictionary<Guid, string>();
+        if (layout.Fields.Contains("customer") && batches.Count > 0)
+        {
+            customers = await CustomersForHarvestDayAsync(db, batches, farm.TimeZone, cancellationToken).ConfigureAwait(false);
+        }
+
         return batches.ToDictionary(batch => batch.Id, batch =>
         {
             var trays = batch.TrayCountStarted ?? batch.TrayCountPlanned;
@@ -265,6 +271,9 @@ public static class LabelEndpoints
                         case "harvest":
                             lines.Add($"Harvest {farm.Day(batch.ActualHarvestAt ?? batch.PlannedHarvestAt)}");
                             break;
+                        case "customer" when customers.TryGetValue(batch.Id, out var customer):
+                            lines.Add(customer);
+                            break;
                         case "density" when batch.SeedDensityGrams > 0:
                             lines.Add($"{farm.Grams(batch.SeedDensityGrams)} seed / tray");
                             break;
@@ -280,6 +289,76 @@ public static class LabelEndpoints
                 return new LabelContent(batch.RecipeName, lines, qr);
             });
         });
+    }
+
+    /// <summary>
+    /// Customers with an open order at this facility, for this crop, due on the batch's harvest day.
+    /// Several names share one line. No matching order leaves the line off.
+    /// </summary>
+    private static async Task<Dictionary<Guid, string>> CustomersForHarvestDayAsync(
+        MicroFarmDbContext db,
+        List<BatchRecord> batches,
+        string timeZone,
+        CancellationToken cancellationToken)
+    {
+        var harvestDay = batches.ToDictionary(
+            batch => batch.Id,
+            batch => FarmClock.DateInZone(batch.ActualHarvestAt ?? batch.PlannedHarvestAt, timeZone));
+        var cropIds = batches.Where(batch => batch.CropVarietyId != null).Select(batch => batch.CropVarietyId!.Value).Distinct().ToList();
+        if (cropIds.Count == 0)
+        {
+            return [];
+        }
+
+        var facilityIds = batches.Select(batch => batch.FacilityId).Distinct().ToList();
+        var dates = harvestDay.Values.Distinct().ToList();
+        var open = new[]
+        {
+            SalesOrderStatus.Confirmed,
+            SalesOrderStatus.InPreparation,
+            SalesOrderStatus.Packed,
+            SalesOrderStatus.OutForDelivery,
+        };
+        var rows = await (
+            from order in db.SalesOrders.AsNoTracking()
+            join line in db.SalesOrderLines.AsNoTracking() on order.Id equals line.SalesOrderId
+            join product in db.Products.AsNoTracking() on line.ProductId equals (Guid?)product.Id
+            join customer in db.Customers.AsNoTracking() on order.CustomerId equals customer.Id
+            where facilityIds.Contains(order.FacilityId)
+                && open.Contains(order.Status)
+                && product.CropVarietyId != null
+                && cropIds.Contains(product.CropVarietyId.Value)
+                && dates.Contains(order.TargetDeliveryDate)
+            select new
+            {
+                order.FacilityId,
+                order.TargetDeliveryDate,
+                CropVarietyId = product.CropVarietyId!.Value,
+                customer.Name,
+            }).ToListAsync(cancellationToken).ConfigureAwait(false);
+
+        var names = new Dictionary<Guid, string>();
+        foreach (var batch in batches)
+        {
+            if (batch.CropVarietyId is null)
+            {
+                continue;
+            }
+
+            var day = harvestDay[batch.Id];
+            var matched = rows
+                .Where(row => row.FacilityId == batch.FacilityId && row.TargetDeliveryDate == day && row.CropVarietyId == batch.CropVarietyId && row.Name.Length > 0)
+                .Select(row => row.Name)
+                .Distinct(StringComparer.Ordinal)
+                .Order(StringComparer.Ordinal)
+                .ToList();
+            if (matched.Count > 0)
+            {
+                names[batch.Id] = string.Join(", ", matched);
+            }
+        }
+
+        return names;
     }
 
     /// <summary>Grow zones each batch's trays sit on. Most trays are never shelved, so this is often empty.</summary>
