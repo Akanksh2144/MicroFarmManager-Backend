@@ -218,14 +218,17 @@ public static partial class OrderEndpoints
             }
 
             var channel = (await OrderChannels.LoadAsync(db, [id], cancellationToken).ConfigureAwait(false)).GetValueOrDefault(id);
-            var proofs = await db.Database.SqlQuery<DeliveryProofRow>(
+            var proofs = await db.Database.SqlQueryRaw<DeliveryProofRow>(
                 $"""
+                {CallerClaimInterceptor.ReadOnlyTag}
                 select proof_type as "ProofType", storage_path as "StoragePath", recipient_name as "RecipientName",
                        notes as "Notes", captured_at as "CapturedAt"
                 from public.delivery_proofs
-                where sales_order_id = {id} and organization_id = {found.Order.OrganizationId}
+                where sales_order_id = @order_id and organization_id = @org_id
                 order by captured_at
-                """)
+                """,
+                new NpgsqlParameter("order_id", id),
+                new NpgsqlParameter("org_id", found.Order.OrganizationId))
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
