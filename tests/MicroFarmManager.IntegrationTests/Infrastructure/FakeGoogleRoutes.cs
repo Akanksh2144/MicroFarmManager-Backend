@@ -18,7 +18,7 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
 
     public int GeocodeCalls => _geocodeCalls;
 
-    public ConcurrentBag<DriveCall> Drives { get; } = [];
+    public ConcurrentQueue<DriveCall> Drives { get; } = [];
 
     public Task<GeocodeHit?> ReverseGeocodeAsync(GeoPoint pin, CancellationToken cancellationToken) =>
         Task.FromResult<GeocodeHit?>(new GeocodeHit(pin.Latitude, pin.Longitude, false, "Gate"));
@@ -42,7 +42,7 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
 
     public Task<DrivePath> DriveAsync(GeoPoint origin, GeoPoint destination, IReadOnlyList<GeoPoint> waypoints, CancellationToken cancellationToken)
     {
-        Drives.Add(new DriveCall(origin, destination, waypoints.ToList()));
+        Drives.Enqueue(new DriveCall(origin, destination, waypoints.ToList()));
         var legs = Enumerable.Range(0, waypoints.Count + 1).Select(_ => new DriveLeg(480, 1200)).ToList();
         return Task.FromResult(new DrivePath(Enumerable.Range(0, waypoints.Count).ToList(), legs));
     }

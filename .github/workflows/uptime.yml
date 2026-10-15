@@ -1,10 +1,9 @@
 name: Uptime check
 
-# Fallback only: GitHub delays scheduled runs by hours. The primary monitor is the
-# external /health check described in docs/operations.md. A failed run emails the owner.
+# Manual probe only. The every-10-minute schedule was removed because it spent the
+# GitHub-hosted minute quota. The primary monitor is the external /health check
+# described in docs/operations.md.
 on:
-  schedule:
-    - cron: '*/10 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -16,7 +15,7 @@ concurrency:
 
 jobs:
   probe:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, microfarm]
     timeout-minutes: 5
     steps:
       - name: API health (/health)
