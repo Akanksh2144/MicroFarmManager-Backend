@@ -668,6 +668,137 @@ public static class BatchEndpoints
         .WithName("DeleteBatch")
         .RequirePermission("production:batch_terminate");
 
+        group.MapGet("/losses", async (
+            HttpContext http,
+            [FromServices] MicroFarmDbContext db,
+            CancellationToken cancellationToken) =>
+        {
+            var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+            var losses = await db.BatchLosses
+                .AsNoTracking()
+                .OrderByDescending(loss => loss.LoggedAt)
+                .ThenBy(loss => loss.Id)
+                .Take(500)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (!scope.AllFacilities)
+            {
+                losses = losses.Where(loss => scope.Allows(loss.FacilityId)).ToList();
+            }
+
+            var batchIds = losses.Select(loss => loss.BatchId).Distinct().ToArray();
+            var batches = await db.Batches
+                .AsNoTracking()
+                .Where(batch => batchIds.Contains(batch.Id))
+                .ToDictionaryAsync(batch => batch.Id, cancellationToken)
+                .ConfigureAwait(false);
+
+            return Results.Ok(losses.Select(loss => BatchLossResponse.From(loss, batches.GetValueOrDefault(loss.BatchId))).ToList());
+        })
+        .WithName("ListBatchLosses")
+        .RequirePermission("production:batch_view");
+
+        group.MapPost("/{id:guid}/losses", async (
+            Guid id,
+            RecordBatchLossRequest request,
+            ClaimsPrincipal user,
+            HttpContext http,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
+            CancellationToken cancellationToken) =>
+        {
+            var batch = await db.Batches
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (batch is null || !await InScopeAsync(http, batch, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.NotFound();
+            }
+
+            if (RejectClosed(batch, "culled") is { } closed)
+            {
+                return closed;
+            }
+
+            if (request.TraysLost <= 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.TraysLost), "Trays lost must be greater than zero.");
+            }
+
+            if (string.IsNullOrWhiteSpace(request.Reason))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Reason), "A reason is required.");
+            }
+
+            var onBatch = batch.TrayCountStarted ?? batch.TrayCountPlanned;
+            if (request.TraysLost > onBatch)
+            {
+                return EndpointHelpers.Invalid(nameof(request.TraysLost), $"Only {onBatch} trays are still on this batch.");
+            }
+
+            var remaining = onBatch - request.TraysLost;
+            var terminates = remaining == 0;
+            var reason = request.Reason.Trim();
+            var notes = string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim();
+            if (!string.IsNullOrWhiteSpace(notes))
+            {
+                reason = $"{reason} — {notes}";
+            }
+
+            batch.TrayCountStarted = remaining;
+            batch.UpdatedByUserId = OrganizationAuthorization.CallerId(user);
+            if (terminates)
+            {
+                batch.Status = BatchStatus.Terminated;
+                batch.TerminationReason = reason;
+                batch.CompletedAt = DateTimeOffset.UtcNow;
+            }
+            else if (remaining > 0)
+            {
+                var expected = Math.Round(batch.ExpectedYieldPerTrayGrams * remaining, 1);
+                if (expected > 0)
+                {
+                    batch.ExpectedYieldTotalGrams = expected;
+                }
+            }
+
+            var loss = new BatchLossRecord
+            {
+                Id = Guid.NewGuid(),
+                OrganizationId = tenant.FarmId.Value,
+                FacilityId = batch.FacilityId,
+                BatchId = batch.Id,
+                TraysLost = request.TraysLost,
+                Reason = request.Reason.Trim(),
+                Notes = notes,
+                TerminatedBatch = terminates,
+                LoggedByUserId = OrganizationAuthorization.CallerId(user),
+            };
+            db.BatchLosses.Add(loss);
+
+            return await EndpointHelpers.SaveAsync(
+                db,
+                () =>
+                {
+                    realtime.Publish(tenant.FarmId.Value, "batch.updated", new
+                    {
+                        batchId = batch.Id,
+                        batchNumber = batch.BatchNumber,
+                        facilityId = batch.FacilityId,
+                        status = PgEnum.Label(batch.Status),
+                        action = terminates ? "terminated" : "culled",
+                        traysLost = request.TraysLost,
+                    });
+                    return Results.Ok(new RecordBatchLossResponse(BatchLossResponse.From(loss, batch), BatchResponse.From(batch)));
+                },
+                cancellationToken).ConfigureAwait(false);
+        })
+        .WithName("RecordBatchLoss")
+        .RequirePermission("production:cull_record", "production:batch_terminate")
+        .WithIdempotency();
+
         return app;
     }
 
@@ -805,6 +936,40 @@ public sealed record TerminateBatchRequest
 
     public decimal? WasteGrams { get; init; }
 }
+
+public sealed record RecordBatchLossRequest
+{
+    public int TraysLost { get; init; }
+
+    public string Reason { get; init; } = string.Empty;
+
+    public string? Notes { get; init; }
+}
+
+public sealed record BatchLossResponse(
+    Guid Id,
+    Guid BatchId,
+    string? BatchNumber,
+    string? CropName,
+    int TraysLost,
+    string Reason,
+    string? Notes,
+    bool TerminatedBatch,
+    DateTimeOffset LoggedAt)
+{
+    public static BatchLossResponse From(BatchLossRecord loss, BatchRecord? batch) => new(
+        loss.Id,
+        loss.BatchId,
+        batch?.BatchNumber,
+        batch?.RecipeName,
+        loss.TraysLost,
+        loss.Reason,
+        loss.Notes,
+        loss.TerminatedBatch,
+        loss.LoggedAt == default ? DateTimeOffset.UtcNow : loss.LoggedAt);
+}
+
+public sealed record RecordBatchLossResponse(BatchLossResponse Loss, BatchResponse Batch);
 
 public sealed record UpdateBatchRequest
 {

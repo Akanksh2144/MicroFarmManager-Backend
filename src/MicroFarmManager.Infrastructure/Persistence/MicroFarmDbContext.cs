@@ -68,6 +68,14 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<ProductionPlanVersionRecord> ProductionPlanVersions => Set<ProductionPlanVersionRecord>();
 
+    public DbSet<BatchLossRecord> BatchLosses => Set<BatchLossRecord>();
+
+    public DbSet<SurplusLotRecord> SurplusLots => Set<SurplusLotRecord>();
+
+    public DbSet<StandingOrderRecord> StandingOrders => Set<StandingOrderRecord>();
+
+    public DbSet<StandingOrderLineRecord> StandingOrderLines => Set<StandingOrderLineRecord>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -339,6 +347,44 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Summary).HasColumnType("jsonb");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<BatchLossRecord>(entity =>
+        {
+            entity.ToTable("batch_losses");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.LoggedAt).HasDefaultValueSql("now()");
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<SurplusLotRecord>(entity =>
+        {
+            entity.ToTable("surplus_lots");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.Quantity).HasPrecision(10, 2);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<StandingOrderRecord>(entity =>
+        {
+            entity.ToTable("customer_standing_orders");
+            entity.HasKey(record => record.Id);
+            entity.HasAlternateKey(record => new { record.Id, record.OrganizationId });
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<StandingOrderLineRecord>(entity =>
+        {
+            entity.ToTable("customer_standing_order_lines");
+            entity.HasKey(record => record.Id);
+            entity.Property(record => record.Quantity).HasPrecision(10, 2);
+            entity.Property(record => record.UnitPrice).HasPrecision(12, 2);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+            entity.HasOne<StandingOrderRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.StandingOrderId, record.OrganizationId })
+                .HasPrincipalKey(order => new { order.Id, order.OrganizationId })
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         foreach (var entityType in modelBuilder.Model.GetEntityTypes())
