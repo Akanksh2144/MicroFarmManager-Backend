@@ -31,7 +31,7 @@ public sealed class CatalogSeedingTests(ApiFactory factory)
         Assert.All(recipes.EnumerateArray(), recipe => Assert.True(recipe.GetProperty("isDefault").GetBoolean()));
 
         var products = await farm.Client.GetExpectingOkAsync("/api/v1/products");
-        Assert.Contains(products.EnumerateArray(), product => product.Text("sku") == "sun-200g");
+        Assert.Contains(products.EnumerateArray(), product => product.Text("sku") == "mg-sunflower");
     }
 
     [IntegrationFact]
@@ -50,11 +50,11 @@ public sealed class CatalogSeedingTests(ApiFactory factory)
     {
         var farm = await factory.CreateFarmAsync("custom");
         await farm.Client.PostExpectingAsync(
-            "/api/v1/catalog/fork-starter", new { templateIds = new[] { "tpl-sunflower" } }, HttpStatusCode.OK);
+            "/api/v1/catalog/fork-starter", new { templateIds = new[] { "tpl-mg-sunflower" } }, HttpStatusCode.OK);
 
         var created = await farm.Client.PostExpectingAsync("/api/v1/catalog/custom-entry", new
         {
-            cropName = "black oil sunflower",
+            cropName = "sunflower shoots",
             varietyName = "Russian Mammoth",
             seedDensityGrams = 110m,
             germinationDays = 3m,
