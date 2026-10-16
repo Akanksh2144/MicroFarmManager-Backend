@@ -205,6 +205,16 @@ public static partial class OrganizationEndpoints
             organization.OrderCode = request.OrderCode.Trim().ToLowerInvariant();
         }
 
+        if (string.Equals(request.BrandedAppStatus, "pending", StringComparison.OrdinalIgnoreCase))
+        {
+            if (organization.BrandedAppStatus == "active")
+            {
+                return EndpointHelpers.Invalid(nameof(request.BrandedAppStatus), "The branded app add-on is already on.");
+            }
+
+            organization.BrandedAppStatus = "pending";
+        }
+
         if (OrganizationAuthorization.CallerId(user) is { } userId)
         {
             organization.UpdatedByUserId = userId;
@@ -1370,6 +1380,12 @@ public static partial class OrganizationSettingsValidator
             errors[nameof(request.OrderCode)] = ["Use 2 to 4 letters or digits, starting with a letter, like GRN."];
         }
 
+        if (request.BrandedAppStatus is not null
+            && !string.Equals(request.BrandedAppStatus, "pending", StringComparison.OrdinalIgnoreCase))
+        {
+            errors[nameof(request.BrandedAppStatus)] = ["You can request the branded app. Turning it on happens after it is approved."];
+        }
+
         return errors;
     }
 
@@ -1424,6 +1440,9 @@ public sealed record UpdateOrganizationRequest
 
     /// <summary>2 to 4 letters or digits starting with a letter; starts every new invoice number. Unique across farms (409 when taken).</summary>
     public string? OrderCode { get; init; }
+
+    /// <summary>Only "pending" is accepted: the farm is asking for the branded app add-on.</summary>
+    public string? BrandedAppStatus { get; init; }
 }
 
 public sealed record OrganizationResponse(
@@ -1443,7 +1462,8 @@ public sealed record OrganizationResponse(
     string? ContactEmail = null,
     string? TaxId = null,
     string? OrderCode = null,
-    string? HeroImageUrl = null)
+    string? HeroImageUrl = null,
+    string BrandedAppStatus = "none")
 {
     public static OrganizationResponse From(OrganizationRecord record) => new(
         record.Id,
@@ -1462,7 +1482,8 @@ public sealed record OrganizationResponse(
         record.ContactEmail,
         record.TaxId,
         record.OrderCode,
-        record.HeroImageUrl);
+        record.HeroImageUrl,
+        record.BrandedAppStatus);
 }
 
 public sealed record OrgMemberResponse(

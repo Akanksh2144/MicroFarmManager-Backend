@@ -45,6 +45,9 @@ public sealed class OrganizationRecord
 
     public string Status { get; set; } = "active";
 
+    /// <summary>none, pending, or active. The farm can only ask (pending); active is set when the add-on is approved.</summary>
+    public string BrandedAppStatus { get; set; } = "none";
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }

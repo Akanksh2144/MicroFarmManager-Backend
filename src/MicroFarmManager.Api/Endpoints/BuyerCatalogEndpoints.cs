@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Claims;
+using System.Text.Json;
 using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
@@ -121,6 +122,7 @@ public static class BuyerCatalogEndpoints
     private static async Task<IResult> GetAsync(
         Guid orgId,
         Guid? locationId,
+        string? channel,
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         CancellationToken cancellationToken)
@@ -146,7 +148,30 @@ public static class BuyerCatalogEndpoints
             return NotServed();
         }
 
-        var products = await LoadProductsAsync(conn, null, outlet, null, cancellationToken);
+        var publish = (channel ?? "tatsoi").Trim().ToLowerInvariant() switch
+        {
+            "tatsoi" => "publish_tatsoi",
+            "shiso" => "publish_shiso",
+            "branded" => "publish_branded",
+            _ => null,
+        };
+        if (publish is null)
+        {
+            return EndpointHelpers.Invalid("channel", "Channel must be tatsoi, shiso, or branded.");
+        }
+
+        if (publish == "publish_branded")
+        {
+            await using var status = new NpgsqlCommand(
+                "select branded_app_status from public.organizations where id = @org_id", conn);
+            status.Parameters.AddWithValue("org_id", orgId);
+            if (await status.ExecuteScalarAsync(cancellationToken) is not "active")
+            {
+                return Results.NotFound();
+            }
+        }
+
+        var products = await LoadProductsAsync(conn, null, outlet, null, cancellationToken, publish);
         var (outstanding, overdue) = await BalanceAsync(conn, null, outlet, cancellationToken);
         return Results.Ok(new BuyerCatalogResponse(
             outlet.OrganizationId,
@@ -303,19 +328,40 @@ public static class BuyerCatalogEndpoints
         NpgsqlTransaction? tx,
         FarmOutlet outlet,
         Guid[]? only,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string publishColumn = "publish_tatsoi")
     {
+        if (publishColumn is not ("publish_tatsoi" or "publish_shiso" or "publish_branded"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(publishColumn));
+        }
+
         await using var cmd = new NpgsqlCommand($"""
-            select id, name, sku, product_type::text, target_net_weight_grams, unit_price, tax_rate_percent,
-                   description, expected_shelf_life_days, sold_out, back_on
-            from public.products
-            where organization_id = @org_id and is_active and currency = @currency
-              and (@only::uuid[] is null or id = any(@only))
-            order by name
+            select p.id, p.name, p.sku, p.product_type::text, p.target_net_weight_grams, p.unit_price, p.tax_rate_percent,
+                   p.description, p.expected_shelf_life_days, p.sold_out, p.back_on,
+                   case
+                       when p.sale_price is not null
+                        and (p.sale_starts_on is null or @today between p.sale_starts_on and p.sale_ends_on)
+                       then p.sale_price
+                   end,
+                   coalesce((
+                       select jsonb_agg(img.public_url order by img.sort_order)::text
+                       from public.product_images img
+                       where img.product_id = p.id and img.organization_id = p.organization_id), '[]'),
+                   coalesce((
+                       select jsonb_agg(jsonb_build_object('label', f.label, 'value', f.value) order by f.position)::text
+                       from public.product_facts f
+                       where f.product_id = p.id and f.organization_id = p.organization_id), '[]')
+            from public.products p
+            where p.organization_id = @org_id and p.is_active and p.currency = @currency
+              and p.{publishColumn}
+              and (@only::uuid[] is null or p.id = any(@only))
+            order by p.name
             limit {MaxProducts}
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", outlet.OrganizationId);
         cmd.Parameters.AddWithValue("currency", outlet.Currency);
+        cmd.Parameters.AddWithValue("today", outlet.Today);
         cmd.Parameters.AddTyped("only", NpgsqlDbType.Array | NpgsqlDbType.Uuid, only);
         var products = new Dictionary<Guid, BuyerProductResponse>();
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
@@ -323,6 +369,8 @@ public static class BuyerCatalogEndpoints
         {
             var type = reader.GetString(3);
             var listPrice = OrderAmounts.Money(reader.GetDecimal(5));
+            var sale = reader.IsDBNull(11) ? (decimal?)null : OrderAmounts.Money(reader.GetDecimal(11));
+            var selling = sale ?? listPrice;
             products[reader.GetGuid(0)] = new BuyerProductResponse(
                 reader.GetGuid(0),
                 reader.GetString(1),
@@ -330,17 +378,22 @@ public static class BuyerCatalogEndpoints
                 CategoryFor(type),
                 type == "live_tray" ? "live_tray" : "fresh_cut",
                 reader.IsDBNull(4) ? "Each" : $"{reader.GetDecimal(4).ToString("0.##", CultureInfo.InvariantCulture)} g",
-                OrderAmounts.Money(listPrice * (1 - OrderAmounts.Money(outlet.Discount) / 100m)),
+                OrderAmounts.Money(selling * (1 - OrderAmounts.Money(outlet.Discount) / 100m)),
                 listPrice,
                 reader.GetDecimal(6),
                 reader.IsDBNull(7) ? null : reader.GetString(7),
                 reader.IsDBNull(8) ? null : reader.GetInt16(8),
                 reader.GetBoolean(9),
-                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateOnly>(10));
+                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateOnly>(10),
+                SalePrice: sale,
+                Images: JsonSerializer.Deserialize<List<string>>(reader.GetString(12)) ?? [],
+                Facts: JsonSerializer.Deserialize<List<BuyerProductFact>>(reader.GetString(13), BuyerJson) ?? []);
         }
 
         return products;
     }
+
+    private static readonly JsonSerializerOptions BuyerJson = new(JsonSerializerDefaults.Web);
 
     /// <summary>
     /// What the outlet (or, under one account, the whole customer) already owes the farm,
@@ -404,7 +457,16 @@ public sealed record BuyerProductResponse(
     short? ShelfLifeDays,
     bool SoldOut = false,
     DateOnly? BackOn = null,
-    bool Watching = false);
+    bool Watching = false,
+    decimal? SalePrice = null,
+    IReadOnlyList<string>? Images = null,
+    IReadOnlyList<BuyerProductFact>? Facts = null)
+{
+    /// <summary>What an order charges before the outlet discount: the sale price while it is on, otherwise the list price.</summary>
+    public decimal SellingPrice => SalePrice ?? ListPrice;
+}
+
+public sealed record BuyerProductFact(string Label, string Value);
 
 /// <param name="DeliveryDays">0 (Sunday) to 6.</param>
 /// <param name="CutoffTime">Farm time, HH:mm.</param>
