@@ -820,7 +820,7 @@ public static partial class BuyerOrderEndpoints
         }
 
         var amounts = lines
-            .Select(l => OrderAmounts.Line(l.Quantity, products[l.ProductId].ListPrice, products[l.ProductId].TaxRatePercent, outlet.Discount))
+            .Select(l => OrderAmounts.Line(l.Quantity, products[l.ProductId].SellingPrice, products[l.ProductId].TaxRatePercent, outlet.Discount))
             .ToList();
         var productTotals = OrderAmounts.Header(amounts);
         var netSubtotal = productTotals.Subtotal - productTotals.Discount;

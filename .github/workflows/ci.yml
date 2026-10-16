@@ -103,7 +103,11 @@ jobs:
 
       - name: Start Supabase from the schema migrations
         working-directory: schema
-        run: supabase start --exclude studio,imgproxy,vector,logflare,edge-runtime
+        run: |
+          supabase start --exclude studio,imgproxy,vector,logflare,edge-runtime
+          # The runner keeps one local stack. Start alone leaves yesterday's
+          # schema in place, so rebuild from the migrations just checked out.
+          supabase db reset --no-seed
 
       # The API runs as mfm_api (created by the schema migrations) like production,
       # so a missing grant fails here; fixtures keep seeding as postgres.

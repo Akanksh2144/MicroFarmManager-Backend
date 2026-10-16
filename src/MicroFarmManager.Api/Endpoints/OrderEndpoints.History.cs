@@ -217,14 +217,12 @@ internal static class OrderChannels
 
     /// <summary>
     /// The channel of an order aliased <c>so</c> with <see cref="ImportJoin"/> joined. Orders without
-    /// a Tatsoi or storefront link fall back to what their number says. No braces: EF reads them as
-    /// format placeholders in raw SQL.
+    /// a Tatsoi or storefront link fall back to what their number says. Shiso numbers still read as
+    /// Shiso; that app's order tables are gone. No braces: EF reads them as format placeholders in raw SQL.
     /// </summary>
     public const string ChannelSql = """
         (case when exists (select 1 from public.buyer_orders bo
                             where bo.sales_order_id = so.id and bo.organization_id = so.organization_id) then 'tatsoi'
-              when exists (select 1 from public.shiso_orders sho
-                            where sho.sales_order_id = so.id and sho.organization_id = so.organization_id) then 'shiso'
               when imp.provider in ('shopify', 'woocommerce') then imp.provider
               when so.order_number ~ '^(ts-|t[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'tatsoi'
               when so.order_number ~ '^(h[0-9][0-9][0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'shiso'

@@ -246,6 +246,31 @@ public sealed class B1ValidationTests
     }
 
     [Fact]
+    public void SalePriceMustBeBelowTheRegularPrice()
+    {
+        var errors = new Dictionary<string, string[]>();
+        ProductEndpoints.AddStorefrontErrors(errors, 6, 6, null, null, false, null, null, null, null);
+        Assert.Contains("SalePrice", errors.Keys);
+
+        errors.Clear();
+        ProductEndpoints.AddStorefrontErrors(errors, 4, 6, new DateOnly(2026, 10, 20), new DateOnly(2026, 10, 1), true, null, null, false, new DateOnly(2026, 10, 18));
+        Assert.Contains("SaleEndsOn", errors.Keys);
+        Assert.Contains("BackOn", errors.Keys);
+    }
+
+    [Fact]
+    public void AProductKeepsAtMostSixPhotosAndUniqueFacts()
+    {
+        var images = Enumerable.Range(0, 7)
+            .Select(i => new ProductImageInput($"https://cdn.example/{i}.jpg", $"{i}.jpg", null))
+            .ToList();
+        Assert.NotNull(ProductEndpoints.ValidateImages(images));
+
+        var facts = new List<ProductFactInput> { new("Protein", "2 g"), new("protein", "3 g") };
+        Assert.NotNull(ProductEndpoints.ValidateFacts(facts));
+    }
+
+    [Fact]
     public void PackagingRunNeedsHarvestAllocations()
     {
         var today = new DateOnly(2026, 9, 30);
