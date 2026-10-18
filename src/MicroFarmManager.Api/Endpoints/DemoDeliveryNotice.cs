@@ -106,9 +106,9 @@ public static class DemoDeliveryNotice
             ("Note", note),
             ("Delivered", when),
         };
-        var text = string.Join("\n", lines.Where(line => line.Value.Length > 0).Select(line => $"{line.Label}: {line.Value}"));
+        var text = "A stop was marked delivered.\n" + string.Join("\n", lines.Where(line => line.Value.Length > 0).Select(line => $"{line.Label}: {line.Value}"));
         var html = new StringBuilder();
-        html.Append("<p>A demo stop was marked delivered.</p>");
+        html.Append("<p>A stop was marked delivered.</p>");
         foreach (var line in lines.Where(line => line.Value.Length > 0))
         {
             html.Append("<p><strong>").Append(WebUtility.HtmlEncode(line.Label)).Append(":</strong> ")
