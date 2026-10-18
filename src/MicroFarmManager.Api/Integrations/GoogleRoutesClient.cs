@@ -112,28 +112,49 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             throw new GoogleRoutesException("A road needs two places.");
         }
 
-        var query = new List<string>
+        var payload = new Dictionary<string, object?>
         {
-            "origin=" + Format(points[0]),
-            "destination=" + Format(points[^1]),
-            "mode=driving",
-            "key=" + Uri.EscapeDataString(Key()),
+            ["origin"] = Place(points[0]),
+            ["destination"] = Place(points[^1]),
+            ["travelMode"] = "DRIVE",
+            ["routingPreference"] = "TRAFFIC_UNAWARE",
         };
         if (points.Count > 2)
         {
-            query.Add("waypoints=" + Uri.EscapeDataString(string.Join("|", points.Skip(1).Take(points.Count - 2).Select(Format))));
+            payload["intermediates"] = points.Skip(1).Take(points.Count - 2).Select(Place).ToArray();
         }
 
-        using var json = await GetAsync("directions/json?" + string.Join("&", query), cancellationToken).ConfigureAwait(false);
-        var status = json.RootElement.GetProperty("status").GetString();
-        if (status is not "OK" || json.RootElement.GetProperty("routes").GetArrayLength() == 0)
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://routes.googleapis.com/directions/v2:computeRoutes")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json"),
+        };
+        request.Headers.TryAddWithoutValidation("X-Goog-Api-Key", Key());
+        request.Headers.TryAddWithoutValidation("X-Goog-FieldMask", "routes.polyline.encodedPolyline");
+
+        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode || string.IsNullOrWhiteSpace(body))
+        {
+            throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.", response.StatusCode);
+        }
+
+        using var json = JsonDocument.Parse(body);
+        if (!json.RootElement.TryGetProperty("routes", out var routes) || routes.GetArrayLength() == 0)
         {
             throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
         }
 
-        return json.RootElement.GetProperty("routes")[0].GetProperty("overview_polyline").GetProperty("points").GetString()
+        return routes[0].GetProperty("polyline").GetProperty("encodedPolyline").GetString()
             ?? throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
     }
+
+    private static object Place(GeoPoint point) => new
+    {
+        location = new
+        {
+            latLng = new { latitude = point.Latitude, longitude = point.Longitude },
+        },
+    };
 
     private string Key() =>
         configuration["GOOGLE_MAPS_API_KEY"] is { Length: > 0 } key
