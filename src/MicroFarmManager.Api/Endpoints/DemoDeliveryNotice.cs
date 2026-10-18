@@ -53,6 +53,23 @@ public static class DemoDeliveryNotice
         return Results.Ok(new { email = emailStatus, whatsapp = whatsAppStatus });
     }
 
+    /// <summary>
+    /// Hidden copies from <c>DeliveryTest:OwnerBcc</c>, split on commas. The recipient is left out.
+    /// </summary>
+    public static IReadOnlyList<string> OwnerCopies(string? raw, string to)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return [];
+        }
+
+        return raw.Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(address => address.Contains('@', StringComparison.Ordinal) && !address.Contains(' ', StringComparison.Ordinal))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(address => !address.Equals(to, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+    }
+
     /// <summary>A 10-digit Indian mobile, with an optional 91 prefix stripped.</summary>
     public static (string CountryCode, string Number)? IndianMobile(string? raw)
     {
@@ -128,7 +145,9 @@ public static class DemoDeliveryNotice
 
         try
         {
-            await email.SendAsync(owner, $"Delivered: {name}", html.ToString(), text, cancellationToken, files);
+            await email.SendAsync(
+                owner, $"Delivered: {name}", html.ToString(), text, cancellationToken, files,
+                OwnerCopies(configuration["DeliveryTest:OwnerBcc"], owner));
             return "sent";
         }
         catch (Exception ex) when (ex is EmailSendException or HttpRequestException)

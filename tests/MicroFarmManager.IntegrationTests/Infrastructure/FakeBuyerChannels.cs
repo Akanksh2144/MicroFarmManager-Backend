@@ -36,7 +36,8 @@ public sealed class FakeEmailSender : IEmailSender
         string html,
         string text,
         CancellationToken cancellationToken,
-        IReadOnlyList<EmailAttachment>? attachments = null)
+        IReadOnlyList<EmailAttachment>? attachments = null,
+        IReadOnlyList<string>? bcc = null)
     {
         _sent.Enqueue((to, subject, html, text));
         return Task.CompletedTask;

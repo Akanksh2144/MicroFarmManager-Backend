@@ -18,7 +18,8 @@ public interface IEmailSender
         string html,
         string text,
         CancellationToken cancellationToken,
-        IReadOnlyList<EmailAttachment>? attachments = null);
+        IReadOnlyList<EmailAttachment>? attachments = null,
+        IReadOnlyList<string>? bcc = null);
 }
 
 public sealed class EmailSendException(string message) : Exception(message);
@@ -37,7 +38,8 @@ public sealed class ResendEmailSender(HttpClient http, IConfiguration configurat
         string html,
         string text,
         CancellationToken cancellationToken,
-        IReadOnlyList<EmailAttachment>? attachments = null)
+        IReadOnlyList<EmailAttachment>? attachments = null,
+        IReadOnlyList<string>? bcc = null)
     {
         if (!Configured)
         {
@@ -47,9 +49,14 @@ public sealed class ResendEmailSender(HttpClient http, IConfiguration configurat
         var files = attachments is { Count: > 0 }
             ? attachments.Select(file => new { filename = file.FileName, content = file.ContentBase64 }).ToArray()
             : null;
-        object payload = files is null
-            ? new { from = _from, to = new[] { to }, subject, html, text }
-            : new { from = _from, to = new[] { to }, subject, html, text, attachments = files };
+        var hidden = bcc is { Count: > 0 } ? bcc : null;
+        object payload = (files, hidden) switch
+        {
+            (null, null) => new { from = _from, to = new[] { to }, subject, html, text },
+            (null, not null) => new { from = _from, to = new[] { to }, bcc = hidden, subject, html, text },
+            (not null, null) => new { from = _from, to = new[] { to }, subject, html, text, attachments = files },
+            _ => new { from = _from, to = new[] { to }, bcc = hidden, subject, html, text, attachments = files },
+        };
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.resend.com/emails")
         {
             Content = JsonContent.Create(payload),
