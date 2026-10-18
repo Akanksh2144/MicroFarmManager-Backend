@@ -33,6 +33,11 @@ public static class DeliveryEndpoints
     {
         var group = app.MapGroup("/api/v1/deliveries").RequireAuthorization().RequireActiveMember();
 
+        // A signed-in caller can draw a road without belonging to a farm. The key stays here.
+        app.MapPost("/api/v1/deliveries/path", DeliveryPickup.TraceAsync)
+            .WithName("TraceDeliveryPath")
+            .RequireAuthorization();
+
         group.MapGet("/", async (
             HttpContext http,
             [FromServices] MicroFarmDbContext db,

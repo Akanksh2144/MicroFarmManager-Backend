@@ -47,6 +47,16 @@ public sealed class BuyerConnectTests
         Assert.Equal(expected, TenantResolutionMiddleware.IsPreTenantRequest(request));
     }
 
+    [Fact]
+    public void TheRoadPathRunsWithoutAFarm()
+    {
+        var request = new DefaultHttpContext { Request = { Method = "POST", Path = "/api/v1/deliveries/path" } }.Request;
+
+        Assert.True(TenantResolutionMiddleware.IsPreTenantRequest(request));
+        Assert.False(TenantResolutionMiddleware.IsPreTenantRequest(
+            new DefaultHttpContext { Request = { Method = "GET", Path = "/api/v1/deliveries/path" } }.Request));
+    }
+
     [Theory]
     [InlineData("Restaurant", "restaurant")]
     [InlineData("Café", "restaurant")]
