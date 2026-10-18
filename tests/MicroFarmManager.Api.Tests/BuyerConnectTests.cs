@@ -1,7 +1,9 @@
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace MicroFarmManager.Api.Tests;
@@ -78,6 +80,78 @@ public sealed class BuyerConnectTests
     [InlineData("5848011223")]
     public void AMissingOrShortNumberIsNotMessaged(string raw) =>
         Assert.Null(DemoDeliveryNotice.IndianMobile(raw));
+
+    [Fact]
+    public void TheHiddenCopyIsNotAlsoTheRecipient()
+    {
+        var copies = DemoDeliveryNotice.OwnerCopies(
+            "akanksh2144@gmail.com, mgmhyderabad@gmail.com",
+            "mgmhyderabad@gmail.com");
+
+        Assert.Equal(["akanksh2144@gmail.com"], copies);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("not-an-email")]
+    public void ABlankCopyListSendsToTheOwnerOnly(string? raw) =>
+        Assert.Empty(DemoDeliveryNotice.OwnerCopies(raw, "mgmhyderabad@gmail.com"));
+
+    [Fact]
+    public async Task ADeliveredStopMailsTheOwnerAndHidesTheCopy()
+    {
+        var email = new RecordingEmail();
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["DeliveryTest:OwnerEmail"] = "mgmhyderabad@gmail.com",
+                ["DeliveryTest:OwnerBcc"] = "akanksh2144@gmail.com",
+            })
+            .Build();
+
+        await DemoDeliveryNotice.SendAsync(
+            new DemoDeliveryNoticeRequest("Green Bowl", null, null, null, null, null, null, null, null, null),
+            email,
+            new SilentWhatsApp(),
+            configuration,
+            NullLoggerFactory.Instance,
+            CancellationToken.None);
+
+        Assert.Equal("mgmhyderabad@gmail.com", email.To);
+        Assert.Equal(["akanksh2144@gmail.com"], email.Bcc);
+    }
+
+    private sealed class RecordingEmail : IEmailSender
+    {
+        public bool Configured => true;
+
+        public string? To { get; private set; }
+
+        public IReadOnlyList<string>? Bcc { get; private set; }
+
+        public Task SendAsync(
+            string to,
+            string subject,
+            string html,
+            string text,
+            CancellationToken cancellationToken,
+            IReadOnlyList<EmailAttachment>? attachments = null,
+            IReadOnlyList<string>? bcc = null)
+        {
+            To = to;
+            Bcc = bcc;
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SilentWhatsApp : IInteraktWhatsApp
+    {
+        public bool Configured => false;
+
+        public Task SendDeliveredAsync(string countryCode, string phoneNumber, string customerName, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+    }
 
     [Fact]
     public void TheRoadPathRunsWithoutAFarm()
