@@ -150,6 +150,7 @@ builder.Services.AddHostedService<ZohoBooksSyncWorker>();
 builder.Services.AddHostedService<StandingOrderWorker>();
 builder.Services.AddHttpClient<ITatsoiWhatsApp, TatsoiWhatsApp>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddHttpClient<IEmailSender, ResendEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(15));
+builder.Services.AddHttpClient<IInteraktWhatsApp, InteraktWhatsApp>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHostedService<BuyerWhatsAppWorker>();
 builder.Services.AddHostedService<BuyerStatementWorker>();
 builder.Services.AddHostedService<WorkerHeartbeatReporter>();

@@ -30,7 +30,13 @@ public sealed class FakeEmailSender : IEmailSender
     public IReadOnlyList<(string Subject, string Text)> SentTo(string email) =>
         _sent.Where(s => s.To == email).Select(s => (s.Subject, s.Text)).ToList();
 
-    public Task SendAsync(string to, string subject, string html, string text, CancellationToken cancellationToken)
+    public Task SendAsync(
+        string to,
+        string subject,
+        string html,
+        string text,
+        CancellationToken cancellationToken,
+        IReadOnlyList<EmailAttachment>? attachments = null)
     {
         _sent.Enqueue((to, subject, html, text));
         return Task.CompletedTask;

@@ -1,3 +1,4 @@
+using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Domain.Common;
 using MicroFarmManager.Infrastructure.Tenancy;
@@ -85,12 +86,18 @@ public sealed class TenantResolutionMiddleware
     /// </summary>
     public static bool IsPreTenantRequest(HttpRequest request) =>
         IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request) || IsReferralPlatformRequest(request)
-        || IsBuyerConnectLookupRequest(request) || IsBuyerRequest(request) || IsDeliveryPathRequest(request);
+        || IsBuyerConnectLookupRequest(request) || IsBuyerRequest(request) || IsDeliveryPathRequest(request)
+        || IsDemoDeliveryNoticeRequest(request);
 
     /// The driving line through places the phone already has. It does not read a farm.
     public static bool IsDeliveryPathRequest(HttpRequest request) =>
         HttpMethods.IsPost(request.Method)
         && request.Path.Equals("/api/v1/deliveries/path", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A demo stop notice. It does not read a farm; the owner address is server config.</summary>
+    public static bool IsDemoDeliveryNoticeRequest(HttpRequest request) =>
+        HttpMethods.IsPost(request.Method)
+        && request.Path.Equals(DemoDeliveryNotice.Path, StringComparison.OrdinalIgnoreCase);
 
     public static bool IsBuyerRequest(HttpRequest request) =>
         request.Path.StartsWithSegments("/api/v1/buyer", StringComparison.OrdinalIgnoreCase);
