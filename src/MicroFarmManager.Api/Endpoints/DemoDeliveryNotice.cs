@@ -41,8 +41,9 @@ public static class DemoDeliveryNotice
         var receivedBy = Clip(request.ReceivedBy);
         var note = Clip(request.Note);
         var orderLabel = orderId.Length > 0 ? orderId : name;
-        var when = request.DeliveredAt?.ToOffset(TimeSpan.FromHours(5.5)).ToString("d MMM yyyy, h:mm tt", CultureInfo.GetCultureInfo("en-IN"))
-            ?? "";
+        var when = request.DeliveredAt is { } deliveredAt
+            ? deliveredAt.ToOffset(TimeSpan.FromHours(5.5)).ToString("dd MMM yyyy, HH:mm", CultureInfo.InvariantCulture)
+            : "";
 
         var emailStatus = await MailOwnerAsync(
             email, configuration, logger, name, orderLabel, address, packs, receivedBy, note, when,
