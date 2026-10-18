@@ -48,7 +48,7 @@ public static class DemoDeliveryNotice
         var emailStatus = await MailOwnerAsync(
             email, configuration, logger, name, orderLabel, address, packs, receivedBy, note, when,
             request.PhotoBase64, request.SignatureBase64, cancellationToken);
-        var whatsAppStatus = await MessageCustomerAsync(whatsApp, logger, request.Phone, orderLabel, cancellationToken);
+        var whatsAppStatus = await MessageCustomerAsync(whatsApp, logger, request.Phone, name, cancellationToken);
 
         return Results.Ok(new { email = emailStatus, whatsapp = whatsAppStatus });
     }
@@ -142,7 +142,7 @@ public static class DemoDeliveryNotice
         IInteraktWhatsApp whatsApp,
         ILogger logger,
         string? phone,
-        string orderLabel,
+        string customerName,
         CancellationToken cancellationToken)
     {
         var mobile = IndianMobile(phone);
@@ -153,7 +153,7 @@ public static class DemoDeliveryNotice
 
         try
         {
-            await whatsApp.SendDeliveredAsync(mobile.Value.CountryCode, mobile.Value.Number, orderLabel, cancellationToken);
+            await whatsApp.SendDeliveredAsync(mobile.Value.CountryCode, mobile.Value.Number, customerName, cancellationToken);
             return "sent";
         }
         catch (Exception ex) when (ex is InteraktSendException or HttpRequestException)

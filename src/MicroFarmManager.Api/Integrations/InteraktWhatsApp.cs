@@ -9,7 +9,7 @@ public interface IInteraktWhatsApp
     /// <summary>False until the API key and template name are set.</summary>
     bool Configured { get; }
 
-    Task SendDeliveredAsync(string countryCode, string phoneNumber, string orderLabel, CancellationToken cancellationToken);
+    Task SendDeliveredAsync(string countryCode, string phoneNumber, string customerName, CancellationToken cancellationToken);
 }
 
 public sealed class InteraktSendException(string message) : Exception(message);
@@ -17,6 +17,7 @@ public sealed class InteraktSendException(string message) : Exception(message);
 /// <summary>
 /// Posts a template to https://api.interakt.ai/v1/public/message/.
 /// The key stays in <c>Interakt:ApiKey</c>. <c>Interakt:TemplateName</c> is the template's name in Interakt.
+/// The customer name fills the header. The body has no variables.
 /// </summary>
 public sealed class InteraktWhatsApp(HttpClient http, IConfiguration configuration) : IInteraktWhatsApp
 {
@@ -26,13 +27,14 @@ public sealed class InteraktWhatsApp(HttpClient http, IConfiguration configurati
 
     public bool Configured => _apiKey is not null && _template is not null;
 
-    public async Task SendDeliveredAsync(string countryCode, string phoneNumber, string orderLabel, CancellationToken cancellationToken)
+    public async Task SendDeliveredAsync(string countryCode, string phoneNumber, string customerName, CancellationToken cancellationToken)
     {
         if (!Configured)
         {
             throw new InteraktSendException("Interakt is not set up.");
         }
 
+        var header = customerName.Length <= 60 ? customerName : customerName[..60];
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.interakt.ai/v1/public/message/")
         {
             Content = JsonContent.Create(new
@@ -44,7 +46,7 @@ public sealed class InteraktWhatsApp(HttpClient http, IConfiguration configurati
                 {
                     name = _template,
                     languageCode = _language,
-                    bodyValues = new[] { orderLabel },
+                    headerValues = new[] { header },
                 },
             }),
         };
