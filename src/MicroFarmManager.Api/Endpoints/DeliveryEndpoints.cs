@@ -38,6 +38,10 @@ public static class DeliveryEndpoints
             .WithName("TraceDeliveryPath")
             .RequireAuthorization();
 
+        app.MapPost(DemoDeliveryNotice.Path, DemoDeliveryNotice.SendAsync)
+            .WithName("SendDemoDeliveryNotice")
+            .RequireAuthorization();
+
         group.MapGet("/", async (
             HttpContext http,
             [FromServices] MicroFarmDbContext db,

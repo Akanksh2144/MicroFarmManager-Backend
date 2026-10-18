@@ -48,6 +48,38 @@ public sealed class BuyerConnectTests
     }
 
     [Fact]
+    public void TheDemoNoticeRunsWithoutAFarm()
+    {
+        var request = new DefaultHttpContext { Request = { Method = "POST", Path = "/api/v1/deliveries/test-notice" } }.Request;
+
+        Assert.True(TenantResolutionMiddleware.IsPreTenantRequest(request));
+        Assert.False(TenantResolutionMiddleware.IsPreTenantRequest(
+            new DefaultHttpContext { Request = { Method = "GET", Path = "/api/v1/deliveries/test-notice" } }.Request));
+    }
+
+    [Theory]
+    [InlineData("9848011223", "9848011223")]
+    [InlineData("919848011223", "9848011223")]
+    [InlineData("+91 98480 11223", "9848011223")]
+    [InlineData("09848011223", "9848011223")]
+    public void AnIndianMobileBecomesATenDigitNumber(string raw, string number)
+    {
+        var mobile = DemoDeliveryNotice.IndianMobile(raw);
+
+        Assert.NotNull(mobile);
+        Assert.Equal("+91", mobile!.Value.CountryCode);
+        Assert.Equal(number, mobile.Value.Number);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("NA")]
+    [InlineData("12345")]
+    [InlineData("5848011223")]
+    public void AMissingOrShortNumberIsNotMessaged(string raw) =>
+        Assert.Null(DemoDeliveryNotice.IndianMobile(raw));
+
+    [Fact]
     public void TheRoadPathRunsWithoutAFarm()
     {
         var request = new DefaultHttpContext { Request = { Method = "POST", Path = "/api/v1/deliveries/path" } }.Request;
