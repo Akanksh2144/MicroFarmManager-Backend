@@ -15,7 +15,7 @@
     <PackageVersion Include="ModelContextProtocol.AspNetCore" Version="2.2.0" />
     <PackageVersion Include="NodaTime" Version="3.3.5" />
     <!-- 6.5 requires a license the app does not set. 6.2.4 is the version labels already use. -->
-    <PackageVersion Include="PDFsharp" Version="6.2.4" />
+    <PackageVersion Include="QuestPDF" Version="2026.9.1" />
     <PackageVersion Include="QRCoder" Version="1.8.1" />
     <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.3" />
     <!-- Pins the OTLP exporter pulled in by Sentry.OpenTelemetry.Exporter past GHSA-4625-4j76-fww9. -->

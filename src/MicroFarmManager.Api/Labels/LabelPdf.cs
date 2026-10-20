@@ -1,8 +1,8 @@
-using System.Reflection;
-using PdfSharp.Drawing;
-using PdfSharp.Fonts;
-using PdfSharp.Pdf;
 using QRCoder;
+using QuestPDF.Drawing;
+using QuestPDF.Fluent;
+using QuestPDF.Helpers;
+using QuestPDF.Infrastructure;
 
 namespace MicroFarmManager.Api.Labels;
 
@@ -22,221 +22,194 @@ public enum SheetSize
 /// </summary>
 public static class LabelPdf
 {
-    private const double PointsPerInch = 72;
+    private const float PointsPerInch = 72f;
+    private const float MinTitleSize = 8f;
     private const string FontFamily = "Inter";
-    private const int QrQuietModules = 2;
-    private const double MinTitleSize = 8;
+    private static readonly string GuideColor = "#BEBEBE";
 
     static LabelPdf()
     {
-        GlobalFontSettings.FontResolver ??= new InterFontResolver();
+        QuestPDF.Settings.License = LicenseType.Community;
+        RegisterFont("Inter-400");
+        RegisterFont("Inter-700");
     }
 
     public static byte[] Render(IReadOnlyList<LabelContent> labels, LabelLayout layout, bool onePerPage, SheetSize sheet)
     {
         var (widthIn, heightIn) = LabelOptions.Sizes[layout.Size];
-        var width = widthIn * PointsPerInch;
-        var height = heightIn * PointsPerInch;
+        var width = (float)(widthIn * PointsPerInch);
+        var height = (float)(heightIn * PointsPerInch);
 
-        using var document = new PdfDocument();
-        document.Info.Title = "Labels";
-
-        if (onePerPage)
+        return Document.Create(container =>
         {
-            foreach (var label in labels)
+            if (onePerPage)
             {
-                var page = document.AddPage();
-                page.Width = XUnit.FromPoint(width);
-                page.Height = XUnit.FromPoint(height);
-                using var gfx = XGraphics.FromPdfPage(page);
-                Draw(gfx, label, layout, new XRect(0, 0, width, height));
+                if (labels.Count == 0)
+                {
+                    container.Page(page => page.Size(width, height));
+                    return;
+                }
+
+                foreach (var label in labels)
+                {
+                    container.Page(page =>
+                    {
+                        page.Size(width, height);
+                        page.Content().Element(e => ComposeLabel(e, label, layout, width, height));
+                    });
+                }
+
+                return;
             }
-        }
-        else
-        {
-            var (pageWidth, pageHeight) = sheet == SheetSize.A4 ? (595.0, 842.0) : (612.0, 792.0);
-            const double margin = 0.4 * PointsPerInch;
-            const double gap = 0.1 * PointsPerInch;
+
+            var (pageWidth, pageHeight) = sheet == SheetSize.A4
+                ? (595f, 842f)
+                : (612f, 792f);
+            const float margin = 0.4f * PointsPerInch;
+            const float gap = 0.1f * PointsPerInch;
             var columns = Math.Max(1, (int)((pageWidth - (2 * margin) + gap) / (width + gap)));
             var rows = Math.Max(1, (int)((pageHeight - (2 * margin) + gap) / (height + gap)));
             var perPage = columns * rows;
-            var left = (pageWidth - (columns * width) - ((columns - 1) * gap)) / 2;
-            var guide = new XPen(XColor.FromArgb(190, 190, 190), 0.5) { DashStyle = XDashStyle.Dash };
+            var gridWidth = (columns * width) + ((columns - 1) * gap);
+
+            if (labels.Count == 0)
+            {
+                container.Page(page => page.Size(pageWidth, pageHeight));
+                return;
+            }
 
             for (var start = 0; start < labels.Count; start += perPage)
             {
-                var page = document.AddPage();
-                page.Width = XUnit.FromPoint(pageWidth);
-                page.Height = XUnit.FromPoint(pageHeight);
-                using var gfx = XGraphics.FromPdfPage(page);
-                for (var i = 0; i < perPage && start + i < labels.Count; i++)
+                container.Page(page =>
                 {
-                    var cell = new XRect(
-                        left + (i % columns * (width + gap)),
-                        margin + (i / columns * (height + gap)),
-                        width,
-                        height);
-                    gfx.DrawRectangle(guide, cell);
-                    Draw(gfx, labels[start + i], layout, cell);
-                }
+                    page.Size(pageWidth, pageHeight);
+                    page.Content()
+                        .PaddingVertical(margin)
+                        .AlignCenter()
+                        .Width(gridWidth)
+                        .Column(col =>
+                        {
+                            col.Spacing(gap);
+                            for (var rowIndex = 0; rowIndex < rows; rowIndex++)
+                            {
+                                var rowStart = start + (rowIndex * columns);
+                                if (rowStart >= labels.Count)
+                                {
+                                    break;
+                                }
+
+                                col.Item().Row(row =>
+                                {
+                                    row.Spacing(gap);
+                                    for (var columnIndex = 0; columnIndex < columns; columnIndex++)
+                                    {
+                                        var index = rowStart + columnIndex;
+                                        if (index >= labels.Count)
+                                        {
+                                            break;
+                                        }
+
+                                        row.ConstantItem(width)
+                                            .Height(height)
+                                            .Border(0.5f)
+                                            .BorderColor(GuideColor)
+                                            .Element(e => ComposeLabel(e, labels[index], layout, width, height));
+                                    }
+                                });
+                            }
+                        });
+                });
             }
-        }
-
-        if (document.PageCount == 0)
-        {
-            document.AddPage();
-        }
-
-        using var stream = new MemoryStream();
-        document.Save(stream, false);
-        return stream.ToArray();
+        }).GeneratePdf();
     }
 
-    private static void Draw(XGraphics gfx, LabelContent label, LabelLayout layout, XRect box)
+    private static void ComposeLabel(IContainer container, LabelContent label, LabelLayout layout, float boxWidth, float boxHeight)
     {
-        var pad = Math.Max(4, box.Height * 0.06);
-        var inner = new XRect(box.X + pad, box.Y + pad, box.Width - (2 * pad), box.Height - (2 * pad));
+        var pad = Math.Max(4f, boxHeight * 0.06f);
         var showQr = layout.Content != "text" && !string.IsNullOrEmpty(label.QrPayload);
         var showText = layout.Content != "qr" || !showQr;
+        var innerWidth = boxWidth - (2 * pad);
+        var innerHeight = boxHeight - (2 * pad);
 
-        if (showQr && !showText)
+        container.Padding(pad).Element(inner =>
         {
-            var side = Math.Min(inner.Width, inner.Height);
-            DrawQr(gfx, label.QrPayload!, new XRect(inner.X + ((inner.Width - side) / 2), inner.Y + ((inner.Height - side) / 2), side, side));
-            return;
-        }
+            if (showQr && !showText)
+            {
+                var side = Math.Min(innerWidth, innerHeight);
+                inner.AlignCenter().AlignMiddle().Width(side).Height(side).Image(QrPng(label.QrPayload!));
+                return;
+            }
 
-        var textArea = inner;
-        if (showQr)
-        {
-            var side = Math.Min(inner.Height, inner.Width * 0.45);
-            DrawQr(gfx, label.QrPayload!, new XRect(inner.X, inner.Y + ((inner.Height - side) / 2), side, side));
-            var gutter = pad * 0.75;
-            textArea = new XRect(inner.X + side + gutter, inner.Y, inner.Width - side - gutter, inner.Height);
-        }
+            if (showQr)
+            {
+                var side = Math.Min(innerHeight, innerWidth * 0.45f);
+                var gutter = pad * 0.75f;
+                inner.Row(row =>
+                {
+                    row.ConstantItem(side)
+                        .Height(side)
+                        .AlignMiddle()
+                        .Image(QrPng(label.QrPayload!));
+                    row.ConstantItem(gutter);
+                    row.RelativeItem()
+                        .AlignMiddle()
+                        .Element(e => ComposeText(e, label, innerWidth - side - gutter, innerHeight));
+                });
+                return;
+            }
 
-        DrawText(gfx, label, textArea);
+            inner.AlignMiddle().Element(e => ComposeText(e, label, innerWidth, innerHeight));
+        });
     }
 
     /// <summary>
-    /// Largest title and body sizes (body at 62% of title) whose lines fit the
-    /// box, down to a legibility floor; past the floor long lines are cut with an ellipsis.
+    /// Largest title and body sizes (body at 62% of title) that fit the box height;
+    /// long lines are clamped to one line with an ellipsis.
     /// </summary>
-    private static void DrawText(XGraphics gfx, LabelContent label, XRect area)
+    private static void ComposeText(IContainer container, LabelContent label, float areaWidth, float areaHeight)
     {
         var lineCount = label.Lines.Count;
-        var titleSize = Math.Clamp(area.Height / (1.25 + (lineCount * 0.62 * 1.3)), MinTitleSize, 30);
-        XFont title, body;
-        while (true)
+        var titleSize = Math.Clamp(areaHeight / (1.25f + (lineCount * 0.62f * 1.3f)), MinTitleSize, 30f);
+        var bodySize = Math.Max(titleSize * 0.62f, 5f);
+        var titleLine = titleSize * 1.25f;
+        var bodyLine = bodySize * 1.3f;
+
+        container.Width(areaWidth).Column(col =>
         {
-            title = new XFont(FontFamily, titleSize, XFontStyleEx.Bold);
-            body = new XFont(FontFamily, BodySize(titleSize), XFontStyleEx.Regular);
-            var widest = Math.Max(
-                gfx.MeasureString(label.Title, title).Width,
-                label.Lines.Select(line => gfx.MeasureString(line, body).Width).DefaultIfEmpty(0).Max());
-            if (widest <= area.Width || titleSize <= MinTitleSize)
+            col.Item()
+                .Height(titleLine)
+                .AlignMiddle()
+                .Text(label.Title)
+                .FontFamily(FontFamily)
+                .Bold()
+                .FontSize(titleSize)
+                .FontColor(Colors.Black)
+                .ClampLines(1);
+
+            foreach (var line in label.Lines)
             {
-                break;
+                col.Item()
+                    .Height(bodyLine)
+                    .AlignMiddle()
+                    .Text(line)
+                    .FontFamily(FontFamily)
+                    .FontSize(bodySize)
+                    .FontColor(Colors.Black)
+                    .ClampLines(1);
             }
-
-            titleSize = Math.Max(MinTitleSize, titleSize - 0.5);
-        }
-
-        var bodySize = BodySize(titleSize);
-        var titleLine = titleSize * 1.25;
-        var bodyLine = bodySize * 1.3;
-        var used = titleLine + (lineCount * bodyLine);
-        var y = area.Y + Math.Max(0, (area.Height - used) / 2);
-
-        gfx.DrawString(Fit(gfx, label.Title, title, area.Width), title, XBrushes.Black, new XRect(area.X, y, area.Width, titleLine), XStringFormats.TopLeft);
-        y += titleLine;
-        foreach (var line in label.Lines)
-        {
-            if (y + bodyLine > area.Bottom + 0.5)
-            {
-                break;
-            }
-
-            gfx.DrawString(Fit(gfx, line, body, area.Width), body, XBrushes.Black, new XRect(area.X, y, area.Width, bodyLine), XStringFormats.TopLeft);
-            y += bodyLine;
-        }
+        });
     }
 
-    private static double BodySize(double titleSize) => Math.Max(titleSize * 0.62, 5);
-
-    private static string Fit(XGraphics gfx, string text, XFont font, double width)
-    {
-        if (gfx.MeasureString(text, font).Width <= width)
-        {
-            return text;
-        }
-
-        var cut = text.Length;
-        while (cut > 1 && gfx.MeasureString(text[..cut] + "…", font).Width > width)
-        {
-            cut--;
-        }
-
-        return text[..cut].TrimEnd() + "…";
-    }
-
-    private static void DrawQr(XGraphics gfx, string payload, XRect area)
+    private static byte[] QrPng(string payload)
     {
         using var generator = new QRCodeGenerator();
         using var data = generator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.M);
-        var matrix = data.ModuleMatrix;
-
-        // QRCoder pads with a 4-module quiet zone; the label margin supplies the rest.
-        var trim = 4 - QrQuietModules;
-        var count = matrix.Count - (2 * trim);
-        var module = area.Width / count;
-
-        // Neighbouring modules overlap slightly so anti-aliased viewers show no seams between them.
-        var bleed = module * 0.06;
-        var path = new XGraphicsPath { FillMode = XFillMode.Winding };
-        for (var row = 0; row < count; row++)
-        {
-            var bits = matrix[row + trim];
-            var col = 0;
-            while (col < count)
-            {
-                if (!bits[col + trim])
-                {
-                    col++;
-                    continue;
-                }
-
-                var run = col;
-                while (run < count && bits[run + trim])
-                {
-                    run++;
-                }
-
-                path.AddRectangle(area.X + (col * module), area.Y + (row * module), ((run - col) * module) + bleed, module + bleed);
-                col = run;
-            }
-        }
-
-        gfx.DrawPath(XBrushes.Black, path);
+        // Quiet zone comes from the label padding; keep modules dense in the QR box.
+        return new PngByteQRCode(data).GetGraphic(pixelsPerModule: 8, drawQuietZones: false);
     }
 
-    private sealed class InterFontResolver : IFontResolver
-    {
-        public FontResolverInfo ResolveTypeface(string familyName, bool bold, bool italic) =>
-            new(bold ? "Inter-700" : "Inter-400");
-
-        public byte[]? GetFont(string faceName)
-        {
-            using var stream = Assembly.GetExecutingAssembly()
-                .GetManifestResourceStream($"MicroFarmManager.Api.Labels.Fonts.{faceName}.ttf");
-            if (stream is null)
-            {
-                return null;
-            }
-
-            using var copy = new MemoryStream();
-            stream.CopyTo(copy);
-            return copy.ToArray();
-        }
-    }
+    private static void RegisterFont(string faceName) =>
+        FontManager.RegisterFontFromEmbeddedResource(
+            typeof(LabelPdf).Assembly,
+            $"MicroFarmManager.Api.Labels.Fonts.{faceName}.ttf");
 }
