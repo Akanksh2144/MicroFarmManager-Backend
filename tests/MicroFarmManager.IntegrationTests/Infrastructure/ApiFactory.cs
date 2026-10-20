@@ -123,6 +123,12 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
             services.RemoveAll<IRazorpayClient>();
             services.AddSingleton<IRazorpayClient>(Razorpay);
 
+            services.RemoveAll<IPlatformRazorpayClient>();
+            services.AddSingleton<IPlatformRazorpayClient, FakePlatformRazorpayClient>();
+
+            services.RemoveAll<IDodoPaymentsClient>();
+            services.AddSingleton<IDodoPaymentsClient, FakeDodoPaymentsClient>();
+
             services.RemoveAll<IGoogleRoutes>();
             services.AddSingleton<IGoogleRoutes>(GoogleRoutes);
 
