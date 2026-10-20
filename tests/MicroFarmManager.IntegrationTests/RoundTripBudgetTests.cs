@@ -65,8 +65,9 @@ public sealed class RoundTripBudgetTests(ApiFactory factory, ITestOutputHelper o
         using var preTenant = factory.CreateClient(TestTokens.Issue(farm.UserId, farm.Email));
         (HttpClient Client, string Url, int Budget)[] reads =
         [
-            (farm.Client, "/api/v1/tasks", 4),
-            (farm.Client, $"/api/v1/tasks?facilityId={facilityId}", 4),
+            // One extra query checks/extends active task_recurrences before listing.
+            (farm.Client, "/api/v1/tasks", 5),
+            (farm.Client, $"/api/v1/tasks?facilityId={facilityId}", 5),
             (farm.Client, "/api/v1/tasks/seed-prep", 3),
             (farm.Client, "/api/v1/orders", 3),
             (farm.Client, $"/api/v1/orders/{order.Id()}", 4),

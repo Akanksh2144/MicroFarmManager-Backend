@@ -31,6 +31,7 @@ public static class ServiceCollectionExtensions
         (typeof(TaskCategory), "task_category"),
         (typeof(TaskPriority), "task_priority"),
         (typeof(OperationalTaskStatus), "task_status"),
+        (typeof(TaskRecurrenceFrequency), "task_recurrence_frequency"),
         (typeof(ConsumableCategory), "consumable_category"),
         (typeof(UomDimension), "uom_dimension"),
         (typeof(SeedLotStatus), "seed_lot_status"),

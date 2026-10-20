@@ -525,6 +525,8 @@ public sealed class TaskRecord
 
     public Guid? BatchId { get; set; }
 
+    public Guid? TaskRecurrenceId { get; set; }
+
     public string TaskNumber { get; set; } = string.Empty;
 
     public TaskCategory Category { get; set; } = TaskCategory.Other;
@@ -560,6 +562,41 @@ public sealed class TaskRecord
     public DateTimeOffset UpdatedAt { get; set; }
 
     public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class TaskRecurrenceRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid FacilityId { get; set; }
+
+    public string Title { get; set; } = string.Empty;
+
+    public string? Description { get; set; }
+
+    public TaskCategory Category { get; set; } = TaskCategory.Other;
+
+    public TaskPriority Priority { get; set; } = TaskPriority.Medium;
+
+    public TaskRecurrenceFrequency Frequency { get; set; }
+
+    public int? IntervalDays { get; set; }
+
+    public DateOnly StartDate { get; set; }
+
+    public DateOnly? EndDate { get; set; }
+
+    public bool IsActive { get; set; } = true;
+
+    public DateOnly? MaterializedThrough { get; set; }
+
+    public Guid? CreatedByUserId { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
 }
 
 public sealed class SalesOrderAllocationRecord
