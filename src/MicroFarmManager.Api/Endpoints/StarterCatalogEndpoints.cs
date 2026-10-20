@@ -52,7 +52,7 @@ public static class StarterCatalogEndpoints
                 await seeder.AddAsync(template.ToEntry(), cancellationToken).ConfigureAwait(false);
             }
 
-            return await EndpointHelpers.SaveAsync(
+            var saved = await EndpointHelpers.SaveAsync(
                 db,
                 () => Results.Ok(new ForkStarterResponse(
                     Success: true,
@@ -63,6 +63,12 @@ public static class StarterCatalogEndpoints
                     seeder.RecipesCreated,
                     seeder.ProductsCreated)),
                 cancellationToken).ConfigureAwait(false);
+            if (EndpointHelpers.IsSuccess(saved))
+            {
+                await seeder.WritePendingStagesAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return saved;
         })
         .WithName("ForkStarterCatalog")
         .RequirePermission("crops:manage");
@@ -162,12 +168,18 @@ public static class StarterCatalogEndpoints
 
             var result = await seeder.AddAsync(entry, cancellationToken).ConfigureAwait(false);
 
-            return await EndpointHelpers.SaveAsync(
+            var saved = await EndpointHelpers.SaveAsync(
                 db,
                 () => Results.Created(
                     $"/api/v1/products/{result.ProductId}",
                     new CustomCatalogEntryResponse(result.CropId, result.VarietyId, result.RecipeId, result.ProductId)),
                 cancellationToken).ConfigureAwait(false);
+            if (EndpointHelpers.IsSuccess(saved))
+            {
+                await seeder.WritePendingStagesAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return saved;
         })
         .WithName("CreateCustomCatalogEntry")
         .RequirePermission("crops:manage");
@@ -200,7 +212,8 @@ internal sealed record CatalogEntry(
     string ProductSku,
     decimal TargetNetWeightGrams,
     decimal UnitPrice,
-    string? Currency);
+    string? Currency,
+    IReadOnlyList<GrowStageDto>? Stages = null);
 
 internal sealed record SeededEntry(Guid CropId, Guid VarietyId, Guid RecipeId, Guid ProductId);
 
@@ -231,6 +244,9 @@ internal sealed class CatalogSeeder
     public int RecipesCreated { get; private set; }
 
     public int ProductsCreated { get; private set; }
+
+    /// <summary>New recipes that still need their grow stages written after SaveChanges.</summary>
+    private readonly List<(Guid RecipeId, IReadOnlyList<GrowStageDto> Stages)> _pendingStages = [];
 
     public static async Task<CatalogSeeder> CreateAsync(
         MicroFarmDbContext db,
@@ -317,6 +333,12 @@ internal sealed class CatalogSeeder
                 TargetHumidityPercent = entry.TargetHumidityPercent,
                 IsDefault = !hasDefault,
             };
+            if (entry.Stages is { Count: > 0 } stages)
+            {
+                GrowStages.ApplyLegacyColumns(recipe, stages);
+                _pendingStages.Add((recipe.Id, stages));
+            }
+
             _db.GrowingRecipes.Add(recipe);
             RecipesCreated++;
         }
@@ -345,6 +367,18 @@ internal sealed class CatalogSeeder
         }
 
         return new SeededEntry(crop.Id, variety.Id, recipe.Id, product.Id);
+    }
+
+    /// <summary>Writes grow stages for recipes created in this request. Call after SaveChanges.</summary>
+    public async Task WritePendingStagesAsync(CancellationToken cancellationToken)
+    {
+        foreach (var (recipeId, stages) in _pendingStages)
+        {
+            await GrowStages.ReplaceRecipeAsync(_db, _organizationId, recipeId, stages, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        _pendingStages.Clear();
     }
 
     /// <summary>Looks in rows added earlier in this request before querying the database.</summary>
