@@ -48,6 +48,9 @@ public static class TaskEndpoints
             }
 
             var today = await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
+            await TaskRecurrenceMaterializer
+                .EnsureHorizonAsync(db, facilityId, scope, today, cancellationToken)
+                .ConfigureAwait(false);
             var targetDate = date ?? today;
             var horizon = TaskDateWindow.Horizon(targetDate);
 
@@ -560,6 +563,40 @@ public static class TaskEndpoints
                 return EndpointHelpers.Invalid(nameof(request.ScheduledEndAt), "Scheduled end cannot be before the start.");
             }
 
+            TaskRecurrenceFrequency? recurrenceFrequency = null;
+            if (!string.IsNullOrWhiteSpace(request.RecurrenceFrequency))
+            {
+                if (!PgEnum.TryParse<TaskRecurrenceFrequency>(request.RecurrenceFrequency, out var parsedFrequency))
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.RecurrenceFrequency),
+                        $"Unknown recurrence. Expected one of: {string.Join(", ", PgEnum.Labels<TaskRecurrenceFrequency>())}.");
+                }
+
+                recurrenceFrequency = parsedFrequency;
+            }
+
+            if (recurrenceFrequency == TaskRecurrenceFrequency.EveryNDays)
+            {
+                if (request.RecurrenceIntervalDays is not { } interval || interval < 2)
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.RecurrenceIntervalDays),
+                        "Every N days needs an interval of 2 or more.");
+                }
+            }
+            else if (request.RecurrenceIntervalDays is not null)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.RecurrenceIntervalDays),
+                    "Interval days is only used with every_n_days.");
+            }
+
+            if (recurrenceFrequency is not null && request.BatchId is not null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.BatchId), "A recurring chore cannot be tied to a batch.");
+            }
+
             var dueAt = request.ScheduledStartAt ?? request.DueAt;
             var zone = await FacilityTimeZoneAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
             DateOnly dueDate;
@@ -576,38 +613,73 @@ public static class TaskEndpoints
                 dueDate = FarmCalendar.Today(zone);
             }
 
-            var scheduledStart = dueAt ?? FarmClock.ToUtc(dueDate, DefaultStartTime, zone);
-            var taskNumber = $"tsk-{dueDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..6]}";
+            if (request.RecurrenceEndDate is { } recurrenceEnd && recurrenceEnd < dueDate)
+            {
+                return EndpointHelpers.Invalid(nameof(request.RecurrenceEndDate), "End date cannot be before the start date.");
+            }
 
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
+            var updatedBy = userId != Guid.Empty ? userId : (Guid?)null;
+            var category = PgEnum.ParseOrDefault(request.Category, TaskCategory.Other);
+            var priority = PgEnum.ParseOrDefault(request.Priority, TaskPriority.Medium);
+            var title = request.Title.Trim();
+            var description = request.Description?.Trim();
 
-            var task = new TaskRecord
+            TaskRecord task;
+            if (recurrenceFrequency is { } frequency)
             {
-                Id = Guid.NewGuid(),
-                OrganizationId = tenant.FarmId.Value,
-                FacilityId = facilityId,
-                BatchId = request.BatchId,
-                TaskNumber = taskNumber,
-                Category = PgEnum.ParseOrDefault(request.Category, TaskCategory.Other),
-                Priority = PgEnum.ParseOrDefault(request.Priority, TaskPriority.Medium),
-                Status = OperationalTaskStatus.Pending,
-                Title = request.Title.Trim(),
-                Description = request.Description?.Trim(),
-                DueDate = dueDate,
-                ScheduledStartAt = scheduledStart,
-                ScheduledEndAt = request.ScheduledEndAt,
-                AssignedToUserId = request.AssignedToUserId,
-                AssignedAt = request.AssignedToUserId.HasValue ? DateTimeOffset.UtcNow : null,
-                UpdatedByUserId = userId != Guid.Empty ? userId : null,
-            };
-
-            db.Tasks.Add(task);
+                var recurrence = new TaskRecurrenceRecord
+                {
+                    Id = Guid.NewGuid(),
+                    OrganizationId = tenant.FarmId.Value,
+                    FacilityId = facilityId,
+                    Title = title,
+                    Description = description,
+                    Category = category,
+                    Priority = priority,
+                    Frequency = frequency,
+                    IntervalDays = frequency == TaskRecurrenceFrequency.EveryNDays ? request.RecurrenceIntervalDays : null,
+                    StartDate = dueDate,
+                    EndDate = request.RecurrenceEndDate,
+                    IsActive = true,
+                    CreatedByUserId = updatedBy,
+                };
+                var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
+                task = await TaskRecurrenceMaterializer
+                    .CreateSeriesAndMaterializeAsync(db, recurrence, zones, updatedBy, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                var scheduledStart = dueAt ?? FarmClock.ToUtc(dueDate, DefaultStartTime, zone);
+                var taskNumber = $"tsk-{dueDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..6]}";
+                task = new TaskRecord
+                {
+                    Id = Guid.NewGuid(),
+                    OrganizationId = tenant.FarmId.Value,
+                    FacilityId = facilityId,
+                    BatchId = request.BatchId,
+                    TaskNumber = taskNumber,
+                    Category = category,
+                    Priority = priority,
+                    Status = OperationalTaskStatus.Pending,
+                    Title = title,
+                    Description = description,
+                    DueDate = dueDate,
+                    ScheduledStartAt = scheduledStart,
+                    ScheduledEndAt = request.ScheduledEndAt,
+                    AssignedToUserId = request.AssignedToUserId,
+                    AssignedAt = request.AssignedToUserId.HasValue ? DateTimeOffset.UtcNow : null,
+                    UpdatedByUserId = updatedBy,
+                };
+                db.Tasks.Add(task);
+            }
 
             var today = await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
             var taskBatch = await TaskBatchInfo.LoadAsync(db, task.BatchId, cancellationToken).ConfigureAwait(false);
             return await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Created($"/api/v1/tasks/{task.Id}", TaskResponse.From(task, TaskDateWindow.Classify(dueDate, today), taskBatch)),
+                () => Results.Created($"/api/v1/tasks/{task.Id}", TaskResponse.From(task, TaskDateWindow.Classify(task.DueDate, today), taskBatch)),
                 cancellationToken).ConfigureAwait(false);
         })
         .WithName("CreateTask")
@@ -1476,6 +1548,11 @@ public sealed record CreateTaskRequest
     public DateTimeOffset? ScheduledStartAt { get; init; }
     public DateTimeOffset? ScheduledEndAt { get; init; }
     public Guid? AssignedToUserId { get; init; }
+    /// <summary>daily, weekly, or every_n_days. Omit for a one-off task.</summary>
+    public string? RecurrenceFrequency { get; init; }
+    /// <summary>Required when <see cref="RecurrenceFrequency"/> is every_n_days (minimum 2).</summary>
+    public int? RecurrenceIntervalDays { get; init; }
+    public DateOnly? RecurrenceEndDate { get; init; }
 }
 
 public sealed record CompleteTaskRequest
@@ -1549,7 +1626,8 @@ public sealed record TaskResponse(
     string? Description,
     Guid? AssignedToUserId = null,
     string Status = "pending",
-    int? TraysRemaining = null)
+    int? TraysRemaining = null,
+    Guid? TaskRecurrenceId = null)
 {
     public static TaskResponse From(TaskRecord record, string dateType, TaskBatchInfo? batch) => new(
         record.Id,
@@ -1573,7 +1651,8 @@ public sealed record TaskResponse(
         record.Description,
         record.AssignedToUserId,
         PgEnum.Label(record.Status),
-        record.Category == TaskCategory.Harvest ? batch?.TraysRemaining : null);
+        record.Category == TaskCategory.Harvest ? batch?.TraysRemaining : null,
+        record.TaskRecurrenceId);
 
     /// <summary>
     /// The batch number travels in its own field, so a title that repeats it names the crop

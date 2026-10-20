@@ -151,6 +151,13 @@ public enum OperationalTaskStatus
     [PgName("cancelled")] Cancelled,
 }
 
+public enum TaskRecurrenceFrequency
+{
+    [PgName("daily")] Daily,
+    [PgName("weekly")] Weekly,
+    [PgName("every_n_days")] EveryNDays,
+}
+
 public enum UomDimension
 {
     [PgName("count")] Count,

@@ -42,6 +42,8 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<TaskRecord> Tasks => Set<TaskRecord>();
 
+    public DbSet<TaskRecurrenceRecord> TaskRecurrences => Set<TaskRecurrenceRecord>();
+
     public DbSet<ConsumableItemRecord> ConsumableItems => Set<ConsumableItemRecord>();
 
     public DbSet<SeedLotRecord> SeedLots => Set<SeedLotRecord>();
@@ -189,6 +191,13 @@ public sealed class MicroFarmDbContext : DbContext
         modelBuilder.Entity<TaskRecord>(entity =>
         {
             entity.ToTable("tasks");
+            entity.HasKey(record => record.Id);
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<TaskRecurrenceRecord>(entity =>
+        {
+            entity.ToTable("task_recurrences");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
