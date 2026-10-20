@@ -190,8 +190,8 @@ public static class TaskEndpoints
                             .Where(stage => stage.BatchId == x.Batch.Id && stage.Position > x.Batch.GrowStageIndex + 1 && stage.Unit == "hours")
                             .Sum(stage => (decimal?)stage.Amount) ?? 0m,
                         LaterDays = db.BatchGrowStages
-                            .Where(stage => stage.BatchId == x.Batch.Id && stage.Position > x.Batch.GrowStageIndex + 1 && stage.Unit == "days")
-                            .Sum(stage => (decimal?)stage.Amount) ?? 0m,
+                            .Where(stage => stage.BatchId == x.Batch.Id && stage.Position > x.Batch.GrowStageIndex + 1 && stage.Unit != "hours")
+                            .Sum(stage => (decimal?)(stage.Unit == "weeks" ? stage.Amount * 7m : stage.Unit == "months" ? stage.Amount * 30m : stage.Amount)) ?? 0m,
                         Crop = db.CropVarieties.Where(v => v.Id == x.Batch.CropVarietyId)
                             .Join(db.Crops, v => v.CropId, c => c.Id, (v, c) => c.Name)
                             .FirstOrDefault(),
