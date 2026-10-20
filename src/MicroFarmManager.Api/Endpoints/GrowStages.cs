@@ -49,16 +49,24 @@ public static class GrowStages
             }
 
             var unit = stage.Unit?.Trim().ToLowerInvariant();
-            if (unit is not ("hours" or "days"))
+            if (unit is not ("hours" or "days" or "weeks" or "months"))
             {
-                return "Each grow stage is measured in hours or days.";
+                return "Each grow stage is measured in hours, days, weeks, or months.";
             }
 
-            if (stage.Amount <= 0 || (unit == "hours" && stage.Amount > 168) || (unit == "days" && stage.Amount > 365))
+            if (stage.Amount <= 0
+                || (unit == "hours" && stage.Amount > 168)
+                || (unit == "days" && stage.Amount > 365)
+                || (unit == "weeks" && stage.Amount > 52)
+                || (unit == "months" && stage.Amount > 12))
             {
-                return unit == "hours"
-                    ? "Hour stages must be above 0 and at most 168."
-                    : "Day stages must be above 0 and at most 365.";
+                return unit switch
+                {
+                    "hours" => "Hour stages must be above 0 and at most 168.",
+                    "weeks" => "Week stages must be above 0 and at most 52.",
+                    "months" => "Month stages must be above 0 and at most 12.",
+                    _ => "Day stages must be above 0 and at most 365.",
+                };
             }
 
             var color = stage.Color?.Trim().ToLowerInvariant() ?? "";
@@ -88,8 +96,8 @@ public static class GrowStages
         var soak = stages.Where(stage => IsHours(stage)).Sum(stage => stage.Amount);
         var days = stages.Where(stage => !IsHours(stage)).ToList();
         recipe.SoakHours = Math.Round(Math.Min(soak, 168m), 1);
-        recipe.GerminationDays = days.Count > 0 ? Math.Round(days[0].Amount, 1) : 0m;
-        recipe.LightDays = days.Count > 1 ? Math.Round(days.Skip(1).Sum(stage => stage.Amount), 1) : 0m;
+        recipe.GerminationDays = days.Count > 0 ? Math.Round(Math.Min(StageDays(days[0]), 999.9m), 1) : 0m;
+        recipe.LightDays = days.Count > 1 ? Math.Round(Math.Min(days.Skip(1).Sum(StageDays), 999.9m), 1) : 0m;
     }
 
     public static async Task ReplaceRecipeAsync(
@@ -305,7 +313,15 @@ public static class GrowStages
     private static TimeSpan Span(GrowStageDto stage) =>
         IsHours(stage)
             ? TimeSpan.FromHours((double)stage.Amount)
-            : TimeSpan.FromDays((double)stage.Amount);
+            : TimeSpan.FromDays((double)StageDays(stage));
+
+    private static decimal StageDays(GrowStageDto stage) =>
+        stage.Unit?.Trim().ToLowerInvariant() switch
+        {
+            "weeks" => stage.Amount * 7m,
+            "months" => stage.Amount * 30m,
+            _ => stage.Amount,
+        };
 
     private static bool IsHours(GrowStageDto stage) =>
         string.Equals(stage.Unit?.Trim(), "hours", StringComparison.OrdinalIgnoreCase);
