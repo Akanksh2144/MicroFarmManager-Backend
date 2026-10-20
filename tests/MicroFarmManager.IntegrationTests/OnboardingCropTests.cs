@@ -34,7 +34,7 @@ public sealed class OnboardingCropTests(ApiFactory factory)
               and r.is_default and r.recipe_type = 'single_variety'
             """;
 
-        Assert.Equal(12m, await IntegrationDatabase.ScalarAsync<decimal>(string.Format(recipeSql, "Amaranth"), farm.OrganizationId));
-        Assert.Equal(0.5m, await IntegrationDatabase.ScalarAsync<decimal>(string.Format(recipeSql, "Lemon Balm"), farm.OrganizationId));
+        Assert.Equal(15m, await IntegrationDatabase.ScalarAsync<decimal>(string.Format(recipeSql, "Amaranth"), farm.OrganizationId));
+        Assert.Equal(1m, await IntegrationDatabase.ScalarAsync<decimal>(string.Format(recipeSql, "Lemon Balm"), farm.OrganizationId));
     }
 }

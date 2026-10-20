@@ -815,7 +815,8 @@ public static class OnboardingEndpoints
                                @tray_size::public.tray_size, @medium::public.growing_medium,
                                @seed_density, @soak_hours, @germination_days, @light_days,
                                @expected_yield, @light_hours, true, true
-                        from variety;
+                        from variety
+                        returning id;
                         """;
                     cropCmd.Parameters.AddWithValue("org_id", orgId.Value);
                     cropCmd.Parameters.AddWithValue("name", cName);
@@ -830,7 +831,31 @@ public static class OnboardingEndpoints
                     cropCmd.Parameters.AddWithValue("light_days", preset.LightDays);
                     cropCmd.Parameters.AddWithValue("expected_yield", preset.ExpectedYieldGrams);
                     cropCmd.Parameters.AddWithValue("light_hours", preset.LightHoursPerDay);
-                    await cropCmd.ExecuteNonQueryAsync(cancellationToken);
+                    var recipeId = await cropCmd.ExecuteScalarAsync(cancellationToken);
+
+                    if (recipeId is Guid newRecipeId && preset.Stages is { Count: > 0 } stages)
+                    {
+                        short position = 1;
+                        foreach (var stage in stages)
+                        {
+                            await using var stageCmd = connection.CreateCommand();
+                            stageCmd.Transaction = transaction;
+                            stageCmd.CommandText = """
+                                insert into public.growing_recipe_stages
+                                    (organization_id, growing_recipe_id, position, name, amount, unit, color)
+                                values (@org_id, @recipe_id, @position, @name, @amount, @unit, @color);
+                                """;
+                            stageCmd.Parameters.AddWithValue("org_id", orgId.Value);
+                            stageCmd.Parameters.AddWithValue("recipe_id", newRecipeId);
+                            stageCmd.Parameters.AddWithValue("position", position);
+                            stageCmd.Parameters.AddWithValue("name", stage.Name.Trim());
+                            stageCmd.Parameters.AddWithValue("amount", Math.Round(stage.Amount, 1));
+                            stageCmd.Parameters.AddWithValue("unit", stage.Unit.Trim().ToLowerInvariant());
+                            stageCmd.Parameters.AddWithValue("color", stage.Color.Trim().ToLowerInvariant());
+                            await stageCmd.ExecuteNonQueryAsync(cancellationToken);
+                            position++;
+                        }
+                    }
                 }
             }
 
