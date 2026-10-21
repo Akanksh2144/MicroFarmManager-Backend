@@ -13,7 +13,15 @@ them changes, the others must change in the same sitting or the API goes down.
 
 The API runs on ECS Fargate Spot in Mumbai (`ap-south-1`), cluster `microfarm-backend`,
 service `microfarm-api`, behind a Cloudflare tunnel. There is no load balancer. Public
-URL: `https://api.microfarmmanager.com`.
+URL: `https://api.microfarmmanager.com`. Production API env is Parameter Store only
+(`/microfarm/api/*` in `ap-south-1`). Do not recreate a Railway project or set Railway
+variables.
+
+CLI access uses `aws login --profile MicroFarmManager` (root `login_session` in
+`~/.aws/config`). Cached credentials refresh for at most 12 hours; after that run
+`aws login --profile MicroFarmManager` again, then
+`aws sts get-caller-identity --profile MicroFarmManager`. Do not create long-lived
+access keys.
 
 Changing a Parameter Store value does not restart tasks. Register a new task definition
 revision (or force a new deployment) so tasks pick up the new secret, then confirm
