@@ -373,6 +373,11 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("batch_customer_allocations");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+            // So EF inserts the batch before its tray splits; the database FK is on (batch_id, organization_id).
+            entity.HasOne<BatchRecord>()
+                .WithMany()
+                .HasForeignKey(record => record.BatchId)
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
         modelBuilder.Entity<SurplusLotRecord>(entity =>
