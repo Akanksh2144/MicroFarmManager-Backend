@@ -134,6 +134,8 @@ builder.Services.AddHttpClient<IWooCommerceClient, WooCommerceClient>(client => 
     .ConfigurePrimaryHttpMessageHandler(() => PublicNetworkGuard.CreateHandler());
 builder.Services.AddSingleton<WooCommerceAuth>();
 builder.Services.AddHttpClient<IRazorpayClient, RazorpayClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
+builder.Services.AddHttpClient<IPlatformRazorpayClient, PlatformRazorpayClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
+builder.Services.AddHttpClient<IDodoPaymentsClient, DodoPaymentsClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddHttpClient<IGoogleRoutes, GoogleRoutesClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHttpClient<IStripeClient, StripeClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddHttpClient<IWhatsAppClient, WhatsAppClient>(client => client.Timeout = TimeSpan.FromSeconds(10));
@@ -300,6 +302,7 @@ app.MapDeliveryEndpoints();
 app.MapShopifyEndpoints();
 app.MapWooCommerceEndpoints();
 app.MapRazorpayEndpoints();
+app.MapBillingEndpoints();
 app.MapStripeEndpoints();
 app.MapPaymentLinkEndpoints();
 app.MapOrderPaymentEndpoints();
