@@ -570,7 +570,14 @@ public static class BillingEndpoints
                 limit 1
             ) pp on true
             where s.organization_id = @org_id
-            order by case when s.status in ('trialing', 'active', 'past_due', 'paused') then 0 else 1 end, s.created_at desc
+              and (
+                  s.status in ('active', 'past_due', 'paused')
+                  or (
+                      s.status = 'trialing'
+                      and (s.trial_ends_at is null or s.trial_ends_at > now())
+                  )
+              )
+            order by s.created_at desc
             limit 1
             """;
         cmd.Parameters.AddWithValue("org_id", organizationId);

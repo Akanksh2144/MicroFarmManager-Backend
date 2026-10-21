@@ -34,13 +34,13 @@ public sealed class ProductSalesReportTests(ApiFactory factory)
         await IntegrationDatabase.ExecuteAsync(
             """
             update public.sales_orders
-            set status = 'delivered', actual_delivery_date = current_date
+            set status = 'delivered', actual_delivery_date = order_date
             where id = @id
             """,
             ("id", delivered.Id()));
 
         var report = await farm.Client.GetExpectingOkAsync(
-            $"/api/v1/reports/product-sales?from={today:yyyy-MM-dd}&to={today:yyyy-MM-dd}");
+            $"/api/v1/reports/product-sales?from={today.AddDays(-1):yyyy-MM-dd}&to={today.AddDays(1):yyyy-MM-dd}");
         var row = Assert.Single(report.GetProperty("rows").EnumerateArray());
         Assert.Equal(productId, row.GetProperty("productId").GetGuid());
         Assert.Equal(varietyId, row.GetProperty("cropVarietyId").GetGuid());
