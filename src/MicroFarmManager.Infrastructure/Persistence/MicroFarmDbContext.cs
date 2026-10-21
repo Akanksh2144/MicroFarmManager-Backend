@@ -72,6 +72,8 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<BatchLossRecord> BatchLosses => Set<BatchLossRecord>();
 
+    public DbSet<BatchCustomerAllocationRecord> BatchCustomerAllocations => Set<BatchCustomerAllocationRecord>();
+
     public DbSet<SurplusLotRecord> SurplusLots => Set<SurplusLotRecord>();
 
     public DbSet<StandingOrderRecord> StandingOrders => Set<StandingOrderRecord>();
@@ -363,6 +365,13 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("batch_losses");
             entity.HasKey(record => record.Id);
             entity.Property(record => record.LoggedAt).HasDefaultValueSql("now()");
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+        });
+
+        modelBuilder.Entity<BatchCustomerAllocationRecord>(entity =>
+        {
+            entity.ToTable("batch_customer_allocations");
+            entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
         });
 
