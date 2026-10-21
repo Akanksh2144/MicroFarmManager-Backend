@@ -30,7 +30,8 @@ var sentryEnvironment = builder.Configuration["Sentry:Environment"]
 builder.WebHost.UseSentry(options =>
 {
     options.Environment = sentryEnvironment;
-    options.Release ??= Environment.GetEnvironmentVariable("RAILWAY_GIT_COMMIT_SHA");
+    options.Release ??= Environment.GetEnvironmentVariable("GIT_COMMIT_SHA")
+        ?? Environment.GetEnvironmentVariable("IMAGE_TAG");
     options.UseOtlp();
     options.SetBeforeSend(sentryEvent =>
     {
@@ -92,7 +93,7 @@ builder.Services.AddSupabaseAuthentication(builder.Configuration, builder.Enviro
 builder.Services.AddMcpTokenAuthentication();
 builder.Services.AddCalendarFeedAuthentication();
 
-// Railway terminates TLS and appends the client address; only the hop it adds is trusted.
+// Cloudflare Tunnel terminates TLS and appends the client address; only the hop it adds is trusted.
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;

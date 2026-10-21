@@ -5,27 +5,44 @@ them changes, the others must change in the same sitting or the API goes down.
 
 | Where | Setting | Used for |
 | --- | --- | --- |
-| Railway (backend service) | `ConnectionStrings__Postgres` | API database connection (Supabase pooler, port 5432) |
-| Railway (backend service) | `Supabase__Url` | Validating access tokens |
+| AWS SSM Parameter Store (`ap-south-1`) | `ConnectionStrings__Postgres` | API database connection (Supabase pooler, port 5432) |
+| AWS SSM Parameter Store (`ap-south-1`) | `Supabase__Url` | Validating access tokens |
 | GitHub secret (web repo) | `SUPABASE_DB_URL` | Nightly encrypted backup workflow |
 | GitHub secret (web repo) | `BACKUP_PASSPHRASE` | Encrypting the nightly backup |
 | Vercel (web project) | `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_API_URL` | Browser sign-in and API calls |
 
-Changing a Railway variable redeploys the backend. Confirm it came back with
-`GET https://microfarmmanager-backend-production.up.railway.app/health` (200 means the
-database connection works).
+The API runs on ECS Fargate Spot in Mumbai (`ap-south-1`), cluster `microfarm-backend`,
+service `microfarm-api`, behind a Cloudflare tunnel. There is no load balancer. Public
+URL: `https://api.microfarmmanager.com`. Production API env is Parameter Store only
+(`/microfarm/api/*` in `ap-south-1`). Do not recreate a Railway project or set Railway
+variables.
+
+CLI access uses `aws login --profile MicroFarmManager` (root `login_session` in
+`~/.aws/config`). Cached credentials refresh for at most 12 hours; after that run
+`aws login --profile MicroFarmManager` again, then
+`aws sts get-caller-identity --profile MicroFarmManager`. Do not create long-lived
+access keys.
+
+Changing a Parameter Store value does not restart tasks. Register a new task definition
+revision (or force a new deployment) so tasks pick up the new secret, then confirm
+
+`GET https://api.microfarmmanager.com/health`
+
+200 with `"status":"healthy"` means the database connection works.
 
 ## Rotating the database password
 
 1. Reset the password in Supabase (Project Settings, Database).
-2. Update `ConnectionStrings__Postgres` on Railway with the new password.
+2. Update `ConnectionStrings__Postgres` in Parameter Store (`ap-south-1`) and force a new
+   ECS deployment of `microfarm-api`.
 3. Update the `SUPABASE_DB_URL` GitHub secret (the password must be URL-encoded).
 4. Check `/health` returns 200, then run the backup workflow manually once.
 
 Skipping step 2 took production down for about 10.5 hours on 2026-09-30.
 
-Never paste the password into chat or commit it. Pipe it into `railway variables --set`
-and `gh secret set` from a `Read-Host -AsSecureString` prompt.
+Never paste the password into chat or commit it. Pipe it into
+`aws ssm put-parameter` (SecureString) and `gh secret set` from a
+`Read-Host -AsSecureString` prompt.
 
 ## Token issuer (`Supabase__Url`)
 
@@ -48,8 +65,8 @@ GET https://auth.microfarmmanager.com/auth/v1/.well-known/openid-configuration
 The `issuer` field, minus `/auth/v1`, is the value `Supabase__Url` needs.
 
 Rejected tokens are logged as warnings starting with `Rejected access token`, including the
-token's issuer and the expected one. Search Railway logs for that phrase when the web app
-shows "Request failed with status 401".
+token's issuer and the expected one. Search CloudWatch logs for the `microfarm-api` task
+when the web app shows "Request failed with status 401".
 
 ## Monitoring
 
@@ -67,7 +84,7 @@ Setting up the external monitor (once):
 
 1. Create a free UptimeRobot or Better Stack account.
 2. Add an HTTP keyword monitor for
-   `https://microfarmmanager-backend-production.up.railway.app/health`, keyword
+   `https://api.microfarmmanager.com/health`, keyword
    `"status":"healthy"`, every 1–5 minutes, alerting your email and phone.
 3. Add a second keyword monitor on the same URL with keyword `"workers":"ok"` and a
    lower-urgency alert.
@@ -108,8 +125,9 @@ Restore into a **new** Supabase project (or a local stack), never over productio
    `public.sales_orders` and `public.batches` against the backup's date, and sign in with
    a known account.
 6. To switch production to the restored project, follow the settings table at the top:
-   `ConnectionStrings__Postgres` and `Supabase__Url` on Railway, `NEXT_PUBLIC_SUPABASE_URL`
-   on Vercel, the app configs, and the auth hook and custom domain in Supabase.
+   `ConnectionStrings__Postgres` and `Supabase__Url` in Parameter Store (then force a new
+   ECS deployment), `NEXT_PUBLIC_SUPABASE_URL` on Vercel, the app configs, and the auth
+   hook and custom domain in Supabase.
 
 Run a restore drill into a local stack every quarter, and record the date below.
 

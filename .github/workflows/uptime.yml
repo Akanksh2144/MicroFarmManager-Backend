@@ -20,7 +20,7 @@ jobs:
     steps:
       - name: API health (/health)
         env:
-          URL: https://microfarmmanager-backend-production.up.railway.app/health
+          URL: https://api.microfarmmanager.com/health
         run: |
           for attempt in 1 2 3; do
             if curl -fsS --max-time 20 "$URL"; then
