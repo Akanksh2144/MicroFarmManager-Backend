@@ -73,7 +73,7 @@ jobs:
   # so SQL that does not match the real schema fails here instead of in production.
   integration-tests:
     # Dependabot runs get no repository secrets, so they cannot read the private
-    # schema repo; their changes are integration-tested on main before Railway deploys.
+    # schema repo; their changes are integration-tested on main before ECS deploys.
     if: github.actor != 'dependabot[bot]'
     runs-on: [self-hosted, linux, microfarm]
     timeout-minutes: 30
