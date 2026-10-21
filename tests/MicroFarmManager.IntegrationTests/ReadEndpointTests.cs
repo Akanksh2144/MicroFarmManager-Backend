@@ -43,6 +43,7 @@ public sealed class ReadEndpointTests(ApiFactory factory)
         "/api/v1/reports/yield",
         "/api/v1/reports/loss",
         "/api/v1/reports/economics",
+        "/api/v1/reports/product-sales",
         "/api/v1/reports/capacity",
         "/api/v1/reports/traceability",
         "/api/v1/notifications",
