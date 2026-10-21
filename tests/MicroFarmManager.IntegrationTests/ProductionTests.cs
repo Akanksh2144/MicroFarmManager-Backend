@@ -173,6 +173,60 @@ public sealed class ProductionTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task CreateBatchAcceptsStatusAndCustomerAllocations()
+    {
+        var farm = await factory.CreateFarmAsync("batch-alloc");
+        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var cafe = await farm.CreateCustomerAsync("Green Bowl Cafe");
+        var market = await farm.CreateCustomerAsync("Saturday Market");
+
+        var created = await farm.Client.PostExpectingAsync("/api/v1/batches", new
+        {
+            facilityId = farm.RequireFacility(),
+            recipeId,
+            trayCount = 10,
+            targetHarvestAt = DateTimeOffset.UtcNow.AddDays(8),
+            status = "growing",
+            allocations = new[]
+            {
+                new { customerId = cafe, trayCount = 6 },
+                new { customerId = market, trayCount = 3 },
+            },
+        }, HttpStatusCode.Created);
+
+        Assert.Equal("growing", created.Text("status"));
+        Assert.Equal(10, created.GetProperty("trayCountStarted").GetInt32());
+        var rows = created.GetProperty("allocations").EnumerateArray().ToList();
+        Assert.Equal(2, rows.Count);
+        Assert.Contains(rows, row => row.GetProperty("customerId").GetGuid() == cafe && row.GetProperty("trayCount").GetInt32() == 6);
+        Assert.Contains(rows, row => row.GetProperty("customerId").GetGuid() == market && row.GetProperty("trayCount").GetInt32() == 3);
+
+        var listed = Assert.Single(
+            (await farm.Client.GetExpectingOkAsync("/api/v1/batches")).EnumerateArray());
+        Assert.Equal(2, listed.GetProperty("allocations").GetArrayLength());
+
+        using var soaking = await farm.Client.PostAsJsonAsync("/api/v1/batches", new
+        {
+            facilityId = farm.RequireFacility(),
+            recipeId,
+            trayCount = 2,
+            targetHarvestAt = DateTimeOffset.UtcNow.AddDays(8),
+            status = "soaking",
+        });
+        await soaking.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        using var tooMany = await farm.Client.PostAsJsonAsync("/api/v1/batches", new
+        {
+            facilityId = farm.RequireFacility(),
+            recipeId,
+            trayCount = 2,
+            targetHarvestAt = DateTimeOffset.UtcNow.AddDays(8),
+            allocations = new[] { new { customerId = cafe, trayCount = 3 } },
+        });
+        await tooMany.AssertStatusAsync(HttpStatusCode.BadRequest);
+    }
+
+    [IntegrationFact]
     public async Task BatchCanBeTerminatedWithAReason()
     {
         var farm = await factory.CreateFarmAsync("terminate");

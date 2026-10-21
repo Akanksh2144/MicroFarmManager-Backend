@@ -92,7 +92,14 @@ public static class BatchEndpoints
             }
 
             batches = EndpointPaging.Truncate(http, batches, take);
-            return Results.Ok(batches.Select(BatchResponse.From).ToList());
+            var allocations = await AllocationsByBatchAsync(
+                    db,
+                    batches.Select(batch => batch.Id).ToList(),
+                    cancellationToken)
+                .ConfigureAwait(false);
+            return Results.Ok(batches
+                .Select(batch => BatchResponse.From(batch, allocations.GetValueOrDefault(batch.Id)))
+                .ToList());
         })
         .WithName("ListBatches")
         .RequirePermission("production:batch_view");
@@ -108,9 +115,13 @@ public static class BatchEndpoints
                 .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
                 .ConfigureAwait(false);
 
-            return batch is null || !await InScopeAsync(http, batch, cancellationToken).ConfigureAwait(false)
-                ? Results.NotFound()
-                : Results.Ok(BatchResponse.From(batch));
+            if (batch is null || !await InScopeAsync(http, batch, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.NotFound();
+            }
+
+            var allocations = await AllocationsByBatchAsync(db, [batch.Id], cancellationToken).ConfigureAwait(false);
+            return Results.Ok(BatchResponse.From(batch, allocations.GetValueOrDefault(batch.Id)));
         })
         .WithName("GetBatch")
         .RequirePermission("production:batch_view");
@@ -125,6 +136,16 @@ public static class BatchEndpoints
             if (request.TrayCount <= 0)
             {
                 return EndpointHelpers.Invalid(nameof(request.TrayCount), "Tray count must be greater than zero.");
+            }
+
+            var status = BatchStatus.Planned;
+            if (!string.IsNullOrWhiteSpace(request.Status)
+                && (!PgEnum.TryParse(request.Status, out status)
+                    || status is not (BatchStatus.Planned or BatchStatus.Growing or BatchStatus.Completed)))
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.Status),
+                    "Status must be planned, growing, or completed.");
             }
 
             var recipe = await db.GrowingRecipes
@@ -149,6 +170,43 @@ public static class BatchEndpoints
             if (facilityError is not null)
             {
                 return facilityError;
+            }
+
+            var requestedAllocations = request.Allocations ?? [];
+            if (requestedAllocations.Any(row => row.CustomerId == Guid.Empty || row.TrayCount <= 0))
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.Allocations),
+                    "Each customer allocation needs a customer and at least one tray.");
+            }
+
+            if (requestedAllocations.Select(row => row.CustomerId).Distinct().Count() != requestedAllocations.Count)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.Allocations),
+                    "The same customer can only be listed once.");
+            }
+
+            if (requestedAllocations.Sum(row => row.TrayCount) > request.TrayCount)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.Allocations),
+                    "Allocated trays cannot exceed the batch tray count.");
+            }
+
+            Dictionary<Guid, string> customerNames = [];
+            if (requestedAllocations.Count > 0)
+            {
+                var customerIds = requestedAllocations.Select(row => row.CustomerId).ToList();
+                customerNames = await db.Customers
+                    .AsNoTracking()
+                    .Where(customer => customerIds.Contains(customer.Id))
+                    .ToDictionaryAsync(customer => customer.Id, customer => customer.Name, cancellationToken)
+                    .ConfigureAwait(false);
+                if (customerNames.Count != customerIds.Count)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Allocations), "Customer not found.");
+                }
             }
 
             // Backwards scheduling, the same shape the planning engine uses:
@@ -179,8 +237,12 @@ public static class BatchEndpoints
                 BatchNumber = string.IsNullOrWhiteSpace(request.BatchNumber)
                     ? GenerateBatchNumber(plannedSowAt)
                     : request.BatchNumber.Trim(),
-                Status = BatchStatus.Planned,
+                Status = status,
                 TrayCountPlanned = request.TrayCount,
+                TrayCountStarted = status is BatchStatus.Growing or BatchStatus.Completed ? request.TrayCount : null,
+                ActualSowAt = status is BatchStatus.Growing or BatchStatus.Completed ? plannedSowAt : null,
+                ActualHarvestAt = status == BatchStatus.Completed ? plannedHarvestAt : null,
+                CompletedAt = status == BatchStatus.Completed ? DateTimeOffset.UtcNow : null,
 
                 // Snapshot the recipe: later edits to the recipe must not rewrite
                 // the history of a batch that already ran.
@@ -207,9 +269,29 @@ public static class BatchEndpoints
 
             db.Batches.Add(batch);
 
+            var allocationRecords = requestedAllocations.Select(row => new BatchCustomerAllocationRecord
+            {
+                Id = Guid.NewGuid(),
+                OrganizationId = tenant.FarmId.Value,
+                BatchId = batch.Id,
+                CustomerId = row.CustomerId,
+                TrayCount = row.TrayCount,
+            }).ToList();
+            if (allocationRecords.Count > 0)
+            {
+                db.BatchCustomerAllocations.AddRange(allocationRecords);
+            }
+
+            var allocationResponse = allocationRecords
+                .Select(row => new BatchCustomerAllocationResponse(
+                    row.CustomerId,
+                    customerNames.GetValueOrDefault(row.CustomerId) ?? "",
+                    row.TrayCount))
+                .ToList();
+
             var saved = await EndpointHelpers.SaveAsync(
                 db,
-                () => Results.Created($"/api/v1/batches/{batch.Id}", BatchResponse.From(batch)),
+                () => Results.Created($"/api/v1/batches/{batch.Id}", BatchResponse.From(batch, allocationResponse)),
                 cancellationToken).ConfigureAwait(false);
             if (EndpointHelpers.IsSuccess(saved))
             {
@@ -825,6 +907,48 @@ public static class BatchEndpoints
 
     private static async Task<bool> InScopeAsync(HttpContext http, BatchRecord batch, CancellationToken cancellationToken) =>
         (await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false)).Allows(batch.FacilityId);
+
+    private static async Task<Dictionary<Guid, List<BatchCustomerAllocationResponse>>> AllocationsByBatchAsync(
+        MicroFarmDbContext db,
+        IReadOnlyCollection<Guid> batchIds,
+        CancellationToken cancellationToken)
+    {
+        if (batchIds.Count == 0)
+        {
+            return [];
+        }
+
+        var rows = await db.BatchCustomerAllocations
+            .AsNoTracking()
+            .Where(row => batchIds.Contains(row.BatchId))
+            .OrderBy(row => row.CreatedAt)
+            .ThenBy(row => row.Id)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        if (rows.Count == 0)
+        {
+            return [];
+        }
+
+        var customerIds = rows.Select(row => row.CustomerId).Distinct().ToList();
+        var names = await db.Customers
+            .AsNoTracking()
+            .Where(customer => customerIds.Contains(customer.Id))
+            .ToDictionaryAsync(customer => customer.Id, customer => customer.Name, cancellationToken)
+            .ConfigureAwait(false);
+
+        return rows
+            .GroupBy(row => row.BatchId)
+            .ToDictionary(
+                group => group.Key,
+                group => group
+                    .Select(row => new BatchCustomerAllocationResponse(
+                        row.CustomerId,
+                        names.GetValueOrDefault(row.CustomerId) ?? "",
+                        row.TrayCount))
+                    .ToList());
+    }
 }
 
 public sealed record PlannedTimeline(DateTimeOffset? SoakAt, DateTimeOffset SowAt, DateTimeOffset? LightAt, DateTimeOffset HarvestAt);
@@ -910,7 +1034,21 @@ public sealed record CreateBatchRequest
     public string? BatchNumber { get; init; }
 
     public string? Notes { get; init; }
+
+    /// <summary>planned, growing, or completed. Omitted is planned.</summary>
+    public string? Status { get; init; }
+
+    public IReadOnlyList<CreateBatchAllocationRequest>? Allocations { get; init; }
 }
+
+public sealed record CreateBatchAllocationRequest
+{
+    public Guid CustomerId { get; init; }
+
+    public int TrayCount { get; init; }
+}
+
+public sealed record BatchCustomerAllocationResponse(Guid CustomerId, string CustomerName, int TrayCount);
 
 public sealed record AdvanceBatchRequest
 {
@@ -1013,9 +1151,10 @@ public sealed record BatchResponse(
     DateTimeOffset? ActualHarvestAt,
     DateTimeOffset? CompletedAt,
     string? TerminationReason,
-    string? Notes)
+    string? Notes,
+    IReadOnlyList<BatchCustomerAllocationResponse> Allocations)
 {
-    public static BatchResponse From(BatchRecord record) => new(
+    public static BatchResponse From(BatchRecord record, IReadOnlyList<BatchCustomerAllocationResponse>? allocations = null) => new(
         record.Id,
         record.BatchNumber,
         PgEnum.Label(record.Status),
@@ -1043,7 +1182,8 @@ public sealed record BatchResponse(
         record.ActualHarvestAt,
         record.CompletedAt,
         record.TerminationReason,
-        record.Notes);
+        record.Notes,
+        allocations ?? []);
 
     /// <summary>
     /// Yield accuracy is the number growers judge a recipe by, so it travels

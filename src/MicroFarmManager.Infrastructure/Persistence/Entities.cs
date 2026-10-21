@@ -1116,3 +1116,18 @@ public sealed class StandingOrderLineRecord
 
     public DateTimeOffset UpdatedAt { get; set; }
 }
+
+public sealed class BatchCustomerAllocationRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid BatchId { get; set; }
+
+    public Guid CustomerId { get; set; }
+
+    public int TrayCount { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+}
