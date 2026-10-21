@@ -92,7 +92,7 @@ builder.Services.AddSupabaseAuthentication(builder.Configuration, builder.Enviro
 builder.Services.AddMcpTokenAuthentication();
 builder.Services.AddCalendarFeedAuthentication();
 
-// Railway terminates TLS and appends the client address; only the hop it adds is trusted.
+// Cloudflare Tunnel terminates TLS and appends the client address; only the hop it adds is trusted.
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
 {
     options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
