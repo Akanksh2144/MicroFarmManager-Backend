@@ -611,6 +611,82 @@ public static class ReportEndpoints
         .WithName("GetEconomicsReport")
         .RequirePermission("analytics:view");
 
+        // Packs delivered per product (Crops "Most sold"). Delivery-fee lines are skipped.
+        group.MapGet("/product-sales", async (
+            HttpContext http,
+            [FromServices] MicroFarmDbContext db,
+            Guid? facilityId,
+            [FromQuery(Name = "from")] DateOnly? fromDate,
+            [FromQuery(Name = "to")] DateOnly? toDate,
+            DateOnly? startDate,
+            DateOnly? endDate,
+            CancellationToken cancellationToken) =>
+        {
+            var (filter, error) = await ResolveFilterAsync(http, db, facilityId, fromDate ?? startDate, toDate ?? endDate, cancellationToken).ConfigureAwait(false);
+            if (filter is null)
+            {
+                return error!;
+            }
+
+            var allowed = filter.AllowedFacilities;
+            var fromDay = filter.From;
+            var toDay = filter.To;
+            var query =
+                from l in db.SalesOrderLines.AsNoTracking()
+                join o in db.SalesOrders.AsNoTracking() on l.SalesOrderId equals o.Id
+                join p in db.Products.AsNoTracking() on l.ProductId equals p.Id
+                where o.Status == SalesOrderStatus.Delivered
+                    && l.LineKind == SalesOrderLineKinds.Product
+                    && ((o.ActualDeliveryDate >= fromDay && o.ActualDeliveryDate <= toDay)
+                        || (o.ActualDeliveryDate == null && o.TargetDeliveryDate >= fromDay && o.TargetDeliveryDate <= toDay))
+                select new
+                {
+                    p.Id,
+                    p.Name,
+                    p.ProductType,
+                    p.CropVarietyId,
+                    Packs = l.QuantityFulfilled > 0 ? l.QuantityFulfilled : l.QuantityOrdered,
+                    o.FacilityId,
+                };
+            if (allowed is not null)
+            {
+                query = query.Where(row => allowed.Contains(row.FacilityId));
+            }
+
+            var grouped = await query
+                .GroupBy(row => new { row.Id, row.Name, row.ProductType, row.CropVarietyId })
+                .Select(g => new
+                {
+                    g.Key.Id,
+                    g.Key.Name,
+                    g.Key.ProductType,
+                    g.Key.CropVarietyId,
+                    Packs = g.Sum(row => row.Packs),
+                })
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            var facilityNames = await FacilityNamesAsync(db, cancellationToken).ConfigureAwait(false);
+            var rows = grouped
+                .Select(g => new ProductSalesRowDto(
+                    g.Id,
+                    g.Name,
+                    PgEnum.Label(g.ProductType),
+                    g.CropVarietyId,
+                    g.Packs))
+                .OrderByDescending(r => r.Packs)
+                .ThenBy(r => r.ProductName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            return Results.Ok(new
+            {
+                rows,
+                filters = filter.Echo(facilityNames),
+            });
+        })
+        .WithName("GetProductSalesReport")
+        .RequirePermission("analytics:view");
+
         // Inventory usage from the transaction ledger (quantities in each item's base unit).
         group.MapGet("/inventory-usage", async (
             HttpContext http,
@@ -1153,6 +1229,13 @@ public sealed record LossReportRowDto(
     Guid? FacilityId,
     string? FacilityName,
     string? Currency);
+
+public sealed record ProductSalesRowDto(
+    Guid ProductId,
+    string ProductName,
+    string ProductType,
+    Guid? CropVarietyId,
+    int Packs);
 
 public sealed record EconomicsReportRowDto(
     string Id,
