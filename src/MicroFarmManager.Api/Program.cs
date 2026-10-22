@@ -226,6 +226,17 @@ app.UseAuthentication();
 app.UseRateLimiter();
 app.UseTenantResolution();
 app.UseAuthorization();
+app.Use(async (context, next) =>
+{
+    await next();
+    if (HttpMethods.IsPost(context.Request.Method)
+        && context.Request.Path.Equals("/api/v1/deliveries/path", StringComparison.OrdinalIgnoreCase))
+    {
+        context.RequestServices.GetRequiredService<ILoggerFactory>()
+            .CreateLogger("MicroFarmManager.Api.Deliveries.Path")
+            .LogInformation("POST /api/v1/deliveries/path {StatusCode}", context.Response.StatusCode);
+    }
+});
 app.UseRequestTimeouts();
 app.UseIdempotencyBuffering();
 

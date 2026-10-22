@@ -208,8 +208,10 @@ public static class DeliveryPickup
     public static async Task<IResult> TraceAsync(
         TracePathRequest request,
         [FromServices] IGoogleRoutes google,
+        [FromServices] ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
+        var logger = loggerFactory.CreateLogger("MicroFarmManager.Api.Deliveries.Path");
         var points = request.Points;
         if (points is null || points.Count < 2)
         {
@@ -231,9 +233,11 @@ public static class DeliveryPickup
 
         try
         {
+            logger.LogInformation("Drawing a road through {Places} places.", points.Count);
             var overview = await google.TraceAsync(
                 points.Select(point => new GeoPoint(point.Latitude, point.Longitude)).ToList(),
                 cancellationToken).ConfigureAwait(false);
+            logger.LogInformation("Drew a road through {Places} places, {Chars} chars.", points.Count, overview.Length);
             return Results.Ok(new TracePathResponse(overview));
         }
         catch (GoogleRoutesException ex)
