@@ -16,6 +16,12 @@ public static class SupabaseAuthentication
 {
     public const string RealtimeStreamPath = "/api/v1/realtime/stream";
 
+    /// <summary>
+    /// Where the apps sign in. Access tokens carry this host as <c>iss</c> even
+    /// when <c>Supabase:Url</c> is the project URL used for JWKS and admin calls.
+    /// </summary>
+    public const string DefaultAuthUrl = "https://auth.microfarmmanager.com";
+
     public static IServiceCollection AddSupabaseAuthentication(
         this IServiceCollection services,
         IConfiguration configuration,
@@ -28,7 +34,8 @@ public static class SupabaseAuthentication
                 "Supabase:Url is not configured. Set the Supabase__Url environment variable.");
         }
 
-        var issuer = $"{supabaseUrl.TrimEnd('/')}/auth/v1";
+        var projectIssuer = AuthIssuer(supabaseUrl);
+        var issuers = Issuers(supabaseUrl, configuration["Supabase:AuthUrl"]);
         var jwtSecret = JwtSecretPolicy.Resolve(configuration["Supabase:JwtSecret"], environment.IsDevelopment());
 
         services.TryAddSingleton(TimeProvider.System);
@@ -43,7 +50,8 @@ public static class SupabaseAuthentication
                 options.TokenValidationParameters = new TokenValidationParameters
                 {
                     ValidateIssuer = true,
-                    ValidIssuer = issuer,
+                    ValidIssuers = issuers,
+                    IssuerValidator = (issuer, _, _) => ValidateIssuer(issuer, issuers),
                     ValidateAudience = true,
                     ValidAudience = "authenticated",
                     ValidateLifetime = true,
@@ -64,7 +72,7 @@ public static class SupabaseAuthentication
                 {
                     // Current Supabase projects publish asymmetric signing keys (JWKS).
                     options.ConfigurationManager = new SupabaseJwksConfigurationManager(
-                        $"{issuer}/.well-known/jwks.json", issuer);
+                        $"{projectIssuer}/.well-known/jwks.json", projectIssuer);
                     options.TokenValidationParameters.ValidAlgorithms =
                         [SecurityAlgorithms.RsaSha256, SecurityAlgorithms.EcdsaSha256];
                 }
@@ -107,13 +115,13 @@ public static class SupabaseAuthentication
                             .GetRequiredService<ILoggerFactory>()
                             .CreateLogger(typeof(SupabaseAuthentication));
                         logger.LogWarning(
-                            "Rejected access token on {Method} {Path}: {FailureType} {FailureMessage}. Token issuer {TokenIssuer}, expected {ExpectedIssuer}.",
+                            "Rejected access token on {Method} {Path}: {FailureType} {FailureMessage}. Token issuer {TokenIssuer}, expected {ExpectedIssuers}.",
                             context.Request.Method,
                             context.Request.Path.Value,
                             context.Exception.GetType().Name,
                             context.Exception.Message,
                             ReadUnverifiedIssuer(context.Request.Headers.Authorization.ToString()),
-                            issuer);
+                            string.Join(", ", issuers));
                         return Task.CompletedTask;
                     }
                 };
@@ -122,6 +130,57 @@ public static class SupabaseAuthentication
         services.AddAuthorization();
 
         return services;
+    }
+
+    /// <summary>
+    /// Project Auth URL plus the custom host the apps actually sign in at, when they differ.
+    /// </summary>
+    internal static IReadOnlyList<string> Issuers(string supabaseUrl, string? authUrl = null)
+    {
+        var project = AuthIssuer(supabaseUrl);
+        var auth = AuthIssuer(string.IsNullOrWhiteSpace(authUrl) ? DefaultAuthUrl : authUrl);
+        return string.Equals(project, auth, StringComparison.OrdinalIgnoreCase)
+            ? [project]
+            : [project, auth];
+    }
+
+    internal static string AuthIssuer(string url) => $"{url.TrimEnd('/')}/auth/v1";
+
+    internal static TokenValidationParameters TokenParameters(
+        string supabaseUrl,
+        string signingSecret,
+        string? authUrl = null)
+    {
+        var issuers = Issuers(supabaseUrl, authUrl);
+        return new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuers = issuers,
+            IssuerValidator = (issuer, _, _) => ValidateIssuer(issuer, issuers),
+            ValidateAudience = true,
+            ValidAudience = "authenticated",
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true,
+            ClockSkew = TimeSpan.FromMinutes(2),
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(signingSecret)),
+            ValidAlgorithms = [SecurityAlgorithms.HmacSha256],
+            NameClaimType = "sub",
+            RoleClaimType = "role",
+        };
+    }
+
+    private static string ValidateIssuer(string issuer, IReadOnlyList<string> allowed)
+    {
+        foreach (var candidate in allowed)
+        {
+            if (string.Equals(candidate, issuer, StringComparison.Ordinal))
+            {
+                return issuer;
+            }
+        }
+
+        throw new SecurityTokenInvalidIssuerException(
+            $"IDX10205: Issuer '{issuer}' is invalid. Allowed: {string.Join(", ", allowed)}.");
     }
 
     /// <summary>

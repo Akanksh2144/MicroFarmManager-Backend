@@ -11,7 +11,12 @@ namespace MicroFarmManager.IntegrationTests.Infrastructure;
 /// </summary>
 public static class TestTokens
 {
-    public static string Issue(Guid userId, string email, Guid? farmId = null, Guid? membershipId = null)
+    public static string Issue(
+        Guid userId,
+        string email,
+        Guid? farmId = null,
+        Guid? membershipId = null,
+        string? issuer = null)
     {
         var claims = new Dictionary<string, object>
         {
@@ -32,7 +37,7 @@ public static class TestTokens
 
         var descriptor = new SecurityTokenDescriptor
         {
-            Issuer = $"{ApiFactory.SupabaseUrl}/auth/v1",
+            Issuer = issuer ?? $"{ApiFactory.SupabaseUrl}/auth/v1",
             Audience = "authenticated",
             Claims = claims,
             Expires = DateTime.UtcNow.AddHours(1),
