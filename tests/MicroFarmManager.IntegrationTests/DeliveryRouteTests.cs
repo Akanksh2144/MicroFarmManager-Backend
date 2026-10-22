@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -250,6 +251,29 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
                     new { latitude = 17.44, longitude = 78.35 },
                     new { latitude = 17.45, longitude = 78.40 },
                     new { latitude = 17.50, longitude = 78.42 },
+                },
+            },
+            HttpStatusCode.OK);
+        Assert.False(string.IsNullOrWhiteSpace(traced.GetProperty("overview").GetString()));
+    }
+
+    [IntegrationFact]
+    public async Task PathAcceptsATokenIssuedAtTheCustomAuthHost()
+    {
+        var email = $"path-iss-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        using var client = factory.CreateClient(TestTokens.Issue(
+            userId,
+            email,
+            issuer: $"{SupabaseAuthentication.DefaultAuthUrl}/auth/v1"));
+        var traced = await client.PostExpectingAsync(
+            "/api/v1/deliveries/path",
+            new
+            {
+                points = new[]
+                {
+                    new { latitude = 17.44, longitude = 78.35 },
+                    new { latitude = 17.45, longitude = 78.40 },
                 },
             },
             HttpStatusCode.OK);
