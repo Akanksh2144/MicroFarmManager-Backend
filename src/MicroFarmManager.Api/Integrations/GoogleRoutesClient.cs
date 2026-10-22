@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 
 namespace MicroFarmManager.Api.Integrations;
 
@@ -34,9 +36,15 @@ public interface IGoogleRoutes
     Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken);
 }
 
-public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configuration) : IGoogleRoutes
+public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configuration, ILogger<GoogleRoutesClient> logger)
+    : IGoogleRoutes
 {
     private static readonly Uri BaseUri = new("https://maps.googleapis.com/maps/api/");
+    private static readonly Uri ComputeRoutesUri = new("https://routes.googleapis.com/directions/v2:computeRoutes");
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
 
     public Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken) =>
         LookupAsync("geocode/json?address=" + Uri.EscapeDataString(address) + "&key=" + Uri.EscapeDataString(Key()), address, cancellationToken);
@@ -112,21 +120,17 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             throw new GoogleRoutesException("A road needs two places.");
         }
 
-        var payload = new Dictionary<string, object?>
-        {
-            ["origin"] = Place(points[0]),
-            ["destination"] = Place(points[^1]),
-            ["travelMode"] = "DRIVE",
-            ["routingPreference"] = "TRAFFIC_UNAWARE",
-        };
-        if (points.Count > 2)
-        {
-            payload["intermediates"] = points.Skip(1).Take(points.Count - 2).Select(Place).ToArray();
-        }
+        var payload = new TraceRequest(
+            Place(points[0]),
+            Place(points[^1]),
+            "DRIVE",
+            "TRAFFIC_UNAWARE",
+            "HIGH_QUALITY",
+            points.Count > 2 ? points.Skip(1).Take(points.Count - 2).Select(Place).ToArray() : null);
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, "https://routes.googleapis.com/directions/v2:computeRoutes")
+        using var request = new HttpRequestMessage(HttpMethod.Post, ComputeRoutesUri)
         {
-            Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json"),
+            Content = new StringContent(JsonSerializer.Serialize(payload, Json), System.Text.Encoding.UTF8, "application/json"),
         };
         request.Headers.TryAddWithoutValidation("X-Goog-Api-Key", Key());
         request.Headers.TryAddWithoutValidation("X-Goog-FieldMask", "routes.polyline.encodedPolyline");
@@ -135,26 +139,83 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode || string.IsNullOrWhiteSpace(body))
         {
-            throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.", response.StatusCode);
+            throw RoadNotDrawn(body, response.StatusCode);
         }
 
         using var json = JsonDocument.Parse(body);
         if (!json.RootElement.TryGetProperty("routes", out var routes) || routes.GetArrayLength() == 0)
         {
+            logger.LogWarning("Google Routes returned no road for {Places} places.", points.Count);
             throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
         }
 
-        return routes[0].GetProperty("polyline").GetProperty("encodedPolyline").GetString()
-            ?? throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
+        if (!routes[0].TryGetProperty("polyline", out var polyline)
+            || !polyline.TryGetProperty("encodedPolyline", out var encoded)
+            || encoded.GetString() is not { Length: > 0 } overview)
+        {
+            logger.LogWarning("Google Routes returned a road without an encoded polyline.");
+            throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
+        }
+
+        return overview;
     }
 
-    private static object Place(GeoPoint point) => new
+    private GoogleRoutesException RoadNotDrawn(string body, HttpStatusCode status)
     {
-        location = new
+        var parsed = ReadGoogleError(body);
+        logger.LogWarning(
+            "Google Routes returned {Status} {GoogleStatus}: {Detail}",
+            (int)status,
+            parsed.Status ?? "none",
+            parsed.Message ?? "empty body");
+        return new GoogleRoutesException(
+            parsed.Message ?? "Google could not draw that road. Try again in a moment.",
+            status);
+    }
+
+    private static (string? Status, string? Message) ReadGoogleError(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body))
         {
-            latLng = new { latitude = point.Latitude, longitude = point.Longitude },
-        },
-    };
+            return (null, null);
+        }
+
+        try
+        {
+            using var json = JsonDocument.Parse(body);
+            if (!json.RootElement.TryGetProperty("error", out var error))
+            {
+                return (null, null);
+            }
+
+            var status = error.TryGetProperty("status", out var statusEl) ? statusEl.GetString() : null;
+            var message = error.TryGetProperty("message", out var messageEl) ? messageEl.GetString() : null;
+            return (
+                string.IsNullOrWhiteSpace(status) ? null : status,
+                string.IsNullOrWhiteSpace(message) ? null : message);
+        }
+        catch (JsonException)
+        {
+            return (null, null);
+        }
+    }
+
+    private static TracePlace Place(GeoPoint point) =>
+        new(new TraceLocation(new TraceLatLng(point.Latitude, point.Longitude)));
+
+    private sealed record TraceRequest(
+        TracePlace Origin,
+        TracePlace Destination,
+        string TravelMode,
+        string RoutingPreference,
+        string PolylineQuality,
+        IReadOnlyList<TracePlace>? Intermediates);
+
+    private sealed record TracePlace(TraceLocation Location);
+
+    private sealed record TraceLocation(TraceLatLng LatLng);
+
+    private sealed record TraceLatLng(double Latitude, double Longitude);
 
     private string Key() =>
         configuration["GOOGLE_MAPS_API_KEY"] is { Length: > 0 } key
