@@ -141,6 +141,7 @@ public static partial class DeliveryImport
     {
         var rows = new List<ParsedStop>(stops.Count);
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var phones = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var i = 0; i < stops.Count; i++)
         {
             var stop = stops[i];
@@ -161,12 +162,23 @@ public static partial class DeliveryImport
                 return new ParsedStops([], EndpointHelpers.Invalid($"stops[{i}]", "Stop location is out of range."));
             }
 
-            var key = orderId is not null ? $"id:{orderId}" : $"phone:{digits}";
-            var notes = $"{NotesPrefix}{day:yyyy-MM-dd}:{key}";
-            if (!seen.Add(notes))
+            string key;
+            if (orderId is not null)
             {
-                return new ParsedStops([], EndpointHelpers.Invalid($"stops[{i}]", "This file lists the same stop twice."));
+                key = $"id:{orderId}";
+                if (!seen.Add(key))
+                {
+                    return new ParsedStops([], EndpointHelpers.Invalid($"stops[{i}]", "This file lists the same stop twice."));
+                }
             }
+            else
+            {
+                phones[digits!] = phones.GetValueOrDefault(digits!) + 1;
+                var n = phones[digits!];
+                key = n == 1 ? $"phone:{digits}" : $"phone:{digits}:{n}";
+            }
+
+            var notes = $"{NotesPrefix}{day:yyyy-MM-dd}:{key}";
 
             rows.Add(new ParsedStop(
                 Clip(stop.Name, 150) ?? "Customer",
