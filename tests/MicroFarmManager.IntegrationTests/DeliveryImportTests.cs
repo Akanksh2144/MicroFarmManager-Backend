@@ -1,0 +1,145 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using MicroFarmManager.IntegrationTests.Infrastructure;
+using Xunit;
+
+namespace MicroFarmManager.IntegrationTests;
+
+[Collection(ApiCollection.Name)]
+public sealed class DeliveryImportTests(ApiFactory factory)
+{
+    [IntegrationFact]
+    public async Task ImportCreatesPackedStopsAndReuploadReplacesOpenOnes()
+    {
+        var farm = await factory.CreateFarmAsync("import");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        var first = await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha", "9876543210", "2 packs sunflower", 17.41, 78.36),
+            Stop("Bala", "9123456780", "1 pack radish", 17.42, 78.37),
+        ], pickup: true), HttpStatusCode.OK);
+        Assert.Equal(2, first.GetProperty("created").GetInt32());
+        Assert.Equal(0, first.GetProperty("updated").GetInt32());
+        Assert.Equal(0, first.GetProperty("cancelled").GetInt32());
+        Assert.True(first.GetProperty("pickupUpdated").GetBoolean());
+
+        var listed = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Equal(2, listed.Count);
+        Assert.All(listed, stop =>
+        {
+            Assert.Equal("packed", stop.Text("status"));
+            Assert.Equal(JsonValueKind.Null, stop.GetProperty("assignedDriverUserId").ValueKind);
+        });
+        Assert.Contains(listed, stop => stop.Text("instructions") == "2 packs sunflower");
+
+        var pickup = await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries/pickup?date={day:yyyy-MM-dd}");
+        Assert.Equal(17.40, pickup.GetProperty("latitude").GetDouble(), 5);
+        Assert.Equal(78.35, pickup.GetProperty("longitude").GetDouble(), 5);
+
+        var asha = listed.Single(stop => stop.Text("recipientName") == "Asha");
+        var (driver, driverId) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Post,
+            $"/api/v1/deliveries/{asha.Id()}/assign",
+            new { driverUserId = driverId },
+            HttpStatusCode.NoContent);
+        await driver.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{asha.Id()}/start", new { }, HttpStatusCode.NoContent);
+
+        var again = await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha Rao", "9876543210", "2 packs sunflower", 17.41, 78.36),
+            Stop("Chitra", "9000000001", "pea shoots", 17.43, 78.38),
+        ]), HttpStatusCode.OK);
+        Assert.Equal(1, again.GetProperty("created").GetInt32());
+        Assert.Equal(0, again.GetProperty("updated").GetInt32());
+        Assert.Equal(1, again.GetProperty("cancelled").GetInt32());
+        Assert.Equal(1, again.GetProperty("skipped").GetInt32());
+
+        Assert.Equal("out_for_delivery", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.sales_orders where id = @id", asha.Id()));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.customers where organization_id = @id and phone like '%9876543210%'",
+            farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task ImportThenAssignHidesTheStopFromOtherDrivers()
+    {
+        var farm = await factory.CreateFarmAsync("import-assign");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Deepa", "9888888888", "mix", 17.44, 78.39),
+        ]), HttpStatusCode.OK);
+
+        var stopId = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .Single()
+            .Id();
+        var (driverA, driverAId) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
+        var (driverB, _) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
+
+        var unassigned = await driverA.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+        Assert.Contains(unassigned.EnumerateArray(), s => s.Id() == stopId);
+
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Post,
+            $"/api/v1/deliveries/{stopId}/assign",
+            new { driverUserId = driverAId },
+            HttpStatusCode.NoContent);
+
+        var assigned = await driverA.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+        Assert.Contains(assigned.EnumerateArray(), s => s.Id() == stopId);
+        var other = await driverB.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+        Assert.DoesNotContain(other.EnumerateArray(), s => s.Id() == stopId);
+    }
+
+    [IntegrationFact]
+    public async Task DriverCannotImportASpreadsheet()
+    {
+        var farm = await factory.CreateFarmAsync("import-forbid");
+        var (driver, _) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        using var response = await driver.PostAsJsonAsync(
+            "/api/v1/deliveries/import",
+            Body(day, [Stop("Esha", "9111111111", "mix", 17.4, 78.4)]));
+        await response.AssertStatusAsync(HttpStatusCode.Forbidden);
+    }
+
+    static object Body(DateOnly day, object[] stops, bool pickup = false) => new
+    {
+        date = day,
+        pickup = pickup
+            ? new { name = "Farm", address = "Manikonda", latitude = 17.40, longitude = 78.35 }
+            : null,
+        stops,
+    };
+
+    static object Stop(string name, string phone, string pack, double lat, double lng) => new
+    {
+        name,
+        phone,
+        email = $"{name.Replace(" ", "", StringComparison.Ordinal).ToLowerInvariant()}@example.test",
+        address = $"{name} house, Manikonda",
+        packDetails = pack,
+        latitude = lat,
+        longitude = lng,
+    };
+
+    async Task<(HttpClient Client, Guid UserId)> InviteAndAcceptAsync(TestFarm farm, Dictionary<string, string> areas)
+    {
+        var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var invite = await farm.Client.PostExpectingAsync(
+            "/api/v1/organization/members",
+            new { email, displayName = "Ravi", areas },
+            HttpStatusCode.Created);
+
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        using (var preTenant = factory.CreateClient(TestTokens.Issue(userId, email)))
+        {
+            await preTenant.PostExpectingAsync($"/api/v1/me/invitations/{invite.Id()}/accept", new { }, HttpStatusCode.OK);
+        }
+
+        return (factory.CreateClient(TestTokens.Issue(userId, email, farm.OrganizationId, invite.Id())), userId);
+    }
+}
