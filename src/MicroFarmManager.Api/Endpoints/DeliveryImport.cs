@@ -1,0 +1,674 @@
+using System.Text;
+using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Mvc;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// Turns a dispatcher-parsed spreadsheet into packed farm orders for one day.
+/// Customers are upserted by phone; inventory is skipped. Re-upload replaces
+/// that day's still-open imported stops and leaves out-for-delivery and
+/// delivered alone.
+/// </summary>
+public static partial class DeliveryImport
+{
+    public const int MaxStops = 300;
+    public const string ProductSku = "route-pack";
+    public const string ProductName = "Imported route pack";
+    public const string NotesPrefix = "spreadsheet:";
+    const int MaxOrderNumberAttempts = 8;
+
+    public static async Task<IResult> ImportAsync(
+        HttpContext http,
+        [FromBody] ImportRequest? request,
+        [FromServices] MicroFarmDbContext db,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        [FromServices] ICallerContext caller,
+        [FromServices] IRealtimeEventService realtime,
+        CancellationToken cancellationToken)
+    {
+        if (caller.UserId is not { } userId)
+        {
+            return Results.Unauthorized();
+        }
+
+        var orgId = tenant.FarmId.Value;
+        var body = request ?? new ImportRequest(null, null, null, null);
+        var stops = body.Stops ?? [];
+        if (stops.Count > MaxStops)
+        {
+            return EndpointHelpers.Invalid(nameof(ImportRequest.Stops), $"Keep the file to {MaxStops} stops.");
+        }
+
+        var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+        var (facilityId, facilityError) = await DefaultFacility.ResolveAsync(
+            db, scope, body.FacilityId, "facilityId", cancellationToken).ConfigureAwait(false);
+        if (facilityError is not null)
+        {
+            return facilityError;
+        }
+
+        var pickupError = ValidatePickup(body.Pickup);
+        if (pickupError is not null)
+        {
+            return pickupError;
+        }
+
+        var day = body.Date ?? await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
+        var parsed = ParseStops(stops, day);
+        if (parsed.Error is not null)
+        {
+            return parsed.Error;
+        }
+
+        var result = await EndpointHelpers.ExecuteAsCallerAsync(
+            dataSource,
+            userId,
+            async (connection, transaction) =>
+            {
+                await LockDayAsync(connection, transaction, orgId, day, cancellationToken).ConfigureAwait(false);
+                var facility = await LoadFacilityAsync(connection, transaction, orgId, facilityId, cancellationToken)
+                    .ConfigureAwait(false);
+                if (facility is null)
+                {
+                    return EndpointHelpers.Invalid("facilityId", "Facility not found.");
+                }
+
+                var product = await EnsureProductAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
+                var pickupUpdated = await SavePickupAsync(
+                    connection, transaction, orgId, facilityId, body.Pickup, cancellationToken).ConfigureAwait(false);
+
+                var created = 0;
+                var updated = 0;
+                var skipped = 0;
+                var keep = new List<string>(parsed.Rows.Count);
+                foreach (var row in parsed.Rows)
+                {
+                    keep.Add(row.Notes);
+                    var applied = await UpsertStopAsync(
+                        connection, transaction, orgId, facility, day, product, row, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (applied == StopApply.Created)
+                    {
+                        created++;
+                    }
+                    else if (applied == StopApply.Updated)
+                    {
+                        updated++;
+                    }
+                    else
+                    {
+                        skipped++;
+                    }
+                }
+
+                var cancelled = await CancelLeftoversAsync(
+                    connection, transaction, orgId, day, keep, cancellationToken).ConfigureAwait(false);
+                return Results.Ok(new ImportResponse(day, created, updated, cancelled, skipped, pickupUpdated));
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        if (result is IStatusCodeHttpResult { StatusCode: 200 })
+        {
+            realtime.Publish(orgId, "delivery.updated", new { date = day, source = "spreadsheet" });
+        }
+
+        return result;
+    }
+
+    static IResult? ValidatePickup(ImportPickup? pickup)
+    {
+        if (pickup?.Latitude is not double latitude || pickup.Longitude is not double longitude)
+        {
+            return null;
+        }
+
+        if (latitude is < -90 or > 90 || longitude is < -180 or > 180)
+        {
+            return EndpointHelpers.Invalid("pickup", "Pickup location is out of range.");
+        }
+
+        return null;
+    }
+
+    static ParsedStops ParseStops(IReadOnlyList<ImportStop> stops, DateOnly day)
+    {
+        var rows = new List<ParsedStop>(stops.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < stops.Count; i++)
+        {
+            var stop = stops[i];
+            var orderId = Clip(stop.OrderId, 80);
+            var digits = PhoneDigits(stop.Phone);
+            if (orderId is null && digits is null)
+            {
+                return new ParsedStops([], EndpointHelpers.Invalid($"stops[{i}]", "Each stop needs a phone number or an order id."));
+            }
+
+            if (stop.Latitude is not double latitude || stop.Longitude is not double longitude)
+            {
+                return new ParsedStops([], EndpointHelpers.Invalid($"stops[{i}]", "Each stop needs a map pin."));
+            }
+
+            if (latitude is < -90 or > 90 || longitude is < -180 or > 180)
+            {
+                return new ParsedStops([], EndpointHelpers.Invalid($"stops[{i}]", "Stop location is out of range."));
+            }
+
+            var key = orderId is not null ? $"id:{orderId}" : $"phone:{digits}";
+            var notes = $"{NotesPrefix}{day:yyyy-MM-dd}:{key}";
+            if (!seen.Add(notes))
+            {
+                return new ParsedStops([], EndpointHelpers.Invalid($"stops[{i}]", "This file lists the same stop twice."));
+            }
+
+            rows.Add(new ParsedStop(
+                Clip(stop.Name, 150) ?? "Customer",
+                Clip(stop.Phone, 50),
+                digits,
+                NormalizeEmail(stop.Email),
+                Clip(stop.Address, 255),
+                Clip(stop.PackDetails, 500),
+                latitude,
+                longitude,
+                notes));
+        }
+
+        return new ParsedStops(rows, null);
+    }
+
+    static async Task LockDayAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        DateOnly day,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = EndpointHelpers.Sql(connection, transaction, "select pg_advisory_xact_lock(hashtextextended(@key, 0))");
+        cmd.Parameters.AddWithValue("key", $"delivery-import:{orgId:D}:{day:yyyy-MM-dd}");
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    static async Task<FacilityRow?> LoadFacilityAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid facilityId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = EndpointHelpers.Sql(connection, transaction, """
+            select f.address_line1, f.city, f.postal_code, f.country::text, o.currency
+            from public.facilities f
+            join public.organizations o on o.id = f.organization_id
+            where f.id = @facility_id and f.organization_id = @org_id
+            """);
+        cmd.Parameters.AddWithValue("facility_id", facilityId);
+        cmd.Parameters.AddWithValue("org_id", orgId);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        string? Text(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
+        return new FacilityRow(
+            facilityId,
+            Clip(Text(0), 255) ?? "Delivery",
+            Clip(Text(1), 100) ?? "Hyderabad",
+            Clip(Text(2), 20) ?? "",
+            (Text(3) ?? "IN").Trim(),
+            (Text(4) ?? "INR").Trim());
+    }
+
+    static async Task<(Guid Id, string Sku)> EnsureProductAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        await using (var find = EndpointHelpers.Sql(connection, transaction, """
+            select id, sku
+            from public.products
+            where organization_id = @org_id and sku = @sku
+            limit 1
+            """))
+        {
+            find.Parameters.AddWithValue("org_id", orgId);
+            find.Parameters.AddWithValue("sku", ProductSku);
+            await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return (reader.GetGuid(0), reader.GetString(1));
+            }
+        }
+
+        await using var insert = EndpointHelpers.Sql(connection, transaction, """
+            insert into public.products (
+                organization_id, name, sku, product_type, target_net_weight_grams, unit_price, currency,
+                expected_shelf_life_days, description, is_active)
+            values (
+                @org_id, @name, @sku, 'other'::public.product_type, 1, 0,
+                (select currency from public.organizations where id = @org_id),
+                10, @description, true)
+            on conflict on constraint uq_products_org_sku do update
+                set is_active = true
+            returning id, sku
+            """);
+        insert.Parameters.AddWithValue("org_id", orgId);
+        insert.Parameters.AddWithValue("name", ProductName);
+        insert.Parameters.AddWithValue("sku", ProductSku);
+        insert.Parameters.AddWithValue("description", "Placeholder for spreadsheet-imported delivery stops.");
+        await using var created = await insert.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await created.ReadAsync(cancellationToken).ConfigureAwait(false);
+        return (created.GetGuid(0), created.GetString(1));
+    }
+
+    static async Task<bool> SavePickupAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid facilityId,
+        ImportPickup? pickup,
+        CancellationToken cancellationToken)
+    {
+        if (pickup?.Latitude is not double latitude || pickup.Longitude is not double longitude)
+        {
+            return false;
+        }
+
+        var label = Clip(pickup.Address, 500) ?? Clip(pickup.Name, 120);
+        await using var cmd = EndpointHelpers.Sql(connection, transaction, """
+            update public.facilities
+            set pickup_latitude = @lat,
+                pickup_longitude = @lng,
+                pickup_label = @label,
+                pickup_is_override = false,
+                updated_at = now()
+            where id = @facility_id and organization_id = @org_id
+            """);
+        cmd.Parameters.AddWithValue("lat", latitude);
+        cmd.Parameters.AddWithValue("lng", longitude);
+        cmd.Parameters.AddTyped("label", NpgsqlDbType.Text, label);
+        cmd.Parameters.AddWithValue("facility_id", facilityId);
+        cmd.Parameters.AddWithValue("org_id", orgId);
+        return await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0;
+    }
+
+    static async Task<StopApply> UpsertStopAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        FacilityRow facility,
+        DateOnly day,
+        (Guid Id, string Sku) product,
+        ParsedStop row,
+        CancellationToken cancellationToken)
+    {
+        var existing = await FindImportedAsync(connection, transaction, orgId, day, row.Notes, cancellationToken)
+            .ConfigureAwait(false);
+        var customerId = await UpsertCustomerAsync(connection, transaction, orgId, facility, row, cancellationToken)
+            .ConfigureAwait(false);
+        var line1 = row.Address ?? facility.Line1;
+        var city = facility.City;
+        var postal = facility.PostalCode;
+        var country = facility.Country.Length == 2 ? facility.Country : "IN";
+        var composed = DeliveryRouting.AddressOf(line1, null, city, null, postal, country);
+
+        if (existing is { } found)
+        {
+            if (found.Status is not "packed")
+            {
+                return StopApply.Skipped;
+            }
+
+            await using var update = EndpointHelpers.Sql(connection, transaction, """
+                update public.sales_orders
+                set customer_id = @customer_id,
+                    delivery_recipient_name = @name,
+                    delivery_phone = @phone,
+                    delivery_email = @email,
+                    delivery_address_line1 = @line1,
+                    delivery_city = @city,
+                    delivery_postal_code = @postal,
+                    delivery_country = @country,
+                    delivery_instructions = @pack,
+                    delivery_latitude = @lat,
+                    delivery_longitude = @lng,
+                    delivery_geocoded_address = @geocoded,
+                    delivery_geocode_partial = false,
+                    updated_at = now()
+                where id = @id and organization_id = @org_id and status = 'packed'::public.sales_order_status
+                """);
+            update.Parameters.AddWithValue("customer_id", customerId);
+            update.Parameters.AddWithValue("name", row.Name);
+            update.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, row.Phone);
+            update.Parameters.AddTyped("email", NpgsqlDbType.Varchar, row.Email);
+            update.Parameters.AddWithValue("line1", line1);
+            update.Parameters.AddWithValue("city", city);
+            update.Parameters.AddWithValue("postal", postal);
+            update.Parameters.AddWithValue("country", country);
+            update.Parameters.AddTyped("pack", NpgsqlDbType.Text, row.PackDetails);
+            update.Parameters.AddWithValue("lat", row.Latitude);
+            update.Parameters.AddWithValue("lng", row.Longitude);
+            update.Parameters.AddWithValue("geocoded", composed);
+            update.Parameters.AddWithValue("id", found.Id);
+            update.Parameters.AddWithValue("org_id", orgId);
+            await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return StopApply.Updated;
+        }
+
+        var orderId = Guid.NewGuid();
+        for (var attempt = 1; ; attempt++)
+        {
+            await transaction.SaveAsync("order_number", cancellationToken).ConfigureAwait(false);
+            var orderNumber = await OrderNumbers.NextAsync(connection, transaction, orgId, OrderNumbers.Farm, cancellationToken)
+                .ConfigureAwait(false);
+            try
+            {
+                await using var insert = EndpointHelpers.Sql(connection, transaction, """
+                    insert into public.sales_orders (
+                        id, organization_id, facility_id, customer_id, order_number, status,
+                        order_date, target_delivery_date, currency,
+                        subtotal_amount, discount_amount, tax_amount, total_amount,
+                        delivery_recipient_name, delivery_phone, delivery_email,
+                        delivery_address_line1, delivery_city, delivery_postal_code, delivery_country,
+                        delivery_instructions, delivery_latitude, delivery_longitude,
+                        delivery_geocoded_address, delivery_geocode_partial, internal_notes)
+                    values (
+                        @id, @org_id, @facility_id, @customer_id, @order_number,
+                        'packed'::public.sales_order_status,
+                        @day, @day, @currency,
+                        0, 0, 0, 0,
+                        @name, @phone, @email,
+                        @line1, @city, @postal, @country,
+                        @pack, @lat, @lng, @geocoded, false, @notes)
+                    """);
+                insert.Parameters.AddWithValue("id", orderId);
+                insert.Parameters.AddWithValue("org_id", orgId);
+                insert.Parameters.AddWithValue("facility_id", facility.Id);
+                insert.Parameters.AddWithValue("customer_id", customerId);
+                insert.Parameters.AddWithValue("order_number", orderNumber);
+                insert.Parameters.AddWithValue("day", day);
+                insert.Parameters.AddWithValue("currency", facility.Currency);
+                insert.Parameters.AddWithValue("name", row.Name);
+                insert.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, row.Phone);
+                insert.Parameters.AddTyped("email", NpgsqlDbType.Varchar, row.Email);
+                insert.Parameters.AddWithValue("line1", line1);
+                insert.Parameters.AddWithValue("city", city);
+                insert.Parameters.AddWithValue("postal", postal);
+                insert.Parameters.AddWithValue("country", country);
+                insert.Parameters.AddTyped("pack", NpgsqlDbType.Text, row.PackDetails);
+                insert.Parameters.AddWithValue("lat", row.Latitude);
+                insert.Parameters.AddWithValue("lng", row.Longitude);
+                insert.Parameters.AddWithValue("geocoded", composed);
+                insert.Parameters.AddWithValue("notes", row.Notes);
+                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                break;
+            }
+            catch (PostgresException exception) when (
+                exception.SqlState == PostgresErrorCodes.UniqueViolation
+                && exception.ConstraintName == "uq_sales_orders_org_number"
+                && attempt < MaxOrderNumberAttempts)
+            {
+                await transaction.RollbackAsync("order_number", cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await using var line = EndpointHelpers.Sql(connection, transaction, """
+            insert into public.sales_order_lines (
+                organization_id, sales_order_id, product_id, line_number, product_name, product_sku,
+                quantity_ordered, unit_price)
+            values (@org_id, @order_id, @product_id, 1, @name, @sku, 1, 0)
+            """);
+        line.Parameters.AddWithValue("org_id", orgId);
+        line.Parameters.AddWithValue("order_id", orderId);
+        line.Parameters.AddWithValue("product_id", product.Id);
+        line.Parameters.AddWithValue("name", ProductName);
+        line.Parameters.AddWithValue("sku", product.Sku);
+        await line.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        return StopApply.Created;
+    }
+
+    static async Task<(Guid Id, string Status)?> FindImportedAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        DateOnly day,
+        string notes,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = EndpointHelpers.Sql(connection, transaction, """
+            select id, status::text
+            from public.sales_orders
+            where organization_id = @org_id
+              and target_delivery_date = @day
+              and internal_notes = @notes
+              and status <> 'cancelled'::public.sales_order_status
+            order by created_at desc
+            limit 1
+            """);
+        cmd.Parameters.AddWithValue("org_id", orgId);
+        cmd.Parameters.AddWithValue("day", day);
+        cmd.Parameters.AddWithValue("notes", notes);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        return (reader.GetGuid(0), reader.GetString(1));
+    }
+
+    static async Task<Guid> UpsertCustomerAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        FacilityRow facility,
+        ParsedStop row,
+        CancellationToken cancellationToken)
+    {
+        Guid? existing = null;
+        await using (var find = EndpointHelpers.Sql(connection, transaction, """
+            select id
+            from public.customers
+            where organization_id = @org_id
+              and (
+                (@digits::text is not null
+                 and right(regexp_replace(coalesce(phone, ''), '\D', '', 'g'), 10) = @digits)
+                or (@email::text is not null and lower(email) = @email)
+              )
+            order by
+              case
+                when @digits::text is not null
+                     and right(regexp_replace(coalesce(phone, ''), '\D', '', 'g'), 10) = @digits then 0
+                else 1
+              end,
+              is_active desc,
+              created_at
+            limit 1
+            """))
+        {
+            find.Parameters.AddWithValue("org_id", orgId);
+            find.Parameters.AddTyped("digits", NpgsqlDbType.Text, row.PhoneDigits);
+            find.Parameters.AddTyped("email", NpgsqlDbType.Text, row.Email);
+            await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                existing = reader.GetGuid(0);
+            }
+        }
+
+        var line1 = row.Address ?? facility.Line1;
+        if (existing is { } id)
+        {
+            await using var update = EndpointHelpers.Sql(connection, transaction, """
+                update public.customers
+                set name = @name,
+                    contact_name = @contact,
+                    phone = coalesce(@phone, phone),
+                    email = coalesce(@email, email),
+                    delivery_address_line1 = @line1,
+                    is_active = true,
+                    updated_at = now()
+                where id = @id and organization_id = @org_id
+                """);
+            update.Parameters.AddWithValue("name", row.Name);
+            update.Parameters.AddWithValue("contact", Clip(row.Name, 100)!);
+            update.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, row.Phone);
+            update.Parameters.AddTyped("email", NpgsqlDbType.Varchar, row.Email);
+            update.Parameters.AddWithValue("line1", line1);
+            update.Parameters.AddWithValue("id", id);
+            update.Parameters.AddWithValue("org_id", orgId);
+            await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return id;
+        }
+
+        await using var insert = EndpointHelpers.Sql(connection, transaction, """
+            insert into public.customers (
+                organization_id, name, customer_type, contact_name, email, phone, currency,
+                delivery_address_line1, delivery_city, delivery_postal_code, delivery_country)
+            values (
+                @org_id, @name, 'direct_consumer'::public.customer_type, @contact, @email, @phone, @currency,
+                @line1, @city, @postal, @country)
+            returning id
+            """);
+        insert.Parameters.AddWithValue("org_id", orgId);
+        insert.Parameters.AddWithValue("name", row.Name);
+        insert.Parameters.AddWithValue("contact", Clip(row.Name, 100)!);
+        insert.Parameters.AddTyped("email", NpgsqlDbType.Varchar, row.Email);
+        insert.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, row.Phone);
+        insert.Parameters.AddWithValue("currency", facility.Currency);
+        insert.Parameters.AddWithValue("line1", line1);
+        insert.Parameters.AddWithValue("city", facility.City);
+        insert.Parameters.AddWithValue("postal", facility.PostalCode);
+        insert.Parameters.AddWithValue("country", facility.Country.Length == 2 ? facility.Country : "IN");
+        return (Guid)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+    }
+
+    static async Task<int> CancelLeftoversAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        DateOnly day,
+        IReadOnlyList<string> keep,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = EndpointHelpers.Sql(connection, transaction, """
+            update public.sales_orders
+            set status = 'cancelled'::public.sales_order_status,
+                updated_at = now()
+            where organization_id = @org_id
+              and target_delivery_date = @day
+              and status = 'packed'::public.sales_order_status
+              and internal_notes like @prefix || '%'
+              and not (internal_notes = any (@keep))
+            """);
+        cmd.Parameters.AddWithValue("org_id", orgId);
+        cmd.Parameters.AddWithValue("day", day);
+        cmd.Parameters.AddWithValue("prefix", $"{NotesPrefix}{day:yyyy-MM-dd}:");
+        cmd.Parameters.Add(new NpgsqlParameter("keep", NpgsqlDbType.Array | NpgsqlDbType.Text)
+        {
+            Value = keep.Count == 0 ? Array.Empty<string>() : keep.ToArray(),
+        });
+        return await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    static string? Clip(string? value, int max)
+    {
+        var trimmed = value?.Trim();
+        if (string.IsNullOrEmpty(trimmed))
+        {
+            return null;
+        }
+
+        return trimmed.Length <= max ? trimmed : trimmed[..max];
+    }
+
+    static string? PhoneDigits(string? phone)
+    {
+        if (string.IsNullOrWhiteSpace(phone))
+        {
+            return null;
+        }
+
+        var digits = new StringBuilder(phone.Length);
+        foreach (var ch in phone)
+        {
+            if (char.IsAsciiDigit(ch))
+            {
+                digits.Append(ch);
+            }
+        }
+
+        if (digits.Length == 0)
+        {
+            return null;
+        }
+
+        var value = digits.ToString();
+        return value.Length <= 10 ? value : value[^10..];
+    }
+
+    static string? NormalizeEmail(string? email)
+    {
+        var clipped = Clip(email, 255)?.ToLowerInvariant();
+        return clipped is not null && EmailPattern().IsMatch(clipped) ? clipped : null;
+    }
+
+    [GeneratedRegex(@"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex EmailPattern();
+
+    public sealed record ImportRequest(
+        DateOnly? Date,
+        Guid? FacilityId,
+        ImportPickup? Pickup,
+        IReadOnlyList<ImportStop>? Stops);
+
+    public sealed record ImportPickup(string? Name, string? Address, double? Latitude, double? Longitude);
+
+    public sealed record ImportStop(
+        string? Name,
+        string? Phone,
+        string? Email,
+        string? Address,
+        string? PackDetails,
+        string? OrderId,
+        double? Latitude,
+        double? Longitude);
+
+    public sealed record ImportResponse(
+        DateOnly Date,
+        int Created,
+        int Updated,
+        int Cancelled,
+        int Skipped,
+        bool PickupUpdated);
+
+    sealed record ParsedStops(IReadOnlyList<ParsedStop> Rows, IResult? Error);
+
+    sealed record ParsedStop(
+        string Name,
+        string? Phone,
+        string? PhoneDigits,
+        string? Email,
+        string? Address,
+        string? PackDetails,
+        double Latitude,
+        double Longitude,
+        string Notes);
+
+    sealed record FacilityRow(Guid Id, string Line1, string City, string PostalCode, string Country, string Currency);
+
+    enum StopApply
+    {
+        Created,
+        Updated,
+        Skipped,
+    }
+}

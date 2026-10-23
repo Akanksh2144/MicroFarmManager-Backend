@@ -58,6 +58,11 @@ public static class DeliveryRouting
             .WithName("PlaceDeliveryPin")
             .RequirePermission("facilities:manage");
 
+        group.MapPost("/import", DeliveryImport.ImportAsync)
+            .WithName("ImportDeliveries")
+            .RequirePermission(Dispatchers)
+            .WithIdempotency();
+
         return group;
     }
 
