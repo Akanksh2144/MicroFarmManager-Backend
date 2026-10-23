@@ -128,16 +128,9 @@ public static class BillingEndpoints
         {
             if (provider == SaaSBilling.Razorpay)
             {
-                var customerId = current?.ProviderCustomerId;
-                if (customerId is null)
-                {
-                    customerId = (await razorpay.CreateCustomerAsync(farmName, email, notes, cancellationToken)).Id;
-                    await UpsertBillingCustomerAsync(conn, orgId, SaaSBilling.Razorpay, customerId, email, cancellationToken);
-                }
-
                 var totalCount = interval == "annual" ? 10 : 120;
                 var subscription = await razorpay.CreateSubscriptionAsync(
-                    price.ProviderPriceId, customerId, totalCount, notes, cancellationToken);
+                    price.ProviderPriceId, email, totalCount, notes, cancellationToken);
                 if (string.IsNullOrWhiteSpace(subscription.ShortUrl))
                 {
                     return Unavailable("Razorpay did not return a checkout URL for this plan.");

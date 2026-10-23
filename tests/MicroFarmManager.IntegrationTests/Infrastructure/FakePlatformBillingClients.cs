@@ -9,7 +9,7 @@ public sealed class FakePlatformRazorpayClient : IPlatformRazorpayClient
         Task.FromResult(new PlatformRazorpayCustomer("cust_test"));
 
     public Task<PlatformRazorpaySubscription> CreateSubscriptionAsync(
-        string planId, string? customerId, int totalCount, IReadOnlyDictionary<string, string> notes, CancellationToken cancellationToken) =>
+        string planId, string? notifyEmail, int totalCount, IReadOnlyDictionary<string, string> notes, CancellationToken cancellationToken) =>
         Task.FromResult(new PlatformRazorpaySubscription("sub_test", "created", "https://rzp.io/i/sub_test"));
 
     public Task CancelSubscriptionAsync(string subscriptionId, bool atCycleEnd, CancellationToken cancellationToken) =>

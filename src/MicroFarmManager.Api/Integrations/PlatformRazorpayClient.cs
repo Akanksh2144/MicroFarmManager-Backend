@@ -20,7 +20,7 @@ public interface IPlatformRazorpayClient
 
     Task<PlatformRazorpaySubscription> CreateSubscriptionAsync(
         string planId,
-        string? customerId,
+        string? notifyEmail,
         int totalCount,
         IReadOnlyDictionary<string, string> notes,
         CancellationToken cancellationToken);
@@ -60,22 +60,24 @@ public sealed class PlatformRazorpayClient(HttpClient http, IConfiguration confi
 
     public async Task<PlatformRazorpaySubscription> CreateSubscriptionAsync(
         string planId,
-        string? customerId,
+        string? notifyEmail,
         int totalCount,
         IReadOnlyDictionary<string, string> notes,
         CancellationToken cancellationToken)
     {
+        // Hosted subscription links fail with "Hosted page is not available" when customer_id is set.
         var body = new Dictionary<string, object?>
         {
             ["plan_id"] = planId,
             ["total_count"] = totalCount,
             ["quantity"] = 1,
             ["customer_notify"] = 1,
+            ["expire_by"] = DateTimeOffset.UtcNow.AddHours(48).ToUnixTimeSeconds(),
             ["notes"] = notes,
         };
-        if (customerId is { Length: > 0 })
+        if (notifyEmail is { Length: > 0 })
         {
-            body["customer_id"] = customerId;
+            body["notify_info"] = new Dictionary<string, string> { ["notify_email"] = notifyEmail };
         }
 
         using var document = await SendAsync(HttpMethod.Post, "subscriptions", body, cancellationToken);
