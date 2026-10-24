@@ -94,6 +94,7 @@ public static partial class OrderEndpoints
                 {OrderChannels.ImportJoin}
                 where so.organization_id = @org_id
                   and so.status::text = any(@statuses)
+                  and (so.internal_notes is null or so.internal_notes not like 'spreadsheet:%')
                   and (@facility_ids::uuid[] is null or so.facility_id = any(@facility_ids))
                   and (@customer_id::uuid is null or so.customer_id = @customer_id)
                   and (@from::date is null or coalesce(so.actual_delivery_date, so.target_delivery_date) >= @from)

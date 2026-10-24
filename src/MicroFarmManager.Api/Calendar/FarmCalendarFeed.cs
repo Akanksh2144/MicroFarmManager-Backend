@@ -284,6 +284,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
               and {McpFarm.InScope("o.facility_id")}
               and o.assigned_driver_user_id = @me
               and o.status in {LiveOrders}
+              and (o.internal_notes is null or o.internal_notes not like 'spreadsheet:%')
               and o.target_delivery_date between @from and @to
             order by o.target_delivery_date, o.delivery_stop_sequence nulls last, o.created_at, o.id
             limit {MaxRows}
@@ -343,6 +344,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
             where o.organization_id = @org
               and {McpFarm.InScope("o.facility_id")}
               and o.status in {LiveOrders}
+              and (o.internal_notes is null or o.internal_notes not like 'spreadsheet:%')
               and o.target_delivery_date between @from and @to
             order by o.target_delivery_date, o.delivery_route_code nulls last, o.delivery_stop_sequence nulls last, o.created_at, o.id
             limit {MaxRows}

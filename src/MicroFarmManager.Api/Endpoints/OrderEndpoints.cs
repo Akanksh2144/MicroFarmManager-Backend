@@ -46,7 +46,8 @@ public static partial class OrderEndpoints
             string? view,
             CancellationToken cancellationToken) =>
         {
-            var query = db.SalesOrders.AsNoTracking();
+            var query = db.SalesOrders.AsNoTracking()
+                .Where(o => o.InternalNotes == null || !o.InternalNotes.StartsWith(DeliveryImport.NotesPrefix));
 
             var sortKey = string.IsNullOrWhiteSpace(sort) ? "-targetDeliveryDate" : sort.Trim();
             if (!OrderListSorts.Contains(sortKey))
