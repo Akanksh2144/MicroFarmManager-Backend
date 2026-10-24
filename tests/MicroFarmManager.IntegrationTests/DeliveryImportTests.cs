@@ -30,7 +30,7 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         Assert.All(listed, stop =>
         {
             Assert.Equal("packed", stop.Text("status"));
-            Assert.Equal(JsonValueKind.Null, stop.GetProperty("assignedDriverUserId").ValueKind);
+            Assert.Equal(farm.UserId, stop.GetProperty("assignedDriverUserId").GetGuid());
         });
         Assert.Contains(listed, stop => stop.Text("instructions") == "2 packs sunflower");
 
@@ -79,8 +79,8 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         var (driverA, driverAId) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
         var (driverB, _) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
 
-        var unassigned = await driverA.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
-        Assert.Contains(unassigned.EnumerateArray(), s => s.Id() == stopId);
+        var before = await driverA.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+        Assert.DoesNotContain(before.EnumerateArray(), s => s.Id() == stopId);
 
         await farm.Client.SendExpectingAsync(
             HttpMethod.Post,
@@ -130,6 +130,29 @@ public sealed class DeliveryImportTests(ApiFactory factory)
                 Stop("Bala", "9123456780", "radish", 17.42, 78.37, "MGM-1"),
             ]));
         await response.AssertStatusAsync(HttpStatusCode.BadRequest);
+    }
+
+    [IntegrationFact]
+    public async Task SpreadsheetStopsStayOffOpenOrders()
+    {
+        var farm = await factory.CreateFarmAsync("import-hidden-orders");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Varma", "7680979214", "mix", 17.41, 78.36),
+        ], pickup: true), HttpStatusCode.OK);
+
+        var deliveries = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Contains(deliveries, stop => stop.Text("recipientName") == "Varma");
+
+        var open = (await farm.Client.GetExpectingOkAsync($"/api/v1/orders?view=open&from={day:yyyy-MM-dd}&to={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.DoesNotContain(open, order => order.Text("customerName") == "Varma");
+
+        var history = await farm.Client.GetExpectingOkAsync($"/api/v1/orders/history?from={day:yyyy-MM-dd}&to={day:yyyy-MM-dd}");
+        Assert.Equal(0, history.GetProperty("total").GetInt32());
     }
 
     [IntegrationFact]

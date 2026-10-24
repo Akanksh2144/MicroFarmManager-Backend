@@ -119,6 +119,7 @@ public sealed class OrderTools(McpFarm farm)
             left join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             where o.organization_id = @org
               and {McpFarm.InScope("o.facility_id")}
+              and (o.internal_notes is null or o.internal_notes not like 'spreadsheet:%')
               and o.target_delivery_date between @from and @to
               and (@status::text is null or o.status::text = @status::text)
               and (@customer::text is null or c.name ilike @customer::text or c.company_name ilike @customer::text)

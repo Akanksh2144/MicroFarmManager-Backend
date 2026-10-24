@@ -224,8 +224,10 @@ public static class DeliveryEndpoints
                 return Results.NotFound();
             }
 
-            // Whoever holds a stop, dispatcher or not, can only ask to hand it back.
-            if (stop.DriverUserId == userId && request.DriverUserId != userId)
+            // Drivers who hold a stop can only ask to hand it back. Dispatchers can move it.
+            if (stop.DriverUserId == userId
+                && request.DriverUserId != userId
+                && !await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken).ConfigureAwait(false))
             {
                 return Results.Problem(
                     title: "Forbidden",
