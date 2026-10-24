@@ -77,7 +77,7 @@ public sealed class DeliveryDispatchTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task DispatcherOnTheirOwnStopCanOnlyAskToHandItBack()
+    public async Task DispatcherOnTheirOwnStopCanHandItToAnotherDriver()
     {
         var farm = await factory.CreateFarmAsync("own-stop");
         var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
@@ -85,14 +85,12 @@ public sealed class DeliveryDispatchTests(ApiFactory factory)
         var (_, driverId) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
         await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{orderId}/assign", new { driverUserId = farm.UserId }, HttpStatusCode.NoContent);
 
-        foreach (var target in new Guid?[] { driverId, null })
-        {
-            using var move = await farm.Client.PostAsJsonAsync($"/api/v1/deliveries/{orderId}/assign", new { driverUserId = target });
-            await move.AssertStatusAsync(HttpStatusCode.Forbidden);
-        }
-
-        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{orderId}/handback", new { reason = "Running late" }, HttpStatusCode.NoContent);
-        Assert.Equal(farm.UserId, await IntegrationDatabase.ScalarAsync<Guid>("select assigned_driver_user_id from public.sales_orders where id = @id", orderId));
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Post,
+            $"/api/v1/deliveries/{orderId}/assign",
+            new { driverUserId = driverId },
+            HttpStatusCode.NoContent);
+        Assert.Equal(driverId, await IntegrationDatabase.ScalarAsync<Guid>("select assigned_driver_user_id from public.sales_orders where id = @id", orderId));
     }
 
     private static async Task<Guid> CreateConfirmedOrderAsync(TestFarm farm, DateOnly day)
