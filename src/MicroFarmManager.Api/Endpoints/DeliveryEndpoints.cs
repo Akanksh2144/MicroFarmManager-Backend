@@ -128,7 +128,7 @@ public static class DeliveryEndpoints
                     reader.GetGuid(4),
                     reader.GetFieldValue<DateOnly>(5),
                     reader.GetString(6),
-                    reader.GetString(7),
+                    Text(7) ?? "",
                     Text(8),
                     reader.GetString(9),
                     Text(10),
