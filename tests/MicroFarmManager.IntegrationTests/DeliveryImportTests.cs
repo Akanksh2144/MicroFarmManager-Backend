@@ -109,6 +109,8 @@ public sealed class DeliveryImportTests(ApiFactory factory)
             .EnumerateArray()
             .ToList();
         Assert.Equal(2, listed.Count);
+        Assert.Contains(listed, stop => stop.Text("customerName") == "Asha");
+        Assert.Contains(listed, stop => stop.Text("customerName") == "Asha Rao");
         Assert.Contains(listed, stop => stop.Text("instructions") == "2 packs sunflower");
         Assert.Contains(listed, stop => stop.Text("instructions") == "1 pack radish");
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(

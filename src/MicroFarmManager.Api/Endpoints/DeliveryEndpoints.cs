@@ -68,7 +68,9 @@ public static class DeliveryEndpoints
 
             await using var command = dataSource.CreateCommand($"""
                 select o.id, o.order_number, o.status::text, o.fulfillment_status::text, o.facility_id,
-                       o.target_delivery_date, c.name, o.delivery_recipient_name, o.delivery_phone,
+                       o.target_delivery_date,
+                       coalesce(nullif(btrim(o.delivery_recipient_name), ''), c.name),
+                       o.delivery_recipient_name, o.delivery_phone,
                        o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
                        o.delivery_state_province, o.delivery_postal_code, o.delivery_country,
                        o.delivery_instructions, o.assigned_driver_user_id, o.delivery_stop_sequence,
