@@ -53,6 +53,48 @@ public sealed class BillingTests
     public void MapsRazorpayStatus(string input, string expected) =>
         Assert.Equal(expected, SaaSBilling.MapRazorpayStatus(input));
 
+    [Theory]
+    [InlineData("pilot-comm-12", "PILOT-COMM-12")]
+    [InlineData("  SAVE20  ", "SAVE20")]
+    public void NormalizesCouponCodes(string input, string expected) =>
+        Assert.Equal(expected, SaaSBilling.NormalizeCouponCode(input));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ab")]
+    [InlineData("this-code-is-far-too-long-to-be-a-real-coupon-value")]
+    public void RejectsEmptyOrOversizedCouponCodes(string input) =>
+        Assert.Null(SaaSBilling.NormalizeCouponCode(input));
+
+    [Fact]
+    public void CouponShapeAllowsLettersDigitsHyphenUnderscore()
+    {
+        Assert.True(SaaSBilling.IsCouponCodeShape("PILOT-COMM-12"));
+        Assert.True(SaaSBilling.IsCouponCodeShape("SAVE_20"));
+        Assert.False(SaaSBilling.IsCouponCodeShape("SAVE 20"));
+        Assert.False(SaaSBilling.IsCouponCodeShape("SAVE%20"));
+    }
+
+    [Fact]
+    public void UnrestrictedCouponAppliesToAnyProduct() =>
+        Assert.True(SaaSBilling.CouponAllowsProduct([], "pdt_commercial"));
+
+    [Fact]
+    public void RestrictedCouponMustMatchTheCurrentProduct()
+    {
+        Assert.True(SaaSBilling.CouponAllowsProduct(["pdt_scale"], "pdt_scale"));
+        Assert.False(SaaSBilling.CouponAllowsProduct(["pdt_scale"], "pdt_commercial"));
+        Assert.False(SaaSBilling.CouponAllowsProduct(["pdt_scale"], null));
+    }
+
+    [Fact]
+    public void CouponEndDateIsCyclesAfterThePeriodEnd()
+    {
+        var periodEnd = new DateTimeOffset(2026, 11, 24, 0, 0, 0, TimeSpan.Zero);
+        Assert.Equal(periodEnd.AddMonths(12), SaaSBilling.CouponEndsAt(12, periodEnd));
+        Assert.Null(SaaSBilling.CouponEndsAt(null, periodEnd));
+    }
+
     [Fact]
     public void DodoWebhookSignatureIsStandardWebhooksHmac()
     {

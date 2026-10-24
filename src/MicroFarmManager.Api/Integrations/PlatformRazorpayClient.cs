@@ -23,9 +23,14 @@ public interface IPlatformRazorpayClient
         string? notifyEmail,
         int totalCount,
         IReadOnlyDictionary<string, string> notes,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? offerId = null);
 
     Task CancelSubscriptionAsync(string subscriptionId, bool atCycleEnd, CancellationToken cancellationToken);
+
+    Task<string?> FindOfferIdByCouponAsync(string code, CancellationToken cancellationToken);
+
+    Task ApplyOfferAsync(string subscriptionId, string offerId, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -63,7 +68,8 @@ public sealed class PlatformRazorpayClient(HttpClient http, IConfiguration confi
         string? notifyEmail,
         int totalCount,
         IReadOnlyDictionary<string, string> notes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? offerId = null)
     {
         // Hosted subscription links fail with "Hosted page is not available" when customer_id is set.
         var body = new Dictionary<string, object?>
@@ -78,6 +84,11 @@ public sealed class PlatformRazorpayClient(HttpClient http, IConfiguration confi
         if (notifyEmail is { Length: > 0 })
         {
             body["notify_info"] = new Dictionary<string, string> { ["notify_email"] = notifyEmail };
+        }
+
+        if (offerId is { Length: > 0 })
+        {
+            body["offer_id"] = offerId;
         }
 
         using var document = await SendAsync(HttpMethod.Post, "subscriptions", body, cancellationToken);
@@ -95,13 +106,45 @@ public sealed class PlatformRazorpayClient(HttpClient http, IConfiguration confi
             cancellationToken);
     }
 
-    private async Task<JsonDocument> SendAsync(HttpMethod method, string path, object body, CancellationToken cancellationToken)
+    public async Task<string?> FindOfferIdByCouponAsync(string code, CancellationToken cancellationToken)
+    {
+        using var document = await SendAsync(HttpMethod.Get, "offers?count=100", null, cancellationToken);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array)
+        {
+            return OfferIdMatches(root, code) ? Text(root, "id") ?? Text(root, "offer_id") : null;
+        }
+
+        foreach (var item in items.EnumerateArray())
+        {
+            if (OfferIdMatches(item, code))
+            {
+                return Text(item, "id") ?? Text(item, "offer_id");
+            }
+        }
+
+        return null;
+    }
+
+    public async Task ApplyOfferAsync(string subscriptionId, string offerId, CancellationToken cancellationToken)
+    {
+        using var _ = await SendAsync(
+            HttpMethod.Patch,
+            $"subscriptions/{Uri.EscapeDataString(subscriptionId)}",
+            new { offer_id = offerId },
+            cancellationToken);
+    }
+
+    private async Task<JsonDocument> SendAsync(HttpMethod method, string path, object? body, CancellationToken cancellationToken)
     {
         var credentials = Credentials();
         using var request = new HttpRequestMessage(method, new Uri(ApiBase, path));
         request.Headers.Authorization = new AuthenticationHeaderValue(
             "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{credentials.KeyId}:{credentials.KeySecret}")));
-        request.Content = JsonContent.Create(body);
+        if (body is not null)
+        {
+            request.Content = JsonContent.Create(body);
+        }
 
         HttpResponseMessage response;
         try
@@ -147,6 +190,30 @@ public sealed class PlatformRazorpayClient(HttpClient http, IConfiguration confi
         }
 
         return new RazorpayCredentials(keyId, keySecret);
+    }
+
+    private static bool OfferIdMatches(JsonElement item, string code)
+    {
+        if (item.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        if (string.Equals(Text(item, "id"), code, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Text(item, "offer_id"), code, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Text(item, "name"), code, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Text(item, "coupon_code"), code, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (item.TryGetProperty("coupon", out var coupon) && coupon.ValueKind == JsonValueKind.Object)
+        {
+            return string.Equals(Text(coupon, "code"), code, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Text(coupon, "coupon_code"), code, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
     }
 
     private static string? Text(JsonElement element, string property) =>

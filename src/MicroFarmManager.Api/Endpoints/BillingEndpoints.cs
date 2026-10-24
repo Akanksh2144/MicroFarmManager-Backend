@@ -49,6 +49,14 @@ public static class BillingEndpoints
             .Produces<BillingCheckoutResponse>(StatusCodes.Status200OK)
             .ProducesValidationProblem();
 
+        group.MapPost("/coupon", ApplyCouponAsync)
+            .WithName("ApplyBillingCoupon")
+            .RequirePermission("billing:manage")
+            .Produces<BillingCouponResponse>(StatusCodes.Status200OK)
+            .ProducesValidationProblem()
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
+
         app.MapPost("/api/v1/billing/webhooks/razorpay", RazorpayWebhookAsync)
             .AllowAnonymous()
             .DisableAntiforgery()
@@ -93,6 +101,17 @@ public static class BillingEndpoints
             return EndpointHelpers.Invalid(nameof(request.Interval), "Billing is monthly or annual.");
         }
 
+        var couponCode = SaaSBilling.NormalizeCouponCode(request.CouponCode);
+        if (request.CouponCode is { Length: > 0 } && (couponCode is null || !SaaSBilling.IsCouponCodeShape(couponCode)))
+        {
+            return EndpointHelpers.Invalid(nameof(request.CouponCode), SaaSBilling.CouponShape);
+        }
+
+        if (couponCode is not null && interval == "annual")
+        {
+            return EndpointHelpers.Invalid(nameof(request.CouponCode), SaaSBilling.CouponAnnual);
+        }
+
         var orgId = tenant.FarmId.Value;
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         var current = await LoadAsync(conn, orgId, cancellationToken);
@@ -121,6 +140,11 @@ public static class BillingEndpoints
             ["plan_code"] = planCode,
             ["interval"] = interval,
         };
+        if (couponCode is not null)
+        {
+            notes["coupon_code"] = couponCode;
+        }
+
         var email = EndpointHelpers.TrimOrNull(user.FindFirstValue("email"));
         var farmName = current?.OrganizationName ?? "MicroFarm Manager farm";
 
@@ -128,9 +152,19 @@ public static class BillingEndpoints
         {
             if (provider == SaaSBilling.Razorpay)
             {
+                string? offerId = null;
+                if (couponCode is not null)
+                {
+                    offerId = await razorpay.FindOfferIdByCouponAsync(couponCode, cancellationToken);
+                    if (offerId is null)
+                    {
+                        return EndpointHelpers.Invalid(nameof(request.CouponCode), SaaSBilling.CouponMissing);
+                    }
+                }
+
                 var totalCount = interval == "annual" ? 10 : 120;
                 var subscription = await razorpay.CreateSubscriptionAsync(
-                    price.ProviderPriceId, email, totalCount, notes, cancellationToken);
+                    price.ProviderPriceId, email, totalCount, notes, cancellationToken, offerId);
                 if (string.IsNullOrWhiteSpace(subscription.ShortUrl))
                 {
                     return Unavailable("Razorpay did not return a checkout URL for this plan.");
@@ -140,9 +174,130 @@ public static class BillingEndpoints
             }
 
             var checkoutUrl = await dodo.CreateCheckoutSessionAsync(
-                new DodoCheckoutRequest(price.ProviderPriceId, returnUrl, email, farmName, notes),
+                new DodoCheckoutRequest(
+                    price.ProviderPriceId,
+                    returnUrl,
+                    email,
+                    farmName,
+                    notes,
+                    couponCode is null ? null : [couponCode]),
                 cancellationToken);
             return Results.Ok(new BillingCheckoutResponse(checkoutUrl));
+        }
+        catch (RazorpayApiException exception)
+        {
+            return MapProviderError(exception.Message, exception.Status is System.Net.HttpStatusCode.ServiceUnavailable or null);
+        }
+        catch (DodoPaymentsApiException exception)
+        {
+            return MapProviderError(exception.Message, exception.Status is System.Net.HttpStatusCode.ServiceUnavailable or null);
+        }
+    }
+
+    private static async Task<IResult> ApplyCouponAsync(
+        [FromBody] BillingCouponRequest request,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] IConfiguration configuration,
+        [FromServices] IPlatformRazorpayClient razorpay,
+        [FromServices] IDodoPaymentsClient dodo,
+        CancellationToken cancellationToken)
+    {
+        var couponCode = SaaSBilling.NormalizeCouponCode(request.Code);
+        if (couponCode is null || !SaaSBilling.IsCouponCodeShape(couponCode))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponShape);
+        }
+
+        var orgId = tenant.FarmId.Value;
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        var current = await LoadAsync(conn, orgId, cancellationToken);
+        if (current is null || current.Status is "canceled" or "none" || !SaaSBilling.IsPaidPlan(SaaSBilling.CanonicalPlanCode(current.PlanCode)))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponFree);
+        }
+
+        if (current.CancelAtPeriodEnd)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponCanceling);
+        }
+
+        if (current.Status == "past_due")
+        {
+            return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponPastDue);
+        }
+
+        if (current.Interval == "annual")
+        {
+            return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponAnnual);
+        }
+
+        var provider = SaaSBilling.ProviderForCurrency(current.Currency);
+        var price = await LoadPriceAsync(
+            conn, SaaSBilling.CanonicalPlanCode(current.PlanCode), current.Currency, "monthly", provider, configuration, cancellationToken);
+        var needsCard = current.Status == "trialing"
+            && (current.Provider == SaaSBilling.System || string.IsNullOrWhiteSpace(current.ProviderSubscriptionId));
+
+        try
+        {
+            int? cycles = null;
+            if (provider == SaaSBilling.Razorpay)
+            {
+                var offerId = await razorpay.FindOfferIdByCouponAsync(couponCode, cancellationToken);
+                if (offerId is null)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponMissing);
+                }
+
+                if (!needsCard)
+                {
+                    if (current.Provider != SaaSBilling.Razorpay || string.IsNullOrWhiteSpace(current.ProviderSubscriptionId))
+                    {
+                        return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponNeedsCard);
+                    }
+
+                    await razorpay.ApplyOfferAsync(current.ProviderSubscriptionId, offerId, cancellationToken);
+                }
+            }
+            else
+            {
+                var discount = await dodo.RetrieveDiscountByCodeAsync(couponCode, cancellationToken);
+                if (discount is null)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponMissing);
+                }
+
+                if (!SaaSBilling.CouponAllowsProduct(discount.RestrictedTo, price?.ProviderPriceId))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponWrongPlan);
+                }
+
+                cycles = discount.SubscriptionCycles;
+                if (!needsCard)
+                {
+                    if (current.Provider != SaaSBilling.Dodo || string.IsNullOrWhiteSpace(current.ProviderSubscriptionId))
+                    {
+                        return EndpointHelpers.Invalid(nameof(request.Code), SaaSBilling.CouponNeedsCard);
+                    }
+
+                    var productId = await dodo.GetSubscriptionProductIdAsync(current.ProviderSubscriptionId, cancellationToken)
+                        ?? price?.ProviderPriceId;
+                    if (string.IsNullOrWhiteSpace(productId))
+                    {
+                        return Unavailable("Checkout is not connected yet. Add the Razorpay plan or Dodo product id, then try again.");
+                    }
+
+                    await dodo.ApplyDiscountAsync(current.ProviderSubscriptionId, productId, couponCode, cancellationToken);
+                }
+            }
+
+            var endsAt = SaaSBilling.CouponEndsAt(cycles ?? 12, current.CurrentPeriodEndsAt);
+            return Results.Ok(new BillingCouponResponse(
+                Applied: !needsCard,
+                NeedsCard: needsCard,
+                CouponCode: couponCode,
+                CouponEndsAt: endsAt,
+                Message: needsCard ? SaaSBilling.CouponNeedsCard : SaaSBilling.CouponApplied));
         }
         catch (RazorpayApiException exception)
         {
@@ -581,12 +736,17 @@ public static class BillingEndpoints
         }
 
         var amountMinor = reader.IsDBNull(13) ? 0 : reader.GetInt32(13);
+        var status = reader.GetString(2);
+        var provider = reader.GetString(3);
+        var providerSubscriptionId = reader.IsDBNull(4) ? null : reader.GetString(4);
+        var needsCard = status == "trialing"
+            && (provider == SaaSBilling.System || string.IsNullOrWhiteSpace(providerSubscriptionId));
         return new BillingSubscriptionResponse(
             reader.GetString(0),
             reader.GetString(1),
-            reader.GetString(2),
-            reader.GetString(3),
-            reader.IsDBNull(4) ? null : reader.GetString(4),
+            status,
+            provider,
+            providerSubscriptionId,
             reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5),
             reader.IsDBNull(6) ? null : reader.GetFieldValue<DateTimeOffset>(6),
             reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7),
@@ -598,7 +758,10 @@ public static class BillingEndpoints
             amountMinor,
             amountMinor / 100m,
             reader.IsDBNull(14) ? "monthly" : reader.GetString(14),
-            reader.IsDBNull(15) ? null : reader.GetString(15));
+            reader.IsDBNull(15) ? null : reader.GetString(15),
+            null,
+            null,
+            needsCard);
     }
 
     private static async Task<string?> LoadCurrencyAsync(NpgsqlConnection conn, Guid organizationId, CancellationToken cancellationToken)
@@ -765,7 +928,16 @@ public static class BillingEndpoints
     private sealed record PlanPriceRow(Guid Id, int Amount, string? ProviderPriceId);
 }
 
-public sealed record BillingCheckoutRequest(string? PlanCode, string? Interval);
+public sealed record BillingCheckoutRequest(string? PlanCode, string? Interval, string? CouponCode = null);
+
+public sealed record BillingCouponRequest(string? Code);
+
+public sealed record BillingCouponResponse(
+    bool Applied,
+    bool NeedsCard,
+    string CouponCode,
+    DateTimeOffset? CouponEndsAt,
+    string Message);
 
 public sealed record BillingCancelRequest(bool? AtPeriodEnd);
 
@@ -788,7 +960,10 @@ public sealed record BillingSubscriptionResponse(
     int AmountMinor,
     decimal Amount,
     string Interval,
-    string? ProviderCustomerId)
+    string? ProviderCustomerId,
+    string? CouponCode = null,
+    DateTimeOffset? CouponEndsAt = null,
+    bool NeedsCard = false)
 {
     public static BillingSubscriptionResponse None() => new(
         "free", "Free", "none", "system", null, null, null, null, null, false, null, "USD", "", 0, 0, "monthly", null);
