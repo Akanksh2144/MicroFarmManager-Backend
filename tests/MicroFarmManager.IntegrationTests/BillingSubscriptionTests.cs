@@ -70,4 +70,51 @@ public sealed class BillingSubscriptionTests(ApiFactory factory)
         using var response = await driver.GetAsync("/api/v1/billing/subscription");
         await response.AssertStatusAsync(HttpStatusCode.Forbidden);
     }
+
+    [IntegrationFact]
+    public async Task TrialFarmCanHoldACouponUntilTheyAddACard()
+    {
+        var farm = await factory.CreateFarmAsync("billing-coupon");
+
+        var applied = await farm.Client.PostExpectingAsync("/api/v1/billing/coupon", new { code = "PILOT-COMM-12" }, HttpStatusCode.OK);
+
+        Assert.False(applied.GetProperty("applied").GetBoolean());
+        Assert.True(applied.GetProperty("needsCard").GetBoolean());
+        Assert.Equal("PILOT-COMM-12", applied.Text("couponCode"));
+        Assert.Contains("Add a card", applied.Text("message"), StringComparison.Ordinal);
+    }
+
+    [IntegrationFact]
+    public async Task UnknownCouponIsRejected()
+    {
+        var farm = await factory.CreateFarmAsync("billing-bad-coupon");
+
+        await farm.Client.PostExpectingAsync("/api/v1/billing/coupon", new { code = "INVALID" }, HttpStatusCode.BadRequest);
+    }
+
+    [IntegrationFact]
+    public async Task CancelingFarmCannotApplyACoupon()
+    {
+        var farm = await factory.CreateFarmAsync("billing-coupon-cancel");
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.subscriptions
+            set cancel_at_period_end = true
+            where organization_id = @id and status = 'trialing'
+            """, ("id", farm.OrganizationId));
+
+        await farm.Client.PostExpectingAsync("/api/v1/billing/coupon", new { code = "PILOT-COMM-12" }, HttpStatusCode.BadRequest);
+    }
+
+    [IntegrationFact]
+    public async Task ExpiredTrialCannotApplyACoupon()
+    {
+        var farm = await factory.CreateFarmAsync("billing-coupon-free");
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.subscriptions
+            set trial_ends_at = now() - interval '1 day'
+            where organization_id = @id and status = 'trialing'
+            """, ("id", farm.OrganizationId));
+
+        await farm.Client.PostExpectingAsync("/api/v1/billing/coupon", new { code = "PILOT-COMM-12" }, HttpStatusCode.BadRequest);
+    }
 }
