@@ -95,6 +95,42 @@ public sealed class DeliveryImportTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ImportCreatesTwoStopsWhenTheyShareAPhone()
+    {
+        var farm = await factory.CreateFarmAsync("import-same-phone");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        var imported = await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha", "9876543210", "2 packs sunflower", 17.41, 78.36),
+            Stop("Asha Rao", "9876543210", "1 pack radish", 17.42, 78.37),
+        ]), HttpStatusCode.OK);
+        Assert.Equal(2, imported.GetProperty("created").GetInt32());
+
+        var listed = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Equal(2, listed.Count);
+        Assert.Contains(listed, stop => stop.Text("instructions") == "2 packs sunflower");
+        Assert.Contains(listed, stop => stop.Text("instructions") == "1 pack radish");
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.customers where organization_id = @id and phone like '%9876543210%'",
+            farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task ImportRejectsTheSameOrderIdTwice()
+    {
+        var farm = await factory.CreateFarmAsync("import-dup-id");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        using var response = await farm.Client.PostAsJsonAsync(
+            "/api/v1/deliveries/import",
+            Body(day, [
+                Stop("Asha", "9876543210", "sunflower", 17.41, 78.36, "MGM-1"),
+                Stop("Bala", "9123456780", "radish", 17.42, 78.37, "MGM-1"),
+            ]));
+        await response.AssertStatusAsync(HttpStatusCode.BadRequest);
+    }
+
+    [IntegrationFact]
     public async Task DriverCannotImportASpreadsheet()
     {
         var farm = await factory.CreateFarmAsync("import-forbid");
@@ -115,7 +151,7 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         stops,
     };
 
-    static object Stop(string name, string phone, string pack, double lat, double lng) => new
+    static object Stop(string name, string phone, string pack, double lat, double lng, string? orderId = null) => new
     {
         name,
         phone,
@@ -124,6 +160,7 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         packDetails = pack,
         latitude = lat,
         longitude = lng,
+        orderId,
     };
 
     async Task<(HttpClient Client, Guid UserId)> InviteAndAcceptAsync(TestFarm farm, Dictionary<string, string> areas)
