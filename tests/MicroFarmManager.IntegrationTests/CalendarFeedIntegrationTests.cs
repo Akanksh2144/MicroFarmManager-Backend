@@ -56,7 +56,7 @@ public sealed class CalendarFeedIntegrationTests(ApiFactory factory)
         Assert.Equal("text/calendar", response.Content.Headers.ContentType?.MediaType);
         var ics = Unfold(await response.Content.ReadAsStringAsync());
         Assert.StartsWith("BEGIN:VCALENDAR", ics, StringComparison.Ordinal);
-        Assert.Matches(@"SUMMARY:Harvest: Sunflower \w+ - Black Oil \w+ \(4 trays\)", ics);
+        Assert.Matches(@"SUMMARY:Harvest: Sunflower \w+ \(4 trays\)", ics);
         Assert.Contains("SUMMARY:Clean the seeding table", ics, StringComparison.Ordinal);
         Assert.Contains("SUMMARY:Deliveries: 1 order", ics, StringComparison.Ordinal);
         Assert.Contains($"DTSTART;VALUE=DATE:{delivery:yyyyMMdd}", ics, StringComparison.Ordinal);

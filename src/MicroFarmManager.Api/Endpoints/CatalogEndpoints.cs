@@ -1147,8 +1147,12 @@ public static class CatalogEndpoints
         {
             errors[nameof(request.SeedMix)] = [seedMixError];
         }
+        else if (kind == CropKind.Blend && request.SeedMix is null && crop.CropKind != CropKind.Blend)
+        {
+            errors[nameof(request.CropKind)] = ["A blend needs a seed mix of at least two crops."];
+        }
 
-        if (request.SeedMix is not null || request.CropKind is not null)
+        if (errors.Count == 0 && (request.SeedMix is not null || request.CropKind is not null))
         {
             crop.CropKind = request.SeedMix is not null ? CropKind.Blend : kind;
         }
