@@ -186,7 +186,7 @@ public sealed class MemberAccessTests
             new HashSet<string>(), [], [], Areas(("catalog", "view"), ("tasks", "edit"), ("grow", "off")), reset: true);
 
         Assert.Equal(
-            ["crops:view", "recipes:view", "tasks:complete", "tasks:create", "tasks:delete", "tasks:edit", "tasks:view"],
+            ["crops:view", "tasks:complete", "tasks:create", "tasks:delete", "tasks:edit", "tasks:view"],
             effective.Order(StringComparer.Ordinal));
     }
 
@@ -230,7 +230,7 @@ public sealed class MemberAccessTests
         string[] known =
         [
             "tasks:view", "tasks:complete", "tasks:edit", "tasks:create", "tasks:delete",
-            "crops:view", "crops:manage", "recipes:view", "recipes:create", "recipes:edit", "recipes:delete",
+            "crops:view", "crops:manage",
             "facilities:view", "facilities:manage", "labor:view", "labor:log", "labor:manage",
             "organization:view", "organization:manage", "billing:view", "roles:view",
             "production:batch_view", "production:tray_view", "production:batch_create", "production:batch_edit",

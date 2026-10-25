@@ -26,9 +26,9 @@ public sealed class MicroFarmDbContext : DbContext
 
     public DbSet<CropRecord> Crops => Set<CropRecord>();
 
-    public DbSet<CropVarietyRecord> CropVarieties => Set<CropVarietyRecord>();
+    public DbSet<CropGrowStageRecord> CropGrowStages => Set<CropGrowStageRecord>();
 
-    public DbSet<GrowingRecipeRecord> GrowingRecipes => Set<GrowingRecipeRecord>();
+    public DbSet<CropSeedMixComponentRecord> CropSeedMixComponents => Set<CropSeedMixComponentRecord>();
 
     public DbSet<CustomerRecord> Customers => Set<CustomerRecord>();
 
@@ -106,32 +106,45 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("crops");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            entity.HasOne<CropRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.ForkedFromCropId, record.OrganizationId })
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId })
+                .OnDelete(DeleteBehavior.SetNull);
         });
 
-        modelBuilder.Entity<CropVarietyRecord>(entity =>
+        modelBuilder.Entity<CropGrowStageRecord>(entity =>
         {
-            entity.ToTable("crop_varieties");
+            entity.ToTable("crop_grow_stages");
             entity.HasKey(record => record.Id);
+            entity.Property(record => record.Amount).HasColumnType("numeric(6,1)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
 
-            // Mirrors fk_crop_varieties_crop_org, so a new crop is inserted first.
             entity.HasOne<CropRecord>()
                 .WithMany()
                 .HasForeignKey(record => new { record.CropId, record.OrganizationId })
-                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId });
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId })
+                .OnDelete(DeleteBehavior.Cascade);
         });
 
-        modelBuilder.Entity<GrowingRecipeRecord>(entity =>
+        modelBuilder.Entity<CropSeedMixComponentRecord>(entity =>
         {
-            entity.ToTable("growing_recipes");
+            entity.ToTable("crop_seed_mix_components");
             entity.HasKey(record => record.Id);
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
 
-            // Mirrors fk_growing_recipes_variety_org, so a new variety is inserted first.
-            entity.HasOne<CropVarietyRecord>()
+            entity.HasOne<CropRecord>()
                 .WithMany()
-                .HasForeignKey(record => new { record.CropVarietyId, record.OrganizationId })
-                .HasPrincipalKey(variety => new { variety.Id, variety.OrganizationId });
+                .HasForeignKey(record => new { record.CropId, record.OrganizationId })
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId })
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasOne<CropRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.ComponentCropId, record.OrganizationId })
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(record => new { record.CropId, record.ComponentCropId }).IsUnique();
         });
 
         modelBuilder.Entity<CustomerRecord>(entity =>
@@ -180,6 +193,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.WasteGrams).HasDefaultValueSql("0.0");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            entity.HasOne<CropRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.CropId, record.OrganizationId })
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<BatchGrowStageRecord>(entity =>
@@ -217,6 +236,12 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.ReceivedDate).HasDefaultValueSql("CURRENT_DATE");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+
+            entity.HasOne<CropRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.CropId, record.OrganizationId })
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
 
             // Mirrors fk_seed_lots_supplier_org, so a new supplier is inserted first.
             entity.HasOne<SupplierRecord>()
@@ -269,11 +294,11 @@ public sealed class MicroFarmDbContext : DbContext
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
 
-            // Mirrors fk_products_variety_org, so a new variety is inserted first.
-            entity.HasOne<CropVarietyRecord>()
+            entity.HasOne<CropRecord>()
                 .WithMany()
-                .HasForeignKey(record => new { record.CropVarietyId, record.OrganizationId })
-                .HasPrincipalKey(variety => new { variety.Id, variety.OrganizationId });
+                .HasForeignKey(record => new { record.CropId, record.OrganizationId })
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
         });
 
         modelBuilder.Entity<HarvestLogRecord>(entity =>
@@ -349,7 +374,12 @@ public sealed class MicroFarmDbContext : DbContext
                 .WithMany()
                 .HasForeignKey(record => new { record.ProductId, record.OrganizationId })
                 .HasPrincipalKey(product => new { product.Id, product.OrganizationId });
-            entity.HasIndex(record => new { record.ProductId, record.CropVarietyId }).IsUnique();
+            entity.HasOne<CropRecord>()
+                .WithMany()
+                .HasForeignKey(record => new { record.CropId, record.OrganizationId })
+                .HasPrincipalKey(crop => new { crop.Id, crop.OrganizationId })
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(record => new { record.ProductId, record.CropId }).IsUnique();
         });
 
         modelBuilder.Entity<ProductionPlanVersionRecord>(entity =>

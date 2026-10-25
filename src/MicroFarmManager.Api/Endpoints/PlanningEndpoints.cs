@@ -165,11 +165,9 @@ public static class PlanningEndpoints
             return response;
         }
 
-        var names = await (
-            from v in db.CropVarieties.AsNoTracking()
-            join c in db.Crops.AsNoTracking() on v.CropId equals c.Id
-            where varietyIds.Contains(v.Id)
-            select new { v.Id, Name = c.Name + " - " + v.Name })
+        var names = await db.Crops.AsNoTracking()
+            .Where(c => varietyIds.Contains(c.Id))
+            .Select(c => new { c.Id, c.Name })
             .ToDictionaryAsync(x => x.Id, x => x.Name, cancellationToken)
             .ConfigureAwait(false);
 

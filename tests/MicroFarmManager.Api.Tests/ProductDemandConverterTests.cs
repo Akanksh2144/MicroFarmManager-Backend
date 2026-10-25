@@ -14,7 +14,7 @@ public sealed class ProductDemandConverterTests
         Name = "Sunflower Cut",
         Sku = "sun-cut",
         ProductType = ProductType.SingleVarietyCut,
-        CropVarietyId = varietyId ?? Guid.NewGuid(),
+        CropId = varietyId ?? Guid.NewGuid(),
         TargetNetWeightGrams = weight,
     };
 
@@ -52,12 +52,12 @@ public sealed class ProductDemandConverterTests
         var varietyB = Guid.NewGuid();
         var product = SingleVarietyProduct(weight: 100m);
         product.ProductType = ProductType.BlendMixCut;
-        product.CropVarietyId = null;
+        product.CropId = null;
 
         var items = new List<ProductRecipeItemRecord>
         {
-            new() { Id = Guid.NewGuid(), OrganizationId = product.OrganizationId, ProductId = product.Id, CropVarietyId = varietyA, Percentage = 60m },
-            new() { Id = Guid.NewGuid(), OrganizationId = product.OrganizationId, ProductId = product.Id, CropVarietyId = varietyB, Percentage = 40m },
+            new() { Id = Guid.NewGuid(), OrganizationId = product.OrganizationId, ProductId = product.Id, CropId = varietyA, Percentage = 60m },
+            new() { Id = Guid.NewGuid(), OrganizationId = product.OrganizationId, ProductId = product.Id, CropId = varietyB, Percentage = 40m },
         };
 
         var result = ProductDemandConverter.ConvertUnits(product, items, 2);
@@ -73,7 +73,7 @@ public sealed class ProductDemandConverterTests
     {
         var product = SingleVarietyProduct(weight: 100m);
         product.ProductType = ProductType.BlendMixCut;
-        product.CropVarietyId = null;
+        product.CropId = null;
 
         var result = ProductDemandConverter.ConvertUnits(product, [], 2);
 
@@ -102,7 +102,7 @@ public sealed class ProductDemandConverterTests
     {
         var product = SingleVarietyProduct();
         product.ProductType = ProductType.LiveTray;
-        product.CropVarietyId = null;
+        product.CropId = null;
 
         var result = ProductDemandConverter.ConvertUnits(product, [], 3);
 

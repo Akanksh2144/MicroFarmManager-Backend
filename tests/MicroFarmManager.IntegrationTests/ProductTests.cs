@@ -17,7 +17,7 @@ public sealed class ProductTests(ApiFactory factory)
         var created = await farm.Client.PostExpectingAsync("/api/v1/products", new
         {
             name = "Sunflower Shoots 100g",
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             targetNetWeightGrams = 100m,
             unitPrice = 120m,
         }, HttpStatusCode.Created);
@@ -79,8 +79,8 @@ public sealed class ProductTests(ApiFactory factory)
             unitPrice = 200m,
             blendItems = new[]
             {
-                new { cropVarietyId = sunflower, percentage = 50m },
-                new { cropVarietyId = radish, percentage = 40m },
+                new { cropId = sunflower, percentage = 50m },
+                new { cropId = radish, percentage = 40m },
             },
         });
         await short90.AssertStatusAsync(HttpStatusCode.BadRequest);
@@ -92,8 +92,8 @@ public sealed class ProductTests(ApiFactory factory)
             unitPrice = 200m,
             blendItems = new[]
             {
-                new { cropVarietyId = sunflower, percentage = 60m },
-                new { cropVarietyId = radish, percentage = 40m },
+                new { cropId = sunflower, percentage = 60m },
+                new { cropId = radish, percentage = 40m },
             },
         }, HttpStatusCode.Created);
         Assert.Equal("salad-mix-friends", blend.Text("sku"));
@@ -103,12 +103,12 @@ public sealed class ProductTests(ApiFactory factory)
         {
             blendItems = new[]
             {
-                new { cropVarietyId = sunflower, percentage = 30m },
-                new { cropVarietyId = radish, percentage = 70m },
+                new { cropId = sunflower, percentage = 30m },
+                new { cropId = radish, percentage = 70m },
             },
         }, HttpStatusCode.OK);
         var sunflowerShare = reweighted.GetProperty("blendItems").EnumerateArray()
-            .Single(item => item.GetProperty("cropVarietyId").GetGuid() == sunflower);
+            .Single(item => item.GetProperty("cropId").GetGuid() == sunflower);
         Assert.Equal(30m, sunflowerShare.GetProperty("percentage").GetDecimal());
     }
 

@@ -104,12 +104,11 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
 
         var batches = await farm.QueryAsync(
             $"""
-            select b.batch_number, cr.name || ' - ' || v.name, b.status::text,
+            select b.batch_number, c.name, b.status::text,
                    coalesce(b.tray_count_started, b.tray_count_planned), b.expected_yield_total_grams,
                    (b.planned_harvest_at at time zone f.timezone)::date, f.name
             from public.batches b
-            join public.crop_varieties v on v.id = b.crop_variety_id
-            join public.crops cr on cr.id = v.crop_id
+            join public.crops c on c.id = b.crop_id
             join public.facilities f on f.id = b.facility_id
             where b.organization_id = @org
               and {McpFarm.InScope("b.facility_id")}
@@ -274,19 +273,18 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
 
         var rows = await farm.QueryAsync(
             $"""
-            select b.batch_number, cr.name || ' - ' || v.name, b.status::text, b.production_type::text,
+            select b.batch_number, c.name, b.status::text, b.production_type::text,
                    coalesce(b.tray_count_started, b.tray_count_planned),
                    (b.planned_sow_at at time zone f.timezone)::date, (b.actual_sow_at at time zone f.timezone)::date,
                    (b.planned_harvest_at at time zone f.timezone)::date,
                    b.expected_yield_total_grams, b.actual_yield_total_grams, f.name
             from public.batches b
-            join public.crop_varieties v on v.id = b.crop_variety_id
-            join public.crops cr on cr.id = v.crop_id
+            join public.crops c on c.id = b.crop_id
             join public.facilities f on f.id = b.facility_id
             where b.organization_id = @org
               and {McpFarm.InScope("b.facility_id")}
               and (case when @status::text is null then b.status in {ActiveBatches} else b.status::text = @status::text end)
-              and (@crop::text is null or cr.name ilike @crop::text or v.name ilike @crop::text)
+              and (@crop::text is null or c.name ilike @crop::text)
             order by b.planned_harvest_at nulls last, b.batch_number
             limit @take
             """,

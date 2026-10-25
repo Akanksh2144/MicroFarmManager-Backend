@@ -5,6 +5,12 @@ using NpgsqlTypes;
 
 namespace MicroFarmManager.Infrastructure.Persistence;
 
+public enum CropKind
+{
+    [PgName("single")] Single,
+    [PgName("blend")] Blend,
+}
+
 public enum CropCategory
 {
     [PgName("microgreens")] Microgreens,
@@ -100,12 +106,6 @@ public enum OrderPaymentStatus
     [PgName("paid")] Paid,
     [PgName("refunded")] Refunded,
     [PgName("voided")] Voided,
-}
-
-public enum RecipeType
-{
-    [PgName("single_variety")] SingleVariety,
-    [PgName("pre_harvest_blend")] PreHarvestBlend,
 }
 
 public enum ProductType

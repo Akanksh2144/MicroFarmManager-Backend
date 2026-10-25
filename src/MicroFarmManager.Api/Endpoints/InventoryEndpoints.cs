@@ -77,10 +77,10 @@ public static class InventoryEndpoints
                     Lot = s,
                     Quantity = db.InventoryBalances.Where(visible).Where(b => b.SeedLotId == s.Id).Sum(b => b.QuantityOnHand),
                     Value = db.InventoryBalances.Where(visible).Where(b => b.SeedLotId == s.Id).Sum(b => b.QuantityOnHand * b.UnitCost),
-                    VarietyName = db.CropVarieties.Where(v => v.Id == s.CropVarietyId).Select(v => v.Name).FirstOrDefault(),
-                    ReorderPoint = db.CropVarieties.Where(v => v.Id == s.CropVarietyId).Select(v => v.ReorderPointGrams).FirstOrDefault(),
+                    VarietyName = db.Crops.Where(c => c.Id == s.CropId).Select(c => c.Name).FirstOrDefault(),
+                    ReorderPoint = db.Crops.Where(c => c.Id == s.CropId).Select(c => c.ReorderPointGrams).FirstOrDefault(),
                     VarietyOnHand = db.InventoryBalances.Where(visible)
-                        .Where(b => db.SeedLots.Any(lot => lot.Id == b.SeedLotId && lot.CropVarietyId == s.CropVarietyId))
+                        .Where(b => db.SeedLots.Any(lot => lot.Id == b.SeedLotId && lot.CropId == s.CropId))
                         .Sum(b => b.QuantityOnHand),
                 })
                 .Where(x => !lowOnly || (x.ReorderPoint != null && x.VarietyOnHand <= x.ReorderPoint))
@@ -533,16 +533,16 @@ public static class InventoryEndpoints
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
-            Guid? cropVarietyId,
+            Guid? cropId,
             string? status,
             string? search,
             CancellationToken cancellationToken) =>
         {
             var query = db.SeedLots.AsNoTracking();
 
-            if (cropVarietyId.HasValue)
+            if (cropId.HasValue)
             {
-                query = query.Where(s => s.CropVarietyId == cropVarietyId.Value);
+                query = query.Where(s => s.CropId == cropId.Value);
             }
 
             if (!string.IsNullOrWhiteSpace(status) && PgEnum.TryParse<SeedLotStatus>(status, out var lotStatus))
@@ -559,8 +559,8 @@ public static class InventoryEndpoints
             var lots = await query.OrderByDescending(s => s.CreatedAt).Take(ListCap + 1).ToListAsync(cancellationToken).ConfigureAwait(false);
             lots = EndpointPaging.Truncate(http, lots, ListCap);
 
-            var varietyIds = lots.Select(l => l.CropVarietyId).Distinct().ToList();
-            var varieties = await db.CropVarieties
+            var varietyIds = lots.Select(l => l.CropId).Distinct().ToList();
+            var varieties = await db.Crops
                 .AsNoTracking()
                 .Where(v => varietyIds.Contains(v.Id))
                 .Select(v => new { v.Id, v.Name })
@@ -581,8 +581,8 @@ public static class InventoryEndpoints
 
             var responses = lots.Select(l => new SeedLotResponse(
                 l.Id,
-                l.CropVarietyId,
-                varieties.GetValueOrDefault(l.CropVarietyId, "Unknown Variety"),
+                l.CropId,
+                varieties.GetValueOrDefault(l.CropId, "Unknown Variety"),
                 l.LotNumber,
                 PgEnum.Label(l.Status),
                 l.GerminationRatePercent,
@@ -623,12 +623,12 @@ public static class InventoryEndpoints
             return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
             {
                 await using (var variety = EndpointHelpers.Sql(connection, transaction,
-                    "select 1 from public.crop_varieties where id = @id and organization_id = @org_id and is_active"))
+                    "select 1 from public.crops where id = @id and organization_id = @org_id and is_active and crop_kind = 'single'"))
                 {
-                    variety.Parameters.AddTyped("id", NpgsqlDbType.Uuid, request.CropVarietyId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    variety.Parameters.AddTyped("id", NpgsqlDbType.Uuid, request.CropId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
                     if (await variety.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
                     {
-                        return EndpointHelpers.Invalid(nameof(request.CropVarietyId), "Crop variety not found or inactive.");
+                        return EndpointHelpers.Invalid(nameof(request.CropId), "Crop not found or inactive.");
                     }
                 }
 
@@ -654,7 +654,7 @@ public static class InventoryEndpoints
                         .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                         .AddTyped("facility_id", NpgsqlDbType.Uuid, facilityId)
                         .AddTyped("location_id", NpgsqlDbType.Uuid, locationId)
-                        .AddTyped("variety_id", NpgsqlDbType.Uuid, request.CropVarietyId)
+                        .AddTyped("variety_id", NpgsqlDbType.Uuid, request.CropId)
                         .AddTyped("supplier_id", NpgsqlDbType.Uuid, supplierId)
                         .AddTyped("lot_number", NpgsqlDbType.Varchar, request.LotNumber.Trim())
                         .AddTyped("quantity", NpgsqlDbType.Numeric, request.QuantityGrams)
@@ -689,7 +689,7 @@ public static class InventoryEndpoints
 
                 return Results.Created($"/api/v1/inventory/seed-lots/{seedLotId}", new CreatedSeedLotResponse(
                     seedLotId,
-                    request.CropVarietyId,
+                    request.CropId,
                     supplierId,
                     request.LotNumber.Trim(),
                     request.QuantityGrams,
@@ -891,9 +891,9 @@ public static class InventoryEndpoints
     {
         var errors = new Dictionary<string, string[]>();
 
-        if (request.CropVarietyId == Guid.Empty)
+        if (request.CropId == Guid.Empty)
         {
-            errors[nameof(request.CropVarietyId)] = ["Crop variety is required."];
+            errors[nameof(request.CropId)] = ["Crop is required."];
         }
 
         if (string.IsNullOrWhiteSpace(request.LotNumber))
@@ -1429,7 +1429,7 @@ public sealed record UpdateConsumableRequest
 
 public sealed record SeedLotResponse(
     Guid Id,
-    Guid CropVarietyId,
+    Guid CropId,
     string VarietyName,
     string LotNumber,
     string Status,
@@ -1447,7 +1447,7 @@ public sealed record SeedLotResponse(
 
 public sealed record CreateSeedLotRequest
 {
-    public Guid CropVarietyId { get; init; }
+    public Guid CropId { get; init; }
     public Guid? SupplierId { get; init; }
     public string? SupplierName { get; init; }
     public string LotNumber { get; init; } = string.Empty;
@@ -1464,7 +1464,7 @@ public sealed record CreateSeedLotRequest
 
 public sealed record CreatedSeedLotResponse(
     Guid Id,
-    Guid CropVarietyId,
+    Guid CropId,
     Guid SupplierId,
     string LotNumber,
     decimal QuantityGrams,

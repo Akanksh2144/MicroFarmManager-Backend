@@ -8,7 +8,7 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class OnboardingCropTests(ApiFactory factory)
 {
     [IntegrationFact]
-    public async Task OnboardingCropsGetAVarietyAndADefaultRecipe()
+    public async Task OnboardingCropsGetGrowDefaultsOnTheCrop()
     {
         var farm = await factory.CreateFarmAsync("crops");
 
@@ -25,16 +25,13 @@ public sealed class OnboardingCropTests(ApiFactory factory)
             personalize = new { setup = (string?)null, weekly = new Dictionary<string, int>(), channels = Array.Empty<string>(), referral = (string?)null, skipped = true },
         }, HttpStatusCode.OK);
 
-        const string recipeSql = """
-            select r.seed_density_grams
-            from public.growing_recipes r
-            join public.crop_varieties v on v.id = r.crop_variety_id
-            join public.crops c on c.id = v.crop_id
+        const string cropSql = """
+            select c.seed_density_grams
+            from public.crops c
             where c.organization_id = @id and c.name = '{0}'
-              and r.is_default and r.recipe_type = 'single_variety'
             """;
 
-        Assert.Equal(15m, await IntegrationDatabase.ScalarAsync<decimal>(string.Format(recipeSql, "Amaranth"), farm.OrganizationId));
-        Assert.Equal(1m, await IntegrationDatabase.ScalarAsync<decimal>(string.Format(recipeSql, "Lemon Balm"), farm.OrganizationId));
+        Assert.Equal(15m, await IntegrationDatabase.ScalarAsync<decimal>(string.Format(cropSql, "Amaranth"), farm.OrganizationId));
+        Assert.Equal(1m, await IntegrationDatabase.ScalarAsync<decimal>(string.Format(cropSql, "Lemon Balm"), farm.OrganizationId));
     }
 }

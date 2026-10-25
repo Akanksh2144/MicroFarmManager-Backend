@@ -110,28 +110,11 @@ public sealed class CropRecord
 
     public CropCategory CropCategory { get; set; } = CropCategory.Microgreens;
 
+    public CropKind CropKind { get; set; } = CropKind.Single;
+
     public string? ColorHex { get; set; }
 
     public string? Description { get; set; }
-
-    public bool IsActive { get; set; } = true;
-
-    public DateTimeOffset CreatedAt { get; set; }
-
-    public DateTimeOffset UpdatedAt { get; set; }
-
-    public Guid? UpdatedByUserId { get; set; }
-}
-
-public sealed class CropVarietyRecord
-{
-    public Guid Id { get; set; }
-
-    public Guid OrganizationId { get; set; }
-
-    public Guid CropId { get; set; }
-
-    public string Name { get; set; } = string.Empty;
 
     public string? SkuCode { get; set; }
 
@@ -139,38 +122,17 @@ public sealed class CropVarietyRecord
 
     public string? VisualDescription { get; set; }
 
-    public decimal? AverageSeedCountPerGram { get; set; }
+    public decimal? SeedsPerGram { get; set; }
 
     public decimal? ReorderPointGrams { get; set; }
 
     public decimal? ReorderQuantityGrams { get; set; }
 
-    public bool IsActive { get; set; } = true;
-
-    public DateTimeOffset CreatedAt { get; set; }
-
-    public DateTimeOffset UpdatedAt { get; set; }
-
-    public Guid? UpdatedByUserId { get; set; }
-}
-
-public sealed class GrowingRecipeRecord
-{
-    public Guid Id { get; set; }
-
-    public Guid OrganizationId { get; set; }
-
-    public Guid? CropVarietyId { get; set; }
-
-    public string Name { get; set; } = string.Empty;
-
-    public string? Description { get; set; }
-
     public TraySize TraySize { get; set; } = TraySize.Tray1020Shallow;
 
     public GrowingMedium Medium { get; set; } = GrowingMedium.Soil;
 
-    public decimal SeedDensityGrams { get; set; }
+    public decimal SeedDensityGrams { get; set; } = 25m;
 
     public decimal SoakHours { get; set; }
 
@@ -179,7 +141,7 @@ public sealed class GrowingRecipeRecord
     public decimal LightDays { get; set; } = 7m;
 
     /// <summary>Expected saleable yield per tray, in grams.</summary>
-    public decimal ExpectedYieldGrams { get; set; }
+    public decimal ExpectedYieldGrams { get; set; } = 100m;
 
     public decimal? TargetTempCelsius { get; set; }
 
@@ -191,11 +153,51 @@ public sealed class GrowingRecipeRecord
 
     public string? Instructions { get; set; }
 
-    public bool IsDefault { get; set; }
+    public Guid? ForkedFromCropId { get; set; }
+
+    public string? TemplateKey { get; set; }
 
     public bool IsActive { get; set; } = true;
 
-    public RecipeType RecipeType { get; set; } = RecipeType.SingleVariety;
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public Guid? UpdatedByUserId { get; set; }
+}
+
+public sealed class CropGrowStageRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid CropId { get; set; }
+
+    public short Position { get; set; }
+
+    public string Name { get; set; } = string.Empty;
+
+    public decimal Amount { get; set; }
+
+    public string Unit { get; set; } = "days";
+
+    public string Color { get; set; } = "#475569";
+}
+
+public sealed class CropSeedMixComponentRecord
+{
+    public Guid Id { get; set; }
+
+    public Guid OrganizationId { get; set; }
+
+    public Guid CropId { get; set; }
+
+    public Guid ComponentCropId { get; set; }
+
+    public decimal SeedDensityGramsPerTray { get; set; }
+
+    public decimal RatioPercentage { get; set; }
 
     public DateTimeOffset CreatedAt { get; set; }
 
@@ -438,9 +440,7 @@ public sealed class BatchRecord
 
     public Guid FacilityId { get; set; }
 
-    public Guid? CropVarietyId { get; set; }
-
-    public Guid? GrowingRecipeId { get; set; }
+    public Guid CropId { get; set; }
 
     public string BatchNumber { get; set; } = string.Empty;
 
@@ -453,8 +453,8 @@ public sealed class BatchRecord
 
     public int? TrayCountStarted { get; set; }
 
-    /// <summary>Denormalized recipe snapshot name, kept for traceability.</summary>
-    public string RecipeName { get; set; } = string.Empty;
+    /// <summary>Denormalized crop snapshot name, kept for traceability.</summary>
+    public string CropName { get; set; } = string.Empty;
 
     public TraySize TraySize { get; set; }
 
@@ -661,7 +661,7 @@ public sealed class SeedLotRecord
 
     public Guid OrganizationId { get; set; }
 
-    public Guid CropVarietyId { get; set; }
+    public Guid CropId { get; set; }
 
     public Guid SupplierId { get; set; }
 
@@ -772,7 +772,7 @@ public sealed class ProductRecord
 
     public string Sku { get; set; } = string.Empty;
 
-    public Guid? CropVarietyId { get; set; }
+    public Guid? CropId { get; set; }
 
     public ProductType ProductType { get; set; } = ProductType.SingleVarietyCut;
 
@@ -973,7 +973,7 @@ public sealed class ProductRecipeItemRecord
 
     public Guid ProductId { get; set; }
 
-    public Guid CropVarietyId { get; set; }
+    public Guid CropId { get; set; }
 
     public decimal Percentage { get; set; }
 

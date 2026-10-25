@@ -11,9 +11,9 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Reference data the grow loop depends on: facilities, crops, varieties and
-/// recipes. Every write stamps the tenant from the token; reads are already
-/// filtered by the DbContext.
+/// Reference data the grow loop depends on: facilities and crops (grow params
+/// live on the crop). Every write stamps the tenant from the token; reads are
+/// already filtered by the DbContext.
 /// </summary>
 public static class CatalogEndpoints
 {
@@ -21,16 +21,14 @@ public static class CatalogEndpoints
     {
         MapFacilities(app);
         MapCrops(app);
-        MapVarieties(app);
-        MapRecipes(app);
 
         app.MapGet("/api/v1/reference/enums", () => Results.Ok(new
         {
             traySizes = PgEnum.Labels<TraySize>(),
             growingMedia = PgEnum.Labels<GrowingMedium>(),
             cropCategories = PgEnum.Labels<CropCategory>(),
+            cropKinds = PgEnum.Labels<CropKind>(),
             batchStatuses = PgEnum.Labels<BatchStatus>(),
-            recipeTypes = PgEnum.Labels<RecipeType>(),
             customerTypes = PgEnum.Labels<CustomerType>(),
             paymentTerms = PgEnum.Labels<PaymentTermsType>(),
             orderStatuses = PgEnum.Labels<SalesOrderStatus>(),
@@ -659,10 +657,7 @@ public static class CatalogEndpoints
         ["facilities:view", "facilities:manage", "production:batch_view", "inventory:view", "orders:view", "tasks:view", "deliveries:view"];
 
     private static readonly string[] CropViewPermissions =
-        ["crops:view", "crops:manage", "recipes:view", "production:batch_view", "inventory:view", "orders:view"];
-
-    private static readonly string[] RecipeViewPermissions =
-        ["recipes:view", "recipes:edit", "production:batch_create", "production:batch_view"];
+        ["crops:view", "crops:manage", "production:batch_view", "inventory:view", "orders:view"];
 
     public static bool TryZoneType(string? input, out string zoneType)
     {
@@ -695,6 +690,7 @@ public static class CatalogEndpoints
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
             bool? includeInactive,
             CancellationToken cancellationToken) =>
         {
@@ -710,9 +706,43 @@ public static class CatalogEndpoints
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            return Results.Ok(crops.Select(CropResponse.From).ToList());
+            var orgId = tenant.FarmId.Value;
+            var stages = crops.Count == 0
+                ? new Dictionary<Guid, List<GrowStageDto>>()
+                : await GrowStages.ReadForCropsAsync(db, orgId, cancellationToken).ConfigureAwait(false);
+
+            return Results.Ok(crops.Select(crop => CropResponse.From(crop) with
+            {
+                Stages = stages.TryGetValue(crop.Id, out var list) ? list : [],
+            }).ToList());
         })
         .WithName("ListCrops")
+        .RequirePermission(CropViewPermissions);
+
+        group.MapGet("/{id:guid}", async (
+            Guid id,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
+            CancellationToken cancellationToken) =>
+        {
+            var crop = await db.Crops
+                .AsNoTracking()
+                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (crop is null)
+            {
+                return EndpointHelpers.NotFound("Crop not found.");
+            }
+
+            var orgId = tenant.FarmId.Value;
+            var seedMix = crop.CropKind == CropKind.Blend
+                ? await ReadCropSeedMixAsync(db, orgId, id, cancellationToken).ConfigureAwait(false)
+                : null;
+            var stages = await GrowStages.ReadForCropAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
+            return Results.Ok(CropResponse.From(crop) with { SeedMix = seedMix, Stages = stages });
+        })
+        .WithName("GetCrop")
         .RequirePermission(CropViewPermissions);
 
         group.MapPost("/", async (
@@ -733,6 +763,30 @@ public static class CatalogEndpoints
                     $"Unknown category. Expected one of: {string.Join(", ", PgEnum.Labels<CropCategory>())}.");
             }
 
+            if (GrowStages.Validate(request.Stages) is { } stageError)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Stages), stageError);
+            }
+
+            var cropKind = request.SeedMix is not null
+                ? CropKind.Blend
+                : PgEnum.ParseOrDefault(request.CropKind, CropKind.Single);
+
+            if (request.SeedMix is not null && ValidateSeedMix(request.SeedMix) is { } seedMixError)
+            {
+                return EndpointHelpers.Invalid(nameof(request.SeedMix), seedMixError);
+            }
+
+            if (request.SeedDensityGrams is <= 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.SeedDensityGrams), "Seed density must be greater than zero.");
+            }
+
+            if (request.ExpectedYieldGrams is <= 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.ExpectedYieldGrams), "Expected yield must be greater than zero.");
+            }
+
             var crop = new CropRecord
             {
                 Id = Guid.NewGuid(),
@@ -740,16 +794,58 @@ public static class CatalogEndpoints
                 Name = request.Name.Trim(),
                 BotanicalName = request.BotanicalName,
                 CropCategory = PgEnum.ParseOrDefault(request.Category, CropCategory.Microgreens),
+                CropKind = cropKind,
                 ColorHex = request.ColorHex,
                 Description = request.Description,
+                SkuCode = EndpointHelpers.TrimOrNull(request.SkuCode),
+                FlavorNotes = request.FlavorNotes,
+                VisualDescription = request.VisualDescription,
+                SeedsPerGram = request.SeedsPerGram,
+                TraySize = PgEnum.ParseOrDefault(request.TraySize, TraySize.Tray1020Shallow),
+                Medium = PgEnum.ParseOrDefault(request.Medium, GrowingMedium.Soil),
+                SeedDensityGrams = request.SeedDensityGrams ?? 25m,
+                SoakHours = request.SoakHours ?? 0m,
+                GerminationDays = request.GerminationDays ?? 3m,
+                LightDays = request.LightDays ?? 7m,
+                ExpectedYieldGrams = request.ExpectedYieldGrams ?? 100m,
+                TargetTempCelsius = request.TargetTempCelsius,
+                TargetHumidityPercent = request.TargetHumidityPercent,
+                TargetCo2Ppm = request.TargetCo2Ppm,
+                LightHoursPerDay = request.LightHoursPerDay,
+                Instructions = request.Instructions,
             };
+
+            if (request.Stages is { } createStages)
+            {
+                GrowStages.ApplyLegacyColumns(crop, createStages);
+            }
 
             db.Crops.Add(crop);
 
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () => Results.Created($"/api/v1/crops/{crop.Id}", CropResponse.From(crop)),
-                cancellationToken).ConfigureAwait(false);
+            var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
+            if (!EndpointHelpers.IsSuccess(saved))
+            {
+                return saved;
+            }
+
+            var orgId = tenant.FarmId.Value;
+            if (request.Stages is { } stagesToSave)
+            {
+                await GrowStages.ReplaceCropAsync(db, orgId, crop.Id, stagesToSave, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (request.SeedMix is { } mix)
+            {
+                await ReplaceCropSeedMixAsync(db, orgId, crop.Id, crop.SeedDensityGrams, mix, cancellationToken).ConfigureAwait(false);
+            }
+
+            var createdStages = request.Stages is null
+                ? []
+                : await GrowStages.ReadForCropAsync(db, orgId, crop.Id, cancellationToken).ConfigureAwait(false);
+            var seedMix = request.SeedMix is null ? null : await ReadCropSeedMixAsync(db, orgId, crop.Id, cancellationToken).ConfigureAwait(false);
+            return Results.Created(
+                $"/api/v1/crops/{crop.Id}",
+                CropResponse.From(crop) with { Stages = createdStages, SeedMix = seedMix });
         })
         .WithName("CreateCrop")
         .RequirePermission("crops:manage");
@@ -758,6 +854,7 @@ public static class CatalogEndpoints
             Guid id,
             UpdateCropRequest request,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] ITenantContext tenant,
             CancellationToken cancellationToken) =>
         {
             var crop = await db.Crops
@@ -767,6 +864,11 @@ public static class CatalogEndpoints
             if (crop is null)
             {
                 return EndpointHelpers.NotFound("Crop not found.");
+            }
+
+            if (GrowStages.Validate(request.Stages) is { } stageError)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Stages), stageError);
             }
 
             if (request.Name is not null)
@@ -806,10 +908,67 @@ public static class CatalogEndpoints
             if (request.Description is not null) crop.Description = EndpointHelpers.TrimOrNull(request.Description);
             if (request.IsActive.HasValue) crop.IsActive = request.IsActive.Value;
 
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () => Results.Ok(CropResponse.From(crop)),
-                cancellationToken).ConfigureAwait(false);
+            if (request.Stages is { } incomingStages)
+            {
+                GrowStages.ApplyLegacyColumns(crop, incomingStages);
+            }
+
+            var errors = ApplyCropGrowUpdate(crop, request);
+            if (errors.Count > 0)
+            {
+                return Results.ValidationProblem(errors);
+            }
+
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
+            if (!EndpointHelpers.IsSuccess(saved))
+            {
+                return saved;
+            }
+
+            var orgId = tenant.FarmId.Value;
+            try
+            {
+                if (request.SeedMix is not null || crop.CropKind == CropKind.Single)
+                {
+                    await db.Database.ExecuteSqlInterpolatedAsync(
+                        $"delete from public.crop_seed_mix_components where crop_id = {id} and organization_id = {orgId}",
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                if (request.SeedMix is null && request.SeedDensityGrams.HasValue && crop.CropKind == CropKind.Blend)
+                {
+                    await db.Database.ExecuteSqlInterpolatedAsync(
+                        $"""
+                        update public.crop_seed_mix_components
+                        set seed_density_grams_per_tray = round({crop.SeedDensityGrams} * ratio_percentage / 100, 2)
+                        where crop_id = {id} and organization_id = {orgId}
+                        """,
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                if (request.Stages is { } stagesToSave)
+                {
+                    await GrowStages.ReplaceCropAsync(db, orgId, id, stagesToSave, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (request.SeedMix is { } mix)
+                {
+                    await ReplaceCropSeedMixAsync(db, orgId, id, crop.SeedDensityGrams, mix, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (PostgresException postgres)
+            {
+                return EndpointHelpers.DatabaseProblem(postgres);
+            }
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+            var seedMix = crop.CropKind == CropKind.Blend
+                ? await ReadCropSeedMixAsync(db, orgId, id, cancellationToken).ConfigureAwait(false)
+                : null;
+            var stages = await GrowStages.ReadForCropAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
+            return Results.Ok(CropResponse.From(crop) with { SeedMix = seedMix, Stages = stages });
         })
         .WithName("UpdateCrop")
         .RequirePermission("crops:manage");
@@ -828,27 +987,13 @@ public static class CatalogEndpoints
                 return EndpointHelpers.NotFound("Crop not found.");
             }
 
-            var varieties = await db.CropVarieties
-                .Where(variety => variety.CropId == id)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
+            var referenced = await db.Batches.AnyAsync(b => b.CropId == id, cancellationToken).ConfigureAwait(false)
+                || await db.Products.AnyAsync(p => p.CropId == id, cancellationToken).ConfigureAwait(false)
+                || await db.SeedLots.AnyAsync(s => s.CropId == id, cancellationToken).ConfigureAwait(false);
 
-            if (varieties.Count > 0)
+            if (referenced)
             {
                 crop.IsActive = false;
-                varieties.ForEach(variety => variety.IsActive = false);
-
-                var varietyIds = varieties.Select(variety => (Guid?)variety.Id).ToList();
-                var recipes = await db.GrowingRecipes
-                    .Where(recipe => varietyIds.Contains(recipe.CropVarietyId))
-                    .ToListAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                recipes.ForEach(recipe =>
-                {
-                    recipe.IsActive = false;
-                    recipe.IsDefault = false;
-                });
-
                 return await EndpointHelpers.SaveAsync(
                     db,
                     () => Results.Ok(new CatalogDeleteResponse(id, "deactivated")),
@@ -865,450 +1010,22 @@ public static class CatalogEndpoints
         .RequirePermission("crops:manage");
     }
 
-    private static void MapVarieties(IEndpointRouteBuilder app)
-    {
-        var group = app.MapGroup("/api/v1/varieties").RequireAuthorization().RequireActiveMember();
 
-        group.MapGet("/", async (
-            [FromServices] MicroFarmDbContext db,
-            Guid? cropId,
-            bool? includeInactive,
-            CancellationToken cancellationToken) =>
-        {
-            var query = db.CropVarieties.AsNoTracking();
-
-            if (cropId is { } crop)
-            {
-                query = query.Where(variety => variety.CropId == crop);
-            }
-
-            if (includeInactive != true)
-            {
-                query = query.Where(variety => variety.IsActive);
-            }
-
-            var varieties = await query
-                .OrderBy(variety => variety.Name)
-                .Select(variety => VarietyResponse.From(variety))
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            return Results.Ok(varieties);
-        })
-        .WithName("ListVarieties")
-        .RequirePermission(CropViewPermissions);
-
-        group.MapGet("/{id:guid}", async (
-            Guid id,
-            [FromServices] MicroFarmDbContext db,
-            CancellationToken cancellationToken) =>
-        {
-            var variety = await db.CropVarieties
-                .AsNoTracking()
-                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
-                .ConfigureAwait(false);
-
-            return variety is null
-                ? EndpointHelpers.NotFound("Variety not found.")
-                : Results.Ok(VarietyResponse.From(variety));
-        })
-        .WithName("GetVariety")
-        .RequirePermission(CropViewPermissions);
-
-        group.MapPost("/", async (
-            CreateVarietyRequest request,
-            [FromServices] MicroFarmDbContext db,
-            [FromServices] ITenantContext tenant,
-            CancellationToken cancellationToken) =>
-        {
-            if (string.IsNullOrWhiteSpace(request.Name))
-            {
-                return EndpointHelpers.Invalid(nameof(request.Name), "Name is required.");
-            }
-
-            if (request.CropId == Guid.Empty)
-            {
-                return EndpointHelpers.Invalid(nameof(request.CropId), "CropId is required. Create a crop first.");
-            }
-
-            var variety = new CropVarietyRecord
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = tenant.FarmId.Value,
-                CropId = request.CropId,
-                Name = request.Name.Trim(),
-                SkuCode = string.IsNullOrWhiteSpace(request.SkuCode) ? null : request.SkuCode.Trim(),
-                FlavorNotes = request.FlavorNotes,
-                VisualDescription = request.VisualDescription,
-                AverageSeedCountPerGram = request.AverageSeedCountPerGram,
-            };
-
-            db.CropVarieties.Add(variety);
-
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () => Results.Created($"/api/v1/varieties/{variety.Id}", VarietyResponse.From(variety)),
-                cancellationToken).ConfigureAwait(false);
-        })
-        .WithName("CreateVariety")
-        .RequirePermission("crops:manage");
-
-        group.MapPatch("/{id:guid}", async (
-            Guid id,
-            UpdateVarietyRequest request,
-            [FromServices] MicroFarmDbContext db,
-            CancellationToken cancellationToken) =>
-        {
-            var variety = await db.CropVarieties
-                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (variety is null)
-            {
-                return EndpointHelpers.NotFound("Variety not found.");
-            }
-
-            variety.Name = string.IsNullOrWhiteSpace(request.Name) ? variety.Name : request.Name.Trim();
-            variety.SkuCode = request.SkuCode ?? variety.SkuCode;
-            variety.FlavorNotes = request.FlavorNotes ?? variety.FlavorNotes;
-            variety.VisualDescription = request.VisualDescription ?? variety.VisualDescription;
-            variety.AverageSeedCountPerGram = request.AverageSeedCountPerGram ?? variety.AverageSeedCountPerGram;
-            variety.IsActive = request.IsActive ?? variety.IsActive;
-
-            return await EndpointHelpers.SaveAsync(
-                db,
-                () => Results.Ok(VarietyResponse.From(variety)),
-                cancellationToken).ConfigureAwait(false);
-        })
-        .WithName("UpdateVariety")
-        .RequirePermission("crops:manage");
-    }
-
-    private static void MapRecipes(IEndpointRouteBuilder app)
-    {
-        var group = app.MapGroup("/api/v1/recipes").RequireAuthorization().RequireActiveMember();
-
-        group.MapGet("/", async (
-            [FromServices] MicroFarmDbContext db,
-            Guid? varietyId,
-            bool? includeInactive,
-            CancellationToken cancellationToken) =>
-        {
-            var query = db.GrowingRecipes.AsNoTracking();
-
-            if (varietyId is { } variety)
-            {
-                query = query.Where(recipe => recipe.CropVarietyId == variety);
-            }
-
-            if (includeInactive != true)
-            {
-                query = query.Where(recipe => recipe.IsActive);
-            }
-
-            var recipes = await query
-                .OrderBy(recipe => recipe.Name)
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            var stages = recipes.Count == 0
-                ? new Dictionary<Guid, List<GrowStageDto>>()
-                : await GrowStages.ReadForRecipesAsync(db, recipes[0].OrganizationId, cancellationToken).ConfigureAwait(false);
-
-            return Results.Ok(recipes.Select(recipe => RecipeResponse.From(recipe) with
-            {
-                Stages = stages.TryGetValue(recipe.Id, out var list) ? list : [],
-            }).ToList());
-        })
-        .WithName("ListRecipes")
-        .RequirePermission(RecipeViewPermissions);
-
-        group.MapGet("/{id:guid}", async (
-            Guid id,
-            [FromServices] MicroFarmDbContext db,
-            CancellationToken cancellationToken) =>
-        {
-            var recipe = await db.GrowingRecipes
-                .AsNoTracking()
-                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (recipe is null)
-            {
-                return EndpointHelpers.NotFound("Recipe not found.");
-            }
-
-            var seedMix = await ReadSeedMixAsync(db, recipe.OrganizationId, id, cancellationToken).ConfigureAwait(false);
-            var stages = await GrowStages.ReadForRecipeAsync(db, recipe.OrganizationId, id, cancellationToken).ConfigureAwait(false);
-            return Results.Ok(RecipeResponse.From(recipe) with { SeedMix = seedMix, Stages = stages });
-        })
-        .WithName("GetRecipe")
-        .RequirePermission(RecipeViewPermissions);
-
-        group.MapPost("/", async (
-            CreateRecipeRequest request,
-            [FromServices] MicroFarmDbContext db,
-            [FromServices] ITenantContext tenant,
-            CancellationToken cancellationToken) =>
-        {
-            if (string.IsNullOrWhiteSpace(request.Name))
-            {
-                return EndpointHelpers.Invalid(nameof(request.Name), "Name is required.");
-            }
-
-            if (request.SeedDensityGrams <= 0)
-            {
-                return EndpointHelpers.Invalid(nameof(request.SeedDensityGrams), "Seed density must be greater than zero.");
-            }
-
-            if (request.ExpectedYieldGrams <= 0)
-            {
-                return EndpointHelpers.Invalid(nameof(request.ExpectedYieldGrams), "Expected yield must be greater than zero.");
-            }
-
-            if (request.SoakHours is < 0 or > 168)
-            {
-                return EndpointHelpers.Invalid(nameof(request.SoakHours), "Soak hours must be between 0 and 168.");
-            }
-
-            if (GrowStages.Validate(request.Stages) is { } stageError)
-            {
-                return EndpointHelpers.Invalid(nameof(request.Stages), stageError);
-            }
-
-            if (!PgEnum.TryParse<TraySize>(request.TraySize ?? "1020_shallow", out var traySize))
-            {
-                return EndpointHelpers.Invalid(
-                    nameof(request.TraySize),
-                    $"Unknown tray size. Expected one of: {string.Join(", ", PgEnum.Labels<TraySize>())}.");
-            }
-
-            if (!PgEnum.TryParse<GrowingMedium>(request.Medium ?? "soil", out var medium))
-            {
-                return EndpointHelpers.Invalid(
-                    nameof(request.Medium),
-                    $"Unknown medium. Expected one of: {string.Join(", ", PgEnum.Labels<GrowingMedium>())}.");
-            }
-
-            // The schema enforces the pairing: a single-variety recipe must name
-            // a variety, a blend must not. Deriving the type from the payload
-            // keeps callers from having to know that rule.
-            var recipeType = request.CropVarietyId is null
-                ? RecipeType.PreHarvestBlend
-                : RecipeType.SingleVariety;
-
-            var recipe = new GrowingRecipeRecord
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = tenant.FarmId.Value,
-                CropVarietyId = request.CropVarietyId,
-                Name = request.Name.Trim(),
-                Description = request.Description,
-                TraySize = traySize,
-                Medium = medium,
-                SeedDensityGrams = request.SeedDensityGrams,
-                SoakHours = request.SoakHours,
-                GerminationDays = request.GerminationDays,
-                LightDays = request.LightDays,
-                ExpectedYieldGrams = request.ExpectedYieldGrams,
-                TargetTempCelsius = request.TargetTempCelsius,
-                TargetHumidityPercent = request.TargetHumidityPercent,
-                TargetCo2Ppm = request.TargetCo2Ppm,
-                LightHoursPerDay = request.LightHoursPerDay,
-                Instructions = request.Instructions,
-                IsDefault = request.IsDefault,
-                RecipeType = recipeType,
-            };
-
-            if (request.Stages is { } createStages)
-            {
-                GrowStages.ApplyLegacyColumns(recipe, createStages);
-            }
-
-            db.GrowingRecipes.Add(recipe);
-
-            var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
-            if (!EndpointHelpers.IsSuccess(saved))
-            {
-                return saved;
-            }
-
-            if (request.Stages is { } stagesToSave)
-            {
-                await GrowStages.ReplaceRecipeAsync(db, recipe.OrganizationId, recipe.Id, stagesToSave, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-
-            var createdStages = request.Stages is null
-                ? []
-                : await GrowStages.ReadForRecipeAsync(db, recipe.OrganizationId, recipe.Id, cancellationToken).ConfigureAwait(false);
-            return Results.Created(
-                $"/api/v1/recipes/{recipe.Id}",
-                RecipeResponse.From(recipe) with { Stages = createdStages });
-        })
-        .WithName("CreateRecipe")
-        .RequirePermission("recipes:create");
-
-        group.MapPatch("/{id:guid}", async (
-            Guid id,
-            UpdateRecipeRequest request,
-            [FromServices] MicroFarmDbContext db,
-            [FromServices] ITenantContext tenant,
-            CancellationToken cancellationToken) =>
-        {
-            var recipe = await db.GrowingRecipes
-                .FirstOrDefaultAsync(record => record.Id == id, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (recipe is null)
-            {
-                return EndpointHelpers.NotFound("Recipe not found.");
-            }
-
-            if (GrowStages.Validate(request.Stages) is { } stageError)
-            {
-                return EndpointHelpers.Invalid(nameof(request.Stages), stageError);
-            }
-
-            var errors = ApplyRecipeUpdate(recipe, request);
-            if (request.Stages is { } incomingStages)
-            {
-                GrowStages.ApplyLegacyColumns(recipe, incomingStages);
-            }
-            if (errors.Count > 0)
-            {
-                return Results.ValidationProblem(errors);
-            }
-
-            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-            var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
-            if (!EndpointHelpers.IsSuccess(saved))
-            {
-                return saved;
-            }
-
-            var orgId = tenant.FarmId.Value;
-            try
-            {
-                if (request.SeedMix is not null || recipe.RecipeType == RecipeType.SingleVariety)
-                {
-                    await db.Database.ExecuteSqlInterpolatedAsync(
-                        $"delete from public.recipe_seed_mix_components where growing_recipe_id = {id} and organization_id = {orgId}",
-                        cancellationToken).ConfigureAwait(false);
-                }
-
-                if (request.SeedMix is null && request.SeedDensityGrams.HasValue && recipe.RecipeType == RecipeType.PreHarvestBlend)
-                {
-                    await db.Database.ExecuteSqlInterpolatedAsync(
-                        $"""
-                        update public.recipe_seed_mix_components
-                        set seed_density_grams_per_tray = round({recipe.SeedDensityGrams} * ratio_percentage / 100, 2)
-                        where growing_recipe_id = {id} and organization_id = {orgId}
-                        """,
-                        cancellationToken).ConfigureAwait(false);
-                }
-
-                if (request.Stages is { } stagesToSave)
-                {
-                    await GrowStages.ReplaceRecipeAsync(db, orgId, id, stagesToSave, cancellationToken).ConfigureAwait(false);
-                }
-
-                foreach (var component in request.SeedMix ?? [])
-                {
-                    var density = Math.Round(recipe.SeedDensityGrams * component.Percentage / 100m, 2);
-                    await db.Database.ExecuteSqlInterpolatedAsync(
-                        $"""
-                        insert into public.recipe_seed_mix_components
-                            (organization_id, growing_recipe_id, crop_variety_id, seed_density_grams_per_tray, ratio_percentage)
-                        values ({orgId}, {id}, {component.CropVarietyId}, {density}, {component.Percentage})
-                        """,
-                        cancellationToken).ConfigureAwait(false);
-                }
-            }
-            catch (PostgresException postgres)
-            {
-                return EndpointHelpers.DatabaseProblem(postgres);
-            }
-
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-
-            var seedMix = await ReadSeedMixAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
-            var stages = await GrowStages.ReadForRecipeAsync(db, orgId, id, cancellationToken).ConfigureAwait(false);
-            return Results.Ok(RecipeResponse.From(recipe) with { SeedMix = seedMix, Stages = stages });
-        })
-        .WithName("UpdateRecipe")
-        .RequirePermission("recipes:edit");
-
-        group.MapDelete("/{id:guid}", async (
-            Guid id,
-            ClaimsPrincipal user,
-            [FromServices] NpgsqlDataSource dataSource,
-            [FromServices] ITenantContext tenant,
-            CancellationToken cancellationToken) =>
-        {
-            var orgId = tenant.FarmId.Value;
-            return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (conn, transaction) =>
-            {
-                await using (var lookup = EndpointHelpers.Sql(conn, transaction,
-                    "select 1 from public.growing_recipes where id = @id and organization_id = @org_id for update"))
-                {
-                    lookup.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-                    if (await lookup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
-                    {
-                        return EndpointHelpers.NotFound("Recipe not found.");
-                    }
-                }
-
-                // Batches and plans keep a reference to the recipe they were
-                // grown from, so a referenced recipe is deactivated instead.
-                await transaction.SaveAsync("delete_recipe", cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    await using var delete = EndpointHelpers.Sql(conn, transaction, """
-                        delete from public.recipe_seed_mix_components where growing_recipe_id = @id and organization_id = @org_id;
-                        delete from public.growing_recipes where id = @id and organization_id = @org_id;
-                        """);
-                    delete.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-                    await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                    return Results.Ok(new CatalogDeleteResponse(id, "deleted"));
-                }
-                // The composite batch key is ON DELETE SET NULL, which nulls the
-                // not-null organization_id too, so a used recipe raises 23502.
-                catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.ForeignKeyViolation or PostgresErrorCodes.NotNullViolation)
-                {
-                    await transaction.RollbackAsync("delete_recipe", cancellationToken).ConfigureAwait(false);
-                }
-
-                await using var deactivate = EndpointHelpers.Sql(conn, transaction,
-                    "update public.growing_recipes set is_active = false, is_default = false where id = @id and organization_id = @org_id");
-                deactivate.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-                await deactivate.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                return Results.Ok(new CatalogDeleteResponse(id, "deactivated"));
-            }, cancellationToken).ConfigureAwait(false);
-        })
-        .WithName("DeleteRecipe")
-        .RequirePermission("recipes:delete");
-    }
-
-    /// <summary>
-    /// A pre-harvest blend sows two or more distinct varieties whose shares of
-    /// the recipe's seed density total exactly 100%.
-    /// </summary>
-    public static string? ValidateSeedMix(IReadOnlyList<RecipeSeedMixItem>? items)
+    public static string? ValidateSeedMix(IReadOnlyList<CropSeedMixItem>? items)
     {
         if (items is null || items.Count < 2)
         {
-            return "A seed mix needs at least two varieties.";
+            return "A seed mix needs at least two crops.";
         }
 
-        if (items.Any(i => i.CropVarietyId == Guid.Empty))
+        if (items.Any(i => i.CropId == Guid.Empty))
         {
-            return "Every seed mix entry needs a crop variety.";
+            return "Every seed mix entry needs a crop.";
         }
 
-        if (items.Select(i => i.CropVarietyId).Distinct().Count() != items.Count)
+        if (items.Select(i => i.CropId).Distinct().Count() != items.Count)
         {
-            return "Each variety can appear only once in a seed mix.";
+            return "Each crop can appear only once in a seed mix.";
         }
 
         if (items.Any(i => i.Percentage is <= 0 or > 100))
@@ -1320,132 +1037,133 @@ public static class CatalogEndpoints
         return total == 100m ? null : $"Seed mix percentages must total 100 (currently {total}).";
     }
 
-    private static Dictionary<string, string[]> ApplyRecipeUpdate(GrowingRecipeRecord recipe, UpdateRecipeRequest request)
+    private static async Task<IReadOnlyList<CropSeedMixItem>> ReadCropSeedMixAsync(
+        MicroFarmDbContext db, Guid organizationId, Guid cropId, CancellationToken cancellationToken) =>
+        await db.Database
+            .SqlQuery<CropSeedMixItem>($"""
+                select component_crop_id as "CropId", ratio_percentage as "Percentage"
+                from public.crop_seed_mix_components
+                where crop_id = {cropId} and organization_id = {organizationId}
+                order by ratio_percentage desc
+                """)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+    private static async Task ReplaceCropSeedMixAsync(
+        MicroFarmDbContext db,
+        Guid organizationId,
+        Guid blendCropId,
+        decimal seedDensityGrams,
+        IReadOnlyList<CropSeedMixItem> items,
+        CancellationToken cancellationToken)
+    {
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"delete from public.crop_seed_mix_components where crop_id = {blendCropId} and organization_id = {organizationId}",
+            cancellationToken).ConfigureAwait(false);
+
+        foreach (var component in items)
+        {
+            var density = Math.Round(seedDensityGrams * component.Percentage / 100m, 2);
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                insert into public.crop_seed_mix_components
+                    (organization_id, crop_id, component_crop_id, seed_density_grams_per_tray, ratio_percentage)
+                values ({organizationId}, {blendCropId}, {component.CropId}, {density}, {component.Percentage})
+                """,
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static Dictionary<string, string[]> ApplyCropGrowUpdate(CropRecord crop, UpdateCropRequest request)
     {
         var errors = new Dictionary<string, string[]>();
-
-        if (request.Name is not null)
-        {
-            if (string.IsNullOrWhiteSpace(request.Name)) errors[nameof(request.Name)] = ["Name cannot be blank."];
-            else recipe.Name = request.Name.Trim();
-        }
-
-        if (request.Description is not null) recipe.Description = EndpointHelpers.TrimOrNull(request.Description);
-        if (request.Instructions is not null) recipe.Instructions = EndpointHelpers.TrimOrNull(request.Instructions);
 
         if (request.SeedDensityGrams is { } density)
         {
             if (density <= 0) errors[nameof(request.SeedDensityGrams)] = ["Seed density must be greater than zero."];
-            else recipe.SeedDensityGrams = density;
+            else crop.SeedDensityGrams = density;
         }
 
         if (request.ExpectedYieldGrams is { } yield)
         {
             if (yield <= 0) errors[nameof(request.ExpectedYieldGrams)] = ["Expected yield must be greater than zero."];
-            else recipe.ExpectedYieldGrams = yield;
+            else crop.ExpectedYieldGrams = yield;
         }
 
         if (request.SoakHours is { } soak)
         {
             if (soak is < 0 or > 168) errors[nameof(request.SoakHours)] = ["Soak hours must be between 0 and 168."];
-            else recipe.SoakHours = soak;
+            else crop.SoakHours = soak;
         }
 
         if (request.GerminationDays is { } germination)
         {
             if (germination < 0) errors[nameof(request.GerminationDays)] = ["Germination days cannot be negative."];
-            else recipe.GerminationDays = germination;
+            else crop.GerminationDays = germination;
         }
 
         if (request.LightDays is { } light)
         {
             if (light < 0) errors[nameof(request.LightDays)] = ["Light days cannot be negative."];
-            else recipe.LightDays = light;
+            else crop.LightDays = light;
         }
 
         if (request.TraySize is not null)
         {
-            if (PgEnum.TryParse<TraySize>(request.TraySize, out var traySize)) recipe.TraySize = traySize;
+            if (PgEnum.TryParse<TraySize>(request.TraySize, out var traySize)) crop.TraySize = traySize;
             else errors[nameof(request.TraySize)] = [$"Unknown tray size. Expected one of: {string.Join(", ", PgEnum.Labels<TraySize>())}."];
         }
 
         if (request.Medium is not null)
         {
-            if (PgEnum.TryParse<GrowingMedium>(request.Medium, out var medium)) recipe.Medium = medium;
+            if (PgEnum.TryParse<GrowingMedium>(request.Medium, out var medium)) crop.Medium = medium;
             else errors[nameof(request.Medium)] = [$"Unknown medium. Expected one of: {string.Join(", ", PgEnum.Labels<GrowingMedium>())}."];
         }
 
-        if (request.TargetTempCelsius.HasValue) recipe.TargetTempCelsius = request.TargetTempCelsius;
-        if (request.TargetHumidityPercent.HasValue) recipe.TargetHumidityPercent = request.TargetHumidityPercent;
-        if (request.TargetCo2Ppm.HasValue) recipe.TargetCo2Ppm = request.TargetCo2Ppm;
-        if (request.LightHoursPerDay.HasValue) recipe.LightHoursPerDay = request.LightHoursPerDay;
-        if (request.IsDefault.HasValue) recipe.IsDefault = request.IsDefault.Value;
-        if (request.IsActive.HasValue) recipe.IsActive = request.IsActive.Value;
+        if (request.TargetTempCelsius.HasValue) crop.TargetTempCelsius = request.TargetTempCelsius;
+        if (request.TargetHumidityPercent.HasValue) crop.TargetHumidityPercent = request.TargetHumidityPercent;
+        if (request.TargetCo2Ppm.HasValue) crop.TargetCo2Ppm = request.TargetCo2Ppm;
+        if (request.LightHoursPerDay.HasValue) crop.LightHoursPerDay = request.LightHoursPerDay;
+        if (request.Instructions is not null) crop.Instructions = EndpointHelpers.TrimOrNull(request.Instructions);
+        if (request.SkuCode is not null) crop.SkuCode = EndpointHelpers.TrimOrNull(request.SkuCode);
+        if (request.FlavorNotes is not null) crop.FlavorNotes = EndpointHelpers.TrimOrNull(request.FlavorNotes);
+        if (request.VisualDescription is not null) crop.VisualDescription = EndpointHelpers.TrimOrNull(request.VisualDescription);
+        if (request.SeedsPerGram.HasValue) crop.SeedsPerGram = request.SeedsPerGram;
+        if (request.ReorderPointGrams.HasValue) crop.ReorderPointGrams = request.ReorderPointGrams;
+        if (request.ReorderQuantityGrams.HasValue) crop.ReorderQuantityGrams = request.ReorderQuantityGrams;
 
-        var recipeType = recipe.RecipeType;
-        if (request.RecipeType is not null && !PgEnum.TryParse(request.RecipeType, out recipeType))
+        CropKind kind = crop.CropKind;
+        if (request.CropKind is not null && !PgEnum.TryParse(request.CropKind, out kind))
         {
-            errors[nameof(request.RecipeType)] = [$"Unknown recipe type. Expected one of: {string.Join(", ", PgEnum.Labels<RecipeType>())}."];
+            errors[nameof(request.CropKind)] = [$"Unknown crop kind. Expected one of: {string.Join(", ", PgEnum.Labels<CropKind>())}."];
             return errors;
         }
 
-        if (request.SeedMix is not null && request.RecipeType is null)
+        if (request.SeedMix is not null && kind == CropKind.Single)
         {
-            recipeType = RecipeType.PreHarvestBlend;
+            errors[nameof(request.SeedMix)] = ["Only blend crops have a seed mix."];
         }
-
-        if (recipeType == RecipeType.SingleVariety)
-        {
-            var varietyId = request.CropVarietyId ?? recipe.CropVarietyId;
-            if (varietyId is null)
-            {
-                errors[nameof(request.CropVarietyId)] = ["A single-variety recipe needs a crop variety."];
-            }
-            else if (request.SeedMix is not null)
-            {
-                errors[nameof(request.SeedMix)] = ["Only pre-harvest blend recipes have a seed mix."];
-            }
-
-            recipe.CropVarietyId = varietyId;
-        }
-        else
-        {
-            if (request.CropVarietyId is not null)
-            {
-                errors[nameof(request.CropVarietyId)] = ["A blend recipe takes its varieties from seedMix, not cropVarietyId."];
-            }
-            else if (recipe.RecipeType != RecipeType.PreHarvestBlend && request.SeedMix is null)
-            {
-                errors[nameof(request.SeedMix)] = ["Give the seed mix when turning a recipe into a pre-harvest blend."];
-            }
-
-            recipe.CropVarietyId = null;
-        }
-
-        if (request.SeedMix is not null && ValidateSeedMix(request.SeedMix) is { } seedMixError)
+        else if (request.SeedMix is not null && ValidateSeedMix(request.SeedMix) is { } seedMixError)
         {
             errors[nameof(request.SeedMix)] = [seedMixError];
         }
+        else if (kind == CropKind.Blend && request.SeedMix is null && crop.CropKind != CropKind.Blend)
+        {
+            errors[nameof(request.CropKind)] = ["A blend needs a seed mix of at least two crops."];
+        }
 
-        recipe.RecipeType = recipeType;
+        if (errors.Count == 0 && (request.SeedMix is not null || request.CropKind is not null))
+        {
+            crop.CropKind = request.SeedMix is not null ? CropKind.Blend : kind;
+        }
+
         return errors;
     }
-
-    private static async Task<IReadOnlyList<RecipeSeedMixItem>> ReadSeedMixAsync(MicroFarmDbContext db, Guid organizationId, Guid recipeId, CancellationToken cancellationToken) =>
-        await db.Database
-            .SqlQuery<RecipeSeedMixItem>($"""
-                select crop_variety_id as "CropVarietyId", ratio_percentage as "Percentage"
-                from public.recipe_seed_mix_components
-                where growing_recipe_id = {recipeId} and organization_id = {organizationId}
-                order by ratio_percentage desc
-                """)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
 }
 
-public sealed record RecipeSeedMixItem
+public sealed record CropSeedMixItem
 {
-    public Guid CropVarietyId { get; init; }
+    public Guid CropId { get; init; }
 
     public decimal Percentage { get; init; }
 }
@@ -1476,14 +1194,13 @@ public sealed record UpdateCropRequest
     public string? ColorHex { get; init; }
     public string? Description { get; init; }
     public bool? IsActive { get; init; }
-}
-
-public sealed record UpdateRecipeRequest
-{
-    public string? Name { get; init; }
-    public string? Description { get; init; }
-    public Guid? CropVarietyId { get; init; }
-    public string? RecipeType { get; init; }
+    public string? CropKind { get; init; }
+    public string? SkuCode { get; init; }
+    public string? FlavorNotes { get; init; }
+    public string? VisualDescription { get; init; }
+    public decimal? SeedsPerGram { get; init; }
+    public decimal? ReorderPointGrams { get; init; }
+    public decimal? ReorderQuantityGrams { get; init; }
     public string? TraySize { get; init; }
     public string? Medium { get; init; }
     public decimal? SeedDensityGrams { get; init; }
@@ -1496,9 +1213,7 @@ public sealed record UpdateRecipeRequest
     public int? TargetCo2Ppm { get; init; }
     public decimal? LightHoursPerDay { get; init; }
     public string? Instructions { get; init; }
-    public bool? IsDefault { get; init; }
-    public bool? IsActive { get; init; }
-    public IReadOnlyList<RecipeSeedMixItem>? SeedMix { get; init; }
+    public IReadOnlyList<CropSeedMixItem>? SeedMix { get; init; }
     public IReadOnlyList<GrowStageDto>? Stages { get; init; }
 }
 
@@ -1618,32 +1333,8 @@ public sealed record CreateCropRequest
     public string? ColorHex { get; init; }
 
     public string? Description { get; init; }
-}
 
-public sealed record CropResponse(
-    Guid Id,
-    string Name,
-    string? BotanicalName,
-    string Category,
-    string? ColorHex,
-    bool IsActive,
-    string? Description = null)
-{
-    public static CropResponse From(CropRecord record) => new(
-        record.Id,
-        record.Name,
-        record.BotanicalName,
-        PgEnum.Label(record.CropCategory),
-        record.ColorHex,
-        record.IsActive,
-        record.Description);
-}
-
-public sealed record CreateVarietyRequest
-{
-    public Guid CropId { get; init; }
-
-    public string Name { get; init; } = string.Empty;
+    public string? CropKind { get; init; }
 
     public string? SkuCode { get; init; }
 
@@ -1651,64 +1342,21 @@ public sealed record CreateVarietyRequest
 
     public string? VisualDescription { get; init; }
 
-    public decimal? AverageSeedCountPerGram { get; init; }
-}
-
-public sealed record UpdateVarietyRequest
-{
-    public string? Name { get; init; }
-
-    public string? SkuCode { get; init; }
-
-    public string? FlavorNotes { get; init; }
-
-    public string? VisualDescription { get; init; }
-
-    public decimal? AverageSeedCountPerGram { get; init; }
-
-    public bool? IsActive { get; init; }
-}
-
-public sealed record VarietyResponse(
-    Guid Id,
-    Guid CropId,
-    string Name,
-    string? SkuCode,
-    string? FlavorNotes,
-    decimal? AverageSeedCountPerGram,
-    bool IsActive)
-{
-    public static VarietyResponse From(CropVarietyRecord record) => new(
-        record.Id,
-        record.CropId,
-        record.Name,
-        record.SkuCode,
-        record.FlavorNotes,
-        record.AverageSeedCountPerGram,
-        record.IsActive);
-}
-
-public sealed record CreateRecipeRequest
-{
-    public Guid? CropVarietyId { get; init; }
-
-    public string Name { get; init; } = string.Empty;
-
-    public string? Description { get; init; }
+    public decimal? SeedsPerGram { get; init; }
 
     public string? TraySize { get; init; }
 
     public string? Medium { get; init; }
 
-    public decimal SeedDensityGrams { get; init; }
+    public decimal? SeedDensityGrams { get; init; }
 
-    public decimal SoakHours { get; init; }
+    public decimal? SoakHours { get; init; }
 
-    public decimal GerminationDays { get; init; } = 3m;
+    public decimal? GerminationDays { get; init; }
 
-    public decimal LightDays { get; init; } = 7m;
+    public decimal? LightDays { get; init; }
 
-    public decimal ExpectedYieldGrams { get; init; }
+    public decimal? ExpectedYieldGrams { get; init; }
 
     public decimal? TargetTempCelsius { get; init; }
 
@@ -1720,16 +1368,26 @@ public sealed record CreateRecipeRequest
 
     public string? Instructions { get; init; }
 
-    public bool IsDefault { get; init; }
+    public IReadOnlyList<CropSeedMixItem>? SeedMix { get; init; }
 
     public IReadOnlyList<GrowStageDto>? Stages { get; init; }
 }
 
-public sealed record RecipeResponse(
+public sealed record CropResponse(
     Guid Id,
-    Guid? CropVarietyId,
     string Name,
-    string RecipeType,
+    string? BotanicalName,
+    string Category,
+    string CropKind,
+    string? ColorHex,
+    bool IsActive,
+    string? Description,
+    string? SkuCode,
+    string? FlavorNotes,
+    string? VisualDescription,
+    decimal? SeedsPerGram,
+    decimal? ReorderPointGrams,
+    decimal? ReorderQuantityGrams,
     string TraySize,
     string Medium,
     decimal SeedDensityGrams,
@@ -1738,17 +1396,31 @@ public sealed record RecipeResponse(
     decimal LightDays,
     decimal TotalCycleDays,
     decimal ExpectedYieldGrams,
-    bool IsDefault,
-    bool IsActive,
-    string? Description = null,
-    IReadOnlyList<RecipeSeedMixItem>? SeedMix = null,
+    decimal? TargetTempCelsius,
+    decimal? TargetHumidityPercent,
+    int? TargetCo2Ppm,
+    decimal? LightHoursPerDay,
+    string? Instructions,
+    Guid? ForkedFromCropId,
+    string? TemplateKey,
+    IReadOnlyList<CropSeedMixItem>? SeedMix = null,
     IReadOnlyList<GrowStageDto>? Stages = null)
 {
-    public static RecipeResponse From(GrowingRecipeRecord record) => new(
+    public static CropResponse From(CropRecord record) => new(
         record.Id,
-        record.CropVarietyId,
         record.Name,
-        PgEnum.Label(record.RecipeType),
+        record.BotanicalName,
+        PgEnum.Label(record.CropCategory),
+        PgEnum.Label(record.CropKind),
+        record.ColorHex,
+        record.IsActive,
+        record.Description,
+        record.SkuCode,
+        record.FlavorNotes,
+        record.VisualDescription,
+        record.SeedsPerGram,
+        record.ReorderPointGrams,
+        record.ReorderQuantityGrams,
         PgEnum.Label(record.TraySize),
         PgEnum.Label(record.Medium),
         record.SeedDensityGrams,
@@ -1757,7 +1429,12 @@ public sealed record RecipeResponse(
         record.LightDays,
         record.GerminationDays + record.LightDays,
         record.ExpectedYieldGrams,
-        record.IsDefault,
-        record.IsActive,
-        record.Description);
+        record.TargetTempCelsius,
+        record.TargetHumidityPercent,
+        record.TargetCo2Ppm,
+        record.LightHoursPerDay,
+        record.Instructions,
+        record.ForkedFromCropId,
+        record.TemplateKey);
 }
+

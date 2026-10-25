@@ -116,7 +116,7 @@ public sealed class FarmLocalDateTests(ApiFactory factory)
                 var lot = await farm.Client.PostExpectingAsync("/api/v1/inventory/seed-lots", new
                 {
                     facilityId = farm.RequireFacility(),
-                    cropVarietyId = varietyId,
+                    cropId = varietyId,
                     lotNumber = $"SEED-{Guid.NewGuid():N}"[..20],
                     quantityGrams = 500m,
                 }, HttpStatusCode.Created);
@@ -128,7 +128,7 @@ public sealed class FarmLocalDateTests(ApiFactory factory)
             var dated = await farm.Client.PostExpectingAsync("/api/v1/inventory/seed-lots", new
             {
                 facilityId = farm.RequireFacility(),
-                cropVarietyId = varietyId,
+                cropId = varietyId,
                 lotNumber = $"SEED-{Guid.NewGuid():N}"[..20],
                 quantityGrams = 500m,
                 receivedDate = explicitDate,

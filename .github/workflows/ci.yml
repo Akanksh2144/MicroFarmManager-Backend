@@ -81,11 +81,24 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Prefer a same-named branch in the schema repo (paired PRs), else main.
+      - name: Resolve database schema ref
+        id: db_ref
+        env:
+          GH_TOKEN: ${{ secrets.DB_REPO_TOKEN || github.token }}
+        run: |
+          branch="${{ github.head_ref || github.ref_name }}"
+          if [ -n "$branch" ] && gh api "repos/Akanksh2144/MicroFarmManager-DB/branches/$branch" --silent >/dev/null 2>&1; then
+            echo "ref=$branch" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout database schema
         uses: actions/checkout@v7
         with:
           repository: Akanksh2144/MicroFarmManager-DB
-          ref: main
+          ref: ${{ steps.db_ref.outputs.ref }}
           path: schema
           # github.token can only read this repository; while the schema repo
           # is private, DB_REPO_TOKEN must grant contents:read on it.

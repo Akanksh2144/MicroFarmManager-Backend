@@ -4,8 +4,8 @@ using MicroFarmManager.Infrastructure.Persistence;
 namespace MicroFarmManager.Infrastructure.Planning;
 
 /// <summary>
-/// Demand for a single variety derived from ordered product units.
-/// One order line produces one entry per attributed variety (blends split).
+/// Demand for a single crop derived from ordered product units.
+/// One order line produces one entry per attributed crop (blends split).
 /// </summary>
 public sealed record ConvertedDemand(
     Guid ProductId,
@@ -43,17 +43,17 @@ public static class ProductDemandConverter
         {
             case ProductType.LiveTray:
                 // Live trays are planned as whole trays; no yield conversion applies.
-                if (product.CropVarietyId is null)
+                if (product.CropId is null)
                 {
                     warnings.Add(new PlanWarning(
                         PlanWarningCode.UnplannableProduct,
-                        $"Product '{product.Name}' ({product.Sku}) is a live tray with no variety, so its demand cannot be scheduled."));
+                        $"Product '{product.Name}' ({product.Sku}) is a live tray with no crop, so its demand cannot be scheduled."));
                     break;
                 }
 
                 demands.Add(new ConvertedDemand(
                     product.Id,
-                    product.CropVarietyId.Value,
+                    product.CropId.Value,
                     0m,
                     units,
                     null,
@@ -71,11 +71,11 @@ public static class ProductDemandConverter
                 {
                     warnings.Add(new PlanWarning(
                         PlanWarningCode.UnplannableProduct,
-                        $"Product '{product.Name}' ({product.Sku}) is a blend with no recipe items, so its demand cannot be split across varieties."));
+                        $"Product '{product.Name}' ({product.Sku}) is a blend with no mix items, so its demand cannot be split across crops."));
                     break;
                 }
 
-                foreach (var item in recipeItems.OrderBy(item => item.CropVarietyId))
+                foreach (var item in recipeItems.OrderBy(item => item.CropId))
                 {
                     var grams = Math.Round(units * product.TargetNetWeightGrams!.Value * (item.Percentage / 100m), 3, MidpointRounding.AwayFromZero);
                     if (grams <= 0m)
@@ -85,7 +85,7 @@ public static class ProductDemandConverter
 
                     demands.Add(new ConvertedDemand(
                         product.Id,
-                        item.CropVarietyId,
+                        item.CropId,
                         grams,
                         units,
                         product.TargetNetWeightGrams.Value,
@@ -95,12 +95,12 @@ public static class ProductDemandConverter
 
             default:
                 // Single-variety cut, bulk cut, and anything else with an
-                // attributable variety and net weight converts unit to grams.
-                if (product.CropVarietyId is null)
+                // attributable crop and net weight converts unit to grams.
+                if (product.CropId is null)
                 {
                     warnings.Add(new PlanWarning(
                         PlanWarningCode.UnplannableProduct,
-                        $"Product '{product.Name}' ({product.Sku}) has no variety, so its demand cannot be attributed to a crop."));
+                        $"Product '{product.Name}' ({product.Sku}) has no crop, so its demand cannot be attributed."));
                     break;
                 }
 
@@ -112,7 +112,7 @@ public static class ProductDemandConverter
 
                 demands.Add(new ConvertedDemand(
                     product.Id,
-                    product.CropVarietyId.Value,
+                    product.CropId.Value,
                     Math.Round(units * product.TargetNetWeightGrams!.Value, 3, MidpointRounding.AwayFromZero),
                     units,
                     product.TargetNetWeightGrams.Value,

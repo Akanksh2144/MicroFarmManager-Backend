@@ -35,8 +35,8 @@ public sealed record PlanCommitResult(
 public sealed record CommittedBatchSummary(
     Guid BatchId,
     string BatchNumber,
-    Guid CropVarietyId,
-    string RecipeName,
+    Guid CropId,
+    string CropName,
     int TrayCount,
     DateOnly SowDate,
     DateOnly HarvestDate,

@@ -17,7 +17,7 @@ public sealed class SeedLotTests(ApiFactory factory)
 
         var lot = await farm.Client.PostExpectingAsync("/api/v1/inventory/seed-lots", new
         {
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             lotNumber = "KZ-2026-01",
             supplierName = "Kitazawa Seed Co",
             quantityGrams = 1000m,
@@ -54,7 +54,7 @@ public sealed class SeedLotTests(ApiFactory factory)
         var lotNumber = $"RT-{Guid.NewGuid():N}"[..12];
         var body = new
         {
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             lotNumber,
             supplierName = "Retry Seeds",
             quantityGrams = 250m,
@@ -102,7 +102,7 @@ public sealed class SeedLotTests(ApiFactory factory)
 
         object Lot(string lotNumber, string supplier) => new
         {
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             lotNumber,
             supplierName = supplier,
             quantityGrams = 500m,
@@ -124,7 +124,7 @@ public sealed class SeedLotTests(ApiFactory factory)
 
         var first = await farm.Client.PostExpectingAsync("/api/v1/inventory/seed-lots", new
         {
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             lotNumber = "A-1",
             supplierName = "Old Seed House",
             quantityGrams = 100m,
@@ -135,7 +135,7 @@ public sealed class SeedLotTests(ApiFactory factory)
 
         using var second = await farm.Client.PostAsJsonAsync("/api/v1/inventory/seed-lots", new
         {
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             lotNumber = "A-2",
             supplierName = "old seed house",
             quantityGrams = 100m,
@@ -159,13 +159,13 @@ public sealed class SeedLotTests(ApiFactory factory)
             await response.AssertStatusAsync(HttpStatusCode.BadRequest);
         }
 
-        await AssertRejected(new { cropVarietyId = Guid.NewGuid(), lotNumber = "X1", quantityGrams = 10m });
-        await AssertRejected(new { cropVarietyId = varietyId, lotNumber = "X2", quantityGrams = 0m });
-        await AssertRejected(new { cropVarietyId = varietyId, lotNumber = " ", quantityGrams = 10m });
-        await AssertRejected(new { cropVarietyId = varietyId, lotNumber = "X3", quantityGrams = 10m, germinationRatePercent = 120m });
+        await AssertRejected(new { cropId = Guid.NewGuid(), lotNumber = "X1", quantityGrams = 10m });
+        await AssertRejected(new { cropId = varietyId, lotNumber = "X2", quantityGrams = 0m });
+        await AssertRejected(new { cropId = varietyId, lotNumber = " ", quantityGrams = 10m });
+        await AssertRejected(new { cropId = varietyId, lotNumber = "X3", quantityGrams = 10m, germinationRatePercent = 120m });
         await AssertRejected(new
         {
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             lotNumber = "X4",
             quantityGrams = 10m,
             receivedDate = "2026-09-10",
@@ -182,7 +182,7 @@ public sealed class SeedLotTests(ApiFactory factory)
 
         using var response = await intruder.Client.PostAsJsonAsync("/api/v1/inventory/seed-lots", new
         {
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             lotNumber = "STOLEN-1",
             quantityGrams = 100m,
         });

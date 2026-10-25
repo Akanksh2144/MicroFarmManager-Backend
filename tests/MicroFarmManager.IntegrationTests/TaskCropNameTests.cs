@@ -4,24 +4,16 @@ using Xunit;
 
 namespace MicroFarmManager.IntegrationTests;
 
-/// <summary>
-/// Onboarding gives every crop a "Standard" variety, so tasks and seed prep must name the crop,
-/// not the variety, or every crop on the farm reads "Standard".
-/// </summary>
 [Collection(ApiCollection.Name)]
 public sealed class TaskCropNameTests(ApiFactory factory)
 {
     [IntegrationFact]
-    public async Task TasksAndSeedPrepNameTheCropOfAStandardVariety()
+    public async Task TasksAndSeedPrepNameTheCrop()
     {
         var farm = await factory.CreateFarmAsync("cropnames");
-        var cropName = $"Radish {Guid.NewGuid():N}"[..20];
-        var cropId = (await farm.Client.PostExpectingAsync(
-            "/api/v1/crops", new { name = cropName, category = "microgreens" }, HttpStatusCode.Created)).Id();
-        var variety = await farm.Client.PostExpectingAsync(
-            "/api/v1/varieties", new { cropId, name = "Standard" }, HttpStatusCode.Created);
-        var recipeId = await farm.CreateRecipeAsync(variety.Id());
-        var batchId = await farm.CreateBatchAsync(recipeId, trayCount: 4);
+        var cropId = await farm.CreateCropAsync("Radish");
+        var cropName = (await farm.Client.GetExpectingOkAsync($"/api/v1/crops/{cropId}")).Text("name");
+        var batchId = await farm.CreateBatchAsync(cropId, trayCount: 4);
         var task = await farm.Client.PostExpectingAsync("/api/v1/tasks", new
         {
             facilityId = farm.RequireFacility(),
@@ -38,6 +30,6 @@ public sealed class TaskCropNameTests(ApiFactory factory)
         var prep = await farm.Client.GetExpectingOkAsync($"/api/v1/tasks/seed-prep?facilityId={farm.RequireFacility()}");
         var row = Assert.Single(prep.EnumerateArray());
         Assert.Equal(cropName, row.Text("cropName"));
-        Assert.Equal("Standard", row.Text("variety"));
+        Assert.Equal(cropName, row.Text("variety"));
     }
 }

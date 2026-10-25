@@ -31,13 +31,11 @@ public sealed class EditAndDeleteTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task CropThatWasGrownIsArchivedWithItsVarietiesAndRecipes()
+    public async Task CropThatWasGrownIsDeactivatedNotRemoved()
     {
         var farm = await factory.CreateFarmAsync("croparch");
         var cropId = await farm.CreateCropAsync();
-        var varietyId = await farm.CreateVarietyAsync(cropId);
-        var recipeId = await farm.CreateRecipeAsync(varietyId);
-        var batchId = await farm.CreateBatchAsync(recipeId, trayCount: 2);
+        var batchId = await farm.CreateBatchAsync(cropId, trayCount: 2);
 
         var delete = await farm.Client.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/crops/{cropId}", null, HttpStatusCode.OK);
         Assert.Equal("deactivated", delete.Text("outcome"));
@@ -46,23 +44,16 @@ public sealed class EditAndDeleteTests(ApiFactory factory)
         var archived = all.EnumerateArray().Single(crop => crop.Id() == cropId);
         Assert.False(archived.GetProperty("isActive").GetBoolean());
 
-        var varieties = await farm.Client.GetExpectingOkAsync($"/api/v1/varieties?cropId={cropId}");
-        Assert.Empty(varieties.EnumerateArray());
-
-        var recipe = await farm.Client.GetExpectingOkAsync($"/api/v1/recipes/{recipeId}");
-        Assert.False(recipe.GetProperty("isActive").GetBoolean());
-
         await farm.Client.GetExpectingOkAsync($"/api/v1/batches/{batchId}");
     }
 
     [IntegrationFact]
-    public async Task RecipeEditsAreValidatedAndAUsedRecipeIsArchived()
+    public async Task CropGrowParamsAreValidatedAndAUsedCropIsDeactivated()
     {
-        var farm = await factory.CreateFarmAsync("recipeedit");
-        var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
-        var recipeId = await farm.CreateRecipeAsync(varietyId);
+        var farm = await factory.CreateFarmAsync("cropgrow");
+        var cropId = await farm.CreateCropAsync();
 
-        var updated = await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/recipes/{recipeId}", new
+        var updated = await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/crops/{cropId}", new
         {
             seedDensityGrams = 250m,
             germinationDays = 4m,
@@ -73,22 +64,22 @@ public sealed class EditAndDeleteTests(ApiFactory factory)
         Assert.Equal(10m, updated.GetProperty("totalCycleDays").GetDecimal());
         Assert.Equal("hemp_mat", updated.Text("medium"));
 
-        using var zeroDensity = await farm.Client.PatchAsJsonAsync($"/api/v1/recipes/{recipeId}", new { seedDensityGrams = 0m });
+        using var zeroDensity = await farm.Client.PatchAsJsonAsync($"/api/v1/crops/{cropId}", new { seedDensityGrams = 0m });
         await zeroDensity.AssertStatusAsync(HttpStatusCode.BadRequest);
 
-        using var changeType = await farm.Client.PatchAsJsonAsync($"/api/v1/recipes/{recipeId}", new { recipeType = "pre_harvest_blend" });
+        using var changeType = await farm.Client.PatchAsJsonAsync($"/api/v1/crops/{cropId}", new { cropKind = "blend" });
         await changeType.AssertStatusAsync(HttpStatusCode.BadRequest);
 
-        await farm.CreateBatchAsync(recipeId, trayCount: 1);
-        var deleteUsed = await farm.Client.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/recipes/{recipeId}", null, HttpStatusCode.OK);
+        await farm.CreateBatchAsync(cropId, trayCount: 1);
+        var deleteUsed = await farm.Client.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/crops/{cropId}", null, HttpStatusCode.OK);
         Assert.Equal("deactivated", deleteUsed.Text("outcome"));
-        var archived = await farm.Client.GetExpectingOkAsync($"/api/v1/recipes/{recipeId}");
+        var archived = await farm.Client.GetExpectingOkAsync($"/api/v1/crops/{cropId}");
         Assert.False(archived.GetProperty("isActive").GetBoolean());
 
-        var unusedId = await farm.CreateRecipeAsync(varietyId);
-        var deleteUnused = await farm.Client.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/recipes/{unusedId}", null, HttpStatusCode.OK);
+        var unusedId = await farm.CreateCropAsync("Radish");
+        var deleteUnused = await farm.Client.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/crops/{unusedId}", null, HttpStatusCode.OK);
         Assert.Equal("deleted", deleteUnused.Text("outcome"));
-        using var gone = await farm.Client.GetAsync($"/api/v1/recipes/{unusedId}");
+        using var gone = await farm.Client.GetAsync($"/api/v1/crops/{unusedId}");
         await gone.AssertStatusAsync(HttpStatusCode.NotFound);
     }
 
@@ -268,16 +259,12 @@ public sealed class EditAndDeleteTests(ApiFactory factory)
         var owner = await factory.CreateFarmAsync("editown");
         var intruder = await factory.CreateFarmAsync("editintr");
         var cropId = await owner.CreateCropAsync();
-        var recipeId = await owner.CreateRecipeAsync(await owner.CreateVarietyAsync(cropId));
-        var batchId = await owner.CreateBatchAsync(recipeId, trayCount: 1);
+        var batchId = await owner.CreateBatchAsync(cropId, trayCount: 1);
         var zone = await owner.Client.PostExpectingAsync(
             "/api/v1/facilities/zones", new { facilityId = owner.RequireFacility(), name = "Private room" }, HttpStatusCode.Created);
 
         using var editCrop = await intruder.Client.PatchAsJsonAsync($"/api/v1/crops/{cropId}", new { name = "Mine now" });
         await editCrop.AssertStatusAsync(HttpStatusCode.NotFound);
-
-        using var deleteRecipe = await intruder.Client.DeleteAsync($"/api/v1/recipes/{recipeId}");
-        await deleteRecipe.AssertStatusAsync(HttpStatusCode.NotFound);
 
         using var deleteBatch = await intruder.Client.DeleteAsync($"/api/v1/batches/{batchId}");
         await deleteBatch.AssertStatusAsync(HttpStatusCode.NotFound);

@@ -63,9 +63,9 @@ public sealed class EfProductionPlanStore(MicroFarmDbContext db) : IProductionPl
 
         var timeZone = await ResolveTimeZoneAsync(command.FacilityId, cancellationToken).ConfigureAwait(false);
 
-        var varietyIds = proposal.Groups.Select(g => g.VarietyId.Value).Distinct().ToList();
-        var recipesByVariety = await PlanningRecipes
-            .LoadPerVarietyAsync(_db, varietyIds, cancellationToken)
+        var cropIds = proposal.Groups.Select(g => g.VarietyId.Value).Distinct().ToList();
+        var cropsById = await PlanningCrops
+            .LoadAsync(_db, cropIds, cancellationToken)
             .ConfigureAwait(false);
 
         var batches = new List<BatchRecord>();
@@ -73,7 +73,7 @@ public sealed class EfProductionPlanStore(MicroFarmDbContext db) : IProductionPl
 
         foreach (var group in proposal.Groups)
         {
-            if (group.PhysicalTrays <= 0 || !recipesByVariety.TryGetValue(group.VarietyId.Value, out var recipe))
+            if (group.PhysicalTrays <= 0 || !cropsById.TryGetValue(group.VarietyId.Value, out var crop))
             {
                 continue;
             }
@@ -87,20 +87,19 @@ public sealed class EfProductionPlanStore(MicroFarmDbContext db) : IProductionPl
                 Id = Guid.NewGuid(),
                 OrganizationId = organizationId,
                 FacilityId = command.FacilityId,
-                CropVarietyId = group.VarietyId.Value,
-                GrowingRecipeId = recipe.Id,
+                CropId = group.VarietyId.Value,
                 BatchNumber = $"B-{group.SowDate:yyyyMMdd}-{Guid.NewGuid().ToString("N")[..6].ToUpperInvariant()}",
                 Status = BatchStatus.Planned,
                 TrayCountPlanned = group.PhysicalTrays,
                 ProductionType = BatchProductionType.SingleVariety,
-                RecipeName = recipe.Name,
-                TraySize = recipe.TraySize,
-                Medium = recipe.Medium,
-                SeedDensityGrams = recipe.SeedDensityGrams,
-                SoakHours = recipe.SoakHours,
-                GerminationDays = recipe.GerminationDays,
-                LightDays = recipe.LightDays,
-                ExpectedYieldPerTrayGrams = recipe.ExpectedYieldGrams,
+                CropName = crop.Name,
+                TraySize = crop.TraySize,
+                Medium = crop.Medium,
+                SeedDensityGrams = crop.SeedDensityGrams,
+                SoakHours = crop.SoakHours,
+                GerminationDays = crop.GerminationDays,
+                LightDays = crop.LightDays,
+                ExpectedYieldPerTrayGrams = crop.ExpectedYieldGrams,
                 ExpectedYieldTotalGrams = newOutputGrams,
                 PlannedSowAt = FarmClock.ToUtc(group.SowDate, proposal.Policy.SowTime, timeZone),
                 PlannedLightAt = FarmClock.ToUtc(group.LightStartDate, proposal.Policy.SowTime, timeZone),
@@ -114,7 +113,7 @@ public sealed class EfProductionPlanStore(MicroFarmDbContext db) : IProductionPl
                 batch.Id,
                 batch.BatchNumber,
                 group.VarietyId.Value,
-                recipe.Name,
+                crop.Name,
                 group.PhysicalTrays,
                 group.SowDate,
                 group.HarvestDate,

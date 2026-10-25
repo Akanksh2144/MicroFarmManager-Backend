@@ -59,7 +59,7 @@ public static class ReportEndpoints
                         where h.organization_id = {orgId}
                         group by h.batch_id
                     ), m as (
-                        select b.facility_id, b.crop_variety_id, b.actual_harvest_at, b.actual_sow_at,
+                        select b.facility_id, b.crop_id, b.actual_harvest_at, b.actual_sow_at,
                                b.expected_yield_per_tray_grams, b.seed_density_grams, b.germination_days, b.light_days,
                                b.tray_count_started,
                                hb.batch_id is not null as logged,
@@ -72,12 +72,12 @@ public static class ReportEndpoints
                         from public.batches b
                         left join hb on hb.batch_id = b.id
                         where b.organization_id = {orgId}
-                          and b.actual_harvest_at is not null and b.crop_variety_id is not null
+                          and b.actual_harvest_at is not null and b.crop_id is not null
                           and ({allowed}::uuid[] is null or b.facility_id = any({allowed}::uuid[]))
                           and b.actual_harvest_at >= {start} and b.actual_harvest_at < {end}
                     )
                     select facility_id as "FacilityId",
-                           crop_variety_id as "VarietyId",
+                           crop_id as "VarietyId",
                            (sum(measured_trays) filter (where measured_trays > 0))::int as "TraysCut",
                            sum(measured_grams) filter (where measured_trays > 0) as "BiomassGrams",
                            avg(expected_yield_per_tray_grams) filter (where measured_trays > 0 and expected_yield_per_tray_grams > 0) as "AvgTargetGrams",
@@ -92,9 +92,9 @@ public static class ReportEndpoints
                            (coalesce(sum(tray_count_started) filter (where logged and tray_count_started > 0), 0))::int as "TraysStarted",
                            (coalesce(sum(harvested_trays) filter (where logged and tray_count_started > 0), 0))::int as "TraysHarvestedOfStarted"
                     from m
-                    group by facility_id, crop_variety_id
+                    group by facility_id, crop_id
                     having coalesce(sum(measured_trays) filter (where measured_trays > 0), 0) > 0
-                    order by facility_id, crop_variety_id
+                    order by facility_id, crop_id
                     """)
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
@@ -223,7 +223,7 @@ public static class ReportEndpoints
                 from h in db.HarvestLogs.AsNoTracking()
                 join b in db.Batches.AsNoTracking() on h.BatchId equals b.Id
                 where h.CullWasteGrams > 0
-                select new { h.BatchId, h.HarvestLotNumber, h.CullWasteGrams, h.HarvestedAt, b.RecipeName, b.FacilityId };
+                select new { h.BatchId, h.HarvestLotNumber, h.CullWasteGrams, h.HarvestedAt, b.CropName, b.FacilityId };
             if (allowed is not null)
             {
                 cullQuery = cullQuery.Where(c => allowed.Contains(c.FacilityId));
@@ -314,7 +314,7 @@ public static class ReportEndpoints
                     b.WasteGrams,
                     null,
                     string.IsNullOrEmpty(used?.SeedLots) ? null : used.SeedLots,
-                    b.RecipeName,
+                    b.CropName,
                     singleCost is { } c ? Math.Round(c.Value, 2) : null,
                     null,
                     filter.LocalDate(b.CompletedAt ?? b.UpdatedAt),
@@ -334,7 +334,7 @@ public static class ReportEndpoints
                     c.CullWasteGrams,
                     null,
                     string.IsNullOrEmpty(used?.SeedLots) ? null : used.SeedLots,
-                    c.RecipeName,
+                    c.CropName,
                     null,
                     null,
                     filter.LocalDate(c.HarvestedAt),
@@ -408,45 +408,40 @@ public static class ReportEndpoints
             var end = filter.Range.EndExclusive;
 
             var crops = await db.Crops.AsNoTracking().Where(c => c.IsActive).ToListAsync(cancellationToken).ConfigureAwait(false);
-            var varieties = await db.CropVarieties.AsNoTracking().ToListAsync(cancellationToken).ConfigureAwait(false);
-            var cropByVariety = varieties.ToDictionary(v => v.Id, v => v.CropId);
 
             // seed_lots.cost_per_gram carries no currency and is taken as the organization's.
             var seedCostPerGram = (await db.SeedLots
                     .AsNoTracking()
                     .Where(s => s.Status == SeedLotStatus.Active && s.CostPerGram > 0)
-                    .Select(s => new { s.CropVarietyId, s.CostPerGram })
+                    .Select(s => new { s.CropId, s.CostPerGram })
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false))
-                .Where(s => cropByVariety.ContainsKey(s.CropVarietyId))
-                .GroupBy(s => cropByVariety[s.CropVarietyId])
+                .GroupBy(s => s.CropId)
                 .ToDictionary(g => g.Key, g => g.Average(s => s.CostPerGram));
 
-            var seedDensity = (await db.GrowingRecipes
+            var seedDensity = (await db.Crops
                     .AsNoTracking()
-                    .Where(r => r.IsActive && r.CropVarietyId != null && r.SeedDensityGrams > 0)
-                    .Select(r => new { VarietyId = r.CropVarietyId!.Value, r.SeedDensityGrams })
+                    .Where(c => c.IsActive && c.SeedDensityGrams > 0)
+                    .Select(c => new { CropId = c.Id, c.SeedDensityGrams })
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false))
-                .Where(r => cropByVariety.ContainsKey(r.VarietyId))
-                .GroupBy(r => cropByVariety[r.VarietyId])
+                .GroupBy(r => r.CropId)
                 .ToDictionary(g => g.Key, g => g.Average(r => r.SeedDensityGrams));
 
             var pricePerGram = (await db.Products
                     .AsNoTracking()
-                    .Where(p => p.IsActive && p.CropVarietyId != null && p.TargetNetWeightGrams > 0 && p.UnitPrice > 0 && p.Currency == currency)
-                    .Select(p => new { VarietyId = p.CropVarietyId!.Value, PerGram = p.UnitPrice / p.TargetNetWeightGrams!.Value })
+                    .Where(p => p.IsActive && p.CropId != null && p.TargetNetWeightGrams > 0 && p.UnitPrice > 0 && p.Currency == currency)
+                    .Select(p => new { CropId = p.CropId!.Value, PerGram = p.UnitPrice / p.TargetNetWeightGrams!.Value })
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false))
-                .Where(p => cropByVariety.ContainsKey(p.VarietyId))
-                .GroupBy(p => cropByVariety[p.VarietyId])
+                .GroupBy(p => p.CropId)
                 .ToDictionary(g => g.Key, g => g.Average(p => p.PerGram));
 
             var harvestQuery =
                 from h in db.HarvestLogs.AsNoTracking()
                 join b in db.Batches.AsNoTracking() on h.BatchId equals b.Id
-                where b.CropVarietyId != null && h.TraysHarvested > 0
-                select new { VarietyId = b.CropVarietyId!.Value, b.FacilityId, h.HarvestedAt, h.TraysHarvested, Grams = h.NetYieldGrams ?? (h.GrossYieldGrams - h.CullWasteGrams) };
+                where h.TraysHarvested > 0
+                select new { CropId = b.CropId, b.FacilityId, h.HarvestedAt, h.TraysHarvested, Grams = h.NetYieldGrams ?? (h.GrossYieldGrams - h.CullWasteGrams) };
             if (allowed is not null)
             {
                 harvestQuery = harvestQuery.Where(h => allowed.Contains(h.FacilityId));
@@ -463,17 +458,15 @@ public static class ReportEndpoints
             }
 
             var yieldPerTray = (await harvestQuery
-                    .GroupBy(h => h.VarietyId)
-                    .Select(g => new { VarietyId = g.Key, Trays = g.Sum(h => h.TraysHarvested), Grams = g.Sum(h => h.Grams) })
+                    .GroupBy(h => h.CropId)
+                    .Select(g => new { CropId = g.Key, Trays = g.Sum(h => h.TraysHarvested), Grams = g.Sum(h => h.Grams) })
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false))
-                .Where(y => cropByVariety.ContainsKey(y.VarietyId))
-                .GroupBy(y => cropByVariety[y.VarietyId])
-                .ToDictionary(g => g.Key, g => (Trays: g.Sum(y => y.Trays), GramsPerTray: g.Sum(y => y.Grams) / g.Sum(y => y.Trays)));
+                .ToDictionary(y => y.CropId, y => (Trays: y.Trays, GramsPerTray: y.Trays > 0 ? y.Grams / y.Trays : 0m));
 
             var materialCostPerTray = (await db.Database
                     .SqlQuery<CropMaterialCost>($"""
-                        select b.crop_variety_id as "VarietyId",
+                        select b.crop_id as "VarietyId",
                                sum(c.cost) as "Cost",
                                sum(coalesce(b.tray_count_started, b.tray_count_planned))::int as "Trays"
                         from public.batches b
@@ -483,16 +476,16 @@ public static class ReportEndpoints
                                 on t.id = bmc.inventory_transaction_id and t.organization_id = bmc.organization_id
                               where bmc.organization_id = {orgId} and t.currency = {currency}
                               group by bmc.batch_id) c on c.batch_id = b.id
-                        where b.organization_id = {orgId} and b.status = 'completed' and b.crop_variety_id is not null
+                        where b.organization_id = {orgId} and b.status = 'completed' and b.crop_id is not null
                           and ({allowed}::uuid[] is null or b.facility_id = any({allowed}::uuid[]))
                           and ({start}::timestamptz is null or b.completed_at >= {start}::timestamptz)
                           and ({end}::timestamptz is null or b.completed_at < {end}::timestamptz)
-                        group by b.crop_variety_id
+                        group by b.crop_id
                         """)
                     .ToListAsync(cancellationToken)
                     .ConfigureAwait(false))
-                .Where(c => c.VarietyId.HasValue && cropByVariety.ContainsKey(c.VarietyId.Value) && c.Trays > 0)
-                .GroupBy(c => cropByVariety[c.VarietyId!.Value])
+                .Where(c => c.VarietyId.HasValue && c.Trays > 0)
+                .GroupBy(c => c.VarietyId!.Value)
                 .ToDictionary(g => g.Key, g => g.Sum(c => c.Cost ?? 0m) / g.Sum(c => c.Trays));
 
             var facilityNames = await FacilityNamesAsync(db, cancellationToken).ConfigureAwait(false);
@@ -644,7 +637,7 @@ public static class ReportEndpoints
                     p.Id,
                     p.Name,
                     p.ProductType,
-                    p.CropVarietyId,
+                    p.CropId,
                     Packs = l.QuantityFulfilled > 0 ? l.QuantityFulfilled : l.QuantityOrdered,
                     o.FacilityId,
                 };
@@ -654,13 +647,13 @@ public static class ReportEndpoints
             }
 
             var grouped = await query
-                .GroupBy(row => new { row.Id, row.Name, row.ProductType, row.CropVarietyId })
+                .GroupBy(row => new { row.Id, row.Name, row.ProductType, row.CropId })
                 .Select(g => new
                 {
                     g.Key.Id,
                     g.Key.Name,
                     g.Key.ProductType,
-                    g.Key.CropVarietyId,
+                    g.Key.CropId,
                     Packs = g.Sum(row => row.Packs),
                 })
                 .ToListAsync(cancellationToken)
@@ -672,7 +665,7 @@ public static class ReportEndpoints
                     g.Id,
                     g.Name,
                     PgEnum.Label(g.ProductType),
-                    g.CropVarietyId,
+                    g.CropId,
                     g.Packs))
                 .OrderByDescending(r => r.Packs)
                 .ThenBy(r => r.ProductName, StringComparer.OrdinalIgnoreCase)
@@ -861,7 +854,7 @@ public static class ReportEndpoints
                            c.name as "CustomerName",
                            h.harvested_at as "HarvestedAt",
                            b.batch_number as "BatchNumber",
-                           b.recipe_name as "CropName",
+                           b.crop_name as "CropName",
                            ps.package_lot_number as "PackageLotNumber",
                            (select string_agg(distinct sl.lot_number, ', ')
                             from public.batch_material_consumptions bmc
@@ -884,7 +877,7 @@ public static class ReportEndpoints
                       and ({end}::timestamptz is null or h.harvested_at < {end}::timestamptz)
                       and ({pattern}::text is null
                        or o.order_number ilike {pattern} or c.name ilike {pattern} or b.batch_number ilike {pattern}
-                       or b.recipe_name ilike {pattern} or ps.package_lot_number ilike {pattern})
+                       or b.crop_name ilike {pattern} or ps.package_lot_number ilike {pattern})
                     order by o.target_delivery_date desc, o.created_at desc, o.id
                     limit 200
                     """)
@@ -991,15 +984,13 @@ public static class ReportEndpoints
         CancellationToken cancellationToken)
     {
         var ids = varietyIds.Distinct().ToList();
-        var rows = await (
-            from v in db.CropVarieties.AsNoTracking()
-            join c in db.Crops.AsNoTracking() on v.CropId equals c.Id
-            where ids.Contains(v.Id)
-            select new { v.Id, Crop = c.Name, Variety = v.Name, c.CropCategory })
+        var rows = await db.Crops.AsNoTracking()
+            .Where(c => ids.Contains(c.Id))
+            .Select(c => new { c.Id, c.Name, c.CropCategory })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        return rows.ToDictionary(r => r.Id, r => (r.Crop, r.Variety, PgEnum.Label(r.CropCategory)));
+        return rows.ToDictionary(r => r.Id, r => (r.Name, r.Name, PgEnum.Label(r.CropCategory)));
     }
 
     private sealed record ReportFilter(
@@ -1234,7 +1225,7 @@ public sealed record ProductSalesRowDto(
     Guid ProductId,
     string ProductName,
     string ProductType,
-    Guid? CropVarietyId,
+    Guid? CropId,
     int Packs);
 
 public sealed record EconomicsReportRowDto(

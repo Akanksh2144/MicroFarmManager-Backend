@@ -43,7 +43,7 @@ public sealed class ProductSalesReportTests(ApiFactory factory)
             $"/api/v1/reports/product-sales?from={today.AddDays(-1):yyyy-MM-dd}&to={today.AddDays(1):yyyy-MM-dd}");
         var row = Assert.Single(report.GetProperty("rows").EnumerateArray());
         Assert.Equal(productId, row.GetProperty("productId").GetGuid());
-        Assert.Equal(varietyId, row.GetProperty("cropVarietyId").GetGuid());
+        Assert.Equal(varietyId, row.GetProperty("cropId").GetGuid());
         Assert.Equal("single_variety_cut", row.Text("productType"));
         Assert.Equal(6, row.GetProperty("packs").GetInt32());
 

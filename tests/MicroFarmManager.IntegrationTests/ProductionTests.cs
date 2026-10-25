@@ -14,12 +14,12 @@ public sealed class ProductionTests(ApiFactory factory)
     {
         var farm = await factory.CreateFarmAsync("batch");
         var varietyId = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
-        var recipeId = await farm.CreateRecipeAsync(varietyId);
+        var cropId = await farm.CreateRecipeAsync(varietyId);
 
         var batch = await farm.Client.PostExpectingAsync("/api/v1/batches", new
         {
             facilityId = farm.RequireFacility(),
-            recipeId,
+            cropId,
             trayCount = 4,
             targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
         }, HttpStatusCode.Created);
@@ -57,11 +57,11 @@ public sealed class ProductionTests(ApiFactory factory)
     public async Task BatchCanBeHarvestedDirectly()
     {
         var farm = await factory.CreateFarmAsync("direct");
-        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var cropId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
         var batch = await farm.Client.PostExpectingAsync("/api/v1/batches", new
         {
             facilityId = farm.RequireFacility(),
-            recipeId,
+            cropId,
             trayCount = 2,
             targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
         }, HttpStatusCode.Created);
@@ -83,8 +83,8 @@ public sealed class ProductionTests(ApiFactory factory)
     public async Task PartialHarvestsAddUpAndTheFinalHarvestClosesTheBatch()
     {
         var farm = await factory.CreateFarmAsync("partial");
-        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
-        var batchId = await farm.CreateGrowingBatchAsync(recipeId, trayCount: 4);
+        var cropId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var batchId = await farm.CreateGrowingBatchAsync(cropId, trayCount: 4);
 
         await farm.Client.PostExpectingAsync(
             "/api/v1/harvest/log", new { batchId, traysHarvested = 1, grossYieldGrams = 400m, cullWasteGrams = 10m }, HttpStatusCode.Created);
@@ -113,8 +113,8 @@ public sealed class ProductionTests(ApiFactory factory)
     public async Task EmptyHarvestIsRejected()
     {
         var farm = await factory.CreateFarmAsync("empty");
-        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
-        var batchId = await farm.CreateBatchAsync(recipeId, trayCount: 2);
+        var cropId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var batchId = await farm.CreateBatchAsync(cropId, trayCount: 2);
 
         using var response = await farm.Client.PostAsJsonAsync($"/api/v1/batches/{batchId}/harvest", new { actualYieldGrams = 0m });
 
@@ -157,11 +157,11 @@ public sealed class ProductionTests(ApiFactory factory)
     public async Task BatchCannotSkipStages()
     {
         var farm = await factory.CreateFarmAsync("skip");
-        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var cropId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
         var batch = await farm.Client.PostExpectingAsync("/api/v1/batches", new
         {
             facilityId = farm.RequireFacility(),
-            recipeId,
+            cropId,
             trayCount = 2,
             targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
         }, HttpStatusCode.Created);
@@ -176,14 +176,14 @@ public sealed class ProductionTests(ApiFactory factory)
     public async Task CreateBatchAcceptsStatusAndCustomerAllocations()
     {
         var farm = await factory.CreateFarmAsync("batch-alloc");
-        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var cropId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
         var cafe = await farm.CreateCustomerAsync("Green Bowl Cafe");
         var market = await farm.CreateCustomerAsync("Saturday Market");
 
         var created = await farm.Client.PostExpectingAsync("/api/v1/batches", new
         {
             facilityId = farm.RequireFacility(),
-            recipeId,
+            cropId,
             trayCount = 10,
             targetHarvestAt = DateTimeOffset.UtcNow.AddDays(8),
             status = "growing",
@@ -208,7 +208,7 @@ public sealed class ProductionTests(ApiFactory factory)
         using var soaking = await farm.Client.PostAsJsonAsync("/api/v1/batches", new
         {
             facilityId = farm.RequireFacility(),
-            recipeId,
+            cropId,
             trayCount = 2,
             targetHarvestAt = DateTimeOffset.UtcNow.AddDays(8),
             status = "soaking",
@@ -218,7 +218,7 @@ public sealed class ProductionTests(ApiFactory factory)
         using var tooMany = await farm.Client.PostAsJsonAsync("/api/v1/batches", new
         {
             facilityId = farm.RequireFacility(),
-            recipeId,
+            cropId,
             trayCount = 2,
             targetHarvestAt = DateTimeOffset.UtcNow.AddDays(8),
             allocations = new[] { new { customerId = cafe, trayCount = 3 } },
@@ -230,11 +230,11 @@ public sealed class ProductionTests(ApiFactory factory)
     public async Task BatchCanBeTerminatedWithAReason()
     {
         var farm = await factory.CreateFarmAsync("terminate");
-        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var cropId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
         var batch = await farm.Client.PostExpectingAsync("/api/v1/batches", new
         {
             facilityId = farm.RequireFacility(),
-            recipeId,
+            cropId,
             trayCount = 2,
             targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
         }, HttpStatusCode.Created);
@@ -252,11 +252,11 @@ public sealed class ProductionTests(ApiFactory factory)
     public async Task BatchListFiltersOpenAndClosedBatchesByStatus()
     {
         var farm = await factory.CreateFarmAsync("batch-status");
-        var recipeId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var cropId = await farm.CreateRecipeAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
         async Task<JsonElement> CreateBatchAsync() => await farm.Client.PostExpectingAsync("/api/v1/batches", new
         {
             facilityId = farm.RequireFacility(),
-            recipeId,
+            cropId,
             trayCount = 2,
             targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
         }, HttpStatusCode.Created);

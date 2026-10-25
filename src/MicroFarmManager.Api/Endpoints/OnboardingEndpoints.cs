@@ -786,43 +786,29 @@ public static class OnboardingEndpoints
                     .DistinctBy(c => c.Name.ToLowerInvariant())
                     .Take(200);
 
-                // Each new crop gets a Standard variety and a default recipe, so
-                // the catalog shows growing details and batches can be planned.
+                // Each new crop carries grow params so batches can be planned immediately.
                 foreach (var (cName, cCat, cSlug) in validCrops)
                 {
                     var preset = CropPresets.For(cSlug, cCat);
                     await using var cropCmd = connection.CreateCommand();
                     cropCmd.Transaction = transaction;
                     cropCmd.CommandText = """
-                        with inserted as (
-                            insert into public.crops (organization_id, name, crop_category, is_active)
-                            select @org_id, @name, @cat::public.crop_category, true
-                            where not exists (
-                                select 1 from public.crops
-                                where organization_id = @org_id and lower(name) = lower(@name))
-                            returning id
-                        ),
-                        variety as (
-                            insert into public.crop_varieties (organization_id, crop_id, name, is_active)
-                            select @org_id, id, 'Standard', true from inserted
-                            returning id
-                        )
-                        insert into public.growing_recipes (
-                            organization_id, crop_variety_id, name, recipe_type, tray_size, medium,
-                            seed_density_grams, soak_hours, germination_days, light_days,
-                            expected_yield_grams, light_hours_per_day, is_default, is_active)
-                        select @org_id, id, @recipe_name, 'single_variety'::public.recipe_type,
+                        insert into public.crops (
+                            organization_id, name, crop_category, is_active, crop_kind,
+                            tray_size, medium, seed_density_grams, soak_hours, germination_days, light_days,
+                            expected_yield_grams, light_hours_per_day)
+                        select @org_id, @name, @cat::public.crop_category, true, 'single'::public.crop_kind,
                                @tray_size::public.tray_size, @medium::public.growing_medium,
                                @seed_density, @soak_hours, @germination_days, @light_days,
-                               @expected_yield, @light_hours, true, true
-                        from variety
+                               @expected_yield, @light_hours
+                        where not exists (
+                            select 1 from public.crops
+                            where organization_id = @org_id and lower(name) = lower(@name))
                         returning id;
                         """;
                     cropCmd.Parameters.AddWithValue("org_id", orgId.Value);
                     cropCmd.Parameters.AddWithValue("name", cName);
                     cropCmd.Parameters.AddWithValue("cat", cCat);
-                    var recipeName = $"{cName} {preset.RecipeSuffix}";
-                    cropCmd.Parameters.AddWithValue("recipe_name", recipeName.Length <= 100 ? recipeName : cName);
                     cropCmd.Parameters.AddWithValue("tray_size", preset.TraySize);
                     cropCmd.Parameters.AddWithValue("medium", preset.Medium);
                     cropCmd.Parameters.AddWithValue("seed_density", preset.SeedDensityGrams);
@@ -831,9 +817,9 @@ public static class OnboardingEndpoints
                     cropCmd.Parameters.AddWithValue("light_days", preset.LightDays);
                     cropCmd.Parameters.AddWithValue("expected_yield", preset.ExpectedYieldGrams);
                     cropCmd.Parameters.AddWithValue("light_hours", preset.LightHoursPerDay);
-                    var recipeId = await cropCmd.ExecuteScalarAsync(cancellationToken);
+                    var cropId = await cropCmd.ExecuteScalarAsync(cancellationToken);
 
-                    if (recipeId is Guid newRecipeId && preset.Stages is { Count: > 0 } stages)
+                    if (cropId is Guid newCropId && preset.Stages is { Count: > 0 } stages)
                     {
                         short position = 1;
                         foreach (var stage in stages)
@@ -841,12 +827,12 @@ public static class OnboardingEndpoints
                             await using var stageCmd = connection.CreateCommand();
                             stageCmd.Transaction = transaction;
                             stageCmd.CommandText = """
-                                insert into public.growing_recipe_stages
-                                    (organization_id, growing_recipe_id, position, name, amount, unit, color)
-                                values (@org_id, @recipe_id, @position, @name, @amount, @unit, @color);
+                                insert into public.crop_grow_stages
+                                    (organization_id, crop_id, position, name, amount, unit, color)
+                                values (@org_id, @crop_id, @position, @name, @amount, @unit, @color);
                                 """;
                             stageCmd.Parameters.AddWithValue("org_id", orgId.Value);
-                            stageCmd.Parameters.AddWithValue("recipe_id", newRecipeId);
+                            stageCmd.Parameters.AddWithValue("crop_id", newCropId);
                             stageCmd.Parameters.AddWithValue("position", position);
                             stageCmd.Parameters.AddWithValue("name", stage.Name.Trim());
                             stageCmd.Parameters.AddWithValue("amount", Math.Round(stage.Amount, 1));
