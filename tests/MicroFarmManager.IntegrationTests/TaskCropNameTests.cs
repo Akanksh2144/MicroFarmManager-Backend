@@ -11,8 +11,8 @@ public sealed class TaskCropNameTests(ApiFactory factory)
     public async Task TasksAndSeedPrepNameTheCrop()
     {
         var farm = await factory.CreateFarmAsync("cropnames");
-        var cropName = $"Radish {Guid.NewGuid():N}"[..20];
-        var cropId = await farm.CreateCropAsync(cropName);
+        var cropId = await farm.CreateCropAsync("Radish");
+        var cropName = (await farm.Client.GetExpectingOkAsync($"/api/v1/crops/{cropId}")).Text("name");
         var batchId = await farm.CreateBatchAsync(cropId, trayCount: 4);
         var task = await farm.Client.PostExpectingAsync("/api/v1/tasks", new
         {
