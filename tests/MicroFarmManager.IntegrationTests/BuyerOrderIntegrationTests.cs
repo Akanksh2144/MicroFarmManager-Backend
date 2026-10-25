@@ -484,7 +484,7 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
         {
             facilityId = farm.RequireFacility(),
             productId,
-            primaryHarvestLogId = await farm.CreateHarvestLogAsync(product.GetProperty("cropVarietyId").GetGuid(), Math.Max(1000m, units * 200m)),
+            primaryHarvestLogId = await farm.CreateHarvestLogAsync(product.GetProperty("cropId").GetGuid(), Math.Max(1000m, units * 200m)),
             unitsPackaged = units,
         }, HttpStatusCode.Created);
         return lot.Id();

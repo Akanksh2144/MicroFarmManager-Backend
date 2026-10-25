@@ -57,7 +57,7 @@ public sealed class RoundTripBudgetTests(ApiFactory factory, ITestOutputHelper o
         await farm.Client.PostExpectingAsync("/api/v1/inventory/seed-lots", new
         {
             facilityId,
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             lotNumber = $"SEED-{Guid.NewGuid():N}"[..20],
             quantityGrams = 500m,
         }, HttpStatusCode.Created);

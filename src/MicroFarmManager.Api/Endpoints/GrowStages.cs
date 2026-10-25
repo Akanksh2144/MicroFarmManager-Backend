@@ -4,7 +4,7 @@ using MicroFarmManager.Infrastructure.Persistence;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Grow stages live on the recipe and are copied onto the batch when it is sown.
+/// Grow stages live on the crop and are copied onto the batch when it is sown.
 /// Completing the last one leaves the batch at To cut. There is no harvest stage.
 /// </summary>
 public static class GrowStages
@@ -91,24 +91,24 @@ public static class GrowStages
     /// Keeps the planner's three numbers in step with the stage list.
     /// Hour stages sum to soak. The first day stage is blackout. The rest sum to light days.
     /// </summary>
-    public static void ApplyLegacyColumns(GrowingRecipeRecord recipe, IReadOnlyList<GrowStageDto> stages)
+    public static void ApplyLegacyColumns(CropRecord crop, IReadOnlyList<GrowStageDto> stages)
     {
         var soak = stages.Where(stage => IsHours(stage)).Sum(stage => stage.Amount);
         var days = stages.Where(stage => !IsHours(stage)).ToList();
-        recipe.SoakHours = Math.Round(Math.Min(soak, 168m), 1);
-        recipe.GerminationDays = days.Count > 0 ? Math.Round(Math.Min(StageDays(days[0]), 999.9m), 1) : 0m;
-        recipe.LightDays = days.Count > 1 ? Math.Round(Math.Min(days.Skip(1).Sum(StageDays), 999.9m), 1) : 0m;
+        crop.SoakHours = Math.Round(Math.Min(soak, 168m), 1);
+        crop.GerminationDays = days.Count > 0 ? Math.Round(Math.Min(StageDays(days[0]), 999.9m), 1) : 0m;
+        crop.LightDays = days.Count > 1 ? Math.Round(Math.Min(days.Skip(1).Sum(StageDays), 999.9m), 1) : 0m;
     }
 
-    public static async Task ReplaceRecipeAsync(
+    public static async Task ReplaceCropAsync(
         MicroFarmDbContext db,
         Guid organizationId,
-        Guid recipeId,
+        Guid cropId,
         IReadOnlyList<GrowStageDto> stages,
         CancellationToken cancellationToken)
     {
         await db.Database.ExecuteSqlInterpolatedAsync(
-            $"delete from public.growing_recipe_stages where growing_recipe_id = {recipeId} and organization_id = {organizationId}",
+            $"delete from public.crop_grow_stages where crop_id = {cropId} and organization_id = {organizationId}",
             cancellationToken).ConfigureAwait(false);
 
         short position = 1;
@@ -120,9 +120,9 @@ public static class GrowStages
             var amount = Math.Round(stage.Amount, 1);
             await db.Database.ExecuteSqlInterpolatedAsync(
                 $"""
-                insert into public.growing_recipe_stages
-                    (organization_id, growing_recipe_id, position, name, amount, unit, color)
-                values ({organizationId}, {recipeId}, {position}, {name}, {amount}, {unit}, {color})
+                insert into public.crop_grow_stages
+                    (organization_id, crop_id, position, name, amount, unit, color)
+                values ({organizationId}, {cropId}, {position}, {name}, {amount}, {unit}, {color})
                 """,
                 cancellationToken).ConfigureAwait(false);
             position++;
@@ -133,7 +133,7 @@ public static class GrowStages
 
     /// <summary>
     /// The color belongs to the stage name for the farm. Saving one crop repaints every
-    /// recipe and batch that uses that name.
+    /// crop and batch that uses that name.
     /// </summary>
     public static async Task SyncSharedColorsAsync(
         MicroFarmDbContext db,
@@ -159,7 +159,7 @@ public static class GrowStages
 
             await db.Database.ExecuteSqlInterpolatedAsync(
                 $"""
-                update public.growing_recipe_stages
+                update public.crop_grow_stages
                 set color = {color}
                 where organization_id = {organizationId} and lower(btrim(name)) = {nameKey}
                 """,
@@ -175,10 +175,10 @@ public static class GrowStages
         }
     }
 
-    public static async Task CopyRecipeToBatchAsync(
+    public static async Task CopyCropToBatchAsync(
         MicroFarmDbContext db,
         Guid organizationId,
-        Guid recipeId,
+        Guid cropId,
         Guid batchId,
         CancellationToken cancellationToken)
     {
@@ -187,29 +187,29 @@ public static class GrowStages
             insert into public.batch_grow_stages
                 (organization_id, batch_id, position, name, amount, unit, color)
             select organization_id, {batchId}, position, name, amount, unit, color
-            from public.growing_recipe_stages
-            where growing_recipe_id = {recipeId} and organization_id = {organizationId}
+            from public.crop_grow_stages
+            where crop_id = {cropId} and organization_id = {organizationId}
             order by position
             """,
             cancellationToken).ConfigureAwait(false);
     }
 
-    public static async Task<Dictionary<Guid, List<GrowStageDto>>> ReadForRecipesAsync(
+    public static async Task<Dictionary<Guid, List<GrowStageDto>>> ReadForCropsAsync(
         MicroFarmDbContext db,
         Guid organizationId,
         CancellationToken cancellationToken)
     {
         var rows = await db.Database.SqlQuery<StoredGrowStage>(
             $"""
-            select stage.growing_recipe_id as "ParentId", stage.position as "Position", stage.name as "Name",
+            select stage.crop_id as "ParentId", stage.position as "Position", stage.name as "Name",
                    stage.amount as "Amount", stage.unit as "Unit",
                    coalesce(legend.color, stage.color) as "Color"
-            from public.growing_recipe_stages as stage
+            from public.crop_grow_stages as stage
             left join public.grow_stage_colors as legend
               on legend.organization_id = stage.organization_id
              and legend.name_key = lower(btrim(stage.name))
             where stage.organization_id = {organizationId}
-            order by stage.growing_recipe_id, stage.position
+            order by stage.crop_id, stage.position
             """)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -217,22 +217,22 @@ public static class GrowStages
         return Group(rows);
     }
 
-    public static async Task<IReadOnlyList<GrowStageDto>> ReadForRecipeAsync(
+    public static async Task<IReadOnlyList<GrowStageDto>> ReadForCropAsync(
         MicroFarmDbContext db,
         Guid organizationId,
-        Guid recipeId,
+        Guid cropId,
         CancellationToken cancellationToken)
     {
         var rows = await db.Database.SqlQuery<StoredGrowStage>(
             $"""
-            select stage.growing_recipe_id as "ParentId", stage.position as "Position", stage.name as "Name",
+            select stage.crop_id as "ParentId", stage.position as "Position", stage.name as "Name",
                    stage.amount as "Amount", stage.unit as "Unit",
                    coalesce(legend.color, stage.color) as "Color"
-            from public.growing_recipe_stages as stage
+            from public.crop_grow_stages as stage
             left join public.grow_stage_colors as legend
               on legend.organization_id = stage.organization_id
              and legend.name_key = lower(btrim(stage.name))
-            where stage.growing_recipe_id = {recipeId} and stage.organization_id = {organizationId}
+            where stage.crop_id = {cropId} and stage.organization_id = {organizationId}
             order by stage.position
             """)
             .ToListAsync(cancellationToken)

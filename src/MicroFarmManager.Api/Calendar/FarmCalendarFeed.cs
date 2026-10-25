@@ -148,17 +148,16 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
         farm.QueryAsync(
             $"""
             select f.id, f.name, ({dateColumn} at time zone f.timezone)::date, b.batch_number,
-                   cr.name || ' - ' || v.name, coalesce(b.tray_count_started, b.tray_count_planned),
+                   c.name, coalesce(b.tray_count_started, b.tray_count_planned),
                    b.expected_yield_total_grams, b.status::text
             from public.batches b
-            join public.crop_varieties v on v.id = b.crop_variety_id
-            join public.crops cr on cr.id = v.crop_id
+            join public.crops c on c.id = b.crop_id
             join public.facilities f on f.id = b.facility_id
             where b.organization_id = @org
               and {McpFarm.InScope("b.facility_id")}
               and {condition}
               and ({dateColumn} at time zone f.timezone)::date between @from and @to
-            order by 3, f.name, cr.name, v.name, b.batch_number
+            order by 3, f.name, c.name, b.batch_number
             limit {MaxRows}
             """,
             p =>

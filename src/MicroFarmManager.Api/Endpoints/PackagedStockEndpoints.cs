@@ -69,8 +69,7 @@ public static class PackagedStockEndpoints
                     || db.Products.Any(product => product.Id == p.ProductId
                         && (EF.Functions.ILike(product.Name, pattern)
                             || EF.Functions.ILike(product.Sku, pattern)
-                            || db.CropVarieties.Any(v => v.Id == product.CropVarietyId
-                                && db.Crops.Any(c => c.Id == v.CropId && EF.Functions.ILike(c.Name, pattern))))));
+                            || db.Crops.Any(c => c.Id == product.CropId && EF.Functions.ILike(c.Name, pattern)))));
             }
 
             var items = await query
@@ -101,14 +100,7 @@ public static class PackagedStockEndpoints
                 .ToDictionaryAsync(h => h.Id, cancellationToken)
                 .ConfigureAwait(false);
 
-            var varietyIds = products.Values.Where(p => p.CropVarietyId.HasValue).Select(p => p.CropVarietyId!.Value).Distinct().ToList();
-            var varieties = await db.CropVarieties
-                .AsNoTracking()
-                .Where(v => varietyIds.Contains(v.Id))
-                .ToDictionaryAsync(v => v.Id, cancellationToken)
-                .ConfigureAwait(false);
-
-            var cropIds = varieties.Values.Select(v => v.CropId).Distinct().ToList();
+            var cropIds = products.Values.Where(p => p.CropId.HasValue).Select(p => p.CropId!.Value).Distinct().ToList();
             var crops = await db.Crops
                 .AsNoTracking()
                 .Where(c => cropIds.Contains(c.Id))
@@ -120,16 +112,11 @@ public static class PackagedStockEndpoints
                 products.TryGetValue(item.ProductId, out var product);
                 harvestLogs.TryGetValue(item.PrimaryHarvestLogId ?? Guid.Empty, out var harvest);
 
-                CropVarietyRecord? variety = null;
                 CropRecord? crop = null;
 
-                if (product?.CropVarietyId.HasValue == true)
+                if (product?.CropId.HasValue == true)
                 {
-                    varieties.TryGetValue(product.CropVarietyId.Value, out variety);
-                    if (variety is not null)
-                    {
-                        crops.TryGetValue(variety.CropId, out crop);
-                    }
+                    crops.TryGetValue(product.CropId.Value, out crop);
                 }
 
                 var daysUntilExpiry = item.BestByDate.DayNumber - today.DayNumber;
@@ -142,7 +129,7 @@ public static class PackagedStockEndpoints
                     product?.Name ?? "Unknown Product",
                     product?.Sku ?? string.Empty,
                     crop?.Name,
-                    variety?.Name,
+                    null,
                     item.LocationId,
                     item.PackageLotNumber,
                     item.PrimaryHarvestLogId,
@@ -199,14 +186,7 @@ public static class PackagedStockEndpoints
                 .GroupBy(s => s.ProductId)
                 .ToDictionary(g => g.Key, g => SkuCounts.From(g, today));
 
-            var varietyIds = products.Where(p => p.CropVarietyId.HasValue).Select(p => p.CropVarietyId!.Value).Distinct().ToList();
-            var varieties = await db.CropVarieties
-                .AsNoTracking()
-                .Where(v => varietyIds.Contains(v.Id))
-                .ToDictionaryAsync(v => v.Id, cancellationToken)
-                .ConfigureAwait(false);
-
-            var cropIds = varieties.Values.Select(v => v.CropId).Distinct().ToList();
+            var cropIds = products.Where(p => p.CropId.HasValue).Select(p => p.CropId!.Value).Distinct().ToList();
             var crops = await db.Crops
                 .AsNoTracking()
                 .Where(c => cropIds.Contains(c.Id))
@@ -217,11 +197,10 @@ public static class PackagedStockEndpoints
             {
                 var counts = stockByProduct.GetValueOrDefault(p.Id, SkuCounts.Empty);
 
-                CropVarietyRecord? variety = null;
                 CropRecord? crop = null;
-                if (p.CropVarietyId.HasValue && varieties.TryGetValue(p.CropVarietyId.Value, out variety))
+                if (p.CropId.HasValue)
                 {
-                    crops.TryGetValue(variety.CropId, out crop);
+                    crops.TryGetValue(p.CropId.Value, out crop);
                 }
 
                 return new FinishedGoodSkuResponse(
@@ -229,7 +208,7 @@ public static class PackagedStockEndpoints
                     p.Sku,
                     p.Name,
                     crop?.Name,
-                    variety?.Name,
+                    crop?.Name,
                     p.UnitPrice,
                     p.Currency.Trim(),
                     p.TargetNetWeightGrams,
@@ -283,7 +262,7 @@ public static class PackagedStockEndpoints
                 decimal? targetNetWeight;
                 Guid? productVarietyId;
                 await using (var product = EndpointHelpers.Sql(connection, transaction,
-                    "select target_net_weight_grams, crop_variety_id from public.products where id = @id and organization_id = @org_id"))
+                    "select target_net_weight_grams, crop_id from public.products where id = @id and organization_id = @org_id"))
                 {
                     product.Parameters.AddTyped("id", NpgsqlDbType.Uuid, request.ProductId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
                     await using var reader = await product.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -318,7 +297,7 @@ public static class PackagedStockEndpoints
                         select exists (
                             select 1 from public.harvest_logs h
                             join public.batches b on b.id = h.batch_id and b.organization_id = h.organization_id
-                            where h.organization_id = @org_id and h.id = any(@ids) and b.crop_variety_id is distinct from @variety_id)
+                            where h.organization_id = @org_id and h.id = any(@ids) and b.crop_id is distinct from @variety_id)
                         """);
                     mismatch.Parameters
                         .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)

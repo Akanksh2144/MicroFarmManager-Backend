@@ -27,7 +27,7 @@ public static class ServiceCollectionExtensions
         (typeof(SalesOrderStatus), "sales_order_status"),
         (typeof(OrderFulfillmentStatus), "order_fulfillment_status"),
         (typeof(OrderPaymentStatus), "order_payment_status"),
-        (typeof(RecipeType), "recipe_type"),
+        (typeof(CropKind), "crop_kind"),
         (typeof(TaskCategory), "task_category"),
         (typeof(TaskPriority), "task_priority"),
         (typeof(OperationalTaskStatus), "task_status"),

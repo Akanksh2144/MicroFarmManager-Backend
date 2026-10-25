@@ -9,10 +9,8 @@ using MicroFarmManager.Api.Security;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Seeds a farm's catalog in one step: each entry is a crop, variety, growing
-/// recipe and retail product saved together, so a new farm can plant and sell
-/// straight away. Existing records with the same names are reused, which makes
-/// importing the same starters twice harmless.
+/// Seeds a farm catalog in one step: each entry is a crop (with grow params) and
+/// optional retail product. Existing records with the same names are reused.
 /// </summary>
 public static class StarterCatalogEndpoints
 {
@@ -59,8 +57,6 @@ public static class StarterCatalogEndpoints
                     Message: $"Imported {ids.Count} starter templates.",
                     ForkedCount: ids.Count,
                     seeder.CropsCreated,
-                    seeder.VarietiesCreated,
-                    seeder.RecipesCreated,
                     seeder.ProductsCreated)),
                 cancellationToken).ConfigureAwait(false);
             if (EndpointHelpers.IsSuccess(saved))
@@ -83,11 +79,6 @@ public static class StarterCatalogEndpoints
             if (string.IsNullOrWhiteSpace(request.CropName))
             {
                 return EndpointHelpers.Invalid(nameof(request.CropName), "Crop name is required.");
-            }
-
-            if (string.IsNullOrWhiteSpace(request.VarietyName))
-            {
-                return EndpointHelpers.Invalid(nameof(request.VarietyName), "Variety name is required.");
             }
 
             if (request.Category is not null && !PgEnum.TryParse<CropCategory>(request.Category, out _))
@@ -147,10 +138,6 @@ public static class StarterCatalogEndpoints
                 PgEnum.ParseOrDefault(request.Category, CropCategory.Microgreens),
                 request.ColorHex,
                 Description: null,
-                request.VarietyName.Trim(),
-                string.IsNullOrWhiteSpace(request.RecipeName)
-                    ? $"{request.VarietyName.Trim()} Standard Recipe"
-                    : request.RecipeName.Trim(),
                 traySize,
                 medium,
                 request.SeedDensityGrams,
@@ -164,7 +151,8 @@ public static class StarterCatalogEndpoints
                 sku,
                 netWeight,
                 request.UnitPrice,
-                request.Currency);
+                request.Currency,
+                request.Stages);
 
             var result = await seeder.AddAsync(entry, cancellationToken).ConfigureAwait(false);
 
@@ -172,7 +160,7 @@ public static class StarterCatalogEndpoints
                 db,
                 () => Results.Created(
                     $"/api/v1/products/{result.ProductId}",
-                    new CustomCatalogEntryResponse(result.CropId, result.VarietyId, result.RecipeId, result.ProductId)),
+                    new CustomCatalogEntryResponse(result.CropId, result.ProductId)),
                 cancellationToken).ConfigureAwait(false);
             if (EndpointHelpers.IsSuccess(saved))
             {
@@ -197,8 +185,6 @@ internal sealed record CatalogEntry(
     CropCategory Category,
     string? ColorHex,
     string? Description,
-    string VarietyName,
-    string RecipeName,
     TraySize TraySize,
     GrowingMedium Medium,
     decimal SeedDensityGrams,
@@ -215,13 +201,8 @@ internal sealed record CatalogEntry(
     string? Currency,
     IReadOnlyList<GrowStageDto>? Stages = null);
 
-internal sealed record SeededEntry(Guid CropId, Guid VarietyId, Guid RecipeId, Guid ProductId);
+internal sealed record SeededEntry(Guid CropId, Guid ProductId);
 
-/// <summary>
-/// Adds catalog entries to the context, matching existing rows the way the
-/// schema's unique indexes do (case-insensitive names, SKU per organization).
-/// Tracks what it adds so several entries can share a new crop in one save.
-/// </summary>
 internal sealed class CatalogSeeder
 {
     private readonly MicroFarmDbContext _db;
@@ -239,14 +220,9 @@ internal sealed class CatalogSeeder
 
     public int CropsCreated { get; private set; }
 
-    public int VarietiesCreated { get; private set; }
-
-    public int RecipesCreated { get; private set; }
-
     public int ProductsCreated { get; private set; }
 
-    /// <summary>New recipes that still need their grow stages written after SaveChanges.</summary>
-    private readonly List<(Guid RecipeId, IReadOnlyList<GrowStageDto> Stages)> _pendingStages = [];
+    private readonly List<(Guid CropId, IReadOnlyList<GrowStageDto> Stages)> _pendingStages = [];
 
     public static async Task<CatalogSeeder> CreateAsync(
         MicroFarmDbContext db,
@@ -268,7 +244,7 @@ internal sealed class CatalogSeeder
     {
         var crop = await FindAsync(
             _db.Crops,
-            crop => crop.Name.ToLower() == entry.CropName.ToLower(),
+            c => c.Name.ToLower() == entry.CropName.ToLower(),
             cancellationToken).ConfigureAwait(false);
         if (crop is null)
         {
@@ -279,49 +255,9 @@ internal sealed class CatalogSeeder
                 Name = entry.CropName,
                 BotanicalName = entry.BotanicalName,
                 CropCategory = entry.Category,
+                CropKind = CropKind.Single,
                 ColorHex = entry.ColorHex,
                 Description = entry.Description,
-                UpdatedByUserId = _userId,
-            };
-            _db.Crops.Add(crop);
-            CropsCreated++;
-        }
-
-        var variety = await FindAsync(
-            _db.CropVarieties,
-            variety => variety.CropId == crop.Id && variety.Name.ToLower() == entry.VarietyName.ToLower(),
-            cancellationToken).ConfigureAwait(false);
-        if (variety is null)
-        {
-            variety = new CropVarietyRecord
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = _organizationId,
-                CropId = crop.Id,
-                Name = entry.VarietyName,
-                UpdatedByUserId = _userId,
-            };
-            _db.CropVarieties.Add(variety);
-            VarietiesCreated++;
-        }
-
-        var recipe = await FindAsync(
-            _db.GrowingRecipes,
-            recipe => recipe.CropVarietyId == variety.Id && recipe.Name.ToLower() == entry.RecipeName.ToLower(),
-            cancellationToken).ConfigureAwait(false);
-        if (recipe is null)
-        {
-            var hasDefault = await _db.GrowingRecipes
-                .AnyAsync(existing => existing.CropVarietyId == variety.Id && existing.IsDefault, cancellationToken)
-                .ConfigureAwait(false);
-
-            recipe = new GrowingRecipeRecord
-            {
-                Id = Guid.NewGuid(),
-                OrganizationId = _organizationId,
-                CropVarietyId = variety.Id,
-                RecipeType = RecipeType.SingleVariety,
-                Name = entry.RecipeName,
                 TraySize = entry.TraySize,
                 Medium = entry.Medium,
                 SeedDensityGrams = entry.SeedDensityGrams,
@@ -331,16 +267,16 @@ internal sealed class CatalogSeeder
                 ExpectedYieldGrams = entry.ExpectedYieldGrams,
                 TargetTempCelsius = entry.TargetTempCelsius,
                 TargetHumidityPercent = entry.TargetHumidityPercent,
-                IsDefault = !hasDefault,
+                UpdatedByUserId = _userId,
             };
             if (entry.Stages is { Count: > 0 } stages)
             {
-                GrowStages.ApplyLegacyColumns(recipe, stages);
-                _pendingStages.Add((recipe.Id, stages));
+                GrowStages.ApplyLegacyColumns(crop, stages);
+                _pendingStages.Add((crop.Id, stages));
             }
 
-            _db.GrowingRecipes.Add(recipe);
-            RecipesCreated++;
+            _db.Crops.Add(crop);
+            CropsCreated++;
         }
 
         var product = await FindAsync(
@@ -356,7 +292,7 @@ internal sealed class CatalogSeeder
                 Name = entry.ProductName,
                 Sku = entry.ProductSku,
                 ProductType = ProductType.SingleVarietyCut,
-                CropVarietyId = variety.Id,
+                CropId = crop.Id,
                 TargetNetWeightGrams = entry.TargetNetWeightGrams,
                 UnitPrice = entry.UnitPrice,
                 Currency = string.IsNullOrWhiteSpace(entry.Currency) ? _currency : entry.Currency.Trim().ToUpperInvariant(),
@@ -366,22 +302,20 @@ internal sealed class CatalogSeeder
             ProductsCreated++;
         }
 
-        return new SeededEntry(crop.Id, variety.Id, recipe.Id, product.Id);
+        return new SeededEntry(crop.Id, product.Id);
     }
 
-    /// <summary>Writes grow stages for recipes created in this request. Call after SaveChanges.</summary>
     public async Task WritePendingStagesAsync(CancellationToken cancellationToken)
     {
-        foreach (var (recipeId, stages) in _pendingStages)
+        foreach (var (cropId, stages) in _pendingStages)
         {
-            await GrowStages.ReplaceRecipeAsync(_db, _organizationId, recipeId, stages, cancellationToken)
+            await GrowStages.ReplaceCropAsync(_db, _organizationId, cropId, stages, cancellationToken)
                 .ConfigureAwait(false);
         }
 
         _pendingStages.Clear();
     }
 
-    /// <summary>Looks in rows added earlier in this request before querying the database.</summary>
     private static async Task<T?> FindAsync<T>(
         DbSet<T> set,
         System.Linq.Expressions.Expression<Func<T, bool>> predicate,
@@ -400,8 +334,6 @@ public sealed record ForkStarterResponse(
     string Message,
     int ForkedCount,
     int CropsCreated,
-    int VarietiesCreated,
-    int RecipesCreated,
     int ProductsCreated);
 
 public sealed record CustomCatalogEntryRequest
@@ -410,8 +342,6 @@ public sealed record CustomCatalogEntryRequest
     public string? BotanicalName { get; init; }
     public string? Category { get; init; }
     public string? ColorHex { get; init; }
-    public string VarietyName { get; init; } = string.Empty;
-    public string? RecipeName { get; init; }
     public string? TraySize { get; init; }
     public string? Medium { get; init; }
     public decimal SeedDensityGrams { get; init; }
@@ -426,9 +356,10 @@ public sealed record CustomCatalogEntryRequest
     public decimal? TargetNetWeightGrams { get; init; }
     public decimal UnitPrice { get; init; }
     public string? Currency { get; init; }
+    public IReadOnlyList<GrowStageDto>? Stages { get; init; }
 }
 
-public sealed record CustomCatalogEntryResponse(Guid CropId, Guid VarietyId, Guid RecipeId, Guid ProductId)
+public sealed record CustomCatalogEntryResponse(Guid CropId, Guid ProductId)
 {
     public bool Success => true;
 }

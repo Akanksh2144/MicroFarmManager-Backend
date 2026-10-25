@@ -18,17 +18,15 @@ public sealed class CatalogSeedingTests(ApiFactory factory)
 
         var first = await farm.Client.PostExpectingAsync("/api/v1/catalog/fork-starter", new { templateIds = ids }, HttpStatusCode.OK);
         Assert.Equal(ids.Length, first.GetProperty("cropsCreated").GetInt32());
-        Assert.Equal(ids.Length, first.GetProperty("recipesCreated").GetInt32());
         Assert.Equal(ids.Length, first.GetProperty("productsCreated").GetInt32());
 
         var again = await farm.Client.PostExpectingAsync("/api/v1/catalog/fork-starter", new { templateIds = ids }, HttpStatusCode.OK);
         Assert.Equal(0, again.GetProperty("cropsCreated").GetInt32());
-        Assert.Equal(0, again.GetProperty("recipesCreated").GetInt32());
         Assert.Equal(0, again.GetProperty("productsCreated").GetInt32());
 
-        var recipes = await farm.Client.GetExpectingOkAsync("/api/v1/recipes");
-        Assert.Equal(ids.Length, recipes.GetArrayLength());
-        Assert.All(recipes.EnumerateArray(), recipe => Assert.True(recipe.GetProperty("isDefault").GetBoolean()));
+        var crops = await farm.Client.GetExpectingOkAsync("/api/v1/crops");
+        Assert.Equal(ids.Length, crops.GetArrayLength());
+        Assert.All(crops.EnumerateArray(), crop => Assert.True(crop.GetProperty("seedDensityGrams").GetDecimal() > 0));
 
         var products = await farm.Client.GetExpectingOkAsync("/api/v1/products");
         Assert.Contains(products.EnumerateArray(), product => product.Text("sku") == "mg-sunflower");
@@ -55,7 +53,6 @@ public sealed class CatalogSeedingTests(ApiFactory factory)
         var created = await farm.Client.PostExpectingAsync("/api/v1/catalog/custom-entry", new
         {
             cropName = "sunflower shoots",
-            varietyName = "Russian Mammoth",
             seedDensityGrams = 110m,
             germinationDays = 3m,
             lightDays = 7m,
@@ -72,9 +69,9 @@ public sealed class CatalogSeedingTests(ApiFactory factory)
 
         var product = await farm.Client.GetExpectingOkAsync($"/api/v1/products/{created.GetProperty("productId").GetGuid()}");
         Assert.Equal("sku-sun-100g", product.Text("sku"));
-        Assert.Equal(created.GetProperty("varietyId").GetGuid(), product.GetProperty("cropVarietyId").GetGuid());
+        Assert.Equal(created.GetProperty("cropId").GetGuid(), product.GetProperty("cropId").GetGuid());
 
-        var recipe = await farm.Client.GetExpectingOkAsync($"/api/v1/recipes/{created.GetProperty("recipeId").GetGuid()}");
-        Assert.Equal("single_variety", recipe.Text("recipeType"));
+        var crop = await farm.Client.GetExpectingOkAsync($"/api/v1/crops/{created.GetProperty("cropId").GetGuid()}");
+        Assert.Equal("single", crop.Text("cropKind"));
     }
 }

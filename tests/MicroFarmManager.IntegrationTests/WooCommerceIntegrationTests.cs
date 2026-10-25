@@ -342,7 +342,7 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
         {
             name = $"Woo {sku}",
             sku,
-            cropVarietyId = varietyId,
+            cropId = varietyId,
             targetNetWeightGrams = 100m,
             unitPrice = 150m,
         }, HttpStatusCode.Created);

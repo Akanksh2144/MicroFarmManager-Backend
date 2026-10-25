@@ -286,7 +286,7 @@ public static class LabelEndpoints
                     }
                 }
 
-                return new LabelContent(batch.RecipeName, lines, qr);
+                return new LabelContent(batch.CropName, lines, qr);
             });
         });
     }
@@ -304,7 +304,7 @@ public static class LabelEndpoints
         var harvestDay = batches.ToDictionary(
             batch => batch.Id,
             batch => FarmClock.DateInZone(batch.ActualHarvestAt ?? batch.PlannedHarvestAt, timeZone));
-        var cropIds = batches.Where(batch => batch.CropVarietyId != null).Select(batch => batch.CropVarietyId!.Value).Distinct().ToList();
+        var cropIds = batches.Select(batch => batch.CropId).Distinct().ToList();
         if (cropIds.Count == 0)
         {
             return [];
@@ -326,28 +326,23 @@ public static class LabelEndpoints
             join customer in db.Customers.AsNoTracking() on order.CustomerId equals customer.Id
             where facilityIds.Contains(order.FacilityId)
                 && open.Contains(order.Status)
-                && product.CropVarietyId != null
-                && cropIds.Contains(product.CropVarietyId.Value)
+                && product.CropId != null
+                && cropIds.Contains(product.CropId.Value)
                 && dates.Contains(order.TargetDeliveryDate)
             select new
             {
                 order.FacilityId,
                 order.TargetDeliveryDate,
-                CropVarietyId = product.CropVarietyId!.Value,
+                CropId = product.CropId!.Value,
                 customer.Name,
             }).ToListAsync(cancellationToken).ConfigureAwait(false);
 
         var names = new Dictionary<Guid, string>();
         foreach (var batch in batches)
         {
-            if (batch.CropVarietyId is null)
-            {
-                continue;
-            }
-
             var day = harvestDay[batch.Id];
             var matched = rows
-                .Where(row => row.FacilityId == batch.FacilityId && row.TargetDeliveryDate == day && row.CropVarietyId == batch.CropVarietyId && row.Name.Length > 0)
+                .Where(row => row.FacilityId == batch.FacilityId && row.TargetDeliveryDate == day && row.CropId == batch.CropId && row.Name.Length > 0)
                 .Select(row => row.Name)
                 .Distinct(StringComparer.Ordinal)
                 .Order(StringComparer.Ordinal)

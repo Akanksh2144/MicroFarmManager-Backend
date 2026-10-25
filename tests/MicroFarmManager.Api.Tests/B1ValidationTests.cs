@@ -51,7 +51,7 @@ public sealed class B1ValidationTests
     {
         var request = new CreateSeedLotRequest
         {
-            CropVarietyId = Guid.NewGuid(),
+            CropId = Guid.NewGuid(),
             LotNumber = "SUN-2026-01",
             QuantityGrams = 500,
             CostPerGram = 0.05m,
@@ -69,7 +69,7 @@ public sealed class B1ValidationTests
     {
         var request = new CreateSeedLotRequest
         {
-            CropVarietyId = Guid.Empty,
+            CropId = Guid.Empty,
             LotNumber = " ",
             QuantityGrams = 0,
             CostPerGram = -1,
@@ -81,7 +81,7 @@ public sealed class B1ValidationTests
 
         var errors = InventoryEndpoints.ValidateSeedLot(request);
 
-        Assert.Contains(nameof(CreateSeedLotRequest.CropVarietyId), errors.Keys);
+        Assert.Contains(nameof(CreateSeedLotRequest.CropId), errors.Keys);
         Assert.Contains(nameof(CreateSeedLotRequest.LotNumber), errors.Keys);
         Assert.Contains(nameof(CreateSeedLotRequest.QuantityGrams), errors.Keys);
         Assert.Contains(nameof(CreateSeedLotRequest.CostPerGram), errors.Keys);
@@ -184,8 +184,8 @@ public sealed class B1ValidationTests
     {
         var mix = new[]
         {
-            new RecipeSeedMixItem { CropVarietyId = Guid.NewGuid(), Percentage = 60 },
-            new RecipeSeedMixItem { CropVarietyId = Guid.NewGuid(), Percentage = 40 },
+            new CropSeedMixItem { CropId = Guid.NewGuid(), Percentage = 60 },
+            new CropSeedMixItem { CropId = Guid.NewGuid(), Percentage = 40 },
         };
 
         Assert.Null(CatalogEndpoints.ValidateSeedMix(mix));
@@ -199,8 +199,8 @@ public sealed class B1ValidationTests
     {
         var mix = new[]
         {
-            new RecipeSeedMixItem { CropVarietyId = Guid.NewGuid(), Percentage = (decimal)first },
-            new RecipeSeedMixItem { CropVarietyId = Guid.NewGuid(), Percentage = (decimal)second },
+            new CropSeedMixItem { CropId = Guid.NewGuid(), Percentage = (decimal)first },
+            new CropSeedMixItem { CropId = Guid.NewGuid(), Percentage = (decimal)second },
         };
 
         Assert.NotNull(CatalogEndpoints.ValidateSeedMix(mix));
@@ -213,10 +213,10 @@ public sealed class B1ValidationTests
 
         Assert.NotNull(CatalogEndpoints.ValidateSeedMix(
         [
-            new RecipeSeedMixItem { CropVarietyId = variety, Percentage = 50 },
-            new RecipeSeedMixItem { CropVarietyId = variety, Percentage = 50 },
+            new CropSeedMixItem { CropId = variety, Percentage = 50 },
+            new CropSeedMixItem { CropId = variety, Percentage = 50 },
         ]));
-        Assert.NotNull(CatalogEndpoints.ValidateSeedMix([new RecipeSeedMixItem { CropVarietyId = variety, Percentage = 100 }]));
+        Assert.NotNull(CatalogEndpoints.ValidateSeedMix([new CropSeedMixItem { CropId = variety, Percentage = 100 }]));
         Assert.NotNull(CatalogEndpoints.ValidateSeedMix(null));
     }
 
@@ -242,7 +242,7 @@ public sealed class B1ValidationTests
 
         Assert.Equal("single_variety_cut", type);
         Assert.Equal("sunflower-100g", sku);
-        Assert.Contains(nameof(CreateProductRequest.CropVarietyId), errors.Keys);
+        Assert.Contains(nameof(CreateProductRequest.CropId), errors.Keys);
     }
 
     [Fact]

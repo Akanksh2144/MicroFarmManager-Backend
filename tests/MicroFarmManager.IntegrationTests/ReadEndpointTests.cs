@@ -22,8 +22,6 @@ public sealed class ReadEndpointTests(ApiFactory factory)
         "/api/v1/facilities",
         "/api/v1/facilities/zones",
         "/api/v1/crops",
-        "/api/v1/varieties",
-        "/api/v1/recipes",
         "/api/v1/customers",
         "/api/v1/orders",
         "/api/v1/batches",

@@ -69,19 +69,19 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
         var warnings = new List<PlanWarning>();
         var warnedKeys = new HashSet<string>(StringComparer.Ordinal);
 
-        // 1. One active recipe per variety, the same rule the commit uses
-        var recipes = await PlanningRecipes.LoadPerVarietyAsync(_db, varietyIds: null, cancellationToken).ConfigureAwait(false);
+        // 1. Active single crops, the same catalog the commit uses
+        var crops = await PlanningCrops.LoadAsync(_db, cropIds: null, cancellationToken).ConfigureAwait(false);
 
-        var domainRecipes = recipes.Values.Select(r => new CultivationRecipe
+        var domainRecipes = crops.Values.Select(c => new CultivationRecipe
         {
-            VarietyId = VarietyId.From(r.CropVarietyId!.Value),
+            VarietyId = VarietyId.From(c.Id),
             Version = 1,
-            SoakHours = r.SoakHours,
-            BlackoutDays = (int)Math.Round(r.GerminationDays, MidpointRounding.AwayFromZero),
-            LightDays = (int)Math.Round(r.LightDays, MidpointRounding.AwayFromZero),
-            DaysToHarvest = (int)Math.Round(r.GerminationDays + r.LightDays, MidpointRounding.AwayFromZero),
-            ExpectedSaleableYieldGramsPerTray = r.ExpectedYieldGrams > 0 ? r.ExpectedYieldGrams : 200m,
-            SeedGramsPerTray = r.SeedDensityGrams,
+            SoakHours = c.SoakHours,
+            BlackoutDays = (int)Math.Round(c.GerminationDays, MidpointRounding.AwayFromZero),
+            LightDays = (int)Math.Round(c.LightDays, MidpointRounding.AwayFromZero),
+            DaysToHarvest = (int)Math.Round(c.GerminationDays + c.LightDays, MidpointRounding.AwayFromZero),
+            ExpectedSaleableYieldGramsPerTray = c.ExpectedYieldGrams > 0 ? c.ExpectedYieldGrams : 200m,
+            SeedGramsPerTray = c.SeedDensityGrams,
         }).ToList();
 
         // 2. Fetch pending demand from sales orders within the planning horizon
@@ -148,8 +148,7 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
         // 3. Fetch active growing batches, netted against already-allocated demand
         var activeBatches = await _db.Batches
             .AsNoTracking()
-            .Where(b => b.CropVarietyId != null
-                && (facilityId == null || b.FacilityId == facilityId)
+            .Where(b => (facilityId == null || b.FacilityId == facilityId)
                 && (b.Status == BatchStatus.Planned
                     || b.Status == BatchStatus.Soaking
                     || b.Status == BatchStatus.Germinating
@@ -207,10 +206,10 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
         var yieldByVariety = new Dictionary<Guid, decimal>();
         foreach (var batch in activeBatches)
         {
-            var varietyId = batch.CropVarietyId!.Value;
+            var cropId = batch.CropId;
             var yield = Math.Max(0m, batch.ExpectedYieldTotalGrams);
-            yieldByVariety.TryGetValue(varietyId, out var total);
-            yieldByVariety[varietyId] = total + yield;
+            yieldByVariety.TryGetValue(cropId, out var total);
+            yieldByVariety[cropId] = total + yield;
         }
 
         var freeGramsByVariety = new Dictionary<Guid, decimal>();
@@ -223,15 +222,15 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
         var existingSupply = new List<ExistingSupply>();
         foreach (var batch in activeBatches)
         {
-            var varietyId = batch.CropVarietyId!.Value;
-            var free = freeGramsByVariety.GetValueOrDefault(varietyId);
+            var cropId = batch.CropId;
+            var free = freeGramsByVariety.GetValueOrDefault(cropId);
             if (free <= 0m)
             {
                 continue;
             }
 
             var unallocated = Math.Min(Math.Max(0m, batch.ExpectedYieldTotalGrams), free);
-            freeGramsByVariety[varietyId] = free - unallocated;
+            freeGramsByVariety[cropId] = free - unallocated;
             if (unallocated <= 0m)
             {
                 continue;
@@ -240,7 +239,7 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
             existingSupply.Add(new ExistingSupply
             {
                 BatchId = BatchId.From(batch.Id),
-                VarietyId = VarietyId.From(varietyId),
+                VarietyId = VarietyId.From(cropId),
                 ExpectedHarvestDate = FarmClock.DateInZone(batch.PlannedHarvestAt, farmTimeZone),
                 UnallocatedGrams = unallocated,
             });
@@ -290,27 +289,22 @@ public sealed class EfPlanningDataProvider(MicroFarmDbContext db) : IPlanningDat
 }
 
 /// <summary>
-/// The single rule for which recipe the planner uses for a variety, shared by
-/// preview and commit so both plan with the same yields and timings.
+/// Single crops the planner can schedule, shared by preview and commit.
 /// </summary>
-internal static class PlanningRecipes
+internal static class PlanningCrops
 {
-    public static async Task<Dictionary<Guid, GrowingRecipeRecord>> LoadPerVarietyAsync(
+    public static async Task<Dictionary<Guid, CropRecord>> LoadAsync(
         MicroFarmDbContext db,
-        IReadOnlyCollection<Guid>? varietyIds,
+        IReadOnlyCollection<Guid>? cropIds,
         CancellationToken cancellationToken)
     {
-        var query = db.GrowingRecipes.AsNoTracking().Where(r => r.IsActive && r.CropVarietyId != null);
-        if (varietyIds is not null)
+        var query = db.Crops.AsNoTracking().Where(c => c.IsActive && c.CropKind == CropKind.Single);
+        if (cropIds is not null)
         {
-            query = query.Where(r => varietyIds.Contains(r.CropVarietyId!.Value));
+            query = query.Where(c => cropIds.Contains(c.Id));
         }
 
-        var recipes = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
-        return recipes
-            .GroupBy(r => r.CropVarietyId!.Value)
-            .ToDictionary(
-                g => g.Key,
-                g => g.OrderByDescending(r => r.IsDefault).ThenByDescending(r => r.CreatedAt).ThenBy(r => r.Id).First());
+        var crops = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
+        return crops.ToDictionary(c => c.Id);
     }
 }

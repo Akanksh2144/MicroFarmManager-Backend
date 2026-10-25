@@ -212,7 +212,7 @@ public sealed record SurplusLotResponse(
         lot.Id,
         lot.BatchId,
         batch?.BatchNumber,
-        batch?.RecipeName,
+        batch?.CropName,
         lot.Kind,
         lot.Quantity,
         lot.Unit,

@@ -1,36 +1,28 @@
 using System.Net;
+using System.Net.Http;
 
 namespace MicroFarmManager.IntegrationTests.Infrastructure;
 
 /// <summary>Builds the catalog records that most write paths depend on.</summary>
 public static class FarmData
 {
+    private static object GrowDefaults => new
+    {
+        traySize = "1020_shallow",
+        medium = "coco_coir",
+        seedDensityGrams = 200m,
+        soakHours = 8m,
+        germinationDays = 3m,
+        lightDays = 7m,
+        expectedYieldGrams = 450m,
+    };
+
     public static async Task<Guid> CreateCropAsync(this TestFarm farm, string name = "Sunflower")
     {
         var crop = await farm.Client.PostExpectingAsync("/api/v1/crops", new
         {
             name = $"{name} {Guid.NewGuid():N}"[..30],
             category = "microgreens",
-        }, HttpStatusCode.Created);
-        return crop.Id();
-    }
-
-    public static async Task<Guid> CreateVarietyAsync(this TestFarm farm, Guid cropId)
-    {
-        var variety = await farm.Client.PostExpectingAsync("/api/v1/varieties", new
-        {
-            cropId,
-            name = $"Black Oil {Guid.NewGuid():N}"[..30],
-        }, HttpStatusCode.Created);
-        return variety.Id();
-    }
-
-    public static async Task<Guid> CreateRecipeAsync(this TestFarm farm, Guid varietyId)
-    {
-        var recipe = await farm.Client.PostExpectingAsync("/api/v1/recipes", new
-        {
-            cropVarietyId = varietyId,
-            name = $"Standard {Guid.NewGuid():N}"[..30],
             traySize = "1020_shallow",
             medium = "coco_coir",
             seedDensityGrams = 200m,
@@ -39,31 +31,42 @@ public static class FarmData
             lightDays = 7m,
             expectedYieldGrams = 450m,
         }, HttpStatusCode.Created);
-        return recipe.Id();
+        return crop.Id();
     }
+
+    /// <summary>Ensures grow parameters exist on an existing crop (legacy test helper).</summary>
+    public static async Task<Guid> CreateVarietyAsync(this TestFarm farm, Guid cropId)
+    {
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/crops/{cropId}", GrowDefaults, HttpStatusCode.OK);
+        return cropId;
+    }
+
+    /// <summary>Returns the crop id ready for batch creation (legacy test helper).</summary>
+    public static Task<Guid> CreateRecipeAsync(this TestFarm farm, Guid cropId) =>
+        farm.CreateVarietyAsync(cropId);
 
     public static async Task<Guid> CreateProductAsync(
         this TestFarm farm,
-        Guid varietyId,
+        Guid cropId,
         string name = "Sunflower 100g",
         decimal unitPrice = 150m)
     {
         var product = await farm.Client.PostExpectingAsync("/api/v1/products", new
         {
             name = $"{name} {Guid.NewGuid():N}"[..(name.Length + 7)],
-            cropVarietyId = varietyId,
+            cropId,
             targetNetWeightGrams = 100m,
             unitPrice,
         }, HttpStatusCode.Created);
         return product.Id();
     }
 
-    public static async Task<Guid> CreateBatchAsync(this TestFarm farm, Guid recipeId, int trayCount)
+    public static async Task<Guid> CreateBatchAsync(this TestFarm farm, Guid cropId, int trayCount)
     {
         var batch = await farm.Client.PostExpectingAsync("/api/v1/batches", new
         {
             facilityId = farm.RequireFacility(),
-            recipeId,
+            cropId,
             trayCount,
             targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
         }, HttpStatusCode.Created);
@@ -79,17 +82,17 @@ public static class FarmData
         }
     }
 
-    public static async Task<Guid> CreateGrowingBatchAsync(this TestFarm farm, Guid recipeId, int trayCount)
+    public static async Task<Guid> CreateGrowingBatchAsync(this TestFarm farm, Guid cropId, int trayCount)
     {
-        var batchId = await farm.CreateBatchAsync(recipeId, trayCount);
+        var batchId = await farm.CreateBatchAsync(cropId, trayCount);
         await farm.AdvanceToGrowingAsync(batchId);
         return batchId;
     }
 
-    /// <summary>Packaged stock must be sourced from a harvest of the product's variety.</summary>
-    public static async Task<Guid> CreateHarvestLogAsync(this TestFarm farm, Guid varietyId, decimal grossYieldGrams = 5000m)
+    /// <summary>Packaged stock must be sourced from a harvest of the product's crop.</summary>
+    public static async Task<Guid> CreateHarvestLogAsync(this TestFarm farm, Guid cropId, decimal grossYieldGrams = 5000m)
     {
-        var batchId = await farm.CreateGrowingBatchAsync(await farm.CreateRecipeAsync(varietyId), trayCount: 10);
+        var batchId = await farm.CreateGrowingBatchAsync(cropId, trayCount: 10);
         var log = await farm.Client.PostExpectingAsync(
             "/api/v1/harvest/log", new { batchId, traysHarvested = 10, grossYieldGrams }, HttpStatusCode.Created);
         return log.Id();

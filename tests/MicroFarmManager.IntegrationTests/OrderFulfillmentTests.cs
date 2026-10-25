@@ -261,7 +261,7 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
         var log = logs.EnumerateArray().Single(entry => entry.Id() == harvestId);
         var product = await farm.Client.GetExpectingOkAsync($"/api/v1/products/{productId}");
         Assert.Equal(300m, log.GetProperty("gramsPacked").GetDecimal());
-        Assert.Equal(product.GetProperty("cropVarietyId").GetGuid(), log.GetProperty("cropVarietyId").GetGuid());
+        Assert.Equal(product.GetProperty("cropId").GetGuid(), log.GetProperty("cropId").GetGuid());
         Assert.Equal(farm.RequireFacility(), log.GetProperty("facilityId").GetGuid());
     }
 
@@ -377,7 +377,7 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
     private static async Task<Guid> HarvestForAsync(TestFarm farm, Guid productId, int units)
     {
         var product = await farm.Client.GetExpectingOkAsync($"/api/v1/products/{productId}");
-        return await farm.CreateHarvestLogAsync(product.GetProperty("cropVarietyId").GetGuid(), Math.Max(1000m, units * 200m));
+        return await farm.CreateHarvestLogAsync(product.GetProperty("cropId").GetGuid(), Math.Max(1000m, units * 200m));
     }
 
     private static async Task<(JsonElement Order, Guid ProductId)> CreateOrderAsync(

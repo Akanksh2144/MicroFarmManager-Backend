@@ -40,15 +40,14 @@ public sealed class StockTools(McpFarm farm)
         {
             seeds = await farm.QueryAsync(
                 $"""
-                select cr.name || ' - ' || v.name, coalesce(sum(ib.quantity_available), 0), v.reorder_point_grams,
+                select c.name, coalesce(sum(ib.quantity_available), 0), c.reorder_point_grams,
                        string_agg(distinct sl.lot_number, ', '), min(sl.expires_at)
                 from public.seed_lots sl
-                join public.crop_varieties v on v.id = sl.crop_variety_id
-                join public.crops cr on cr.id = v.crop_id
+                join public.crops c on c.id = sl.crop_id
                 left join public.inventory_balances ib
                        on ib.seed_lot_id = sl.id and ib.organization_id = sl.organization_id and {McpFarm.InScope("ib.facility_id")}
                 where sl.organization_id = @org and sl.status = 'active'
-                group by v.id, cr.name, v.name, v.reorder_point_grams
+                group by c.id, c.name, c.reorder_point_grams
                 order by 1
                 limit 500
                 """,

@@ -100,7 +100,7 @@ public static class ProductEndpoints
                 Guid productId;
                 await using (var insert = EndpointHelpers.Sql(connection, transaction, """
                     insert into public.products
-                        (organization_id, name, sku, product_type, crop_variety_id, target_net_weight_grams,
+                        (organization_id, name, sku, product_type, crop_id, target_net_weight_grams,
                          unit_price, currency, expected_shelf_life_days, description, hsn_sac_code,
                          sale_price, sale_starts_on, sale_ends_on, sold_out, back_on,
                          publish_tatsoi, publish_shiso, publish_branded)
@@ -117,7 +117,7 @@ public static class ProductEndpoints
                         .AddTyped("name", NpgsqlDbType.Varchar, request.Name.Trim())
                         .AddTyped("sku", NpgsqlDbType.Varchar, sku)
                         .AddTyped("product_type", NpgsqlDbType.Text, productType)
-                        .AddTyped("variety_id", NpgsqlDbType.Uuid, productType == "blend_mix_cut" ? null : request.CropVarietyId)
+                        .AddTyped("variety_id", NpgsqlDbType.Uuid, productType == "blend_mix_cut" ? null : request.CropId)
                         .AddTyped("net_weight", NpgsqlDbType.Numeric, request.TargetNetWeightGrams)
                         .AddTyped("unit_price", NpgsqlDbType.Numeric, request.UnitPrice)
                         .AddTyped("currency", NpgsqlDbType.Char, EndpointHelpers.TrimOrNull(request.Currency)?.ToUpperInvariant())
@@ -350,15 +350,15 @@ public static class ProductEndpoints
         {
             errors[nameof(request.ProductType)] = [$"Product type must be one of: {string.Join(", ", ProductTypes)}."];
         }
-        else if (productType == "single_variety_cut" && request.CropVarietyId is null)
+        else if (productType == "single_variety_cut" && request.CropId is null)
         {
-            errors[nameof(request.CropVarietyId)] = ["A single-variety product needs a crop variety."];
+            errors[nameof(request.CropId)] = ["A single-variety product needs a crop variety."];
         }
         else if (productType == "blend_mix_cut")
         {
-            if (request.CropVarietyId is not null)
+            if (request.CropId is not null)
             {
-                errors[nameof(request.CropVarietyId)] = ["A blend product takes its varieties from blendItems, not cropVarietyId."];
+                errors[nameof(request.CropId)] = ["A blend product takes its varieties from blendItems, not cropId."];
             }
 
             if (ValidateBlend(request.BlendItems) is { } blendError)
@@ -438,12 +438,12 @@ public static class ProductEndpoints
             return "A blend needs at least two varieties.";
         }
 
-        if (items.Any(i => i.CropVarietyId == Guid.Empty))
+        if (items.Any(i => i.CropId == Guid.Empty))
         {
             return "Every blend item needs a crop variety.";
         }
 
-        if (items.Select(i => i.CropVarietyId).Distinct().Count() != items.Count)
+        if (items.Select(i => i.CropId).Distinct().Count() != items.Count)
         {
             return "Each variety can appear only once in a blend.";
         }
@@ -680,7 +680,7 @@ public static class ProductEndpoints
     {
         var payload = JsonSerializer.Serialize(items.Select(i => new Dictionary<string, object?>
         {
-            ["crop_variety_id"] = i.CropVarietyId,
+            ["crop_id"] = i.CropId,
             ["percentage"] = i.Percentage,
             ["notes"] = EndpointHelpers.TrimOrNull(i.Notes),
         }));
@@ -702,12 +702,12 @@ public static class ProductEndpoints
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
-            select p.id, p.name, p.sku, p.product_type::text, p.crop_variety_id, v.name,
+            select p.id, p.name, p.sku, p.product_type::text, p.crop_id, v.name,
                    p.target_net_weight_grams, p.unit_price, p.currency::text, p.expected_shelf_life_days,
                    p.description, p.is_active,
                    coalesce((
                        select jsonb_agg(jsonb_build_object(
-                                  'cropVarietyId', i.crop_variety_id,
+                                  'cropId', i.crop_id,
                                   'percentage', i.percentage,
                                   'notes', i.notes) order by i.percentage desc)::text
                        from public.product_recipe_items i
@@ -730,7 +730,7 @@ public static class ProductEndpoints
                        from public.product_facts f
                        where f.product_id = p.id and f.organization_id = p.organization_id), '[]')
             from public.products p
-            left join public.crop_varieties v on v.id = p.crop_variety_id and v.organization_id = p.organization_id
+            left join public.crops v on v.id = p.crop_id and v.organization_id = p.organization_id
             where p.organization_id = @org_id and {filter}
             order by p.name
             limit 500
@@ -776,15 +776,15 @@ public static class ProductEndpoints
     private static readonly JsonSerializerOptions BlendJson = new(JsonSerializerDefaults.Web);
 }
 
-public sealed record ProductBlendItem(Guid CropVarietyId, decimal Percentage, string? Notes);
+public sealed record ProductBlendItem(Guid CropId, decimal Percentage, string? Notes);
 
 public sealed record ProductResponse(
     Guid Id,
     string Name,
     string Sku,
     string ProductType,
-    Guid? CropVarietyId,
-    string? CropVarietyName,
+    Guid? CropId,
+    string? CropName,
     decimal? TargetNetWeightGrams,
     decimal UnitPrice,
     decimal TaxRatePercent,
@@ -810,7 +810,7 @@ public sealed record CreateProductRequest
     public string Name { get; init; } = string.Empty;
     public string? Sku { get; init; }
     public string? ProductType { get; init; }
-    public Guid? CropVarietyId { get; init; }
+    public Guid? CropId { get; init; }
     public IReadOnlyList<ProductBlendItem>? BlendItems { get; init; }
     public decimal? TargetNetWeightGrams { get; init; }
     public decimal UnitPrice { get; init; }

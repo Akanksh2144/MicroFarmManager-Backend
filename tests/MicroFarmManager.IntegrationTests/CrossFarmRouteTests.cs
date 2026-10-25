@@ -105,7 +105,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ("/api/v1/batches", new
             {
                 facilityId = other.RequireFacility(),
-                recipeId = seeded.RecipeId,
+                cropId = seeded.CropId,
                 trayCount = 1,
                 targetHarvestAt = DateTimeOffset.UtcNow.AddDays(10),
             }),
@@ -140,10 +140,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
     private static async Task<Seeded> SeedAsync(TestFarm farm)
     {
         var cropId = await farm.CreateCropAsync();
-        var varietyId = await farm.CreateVarietyAsync(cropId);
-        var recipeId = await farm.CreateRecipeAsync(varietyId);
-        var productId = await farm.CreateProductAsync(varietyId);
-        var batchId = await farm.CreateGrowingBatchAsync(recipeId, trayCount: 4);
+        var productId = await farm.CreateProductAsync(cropId);
+        var batchId = await farm.CreateGrowingBatchAsync(cropId, trayCount: 4);
         var harvestLogId = (await farm.Client.PostExpectingAsync("/api/v1/harvest/log", new
         {
             batchId,
@@ -220,9 +218,6 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
             ["cropId"] = cropId,
-            ["varietyId"] = varietyId,
-            ["cropVarietyId"] = varietyId,
-            ["recipeId"] = recipeId,
             ["productId"] = productId,
             ["batchId"] = batchId,
             ["harvestLogId"] = harvestLogId,
@@ -258,10 +253,6 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         {
             ["crops"] = cropId,
             ["crop"] = cropId,
-            ["varieties"] = varietyId,
-            ["variety"] = varietyId,
-            ["recipes"] = recipeId,
-            ["recipe"] = recipeId,
             ["products"] = productId,
             ["product"] = productId,
             ["batches"] = batchId,
@@ -294,7 +285,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         };
 
         var forbidden = ids.Values.Append(farm.OrganizationId).Append(farm.UserId).Append(farm.MembershipId).Distinct().ToArray();
-        return new Seeded(ids, segments, forbidden, customerId, productId, recipeId, batchId, harvestLogId, consumable.Id());
+        return new Seeded(ids, segments, forbidden, customerId, productId, cropId, batchId, harvestLogId, consumable.Id());
     }
 
     private IEnumerable<(HttpMethod Method, RoutePattern Pattern)> Routes()
@@ -464,7 +455,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         Guid[] Forbidden,
         Guid CustomerId,
         Guid ProductId,
-        Guid RecipeId,
+        Guid CropId,
         Guid BatchId,
         Guid HarvestLogId,
         Guid ConsumableItemId);

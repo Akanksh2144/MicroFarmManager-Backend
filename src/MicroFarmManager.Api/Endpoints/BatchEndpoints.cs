@@ -148,14 +148,14 @@ public static class BatchEndpoints
                     "Status must be planned, growing, or completed.");
             }
 
-            var recipe = await db.GrowingRecipes
+            var crop = await db.Crops
                 .AsNoTracking()
-                .FirstOrDefaultAsync(record => record.Id == request.RecipeId, cancellationToken)
+                .FirstOrDefaultAsync(record => record.Id == request.CropId, cancellationToken)
                 .ConfigureAwait(false);
 
-            if (recipe is null)
+            if (crop is null || !crop.IsActive)
             {
-                return EndpointHelpers.Invalid(nameof(request.RecipeId), "Recipe not found.");
+                return EndpointHelpers.Invalid(nameof(request.CropId), "Crop not found.");
             }
 
             var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
@@ -212,10 +212,10 @@ public static class BatchEndpoints
             // Backwards scheduling, the same shape the planning engine uses:
             // harvest is the fixed point, everything else is derived from it.
             var plannedHarvestAt = request.TargetHarvestAt;
-            var plannedSowAt = plannedHarvestAt - TimeSpan.FromDays((double)(recipe.GerminationDays + recipe.LightDays));
-            var plannedLightAt = plannedSowAt + TimeSpan.FromDays((double)recipe.GerminationDays);
-            DateTimeOffset? plannedSoakAt = recipe.SoakHours > 0
-                ? plannedSowAt - TimeSpan.FromHours((double)recipe.SoakHours)
+            var plannedSowAt = plannedHarvestAt - TimeSpan.FromDays((double)(crop.GerminationDays + crop.LightDays));
+            var plannedLightAt = plannedSowAt + TimeSpan.FromDays((double)crop.GerminationDays);
+            DateTimeOffset? plannedSoakAt = crop.SoakHours > 0
+                ? plannedSowAt - TimeSpan.FromHours((double)crop.SoakHours)
                 : null;
 
             var batch = new BatchRecord
@@ -223,16 +223,10 @@ public static class BatchEndpoints
                 Id = Guid.NewGuid(),
                 OrganizationId = tenant.FarmId.Value,
                 FacilityId = facilityId,
-                GrowingRecipeId = recipe.Id,
-
-                // The schema requires a variety for single-variety production and
-                // forbids one for blends, so both come from the recipe itself.
-                ProductionType = recipe.RecipeType == RecipeType.PreHarvestBlend
+                CropId = crop.Id,
+                ProductionType = crop.CropKind == CropKind.Blend
                     ? BatchProductionType.PreHarvestBlend
                     : BatchProductionType.SingleVariety,
-                CropVarietyId = recipe.RecipeType == RecipeType.PreHarvestBlend
-                    ? null
-                    : recipe.CropVarietyId,
 
                 BatchNumber = string.IsNullOrWhiteSpace(request.BatchNumber)
                     ? GenerateBatchNumber(plannedSowAt)
@@ -244,26 +238,25 @@ public static class BatchEndpoints
                 ActualHarvestAt = status == BatchStatus.Completed ? plannedHarvestAt : null,
                 CompletedAt = status == BatchStatus.Completed ? DateTimeOffset.UtcNow : null,
 
-                // Snapshot the recipe: later edits to the recipe must not rewrite
-                // the history of a batch that already ran.
-                RecipeName = recipe.Name,
-                TraySize = recipe.TraySize,
-                Medium = recipe.Medium,
-                SeedDensityGrams = recipe.SeedDensityGrams,
-                SoakHours = recipe.SoakHours,
-                GerminationDays = recipe.GerminationDays,
-                LightDays = recipe.LightDays,
-                ExpectedYieldPerTrayGrams = recipe.ExpectedYieldGrams,
-                TargetTempCelsius = recipe.TargetTempCelsius,
-                TargetHumidityPercent = recipe.TargetHumidityPercent,
-                TargetCo2Ppm = recipe.TargetCo2Ppm,
-                LightHoursPerDay = recipe.LightHoursPerDay,
+                // Snapshot the crop: later edits must not rewrite batch history.
+                CropName = crop.Name,
+                TraySize = crop.TraySize,
+                Medium = crop.Medium,
+                SeedDensityGrams = crop.SeedDensityGrams,
+                SoakHours = crop.SoakHours,
+                GerminationDays = crop.GerminationDays,
+                LightDays = crop.LightDays,
+                ExpectedYieldPerTrayGrams = crop.ExpectedYieldGrams,
+                TargetTempCelsius = crop.TargetTempCelsius,
+                TargetHumidityPercent = crop.TargetHumidityPercent,
+                TargetCo2Ppm = crop.TargetCo2Ppm,
+                LightHoursPerDay = crop.LightHoursPerDay,
 
                 PlannedSoakAt = plannedSoakAt,
                 PlannedSowAt = plannedSowAt,
                 PlannedLightAt = plannedLightAt,
                 PlannedHarvestAt = plannedHarvestAt,
-                ExpectedYieldTotalGrams = Math.Round(recipe.ExpectedYieldGrams * request.TrayCount, 1),
+                ExpectedYieldTotalGrams = Math.Round(crop.ExpectedYieldGrams * request.TrayCount, 1),
                 Notes = request.Notes,
             };
 
@@ -295,10 +288,10 @@ public static class BatchEndpoints
                 cancellationToken).ConfigureAwait(false);
             if (EndpointHelpers.IsSuccess(saved))
             {
-                await GrowStages.CopyRecipeToBatchAsync(
+                await GrowStages.CopyCropToBatchAsync(
                     db,
                     tenant.FarmId.Value,
-                    recipe.Id,
+                    crop.Id,
                     batch.Id,
                     cancellationToken).ConfigureAwait(false);
             }
@@ -1024,7 +1017,7 @@ public sealed record CreateBatchRequest
 {
     public Guid? FacilityId { get; init; }
 
-    public Guid RecipeId { get; init; }
+    public Guid CropId { get; init; }
 
     public int TrayCount { get; init; }
 
@@ -1099,7 +1092,7 @@ public sealed record BatchLossResponse(
         loss.Id,
         loss.BatchId,
         batch?.BatchNumber,
-        batch?.RecipeName,
+        batch?.CropName,
         loss.TraysLost,
         loss.Reason,
         loss.Notes,
@@ -1129,9 +1122,8 @@ public sealed record BatchResponse(
     string Status,
     string ProductionType,
     Guid FacilityId,
-    Guid? CropVarietyId,
-    Guid? GrowingRecipeId,
-    string RecipeName,
+    Guid CropId,
+    string CropName,
     string TraySize,
     string Medium,
     int TrayCountPlanned,
@@ -1160,9 +1152,8 @@ public sealed record BatchResponse(
         PgEnum.Label(record.Status),
         PgEnum.Label(record.ProductionType),
         record.FacilityId,
-        record.CropVarietyId,
-        record.GrowingRecipeId,
-        record.RecipeName,
+        record.CropId,
+        record.CropName,
         PgEnum.Label(record.TraySize),
         PgEnum.Label(record.Medium),
         record.TrayCountPlanned,
