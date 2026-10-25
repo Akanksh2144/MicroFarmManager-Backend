@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
 
 namespace MicroFarmManager.Api.Integrations;
 
@@ -35,20 +36,21 @@ public sealed class InteraktWhatsApp(HttpClient http, IConfiguration configurati
         }
 
         var header = customerName.Length <= 60 ? customerName : customerName[..60];
+        var json = JsonSerializer.Serialize(new
+        {
+            countryCode,
+            phoneNumber,
+            type = "Template",
+            template = new
+            {
+                name = _template,
+                languageCode = _language,
+                headerValues = new[] { header },
+            },
+        });
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.interakt.ai/v1/public/message/")
         {
-            Content = JsonContent.Create(new
-            {
-                countryCode,
-                phoneNumber,
-                type = "Template",
-                template = new
-                {
-                    name = _template,
-                    languageCode = _language,
-                    headerValues = new[] { header },
-                },
-            }),
+            Content = new StringContent(json, Encoding.UTF8, "application/json"),
         };
         request.Headers.Authorization = new AuthenticationHeaderValue("Basic", _apiKey);
         using var response = await http.SendAsync(request, cancellationToken);

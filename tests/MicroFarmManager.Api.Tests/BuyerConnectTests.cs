@@ -1,3 +1,4 @@
+using System.Net;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
@@ -151,6 +152,41 @@ public sealed class BuyerConnectTests
 
         public Task SendDeliveredAsync(string countryCode, string phoneNumber, string customerName, CancellationToken cancellationToken) =>
             Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task InteraktWhatsAppSendsBufferedJsonWithContentLength()
+    {
+        HttpRequestMessage? captured = null;
+        long? contentLength = null;
+        var handler = new RecordingHttpHandler((req, _) =>
+        {
+            captured = req;
+            contentLength = req.Content?.Headers.ContentLength;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created));
+        });
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Interakt:ApiKey"] = "dGVzdC1rZXk=",
+                ["Interakt:TemplateName"] = "deliveryupdated",
+                ["Interakt:LanguageCode"] = "en",
+            })
+            .Build();
+        var whatsApp = new InteraktWhatsApp(new HttpClient(handler), configuration);
+
+        await whatsApp.SendDeliveredAsync("+91", "7680979214", "Chithra", CancellationToken.None);
+
+        Assert.NotNull(captured);
+        Assert.NotEqual(true, captured!.Headers.TransferEncodingChunked);
+        Assert.NotNull(contentLength);
+        Assert.True(contentLength > 0);
+    }
+
+    private sealed class RecordingHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            send(request, cancellationToken);
     }
 
     [Fact]
