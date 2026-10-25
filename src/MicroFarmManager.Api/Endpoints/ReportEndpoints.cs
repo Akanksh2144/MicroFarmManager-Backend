@@ -854,7 +854,7 @@ public static class ReportEndpoints
                            c.name as "CustomerName",
                            h.harvested_at as "HarvestedAt",
                            b.batch_number as "BatchNumber",
-                           b.recipe_name as "CropName",
+                           b.crop_name as "CropName",
                            ps.package_lot_number as "PackageLotNumber",
                            (select string_agg(distinct sl.lot_number, ', ')
                             from public.batch_material_consumptions bmc
@@ -877,7 +877,7 @@ public static class ReportEndpoints
                       and ({end}::timestamptz is null or h.harvested_at < {end}::timestamptz)
                       and ({pattern}::text is null
                        or o.order_number ilike {pattern} or c.name ilike {pattern} or b.batch_number ilike {pattern}
-                       or b.recipe_name ilike {pattern} or ps.package_lot_number ilike {pattern})
+                       or b.crop_name ilike {pattern} or ps.package_lot_number ilike {pattern})
                     order by o.target_delivery_date desc, o.created_at desc, o.id
                     limit 200
                     """)
