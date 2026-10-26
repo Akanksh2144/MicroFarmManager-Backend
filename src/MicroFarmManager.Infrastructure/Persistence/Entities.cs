@@ -33,6 +33,9 @@ public sealed class OrganizationRecord
     /// <summary>GSTIN or PAN in India, or the local tax registration elsewhere; stored upper-case.</summary>
     public string? TaxId { get; set; }
 
+    /// <summary>FSSAI licence number for storefront store-information; null until the farm sets it.</summary>
+    public string? Fssai { get; set; }
+
     /// <summary>Short farm code that starts invoice numbers, e.g. mdm; the database picks one for a new farm.</summary>
     public string? OrderCode { get; set; }
 

@@ -200,6 +200,11 @@ public static partial class OrganizationEndpoints
             organization.TaxId = EndpointHelpers.TrimOrNull(request.TaxId)?.ToUpperInvariant();
         }
 
+        if (request.Fssai is not null)
+        {
+            organization.Fssai = EndpointHelpers.TrimOrNull(request.Fssai);
+        }
+
         if (request.OrderCode is not null)
         {
             organization.OrderCode = request.OrderCode.Trim().ToLowerInvariant();
@@ -1375,6 +1380,15 @@ public static partial class OrganizationSettingsValidator
             errors[nameof(request.TaxId)] = ["Enter a GSTIN, PAN or tax number using letters, digits, spaces, / or -."];
         }
 
+        if (request.Fssai is not null)
+        {
+            var fssai = request.Fssai.Trim();
+            if (fssai.Length is not 0 and (< 5 or > 40))
+            {
+                errors[nameof(request.Fssai)] = ["FSSAI licence numbers are 5 to 40 characters."];
+            }
+        }
+
         if (request.OrderCode is not null && !OrderCodePattern().IsMatch(request.OrderCode.Trim().ToLowerInvariant()))
         {
             errors[nameof(request.OrderCode)] = ["Use 2 to 4 letters or digits, starting with a letter, like GRN."];
@@ -1438,6 +1452,9 @@ public sealed record UpdateOrganizationRequest
     /// <summary>GSTIN, PAN or local tax number; stored upper-case; an empty string removes it.</summary>
     public string? TaxId { get; init; }
 
+    /// <summary>FSSAI licence number for storefronts; an empty string removes it.</summary>
+    public string? Fssai { get; init; }
+
     /// <summary>2 to 4 letters or digits starting with a letter; starts every new invoice number. Unique across farms (409 when taken).</summary>
     public string? OrderCode { get; init; }
 
@@ -1463,7 +1480,8 @@ public sealed record OrganizationResponse(
     string? TaxId = null,
     string? OrderCode = null,
     string? HeroImageUrl = null,
-    string BrandedAppStatus = "none")
+    string BrandedAppStatus = "none",
+    string? Fssai = null)
 {
     public static OrganizationResponse From(OrganizationRecord record) => new(
         record.Id,
@@ -1483,7 +1501,8 @@ public sealed record OrganizationResponse(
         record.TaxId,
         record.OrderCode,
         record.HeroImageUrl,
-        record.BrandedAppStatus);
+        record.BrandedAppStatus,
+        record.Fssai);
 }
 
 public sealed record OrgMemberResponse(
