@@ -150,6 +150,17 @@ public static class ProductEndpoints
                     await ReplaceFactsAsync(connection, transaction, orgId, productId, request.Facts, cancellationToken).ConfigureAwait(false);
                 }
 
+                if (request.DetailSections is not null)
+                {
+                    await ReplaceDetailSectionsAsync(connection, transaction, orgId, productId, request.DetailSections, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (request.PublishShiso == true
+                    && !await HasProductImagesAsync(connection, transaction, orgId, productId, cancellationToken).ConfigureAwait(false))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Images), "Shiso needs at least one photo.");
+                }
+
                 var created = (await ReadProductsAsync(connection, transaction, orgId, "p.id = @id",
                     p => p.AddTyped("id", NpgsqlDbType.Uuid, productId), cancellationToken).ConfigureAwait(false)).First();
                 return Results.Created($"/api/v1/products/{productId}", created);
@@ -258,9 +269,27 @@ public static class ProductEndpoints
                     await ReplaceFactsAsync(connection, transaction, orgId, id, request.Facts, cancellationToken).ConfigureAwait(false);
                 }
 
+                if (request.DetailSections is not null)
+                {
+                    await ReplaceDetailSectionsAsync(connection, transaction, orgId, id, request.DetailSections, cancellationToken).ConfigureAwait(false);
+                }
+
                 if (request.BlendItems is not null)
                 {
                     await SaveBlendAsync(connection, transaction, orgId, id, request.BlendItems, cancellationToken).ConfigureAwait(false);
+                }
+
+                await using (var publishCheck = EndpointHelpers.Sql(connection, transaction, """
+                    select publish_shiso from public.products
+                    where id = @id and organization_id = @org_id
+                    """))
+                {
+                    publishCheck.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    if (await publishCheck.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true
+                        && !await HasProductImagesAsync(connection, transaction, orgId, id, cancellationToken).ConfigureAwait(false))
+                    {
+                        return EndpointHelpers.Invalid(nameof(request.Images), "Shiso needs at least one photo.");
+                    }
                 }
 
                 var updated = (await ReadProductsAsync(connection, transaction, orgId, "p.id = @id",
@@ -372,7 +401,7 @@ public static class ProductEndpoints
         }
 
         AddCommonErrors(errors, request.UnitPrice, request.TargetNetWeightGrams, request.ExpectedShelfLifeDays);
-        AddStorefrontErrors(errors, request.SalePrice, request.UnitPrice, request.SaleStartsOn, request.SaleEndsOn, request.SaleStartsOn is not null || request.SaleEndsOn is not null, request.Images, request.Facts, request.SoldOut, request.BackOn);
+        AddStorefrontErrors(errors, request.SalePrice, request.UnitPrice, request.SaleStartsOn, request.SaleEndsOn, request.SaleStartsOn is not null || request.SaleEndsOn is not null, request.Images, request.Facts, request.DetailSections, request.SoldOut, request.BackOn);
 
         if (request.Currency is { } currency && !System.Text.RegularExpressions.Regex.IsMatch(currency.Trim(), "^[A-Za-z]{3}$"))
         {
@@ -420,6 +449,7 @@ public static class ProductEndpoints
             request.SetSaleWindow || request.ClearSalePrice,
             request.Images,
             request.Facts,
+            request.DetailSections,
             request.SoldOut,
             request.BackOn);
         if (request.ClearSalePrice && request.SalePrice is not null)
@@ -488,6 +518,7 @@ public static class ProductEndpoints
         bool setWindow,
         IReadOnlyList<ProductImageInput>? images,
         IReadOnlyList<ProductFactInput>? facts,
+        IReadOnlyList<ProductDetailSectionInput>? detailSections,
         bool? soldOut,
         DateOnly? backOn)
     {
@@ -527,6 +558,11 @@ public static class ProductEndpoints
         if (ValidateFacts(facts) is { } factError)
         {
             errors["Facts"] = [factError];
+        }
+
+        if (ValidateDetailSections(detailSections) is { } sectionError)
+        {
+            errors["DetailSections"] = [sectionError];
         }
     }
 
@@ -596,6 +632,113 @@ public static class ProductEndpoints
         return null;
     }
 
+    private static readonly HashSet<string> DetailSectionFormats = new(StringComparer.Ordinal)
+    {
+        "paragraph", "bullets", "table",
+    };
+
+    /// <summary>TipTap textStyle colors farms may use in section bodies.</summary>
+    private static readonly HashSet<string> DetailSectionColors = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "#0F172A", "#334155", "#64748B", "#047857", "#B45309", "#B91C1C", "#1D4ED8",
+    };
+
+    public static string? ValidateDetailSections(IReadOnlyList<ProductDetailSectionInput>? sections)
+    {
+        if (sections is null)
+        {
+            return null;
+        }
+
+        if (sections.Count > 5)
+        {
+            return "A product can have at most 5 detail sections.";
+        }
+
+        foreach (var section in sections)
+        {
+            var title = section.Title?.Trim() ?? string.Empty;
+            if (title.Length is 0 or > 80)
+            {
+                return "Each section needs a title of at most 80 characters.";
+            }
+
+            var format = section.Format?.Trim().ToLowerInvariant() ?? string.Empty;
+            if (!DetailSectionFormats.Contains(format))
+            {
+                return "Each section format must be paragraph, bullets, or table.";
+            }
+
+            if (section.Note is { } note)
+            {
+                var trimmed = note.Trim();
+                if (trimmed.Length is 0 or > 500)
+                {
+                    return "A section note can be at most 500 characters.";
+                }
+            }
+
+            if (section.Body.ValueKind is not JsonValueKind.Object)
+            {
+                return "Each section body must be a JSON object.";
+            }
+
+            var raw = section.Body.GetRawText();
+            if (raw.Length > 50_000)
+            {
+                return "A section body is too large.";
+            }
+
+            if (ContainsDisallowedColor(section.Body))
+            {
+                return "Section text can only use the farm color palette.";
+            }
+        }
+
+        return null;
+    }
+
+    private static bool ContainsDisallowedColor(JsonElement node)
+    {
+        switch (node.ValueKind)
+        {
+            case JsonValueKind.Object:
+                if (node.TryGetProperty("attrs", out var attrs)
+                    && attrs.ValueKind == JsonValueKind.Object
+                    && attrs.TryGetProperty("color", out var color)
+                    && color.ValueKind == JsonValueKind.String)
+                {
+                    var value = color.GetString() ?? string.Empty;
+                    if (value.Length > 0 && !DetailSectionColors.Contains(value))
+                    {
+                        return true;
+                    }
+                }
+
+                foreach (var property in node.EnumerateObject())
+                {
+                    if (ContainsDisallowedColor(property.Value))
+                    {
+                        return true;
+                    }
+                }
+
+                break;
+            case JsonValueKind.Array:
+                foreach (var item in node.EnumerateArray())
+                {
+                    if (ContainsDisallowedColor(item))
+                    {
+                        return true;
+                    }
+                }
+
+                break;
+        }
+
+        return false;
+    }
+
     private static async Task<bool> BrandedAppActiveAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, CancellationToken cancellationToken)
     {
@@ -603,6 +746,22 @@ public static class ProductEndpoints
             "select branded_app_status from public.organizations where id = @org_id");
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is "active";
+    }
+
+    private static async Task<bool> HasProductImagesAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid productId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction, """
+            select exists(
+                select 1 from public.product_images
+                where product_id = @product_id and organization_id = @org_id)
+            """);
+        command.Parameters.AddTyped("product_id", NpgsqlDbType.Uuid, productId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
 
     private static async Task ReplaceImagesAsync(
@@ -670,6 +829,41 @@ public static class ProductEndpoints
         }
     }
 
+    private static async Task ReplaceDetailSectionsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid productId,
+        IReadOnlyList<ProductDetailSectionInput> sections,
+        CancellationToken cancellationToken)
+    {
+        await using (var delete = EndpointHelpers.Sql(connection, transaction,
+            "delete from public.product_detail_sections where product_id = @product_id and organization_id = @org_id"))
+        {
+            delete.Parameters.AddTyped("product_id", NpgsqlDbType.Uuid, productId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        short order = 1;
+        foreach (var section in sections)
+        {
+            await using var insert = EndpointHelpers.Sql(connection, transaction, """
+                insert into public.product_detail_sections
+                    (organization_id, product_id, sort_order, title, format, note, body)
+                values (@org_id, @product_id, @sort, @title, @format, @note, @body)
+                """);
+            insert.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("product_id", NpgsqlDbType.Uuid, productId)
+                .AddTyped("sort", NpgsqlDbType.Smallint, order++)
+                .AddTyped("title", NpgsqlDbType.Varchar, section.Title.Trim())
+                .AddTyped("format", NpgsqlDbType.Text, section.Format.Trim().ToLowerInvariant())
+                .AddTyped("note", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(section.Note))
+                .AddTyped("body", NpgsqlDbType.Jsonb, section.Body.GetRawText());
+            await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private static async Task SaveBlendAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -728,7 +922,29 @@ public static class ProductEndpoints
                                   'label', f.label,
                                   'value', f.value) order by f.position)::text
                        from public.product_facts f
-                       where f.product_id = p.id and f.organization_id = p.organization_id), '[]')
+                       where f.product_id = p.id and f.organization_id = p.organization_id), '[]'),
+                   coalesce((
+                       select jsonb_agg(jsonb_build_object(
+                                  'title', s.title,
+                                  'format', s.format,
+                                  'note', s.note,
+                                  'body', s.body) order by s.sort_order)::text
+                       from public.product_detail_sections s
+                       where s.product_id = p.id and s.organization_id = p.organization_id), '[]'),
+                   coalesce((
+                       select jsonb_agg(jsonb_build_object(
+                                  'id', sib.id,
+                                  'name', sib.name,
+                                  'targetNetWeightGrams', sib.target_net_weight_grams,
+                                  'unitPrice', sib.unit_price,
+                                  'salePrice', sib.sale_price,
+                                  'soldOut', sib.sold_out,
+                                  'publishShiso', sib.publish_shiso) order by sib.target_net_weight_grams nulls last, sib.name)::text
+                       from public.products sib
+                       where sib.organization_id = p.organization_id
+                         and sib.is_active
+                         and p.crop_id is not null
+                         and sib.crop_id = p.crop_id), '[]')
             from public.products p
             left join public.crops v on v.id = p.crop_id and v.organization_id = p.organization_id
             where p.organization_id = @org_id and {filter}
@@ -767,7 +983,9 @@ public static class ProductEndpoints
                 reader.GetBoolean(21),
                 reader.GetBoolean(22),
                 JsonSerializer.Deserialize<List<ProductImageResponse>>(reader.GetString(23), BlendJson) ?? [],
-                JsonSerializer.Deserialize<List<ProductFactResponse>>(reader.GetString(24), BlendJson) ?? []));
+                JsonSerializer.Deserialize<List<ProductFactResponse>>(reader.GetString(24), BlendJson) ?? [],
+                JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(25), BlendJson) ?? [],
+                JsonSerializer.Deserialize<List<ProductPackSiblingResponse>>(reader.GetString(26), BlendJson) ?? []));
         }
 
         return products;
@@ -803,7 +1021,9 @@ public sealed record ProductResponse(
     bool PublishShiso = false,
     bool PublishBranded = false,
     IReadOnlyList<ProductImageResponse>? Images = null,
-    IReadOnlyList<ProductFactResponse>? Facts = null);
+    IReadOnlyList<ProductFactResponse>? Facts = null,
+    IReadOnlyList<ProductDetailSectionResponse>? DetailSections = null,
+    IReadOnlyList<ProductPackSiblingResponse>? PackSiblings = null);
 
 public sealed record CreateProductRequest
 {
@@ -828,6 +1048,7 @@ public sealed record CreateProductRequest
     public bool? PublishBranded { get; init; }
     public IReadOnlyList<ProductImageInput>? Images { get; init; }
     public IReadOnlyList<ProductFactInput>? Facts { get; init; }
+    public IReadOnlyList<ProductDetailSectionInput>? DetailSections { get; init; }
 }
 
 public sealed record UpdateProductRequest
@@ -855,6 +1076,7 @@ public sealed record UpdateProductRequest
     public bool? PublishBranded { get; init; }
     public IReadOnlyList<ProductImageInput>? Images { get; init; }
     public IReadOnlyList<ProductFactInput>? Facts { get; init; }
+    public IReadOnlyList<ProductDetailSectionInput>? DetailSections { get; init; }
 }
 
 public sealed record ProductImageInput(string PublicUrl, string StoragePath, string? AltText);
@@ -864,5 +1086,18 @@ public sealed record ProductImageResponse(string PublicUrl, string StoragePath, 
 public sealed record ProductFactInput(string Label, string Value);
 
 public sealed record ProductFactResponse(string Label, string Value);
+
+public sealed record ProductDetailSectionInput(string Title, string Format, JsonElement Body, string? Note = null);
+
+public sealed record ProductDetailSectionResponse(string Title, string Format, JsonElement Body, string? Note = null);
+
+public sealed record ProductPackSiblingResponse(
+    Guid Id,
+    string Name,
+    decimal? TargetNetWeightGrams,
+    decimal UnitPrice,
+    decimal? SalePrice,
+    bool SoldOut,
+    bool PublishShiso);
 
 public sealed record DeleteProductResponse(Guid Id, string Outcome);

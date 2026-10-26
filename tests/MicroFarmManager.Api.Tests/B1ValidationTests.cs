@@ -249,11 +249,11 @@ public sealed class B1ValidationTests
     public void SalePriceMustBeBelowTheRegularPrice()
     {
         var errors = new Dictionary<string, string[]>();
-        ProductEndpoints.AddStorefrontErrors(errors, 6, 6, null, null, false, null, null, null, null);
+        ProductEndpoints.AddStorefrontErrors(errors, 6, 6, null, null, false, null, null, null, null, null);
         Assert.Contains("SalePrice", errors.Keys);
 
         errors.Clear();
-        ProductEndpoints.AddStorefrontErrors(errors, 4, 6, new DateOnly(2026, 10, 20), new DateOnly(2026, 10, 1), true, null, null, false, new DateOnly(2026, 10, 18));
+        ProductEndpoints.AddStorefrontErrors(errors, 4, 6, new DateOnly(2026, 10, 20), new DateOnly(2026, 10, 1), true, null, null, null, false, new DateOnly(2026, 10, 18));
         Assert.Contains("SaleEndsOn", errors.Keys);
         Assert.Contains("BackOn", errors.Keys);
     }
@@ -268,6 +268,14 @@ public sealed class B1ValidationTests
 
         var facts = new List<ProductFactInput> { new("Protein", "2 g"), new("protein", "3 g") };
         Assert.NotNull(ProductEndpoints.ValidateFacts(facts));
+
+        var sections = Enumerable.Range(0, 6)
+            .Select(i => new ProductDetailSectionInput(
+                $"Section {i}",
+                "paragraph",
+                JsonSerializer.SerializeToElement(new { type = "doc", content = Array.Empty<object>() })))
+            .ToList();
+        Assert.NotNull(ProductEndpoints.ValidateDetailSections(sections));
     }
 
     [Fact]
