@@ -145,13 +145,24 @@ public sealed class MemberAccessTests
     }
 
     [Fact]
-    public void Pack_is_off_or_edit_and_reports_is_off_or_view()
+    public void Pack_is_off_or_edit_and_reports_has_view_and_edit()
     {
         Assert.Equal(StatusCodes.Status400BadRequest, MemberAccess.ValidateAreas(Areas(("pack", "view")))?.StatusCode);
-        Assert.Equal(StatusCodes.Status400BadRequest, MemberAccess.ValidateAreas(Areas(("reports", "edit")))?.StatusCode);
+        Assert.Null(MemberAccess.ValidateAreas(Areas(("reports", "view"))));
+        Assert.Null(MemberAccess.ValidateAreas(Areas(("reports", "edit"))));
         Assert.Equal(AccessLevels.Edit, MemberAccess.Find("pack")!.LevelOf(Harvester));
         Assert.Equal(AccessLevels.Off, MemberAccess.Find("pack")!.LevelOf(Driver));
         Assert.Equal(AccessLevels.Off, MemberAccess.Find("reports")!.LevelOf(Driver));
+        Assert.Equal(
+            AccessLevels.View,
+            MemberAccess.Find("reports")!.LevelOf(new HashSet<string> { "analytics:production_view" }));
+        Assert.Equal(
+            AccessLevels.Edit,
+            MemberAccess.Find("reports")!.LevelOf(new HashSet<string>
+            {
+                "analytics:production_view",
+                "analytics:financial_view",
+            }));
     }
 
     [Fact]
@@ -208,7 +219,7 @@ public sealed class MemberAccessTests
 
         Assert.Equal(AccessLevels.Edit, full["team"]);
         Assert.Equal(AccessLevels.Edit, full["catalog"]);
-        Assert.Equal(AccessLevels.View, full["reports"]);
+        Assert.Equal(AccessLevels.Edit, full["reports"]);
     }
 
     [Fact]
@@ -238,7 +249,8 @@ public sealed class MemberAccessTests
             "orders:view", "orders:fulfill", "orders:create", "orders:edit",
             "inventory:view", "inventory:receive", "inventory:adjust", "inventory:consume",
             "customers:view", "customers:manage", "deliveries:view", "deliveries:complete", "deliveries:assign",
-            "analytics:view", "audit:traceability_view", "staff:view", "staff:invite", "staff:manage_roles", "staff:remove",
+            "analytics:view", "analytics:production_view", "analytics:financial_view",
+            "audit:traceability_view", "staff:view", "staff:invite", "staff:manage_roles", "staff:remove",
         ];
 
         Assert.All(MemberAccess.Areas.SelectMany(a => a.AllCodes), code => Assert.Contains(code, known));
