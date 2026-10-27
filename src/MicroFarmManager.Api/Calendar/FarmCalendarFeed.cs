@@ -23,7 +23,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
 
     public static readonly string[] SuggestionAccess = ["production:batch_create"];
     public static readonly string[] DeliveryStopAccess = ["deliveries:view", "deliveries:complete"];
-    public static readonly string[] DeliverySummaryAccess = ["orders:create", "orders:edit", "orders:fulfill", "analytics:view"];
+    public static readonly string[] DeliverySummaryAccess = ["orders:create", "orders:edit", "orders:fulfill", "analytics:financial_view", "analytics:view"];
 
     private const string ActiveBatches = "('planned', 'soaking', 'germinating', 'growing', 'harvesting')";
     private const string LiveOrders = "('confirmed', 'in_preparation', 'packed', 'out_for_delivery', 'delivered')";
