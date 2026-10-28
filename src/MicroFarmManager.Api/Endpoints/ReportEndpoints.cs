@@ -174,7 +174,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetYieldReport")
-        .RequirePermission("analytics:view");
+        .RequirePermission("analytics:production_view", "analytics:view");
 
         // 2. Loss & Cull Report
         group.MapGet("/loss", async (
@@ -381,7 +381,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetLossReport")
-        .RequirePermission("analytics:view");
+        .RequirePermission("analytics:production_view", "analytics:view");
 
         // 3. Unit Economics Report
         group.MapGet("/economics", async (
@@ -602,7 +602,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetEconomicsReport")
-        .RequirePermission("analytics:view");
+        .RequirePermission("analytics:financial_view", "analytics:view");
 
         // Packs delivered per product (Crops "Most sold"). Delivery-fee lines are skipped.
         group.MapGet("/product-sales", async (
@@ -678,7 +678,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetProductSalesReport")
-        .RequirePermission("analytics:view");
+        .RequirePermission("analytics:financial_view", "analytics:view");
 
         // Inventory usage from the transaction ledger (quantities in each item's base unit).
         group.MapGet("/inventory-usage", async (
@@ -733,7 +733,7 @@ public static class ReportEndpoints
             }));
         })
         .WithName("GetInventoryUsageReport")
-        .RequirePermission("analytics:view", "inventory:view");
+        .RequirePermission("analytics:production_view", "analytics:view", "inventory:view");
 
         // 4. Capacity Utilization Report
         group.MapGet("/capacity", async (
@@ -812,7 +812,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetCapacityReport")
-        .RequirePermission("analytics:view");
+        .RequirePermission("analytics:production_view", "analytics:view");
 
         // 5. Traceability: order -> packaged lot -> harvest -> batch -> seed lot
         group.MapGet("/traceability", async (

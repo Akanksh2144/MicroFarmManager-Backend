@@ -306,6 +306,7 @@ app.MapHarvestAllocationEndpoints();
 app.MapPackagedStockEndpoints();
 app.MapLabelEndpoints();
 app.MapReportEndpoints();
+app.MapAnalyticsEndpoints();
 app.MapNotificationEndpoints();
 app.MapRealtimeEndpoints();
 app.MapDeviceEndpoints();
