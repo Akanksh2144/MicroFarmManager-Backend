@@ -95,7 +95,7 @@ public static partial class DeliveryImport
                 {
                     keep.Add(row.Notes);
                     var applied = await UpsertStopAsync(
-                        connection, transaction, orgId, facility, day, product, row, userId, cancellationToken)
+                        connection, transaction, orgId, facility, day, product, row, cancellationToken)
                         .ConfigureAwait(false);
                     if (applied == StopApply.Created)
                     {
@@ -323,7 +323,6 @@ public static partial class DeliveryImport
         DateOnly day,
         (Guid Id, string Sku) product,
         ParsedStop row,
-        Guid driverUserId,
         CancellationToken cancellationToken)
     {
         var existing = await FindImportedAsync(connection, transaction, orgId, day, row.Notes, cancellationToken)
@@ -395,8 +394,7 @@ public static partial class DeliveryImport
                         delivery_recipient_name, delivery_phone, delivery_email,
                         delivery_address_line1, delivery_city, delivery_postal_code, delivery_country,
                         delivery_instructions, delivery_latitude, delivery_longitude,
-                        delivery_geocoded_address, delivery_geocode_partial, internal_notes,
-                        assigned_driver_user_id)
+                        delivery_geocoded_address, delivery_geocode_partial, internal_notes)
                     values (
                         @id, @org_id, @facility_id, @customer_id, @order_number,
                         'packed'::public.sales_order_status,
@@ -404,8 +402,7 @@ public static partial class DeliveryImport
                         0, 0, 0, 0,
                         @name, @phone, @email,
                         @line1, @city, @postal, @country,
-                        @pack, @lat, @lng, @geocoded, false, @notes,
-                        @driver)
+                        @pack, @lat, @lng, @geocoded, false, @notes)
                     """);
                 insert.Parameters.AddWithValue("id", orderId);
                 insert.Parameters.AddWithValue("org_id", orgId);
@@ -426,7 +423,6 @@ public static partial class DeliveryImport
                 insert.Parameters.AddWithValue("lng", row.Longitude);
                 insert.Parameters.AddWithValue("geocoded", composed);
                 insert.Parameters.AddWithValue("notes", row.Notes);
-                insert.Parameters.AddWithValue("driver", driverUserId);
                 await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 break;
             }

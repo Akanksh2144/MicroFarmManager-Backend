@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Claims;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -210,6 +211,7 @@ public static class DeliveryEndpoints
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
+            [FromServices] IGoogleRoutes google,
             CancellationToken cancellationToken) =>
         {
             if (caller.UserId is not { } userId)
@@ -298,6 +300,22 @@ public static class DeliveryEndpoints
                 assignedDriverUserId = request.DriverUserId,
                 assignedByUserId = userId,
             });
+
+            if (request.DriverUserId is { } assignedDriver)
+            {
+                await DeliveryRouting.TryOptimizeAssignedDriverAsync(
+                    http,
+                    dataSource,
+                    google,
+                    realtime,
+                    orgId,
+                    userId,
+                    assignedDriver,
+                    stop.TargetDeliveryDate,
+                    stop.FacilityId,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
             return Results.NoContent();
         })
         .WithName("AssignDelivery")

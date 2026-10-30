@@ -116,46 +116,6 @@ public static class DeliveryRouting
             return Results.Ok(new OptimizeRouteResponse(0, 0, 0, 0, [], []));
         }
 
-        try
-        {
-            foreach (var stop in stops)
-            {
-                if (stop.Latitude is not null && stop.GeocodedAddress == stop.Address)
-                {
-                    continue;
-                }
-
-                var hit = await google.GeocodeAsync(stop.Address, cancellationToken).ConfigureAwait(false);
-                if (hit is null)
-                {
-                    stop.Latitude = null;
-                    stop.Longitude = null;
-                    stop.GeocodedAddress = null;
-                    stop.Partial = false;
-                    stop.Place = null;
-                }
-                else
-                {
-                    stop.Latitude = hit.Latitude;
-                    stop.Longitude = hit.Longitude;
-                    stop.GeocodedAddress = stop.Address;
-                    stop.Partial = hit.Partial;
-                    stop.Place = hit.Place;
-                }
-            }
-        }
-        catch (GoogleRoutesException ex)
-        {
-            return GoogleProblem(ex);
-        }
-
-        var placed = stops.Where(s => s.Latitude is { } lat && s.Longitude is { } lng).ToList();
-        var unplaced = stops.Where(s => s.Latitude is null).OrderBy(s => s.Sequence ?? int.MaxValue).ThenBy(s => s.Id).ToList();
-        var pool = placed.OrderBy(s => s.Sequence ?? int.MaxValue).ThenBy(s => s.Id).Take(MaxOptimized).ToList();
-        var leftover = placed.OrderBy(s => s.Sequence ?? int.MaxValue).ThenBy(s => s.Id).Skip(MaxOptimized).ToList();
-
-        var ordered = new List<RouteStop>();
-        DrivePath? path = null;
         var facilityIds = stops.Select(stop => stop.FacilityId).Distinct().Take(2).ToList();
         var pickupOrigin = await DeliveryPickup.SavedOriginAsync(
             dataSource,
@@ -164,22 +124,132 @@ public static class DeliveryRouting
             cancellationToken).ConfigureAwait(false);
         var originLatitude = pickupOrigin?.Latitude ?? request.Origin.Latitude;
         var originLongitude = pickupOrigin?.Longitude ?? request.Origin.Longitude;
+
+        OptimizeRouteResponse response;
+        try
+        {
+            response = await OrderAndSaveAsync(
+                dataSource,
+                google,
+                realtime,
+                orgId,
+                userId,
+                stops,
+                originLatitude,
+                originLongitude,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (GoogleRoutesException ex)
+        {
+            return GoogleProblem(ex);
+        }
+
+        return Results.Ok(response);
+    }
+
+    /// <summary>
+    /// Reorders one driver's open stops for the day from the facility pickup.
+    /// Used after assign. Skips when the hub has no pin or the driver has no stops.
+    /// </summary>
+    internal static async Task TryOptimizeAssignedDriverAsync(
+        HttpContext http,
+        NpgsqlDataSource dataSource,
+        IGoogleRoutes google,
+        IRealtimeEventService realtime,
+        Guid orgId,
+        Guid actorUserId,
+        Guid driverUserId,
+        DateOnly day,
+        Guid facilityId,
+        CancellationToken cancellationToken)
+    {
+        var origin = await DeliveryPickup.SavedOriginAsync(dataSource, orgId, facilityId, cancellationToken)
+            .ConfigureAwait(false);
+        if (origin is not { } pin)
+        {
+            return;
+        }
+
+        var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+        var stops = await LoadRouteAsync(dataSource, orgId, driverUserId, day, scope, cancellationToken)
+            .ConfigureAwait(false);
+        if (stops.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await OrderAndSaveAsync(
+                dataSource,
+                google,
+                realtime,
+                orgId,
+                actorUserId,
+                stops,
+                pin.Latitude,
+                pin.Longitude,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (GoogleRoutesException)
+        {
+            // Assign already landed; the last stop numbers stay until the driver opens the route.
+        }
+    }
+
+    private static async Task<OptimizeRouteResponse> OrderAndSaveAsync(
+        NpgsqlDataSource dataSource,
+        IGoogleRoutes google,
+        IRealtimeEventService realtime,
+        Guid orgId,
+        Guid userId,
+        List<RouteStop> stops,
+        double originLatitude,
+        double originLongitude,
+        CancellationToken cancellationToken)
+    {
+        foreach (var stop in stops)
+        {
+            if (stop.Latitude is not null && stop.GeocodedAddress == stop.Address)
+            {
+                continue;
+            }
+
+            var hit = await google.GeocodeAsync(stop.Address, cancellationToken).ConfigureAwait(false);
+            if (hit is null)
+            {
+                stop.Latitude = null;
+                stop.Longitude = null;
+                stop.GeocodedAddress = null;
+                stop.Partial = false;
+                stop.Place = null;
+            }
+            else
+            {
+                stop.Latitude = hit.Latitude;
+                stop.Longitude = hit.Longitude;
+                stop.GeocodedAddress = stop.Address;
+                stop.Partial = hit.Partial;
+                stop.Place = hit.Place;
+            }
+        }
+
+        var placed = stops.Where(s => s.Latitude is { } && s.Longitude is { }).ToList();
+        var unplaced = stops.Where(s => s.Latitude is null).OrderBy(s => s.Sequence ?? int.MaxValue).ThenBy(s => s.Id).ToList();
+        var pool = placed.OrderBy(s => s.Sequence ?? int.MaxValue).ThenBy(s => s.Id).Take(MaxOptimized).ToList();
+        var leftover = placed.OrderBy(s => s.Sequence ?? int.MaxValue).ThenBy(s => s.Id).Skip(MaxOptimized).ToList();
+
+        var ordered = new List<RouteStop>();
+        DrivePath? path = null;
         if (pool.Count > 0)
         {
             var destination = pool.MaxBy(s => Meters(originLatitude, originLongitude, s.Latitude!.Value, s.Longitude!.Value))!;
             var waypoints = pool.Where(s => s.Id != destination.Id).ToList();
-            try
-            {
-                path = await google.DriveAsync(
-                    new GeoPoint(originLatitude, originLongitude),
-                    new GeoPoint(destination.Latitude!.Value, destination.Longitude!.Value),
-                    waypoints.Select(s => new GeoPoint(s.Latitude!.Value, s.Longitude!.Value)).ToList(),
-                    cancellationToken).ConfigureAwait(false);
-            }
-            catch (GoogleRoutesException ex)
-            {
-                return GoogleProblem(ex);
-            }
+            path = await google.DriveAsync(
+                new GeoPoint(originLatitude, originLongitude),
+                new GeoPoint(destination.Latitude!.Value, destination.Longitude!.Value),
+                waypoints.Select(s => new GeoPoint(s.Latitude!.Value, s.Longitude!.Value)).ToList(),
+                cancellationToken).ConfigureAwait(false);
 
             if (path.WaypointOrder.Count == waypoints.Count && path.WaypointOrder.All(index => index >= 0 && index < waypoints.Count))
             {
@@ -219,15 +289,13 @@ public static class DeliveryRouting
             realtime.Publish(orgId, "delivery.updated", new { orderId = stop.Id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = stop.Status });
         }
 
-        var totalSeconds = ordered.Sum(s => s.LegSeconds ?? 0);
-        var totalMeters = ordered.Sum(s => s.LegMeters ?? 0);
-        return Results.Ok(new OptimizeRouteResponse(
-            totalSeconds,
-            totalMeters,
+        return new OptimizeRouteResponse(
+            ordered.Sum(s => s.LegSeconds ?? 0),
+            ordered.Sum(s => s.LegMeters ?? 0),
             pool.Count,
             leftover.Count,
             unplaced.Select(s => s.OrderNumber).ToList(),
-            ordered.Select(s => new OptimizedStopResponse(s.Id, s.Sequence!.Value, s.LegSeconds, s.LegMeters, s.Partial, s.Partial ? s.Place : null)).ToList()));
+            ordered.Select(s => new OptimizedStopResponse(s.Id, s.Sequence!.Value, s.LegSeconds, s.LegMeters, s.Partial, s.Partial ? s.Place : null)).ToList());
     }
 
     private static async Task<IResult> OrderAsync(
