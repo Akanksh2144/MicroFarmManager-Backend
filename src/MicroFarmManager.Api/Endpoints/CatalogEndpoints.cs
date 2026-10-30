@@ -45,6 +45,9 @@ public static class CatalogEndpoints
     {
         var group = app.MapGroup("/api/v1/facilities").RequireAuthorization().RequireActiveMember();
 
+        // Any active member. Rows stay inside their facility grant. Requiring a
+        // facility permission here left customers, reports, crops and team leads
+        // unable to open Ops: the app treats a refused facility list as a failed sign-in.
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
@@ -66,8 +69,7 @@ public static class CatalogEndpoints
 
             return Results.Ok(facilities);
         })
-        .WithName("ListFacilities")
-        .RequirePermission(FacilityViewPermissions);
+        .WithName("ListFacilities");
 
         group.MapPost("/", async (
             CreateFacilityRequest request,
