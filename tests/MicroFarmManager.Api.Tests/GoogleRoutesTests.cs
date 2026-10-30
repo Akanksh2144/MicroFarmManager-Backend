@@ -56,17 +56,49 @@ public sealed class GoogleRoutesTests
     }
 
     [Fact]
-    public async Task ARefusedKeySurfacesGooglesPermissionMessage()
+    public async Task ABlockedRoutesKeyFallsBackToDirectionsOverview()
     {
-        var handler = new StubHandler(_ => Json(
-            HttpStatusCode.Forbidden,
-            """{"error":{"code":403,"message":"Requests to this API routes.googleapis.com method google.maps.routing.v2.Routes.ComputeRoutes are blocked.","status":"PERMISSION_DENIED"}}"""));
+        var handler = new StubHandler(url =>
+        {
+            if (url.Contains("routes.googleapis.com", StringComparison.Ordinal))
+            {
+                return Json(
+                    HttpStatusCode.Forbidden,
+                    """{"error":{"code":403,"message":"Requests to this API routes.googleapis.com method google.maps.routing.v2.Routes.ComputeRoutes are blocked.","status":"PERMISSION_DENIED"}}""");
+            }
+
+            return Json(
+                HttpStatusCode.OK,
+                """{"status":"OK","routes":[{"overview_polyline":{"points":"_p~iF~ps|U_ulLnnqC"}}]}""");
+        });
+
+        var overview = await Client(handler).TraceAsync([Pickup, Last], CancellationToken.None);
+
+        Assert.Equal("_p~iF~ps|U_ulLnnqC", overview);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Contains("routes.googleapis.com", handler.Requests[0].Url, StringComparison.Ordinal);
+        Assert.Contains("maps.googleapis.com/maps/api/directions/json", handler.Requests[1].Url, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DirectionsFallbackFailureSurfacesTheMessage()
+    {
+        var handler = new StubHandler(url =>
+        {
+            if (url.Contains("routes.googleapis.com", StringComparison.Ordinal))
+            {
+                return Json(
+                    HttpStatusCode.Forbidden,
+                    """{"error":{"code":403,"message":"Routes blocked.","status":"PERMISSION_DENIED"}}""");
+            }
+
+            return Json(HttpStatusCode.OK, """{"status":"REQUEST_DENIED","error_message":"Directions blocked."}""");
+        });
 
         var error = await Assert.ThrowsAsync<GoogleRoutesException>(
             () => Client(handler).TraceAsync([Pickup, Last], CancellationToken.None));
 
-        Assert.Equal(HttpStatusCode.Forbidden, error.Status);
-        Assert.Contains("blocked", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("could not draw", error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     private static void AssertLatLng(JsonElement place, GeoPoint point)

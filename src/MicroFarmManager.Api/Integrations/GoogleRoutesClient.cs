@@ -120,6 +120,20 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             throw new GoogleRoutesException("A road needs two places.");
         }
 
+        try
+        {
+            return await TraceWithRoutesAsync(points, cancellationToken).ConfigureAwait(false);
+        }
+        catch (GoogleRoutesException ex)
+        {
+            // Directions already powers stop order. Use its overview when Routes is blocked or empty.
+            logger.LogWarning(ex, "Routes could not draw {Places} places; trying Directions.", points.Count);
+            return await TraceWithDirectionsAsync(points, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<string> TraceWithRoutesAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    {
         var payload = new TraceRequest(
             Place(points[0]),
             Place(points[^1]),
@@ -154,6 +168,43 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             || encoded.GetString() is not { Length: > 0 } overview)
         {
             logger.LogWarning("Google Routes returned a road without an encoded polyline.");
+            throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
+        }
+
+        return overview;
+    }
+
+    private async Task<string> TraceWithDirectionsAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    {
+        var origin = points[0];
+        var destination = points[^1];
+        var waypoints = points.Skip(1).Take(points.Count - 2).ToList();
+        var query = new List<string>
+        {
+            "origin=" + Format(origin),
+            "destination=" + Format(destination),
+            "mode=driving",
+            "key=" + Uri.EscapeDataString(Key()),
+        };
+        if (waypoints.Count > 0)
+        {
+            // Keep the given order. optimize:true is only for DriveAsync.
+            query.Add("waypoints=" + Uri.EscapeDataString(string.Join("|", waypoints.Select(Format))));
+        }
+
+        using var json = await GetAsync("directions/json?" + string.Join("&", query), cancellationToken).ConfigureAwait(false);
+        var status = json.RootElement.GetProperty("status").GetString();
+        if (status is not "OK" || json.RootElement.GetProperty("routes").GetArrayLength() == 0)
+        {
+            throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
+        }
+
+        var overview = json.RootElement.GetProperty("routes")[0]
+            .GetProperty("overview_polyline")
+            .GetProperty("points")
+            .GetString();
+        if (string.IsNullOrWhiteSpace(overview))
+        {
             throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
         }
 
