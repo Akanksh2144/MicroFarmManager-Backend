@@ -32,6 +32,7 @@ public static class PackagedStockEndpoints
             Guid? productId,
             Guid? facilityId,
             int? expiringWithinDays,
+            bool? onHand,
             CancellationToken cancellationToken) =>
         {
             var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
@@ -62,6 +63,13 @@ public static class PackagedStockEndpoints
                 query = query.Where(p => p.BestByDate <= threshold && p.UnitsOnHand > 0);
             }
 
+            // Empty lots sort first by best-by and used to fill the 250-row cap,
+            // so packs still on the shelf disappeared from Ops and the web.
+            if (onHand == true)
+            {
+                query = query.Where(p => p.UnitsOnHand > 0);
+            }
+
             if (EndpointHelpers.ContainsPattern(search) is { } pattern)
             {
                 query = query.Where(p =>
@@ -73,7 +81,8 @@ public static class PackagedStockEndpoints
             }
 
             var items = await query
-                .OrderBy(p => p.BestByDate)
+                .OrderBy(p => p.UnitsOnHand == 0)
+                .ThenBy(p => p.BestByDate)
                 .ThenByDescending(p => p.CreatedAt)
                 .Take(MaxListRows + 1)
                 .ToListAsync(cancellationToken)
