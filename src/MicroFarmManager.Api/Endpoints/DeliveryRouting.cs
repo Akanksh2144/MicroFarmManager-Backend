@@ -56,7 +56,7 @@ public static class DeliveryRouting
 
         group.MapGet("/place", DeliveryPickup.PlaceAsync)
             .WithName("PlaceDeliveryPin")
-            .RequirePermission("facilities:manage");
+            .RequirePermission([.. Dispatchers, "facilities:manage"]);
 
         group.MapPost("/import", DeliveryImport.ImportAsync)
             .WithName("ImportDeliveries")
