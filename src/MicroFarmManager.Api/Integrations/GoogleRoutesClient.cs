@@ -120,15 +120,16 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             throw new GoogleRoutesException("A road needs two places.");
         }
 
+        // Directions step geometry is what we ship: Routes is often blocked on the
+        // platform key, and Directions overview alone looks like pin-to-pin chords.
         try
         {
-            return await TraceWithRoutesAsync(points, cancellationToken).ConfigureAwait(false);
+            return await TraceWithDirectionsAsync(points, cancellationToken).ConfigureAwait(false);
         }
         catch (GoogleRoutesException ex)
         {
-            // Directions already powers stop order. Use its overview when Routes is blocked or empty.
-            logger.LogWarning(ex, "Routes could not draw {Places} places; trying Directions.", points.Count);
-            return await TraceWithDirectionsAsync(points, cancellationToken).ConfigureAwait(false);
+            logger.LogWarning(ex, "Directions could not draw {Places} places; trying Routes.", points.Count);
+            return await TraceWithRoutesAsync(points, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -199,6 +200,48 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
         }
 
+        // overview_polyline is simplified and looks like chords on the Ops map.
+        // Step polylines follow the street geometry the driver actually drives.
+        var dense = new List<GeoPoint>();
+        foreach (var leg in json.RootElement.GetProperty("routes")[0].GetProperty("legs").EnumerateArray())
+        {
+            if (!leg.TryGetProperty("steps", out var steps))
+            {
+                continue;
+            }
+
+            foreach (var step in steps.EnumerateArray())
+            {
+                if (!step.TryGetProperty("polyline", out var polyline)
+                    || !polyline.TryGetProperty("points", out var encoded)
+                    || encoded.GetString() is not { Length: > 0 } pointsEncoded)
+                {
+                    continue;
+                }
+
+                var decoded = DecodePolyline(pointsEncoded);
+                if (decoded.Count == 0)
+                {
+                    continue;
+                }
+
+                if (dense.Count > 0
+                    && NearlySame(dense[^1], decoded[0]))
+                {
+                    dense.AddRange(decoded.Skip(1));
+                }
+                else
+                {
+                    dense.AddRange(decoded);
+                }
+            }
+        }
+
+        if (dense.Count > points.Count)
+        {
+            return EncodePolyline(dense);
+        }
+
         var overview = json.RootElement.GetProperty("routes")[0]
             .GetProperty("overview_polyline")
             .GetProperty("points")
@@ -209,6 +252,75 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
         }
 
         return overview;
+    }
+
+    private static bool NearlySame(GeoPoint a, GeoPoint b) =>
+        Math.Abs(a.Latitude - b.Latitude) < 1e-6 && Math.Abs(a.Longitude - b.Longitude) < 1e-6;
+
+    /// <summary>Google's encoded polyline → points. Precision is 1e-5 degrees.</summary>
+    internal static List<GeoPoint> DecodePolyline(string encoded)
+    {
+        var points = new List<GeoPoint>();
+        var index = 0;
+        var latitude = 0;
+        var longitude = 0;
+
+        int Delta()
+        {
+            var result = 0;
+            var shift = 0;
+            int chunk;
+            do
+            {
+                chunk = encoded[index++] - 63;
+                result |= (chunk & 0x1f) << shift;
+                shift += 5;
+            }
+            while (chunk >= 0x20 && index < encoded.Length);
+
+            return (result & 1) != 0 ? ~(result >> 1) : result >> 1;
+        }
+
+        while (index < encoded.Length)
+        {
+            latitude += Delta();
+            longitude += Delta();
+            points.Add(new GeoPoint(latitude / 1e5, longitude / 1e5));
+        }
+
+        return points;
+    }
+
+    /// <summary>Points → Google's encoded polyline. Precision is 1e-5 degrees.</summary>
+    internal static string EncodePolyline(IReadOnlyList<GeoPoint> points)
+    {
+        var builder = new System.Text.StringBuilder();
+        var prevLat = 0;
+        var prevLng = 0;
+
+        static void Write(System.Text.StringBuilder target, int value)
+        {
+            var v = value < 0 ? ~(value << 1) : value << 1;
+            while (v >= 0x20)
+            {
+                target.Append((char)((0x20 | (v & 0x1f)) + 63));
+                v >>= 5;
+            }
+
+            target.Append((char)(v + 63));
+        }
+
+        foreach (var point in points)
+        {
+            var lat = (int)Math.Round(point.Latitude * 1e5);
+            var lng = (int)Math.Round(point.Longitude * 1e5);
+            Write(builder, lat - prevLat);
+            Write(builder, lng - prevLng);
+            prevLat = lat;
+            prevLng = lng;
+        }
+
+        return builder.ToString();
     }
 
     private GoogleRoutesException RoadNotDrawn(string body, HttpStatusCode status)
