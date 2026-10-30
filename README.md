@@ -92,6 +92,6 @@ dotnet run --project src/MicroFarmManager.Api
 ```
 
 Health check endpoint: `GET /health` (verifies live database connectivity).
-OpenAPI documentation: `GET /openapi/v1.json`.
+In Development, Swagger UI is at `/swagger` and the OpenAPI document is `GET /openapi/v1.json`.
 
 Production settings, password rotation and token issuer rules: [docs/operations.md](docs/operations.md).

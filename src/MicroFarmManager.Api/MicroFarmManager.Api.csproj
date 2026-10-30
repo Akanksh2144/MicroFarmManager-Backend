@@ -19,6 +19,7 @@
     <PackageReference Include="OpenTelemetry.Instrumentation.Http" />
     <PackageReference Include="Sentry.AspNetCore" />
     <PackageReference Include="Sentry.OpenTelemetry.Exporter" />
+    <PackageReference Include="Swashbuckle.AspNetCore.SwaggerUI" />
   </ItemGroup>
 
   <ItemGroup>

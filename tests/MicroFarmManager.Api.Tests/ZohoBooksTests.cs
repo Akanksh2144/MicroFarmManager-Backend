@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Integrations;
 using Microsoft.Extensions.Configuration;
@@ -173,6 +174,25 @@ public sealed class ZohoBooksTests
         {
             Assert.Equal(expected, code);
         }
+    }
+
+    [Fact]
+    public void DeliveryFeeSacCodeTellsAMissingFieldFromNull()
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        const string Others = """
+            "zohoOrganizationId":null,"farmStateCode":null,"defaultHsnCode":null,"taxMappings":null,"autoSync":null,"syncFrom":null
+            """;
+
+        var omitted = JsonSerializer.Deserialize<ZohoBooksEndpoints.UpdateRequest>($"{{{Others}}}", options);
+        var cleared = JsonSerializer.Deserialize<ZohoBooksEndpoints.UpdateRequest>($"{{{Others},\"deliveryFeeSacCode\":null}}", options);
+        var set = JsonSerializer.Deserialize<ZohoBooksEndpoints.UpdateRequest>($"{{{Others},\"deliveryFeeSacCode\":\"998311\"}}", options);
+
+        Assert.Null(omitted!.DeliveryFeeSacCode);
+        Assert.True(cleared!.DeliveryFeeSacCode!.IsSet);
+        Assert.Null(cleared.DeliveryFeeSacCode.Value);
+        Assert.True(set!.DeliveryFeeSacCode!.IsSet);
+        Assert.Equal("998311", set.DeliveryFeeSacCode.Value);
     }
 
     [Theory]
