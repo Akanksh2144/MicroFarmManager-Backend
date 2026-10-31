@@ -30,11 +30,15 @@ public static class ZohoBooksEndpoints
         Dictionary<string, TaxMappingInput?>? TaxMappings,
         bool? AutoSync,
         DateOnly? SyncFrom,
-        ClearableString DeliveryFeeSacCode = default);
+        ClearableString? DeliveryFeeSacCode = null);
 
-    /// <summary>A PATCH field that tells "left out" (IsSet false) apart from null, which clears it.</summary>
+    /// <summary>
+    /// A PATCH field that tells "left out" (null) apart from JSON null, which clears it.
+    /// A class, not a struct: the OpenAPI schema exporter serializes an optional parameter's
+    /// default, and a struct default arrives as a null it cannot unbox.
+    /// </summary>
     [JsonConverter(typeof(ClearableStringConverter))]
-    public readonly record struct ClearableString(bool IsSet, string? Value);
+    public sealed record ClearableString(bool IsSet, string? Value);
 
     internal sealed class ClearableStringConverter : JsonConverter<ClearableString>
     {
@@ -47,8 +51,16 @@ public static class ZohoBooksEndpoints
             _ => throw new JsonException("Expected a string or null."),
         };
 
-        public override void Write(Utf8JsonWriter writer, ClearableString value, JsonSerializerOptions options) =>
+        public override void Write(Utf8JsonWriter writer, ClearableString value, JsonSerializerOptions options)
+        {
+            if (value is null || value.Value is null)
+            {
+                writer.WriteNullValue();
+                return;
+            }
+
             writer.WriteStringValue(value.Value);
+        }
     }
 
     public static IEndpointRouteBuilder MapZohoBooksEndpoints(this IEndpointRouteBuilder app)
@@ -336,7 +348,7 @@ public static class ZohoBooksEndpoints
             }
 
             var sac = connection.DeliveryFeeSacCode;
-            if (request.DeliveryFeeSacCode.IsSet && !ZohoBooksSync.TrySac(request.DeliveryFeeSacCode.Value, out sac))
+            if (request.DeliveryFeeSacCode is { IsSet: true } feeSac && !ZohoBooksSync.TrySac(feeSac.Value, out sac))
             {
                 return EndpointHelpers.Invalid("deliveryFeeSacCode", "A SAC code for a service starts with 99 and has 4 to 8 digits.");
             }

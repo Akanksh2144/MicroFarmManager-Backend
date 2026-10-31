@@ -9,7 +9,12 @@ namespace MicroFarmManager.Api.Hosting;
 internal static class ApiHardening
 {
     private static readonly PathString HealthPath = new("/health");
+    private static readonly PathString SwaggerUiPath = new("/swagger");
+    private static readonly PathString OpenApiPath = new("/openapi");
     private static readonly PathString StreamPath = new("/api/v1/realtime/stream");
+    private const string LockedDownContentSecurityPolicy = "default-src 'none'; frame-ancestors 'none'";
+    private const string SwaggerUiContentSecurityPolicy =
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
     private static readonly PathString IntegrationsPath = new("/api/v1/integrations");
     private static readonly PathString ShopifyCompliancePath = new("/api/v1/integrations/shopify/compliance");
 
@@ -51,7 +56,11 @@ internal static class ApiHardening
 
             options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
             {
-                if (!enabled || context.Request.Path.StartsWithSegments(HealthPath) || HttpMethods.IsOptions(context.Request.Method))
+                if (!enabled
+                    || context.Request.Path.StartsWithSegments(HealthPath)
+                    || context.Request.Path.StartsWithSegments(SwaggerUiPath)
+                    || context.Request.Path.StartsWithSegments(OpenApiPath)
+                    || HttpMethods.IsOptions(context.Request.Method))
                 {
                     return RateLimitPartition.GetNoLimiter(string.Empty);
                 }
@@ -146,6 +155,7 @@ internal static class ApiHardening
     public static IApplicationBuilder UseSecurityHeaders(this IApplicationBuilder app, IWebHostEnvironment environment)
     {
         var sendHsts = !environment.IsDevelopment();
+        var serveDocsUi = environment.IsDevelopment();
 
         return app.Use((context, next) =>
         {
@@ -155,7 +165,10 @@ internal static class ApiHardening
                 headers.XContentTypeOptions = "nosniff";
                 headers.XFrameOptions = "DENY";
                 headers["Referrer-Policy"] = "no-referrer";
-                headers.ContentSecurityPolicy = "default-src 'none'; frame-ancestors 'none'";
+                // Swagger UI is same-origin script and style. Every other response stays locked down.
+                headers.ContentSecurityPolicy = serveDocsUi && context.Request.Path.StartsWithSegments(SwaggerUiPath)
+                    ? SwaggerUiContentSecurityPolicy
+                    : LockedDownContentSecurityPolicy;
 
                 if (sendHsts && context.Request.IsHttps)
                 {
