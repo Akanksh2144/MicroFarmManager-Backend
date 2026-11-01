@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -34,6 +35,7 @@ public static partial class DeliveryImport
         [FromServices] ITenantContext tenant,
         [FromServices] ICallerContext caller,
         [FromServices] IRealtimeEventService realtime,
+        [FromServices] IGoogleRoutes google,
         CancellationToken cancellationToken)
     {
         if (caller.UserId is not { } userId)
@@ -70,6 +72,7 @@ public static partial class DeliveryImport
             return parsed.Error;
         }
 
+        var routeDrivers = new HashSet<Guid>();
         var result = await EndpointHelpers.ExecuteAsCallerAsync(
             dataSource,
             userId,
@@ -90,13 +93,25 @@ public static partial class DeliveryImport
                 var created = 0;
                 var updated = 0;
                 var skipped = 0;
-                var keep = new List<string>(parsed.Rows.Count);
-                foreach (var row in parsed.Rows)
+                var resolved = await ResolveDriversAsync(connection, transaction, orgId, parsed.Rows, cancellationToken)
+                    .ConfigureAwait(false);
+                if (resolved.Error is not null)
+                {
+                    return resolved.Error;
+                }
+
+                var keep = new List<string>(resolved.Rows.Count);
+                foreach (var row in resolved.Rows)
                 {
                     keep.Add(row.Notes);
                     var applied = await UpsertStopAsync(
                         connection, transaction, orgId, facility, day, product, row, cancellationToken)
                         .ConfigureAwait(false);
+                    if (row.DriverId is Guid driverId && applied is StopApply.Created or StopApply.Updated)
+                    {
+                        routeDrivers.Add(driverId);
+                    }
+
                     if (applied == StopApply.Created)
                     {
                         created++;
@@ -120,6 +135,12 @@ public static partial class DeliveryImport
         if (result is IStatusCodeHttpResult { StatusCode: 200 })
         {
             realtime.Publish(orgId, "delivery.updated", new { date = day, source = "spreadsheet" });
+            foreach (var driverId in routeDrivers)
+            {
+                await DeliveryRouting.TryOptimizeAssignedDriverAsync(
+                    http, dataSource, google, realtime, orgId, userId, driverId, day, facilityId, cancellationToken)
+                    .ConfigureAwait(false);
+            }
         }
 
         return result;
@@ -192,10 +213,89 @@ public static partial class DeliveryImport
                 Clip(stop.PackDetails, 500),
                 latitude,
                 longitude,
-                notes));
+                notes,
+                Clip(stop.AssignedTo, 100),
+                null));
         }
 
         return new ParsedStops(rows, null);
+    }
+
+    static async Task<ParsedStops> ResolveDriversAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        IReadOnlyList<ParsedStop> rows,
+        CancellationToken cancellationToken)
+    {
+        if (!rows.Any(row => !string.IsNullOrEmpty(row.AssignedTo)))
+        {
+            return new ParsedStops(rows, null);
+        }
+
+        var people = new List<FarmPerson>();
+        await using (var cmd = EndpointHelpers.Sql(connection, transaction, """
+            select m.user_id,
+                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1), 'Driver'),
+                   'deliveries:complete' in (select private.membership_permission_codes(m.id))
+            from public.organization_memberships m
+            join auth.users u on u.id = m.user_id
+            where m.organization_id = @org_id and m.status = 'active' and m.user_id is not null
+            """))
+        {
+            cmd.Parameters.AddWithValue("org_id", orgId);
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                people.Add(new FarmPerson(reader.GetGuid(0), reader.GetString(1), reader.GetBoolean(2)));
+            }
+        }
+
+        var assigned = new List<ParsedStop>(rows.Count);
+        for (var i = 0; i < rows.Count; i++)
+        {
+            var row = rows[i];
+            if (string.IsNullOrEmpty(row.AssignedTo))
+            {
+                assigned.Add(row);
+                continue;
+            }
+
+            var key = PersonKey(row.AssignedTo);
+            var matches = people.Where(person => PersonKey(person.Name) == key).ToList();
+            if (matches.Count == 0)
+            {
+                return new ParsedStops([], EndpointHelpers.Invalid(
+                    $"stops[{i}].assignedTo",
+                    $"{row.Name}: \"{row.AssignedTo}\" is not on this farm."));
+            }
+
+            var drivers = matches.Where(person => person.CanDeliver).ToList();
+            if (drivers.Count == 1)
+            {
+                assigned.Add(row with { DriverId = drivers[0].Id });
+                continue;
+            }
+
+            if (drivers.Count == 0)
+            {
+                return new ParsedStops([], EndpointHelpers.Invalid(
+                    $"stops[{i}].assignedTo",
+                    $"{row.Name}: \"{row.AssignedTo}\" is on this farm but can't take deliveries."));
+            }
+
+            return new ParsedStops([], EndpointHelpers.Invalid(
+                $"stops[{i}].assignedTo",
+                $"{row.Name}: more than one driver is named \"{row.AssignedTo}\"."));
+        }
+
+        return new ParsedStops(assigned, null);
+    }
+
+    static string PersonKey(string value)
+    {
+        var parts = value.Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return string.Join(' ', parts).ToLowerInvariant();
     }
 
     static async Task LockDayAsync(
@@ -357,6 +457,9 @@ public static partial class DeliveryImport
                     delivery_longitude = @lng,
                     delivery_geocoded_address = @geocoded,
                     delivery_geocode_partial = false,
+                    assigned_driver_user_id = case when @set_driver then @driver else assigned_driver_user_id end,
+                    delivery_handback_reason = case when @set_driver then null else delivery_handback_reason end,
+                    delivery_handback_at = case when @set_driver then null else delivery_handback_at end,
                     updated_at = now()
                 where id = @id and organization_id = @org_id and status = 'packed'::public.sales_order_status
                 """);
@@ -372,6 +475,8 @@ public static partial class DeliveryImport
             update.Parameters.AddWithValue("lat", row.Latitude);
             update.Parameters.AddWithValue("lng", row.Longitude);
             update.Parameters.AddWithValue("geocoded", composed);
+            update.Parameters.AddWithValue("set_driver", row.DriverId is not null);
+            update.Parameters.AddTyped("driver", NpgsqlDbType.Uuid, row.DriverId);
             update.Parameters.AddWithValue("id", found.Id);
             update.Parameters.AddWithValue("org_id", orgId);
             await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -394,7 +499,8 @@ public static partial class DeliveryImport
                         delivery_recipient_name, delivery_phone, delivery_email,
                         delivery_address_line1, delivery_city, delivery_postal_code, delivery_country,
                         delivery_instructions, delivery_latitude, delivery_longitude,
-                        delivery_geocoded_address, delivery_geocode_partial, internal_notes)
+                        delivery_geocoded_address, delivery_geocode_partial, internal_notes,
+                        assigned_driver_user_id)
                     values (
                         @id, @org_id, @facility_id, @customer_id, @order_number,
                         'packed'::public.sales_order_status,
@@ -402,7 +508,7 @@ public static partial class DeliveryImport
                         0, 0, 0, 0,
                         @name, @phone, @email,
                         @line1, @city, @postal, @country,
-                        @pack, @lat, @lng, @geocoded, false, @notes)
+                        @pack, @lat, @lng, @geocoded, false, @notes, @driver)
                     """);
                 insert.Parameters.AddWithValue("id", orderId);
                 insert.Parameters.AddWithValue("org_id", orgId);
@@ -423,6 +529,7 @@ public static partial class DeliveryImport
                 insert.Parameters.AddWithValue("lng", row.Longitude);
                 insert.Parameters.AddWithValue("geocoded", composed);
                 insert.Parameters.AddWithValue("notes", row.Notes);
+                insert.Parameters.AddTyped("driver", NpgsqlDbType.Uuid, row.DriverId);
                 await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 break;
             }
@@ -655,7 +762,8 @@ public static partial class DeliveryImport
         string? PackDetails,
         string? OrderId,
         double? Latitude,
-        double? Longitude);
+        double? Longitude,
+        string? AssignedTo = null);
 
     public sealed record ImportResponse(
         DateOnly Date,
@@ -676,9 +784,13 @@ public static partial class DeliveryImport
         string? PackDetails,
         double Latitude,
         double Longitude,
-        string Notes);
+        string Notes,
+        string? AssignedTo,
+        Guid? DriverId);
 
     sealed record FacilityRow(Guid Id, string Line1, string City, string PostalCode, string Country, string Currency);
+
+    sealed record FarmPerson(Guid Id, string Name, bool CanDeliver);
 
     enum StopApply
     {

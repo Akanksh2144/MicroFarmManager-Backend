@@ -30,7 +30,7 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         Assert.All(listed, stop =>
         {
             Assert.Equal("packed", stop.Text("status"));
-            Assert.Equal(farm.UserId, stop.GetProperty("assignedDriverUserId").GetGuid());
+            Assert.Equal(JsonValueKind.Null, stop.GetProperty("assignedDriverUserId").ValueKind);
         });
         Assert.Contains(listed, stop => stop.Text("instructions") == "2 packs sunflower");
 
@@ -156,6 +156,47 @@ public sealed class DeliveryImportTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ImportAssignsAStopWhenTheDriverNameMatches()
+    {
+        var farm = await factory.CreateFarmAsync("import-assign-name");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        var (_, driverId) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" }, "Ravi Kumar");
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha", "9876500001", "mix", 17.41, 78.36, assignedTo: "  ravi   kumar "),
+            Stop("Bala", "9876500002", "mix", 17.42, 78.37),
+        ]), HttpStatusCode.OK);
+
+        var listed = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Equal(driverId, listed.Single(stop => stop.Text("recipientName") == "Asha").GetProperty("assignedDriverUserId").GetGuid());
+        Assert.Equal(JsonValueKind.Null, listed.Single(stop => stop.Text("recipientName") == "Bala").GetProperty("assignedDriverUserId").ValueKind);
+    }
+
+    [IntegrationFact]
+    public async Task ImportRejectsAnAssigneeWhoIsNotOnTheFarm()
+    {
+        var farm = await factory.CreateFarmAsync("import-assign-unknown");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        var problem = await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha", "9876500011", "mix", 17.41, 78.36, assignedTo: "Nobody"),
+        ]), HttpStatusCode.BadRequest);
+        Assert.Contains("not on this farm", problem.GetProperty("errors").GetProperty("stops[0].assignedTo")[0].GetString());
+    }
+
+    [IntegrationFact]
+    public async Task ImportRejectsAMemberWhoCannotDeliver()
+    {
+        var farm = await factory.CreateFarmAsync("import-assign-grower");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        await InviteAndAcceptAsync(farm, new() { ["tasks"] = "view" }, "Priya");
+        var problem = await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha", "9876500021", "mix", 17.41, 78.36, assignedTo: "Priya"),
+        ]), HttpStatusCode.BadRequest);
+        Assert.Contains("can't take deliveries", problem.GetProperty("errors").GetProperty("stops[0].assignedTo")[0].GetString());
+    }
+
+    [IntegrationFact]
     public async Task DriverCannotImportASpreadsheet()
     {
         var farm = await factory.CreateFarmAsync("import-forbid");
@@ -176,7 +217,7 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         stops,
     };
 
-    static object Stop(string name, string phone, string pack, double lat, double lng, string? orderId = null) => new
+    static object Stop(string name, string phone, string pack, double lat, double lng, string? orderId = null, string? assignedTo = null) => new
     {
         name,
         phone,
@@ -186,14 +227,18 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         latitude = lat,
         longitude = lng,
         orderId,
+        assignedTo,
     };
 
-    async Task<(HttpClient Client, Guid UserId)> InviteAndAcceptAsync(TestFarm farm, Dictionary<string, string> areas)
+    async Task<(HttpClient Client, Guid UserId)> InviteAndAcceptAsync(
+        TestFarm farm,
+        Dictionary<string, string> areas,
+        string displayName = "Ravi")
     {
         var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
         var invite = await farm.Client.PostExpectingAsync(
             "/api/v1/organization/members",
-            new { email, displayName = "Ravi", areas },
+            new { email, displayName, areas },
             HttpStatusCode.Created);
 
         var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
