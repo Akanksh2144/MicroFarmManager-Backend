@@ -29,6 +29,19 @@ public sealed class StartupTests : IClassFixture<StartupTests.OfflineApiFactory>
     }
 
     [Fact]
+    public async Task SwaggerStaysOffOutsideDevelopment()
+    {
+        using var client = _factory.CreateClient();
+
+        using var ui = await client.GetAsync("/swagger/index.html");
+        using var document = await client.GetAsync("/openapi/v1.json");
+
+        Assert.Equal(HttpStatusCode.NotFound, ui.StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, document.StatusCode);
+        Assert.Equal("default-src 'none'; frame-ancestors 'none'", ui.Headers.GetValues("Content-Security-Policy").Single());
+    }
+
+    [Fact]
     public void EveryRouteAndEndpointNameIsRegisteredOnce()
     {
         using var client = _factory.CreateClient();

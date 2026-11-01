@@ -257,7 +257,8 @@ public static class DeliveryRouting
             }
             else
             {
-                ordered.AddRange(waypoints);
+                // Google sometimes omits waypoint_order; do not keep assign-order zig-zags.
+                ordered.AddRange(NearestFrom(originLatitude, originLongitude, waypoints));
             }
 
             ordered.Add(destination);
@@ -526,6 +527,28 @@ public static class DeliveryRouting
     }
 
     private static double Radians(double degrees) => degrees * Math.PI / 180d;
+
+    /// <summary>Visit order from the hub: each next stop is the nearest one left.</summary>
+    private static List<RouteStop> NearestFrom(double latitude, double longitude, List<RouteStop> stops)
+    {
+        var remaining = stops.ToList();
+        var ordered = new List<RouteStop>(remaining.Count);
+        var lat = latitude;
+        var lng = longitude;
+        while (remaining.Count > 0)
+        {
+            var next = remaining
+                .OrderBy(stop => Meters(lat, lng, stop.Latitude!.Value, stop.Longitude!.Value))
+                .ThenBy(stop => stop.Id)
+                .First();
+            remaining.Remove(next);
+            ordered.Add(next);
+            lat = next.Latitude!.Value;
+            lng = next.Longitude!.Value;
+        }
+
+        return ordered;
+    }
 
     private static async Task<List<RouteStop>> LoadRouteAsync(
         NpgsqlDataSource dataSource,

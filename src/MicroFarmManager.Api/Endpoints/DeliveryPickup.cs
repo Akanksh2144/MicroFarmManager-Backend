@@ -249,6 +249,104 @@ public static class DeliveryPickup
         }
     }
 
+    /// <summary>
+    /// Best visit order for drops after a pickup pin. Same Google optimize the farm route uses.
+    /// Signed-in callers only; does not read a farm.
+    /// </summary>
+    public static async Task<IResult> OrderAsync(
+        TracePathRequest request,
+        [FromServices] IGoogleRoutes google,
+        [FromServices] ILoggerFactory loggerFactory,
+        CancellationToken cancellationToken)
+    {
+        var logger = loggerFactory.CreateLogger("MicroFarmManager.Api.Deliveries.Order");
+        var points = request.Points;
+        if (points is null || points.Count < 2)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Points), "Ordering needs a pickup and at least one stop.");
+        }
+
+        if (points.Count > 27)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Points), "That is more places than one route can hold.");
+        }
+
+        foreach (var point in points)
+        {
+            if (point.Latitude is < -90 or > 90 || point.Longitude is < -180 or > 180)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Points), "Location is out of range.");
+            }
+        }
+
+        var origin = new GeoPoint(points[0].Latitude, points[0].Longitude);
+        var stops = points.Skip(1).Select(point => new GeoPoint(point.Latitude, point.Longitude)).ToList();
+        if (stops.Count == 1)
+        {
+            return Results.Ok(new OrderStopsResponse([0]));
+        }
+
+        try
+        {
+            logger.LogInformation("Ordering {Stops} stops from the pickup.", stops.Count);
+            var destinationIndex = 0;
+            var farthest = 0.0;
+            for (var i = 0; i < stops.Count; i++)
+            {
+                var meters = HaversineMeters(origin.Latitude, origin.Longitude, stops[i].Latitude, stops[i].Longitude);
+                if (meters >= farthest)
+                {
+                    farthest = meters;
+                    destinationIndex = i;
+                }
+            }
+
+            var destination = stops[destinationIndex];
+            var waypointIndexes = Enumerable.Range(0, stops.Count).Where(index => index != destinationIndex).ToList();
+            var waypoints = waypointIndexes.Select(index => stops[index]).ToList();
+            var path = await google.DriveAsync(origin, destination, waypoints, cancellationToken).ConfigureAwait(false);
+            var ordered = new List<int>();
+            if (path.WaypointOrder.Count == waypoints.Count
+                && path.WaypointOrder.All(index => index >= 0 && index < waypoints.Count))
+            {
+                foreach (var index in path.WaypointOrder)
+                {
+                    ordered.Add(waypointIndexes[index]);
+                }
+            }
+            else
+            {
+                ordered.AddRange(waypointIndexes);
+            }
+
+            ordered.Add(destinationIndex);
+            if (ordered.Count != stops.Count || ordered.Distinct().Count() != stops.Count)
+            {
+                ordered = [.. Enumerable.Range(0, stops.Count)];
+            }
+
+            return Results.Ok(new OrderStopsResponse(ordered));
+        }
+        catch (GoogleRoutesException ex)
+        {
+            return Results.Problem(
+                title: "Route not ordered",
+                detail: ex.Message,
+                statusCode: ex.Status is null ? StatusCodes.Status503ServiceUnavailable : StatusCodes.Status502BadGateway);
+        }
+    }
+
+    private static double HaversineMeters(double lat1, double lon1, double lat2, double lon2)
+    {
+        const double earth = 6371000;
+        static double Rad(double degrees) => degrees * Math.PI / 180;
+        var dLat = Rad(lat2 - lat1);
+        var dLon = Rad(lon2 - lon1);
+        var a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2)
+            + Math.Cos(Rad(lat1)) * Math.Cos(Rad(lat2)) * Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
+        return 2 * earth * Math.Asin(Math.Min(1, Math.Sqrt(a)));
+    }
+
     /// <summary>Coordinates already saved for this driver's stops, when the hub has been placed.</summary>
     public static async Task<GeoPoint?> SavedOriginAsync(
         NpgsqlDataSource dataSource,
@@ -476,6 +574,9 @@ public sealed record PlaceResponse(double Latitude, double Longitude, string Pla
 public sealed record TracePathRequest(IReadOnlyList<RouteOrigin>? Points);
 
 public sealed record TracePathResponse(string Overview);
+
+/// <param name="Order">Indexes into the stops after the pickup, best visit order first.</param>
+public sealed record OrderStopsResponse(IReadOnlyList<int> Order);
 
 public sealed record PickupPointResponse(
     Guid FacilityId,

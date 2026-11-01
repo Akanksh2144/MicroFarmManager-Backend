@@ -192,9 +192,12 @@ public sealed class BuyerConnectTests
     [Fact]
     public void TheRoadPathRunsWithoutAFarm()
     {
-        var request = new DefaultHttpContext { Request = { Method = "POST", Path = "/api/v1/deliveries/path" } }.Request;
+        var path = new DefaultHttpContext { Request = { Method = "POST", Path = "/api/v1/deliveries/path" } }.Request;
+        var stopOrder = new DefaultHttpContext { Request = { Method = "POST", Path = "/api/v1/deliveries/stop-order" } }.Request;
 
-        Assert.True(TenantResolutionMiddleware.IsPreTenantRequest(request));
+        Assert.True(TenantResolutionMiddleware.IsPreTenantRequest(path));
+        Assert.True(TenantResolutionMiddleware.IsDeliveryStopOrderRequest(stopOrder));
+        Assert.True(TenantResolutionMiddleware.IsPreTenantRequest(stopOrder));
         Assert.False(TenantResolutionMiddleware.IsPreTenantRequest(
             new DefaultHttpContext { Request = { Method = "GET", Path = "/api/v1/deliveries/path" } }.Request));
     }

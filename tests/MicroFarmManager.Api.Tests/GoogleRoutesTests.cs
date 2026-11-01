@@ -15,58 +15,112 @@ public sealed class GoogleRoutesTests
     private static readonly GeoPoint Last = new(17.448, 78.392);
 
     [Fact]
-    public async Task ADrawnRoadReturnsTheEncodedOverview()
+    public async Task ADrawnRoadPrefersDirectionsStepGeometry()
     {
-        var handler = new StubHandler(_ => Json(
-            HttpStatusCode.OK,
-            """{"routes":[{"polyline":{"encodedPolyline":"_p~iF~ps|U_ulLnnqC"}}]}"""));
+        var step = GoogleRoutesClient.EncodePolyline([Pickup, new(17.42, 78.39), Last]);
+        var handler = new StubHandler(url =>
+        {
+            if (url.Contains("directions/json", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, DirectionsBody(step));
+            }
+
+            return Json(HttpStatusCode.Forbidden, """{"error":{"message":"blocked"}}""");
+        });
+
+        var overview = await Client(handler).TraceAsync([Pickup, Last], CancellationToken.None);
+
+        Assert.Equal(step, overview);
+        Assert.Contains("directions/json", Assert.Single(handler.Requests).Url, StringComparison.Ordinal);
+        Assert.Contains("key=test-maps-key", handler.Requests[0].Url, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StopsBetweenPickupAndLastAreSentAsDirectionsWaypoints()
+    {
+        var step = GoogleRoutesClient.EncodePolyline([Pickup, Stop, Last]);
+        var handler = new StubHandler(url =>
+        {
+            if (url.Contains("directions/json", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, DirectionsBody(step));
+            }
+
+            return Json(HttpStatusCode.Forbidden, """{"error":{"message":"blocked"}}""");
+        });
+
+        await Client(handler).TraceAsync([Pickup, Stop, Last], CancellationToken.None);
+
+        var url = Assert.Single(handler.Requests).Url;
+        Assert.Contains("waypoints=", url, StringComparison.Ordinal);
+        Assert.Contains(Uri.EscapeDataString($"{Stop.Latitude.ToString(System.Globalization.CultureInfo.InvariantCulture)},{Stop.Longitude.ToString(System.Globalization.CultureInfo.InvariantCulture)}"), url, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DirectionsStepPolylinesAreJoinedIntoADenseRoad()
+    {
+        // Two tiny step encodings that expand to more vertices than the stops.
+        var stepA = GoogleRoutesClient.EncodePolyline([Pickup, new(17.42, 78.39), new(17.43, 78.40)]);
+        var stepB = GoogleRoutesClient.EncodePolyline([new(17.43, 78.40), new(17.44, 78.391), Last]);
+        var handler = new StubHandler(url =>
+        {
+            if (url.Contains("maps.googleapis.com/maps/api/directions/json", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, DirectionsBody(stepA, stepB));
+            }
+
+            return Json(HttpStatusCode.Forbidden, """{"error":{"message":"Routes blocked.","status":"PERMISSION_DENIED"}}""");
+        });
+
+        var overview = await Client(handler).TraceAsync([Pickup, Last], CancellationToken.None);
+        var decoded = GoogleRoutesClient.DecodePolyline(overview);
+
+        Assert.True(decoded.Count > 2, "step geometry should beat a two-point chord");
+        Assert.Contains("maps.googleapis.com/maps/api/directions/json", handler.Requests[0].Url, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DirectionsFailureFallsBackToRoutes()
+    {
+        var handler = new StubHandler(url =>
+        {
+            if (url.Contains("maps.googleapis.com/maps/api/directions/json", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, """{"status":"REQUEST_DENIED","error_message":"Directions blocked."}""");
+            }
+
+            return Json(
+                HttpStatusCode.OK,
+                """{"routes":[{"polyline":{"encodedPolyline":"_p~iF~ps|U_ulLnnqC"}}]}""");
+        });
 
         var overview = await Client(handler).TraceAsync([Pickup, Last], CancellationToken.None);
 
         Assert.Equal("_p~iF~ps|U_ulLnnqC", overview);
-        var request = Assert.Single(handler.Requests);
-        Assert.Equal("https://routes.googleapis.com/directions/v2:computeRoutes", request.Url);
-        Assert.Equal("test-maps-key", request.ApiKey);
-        Assert.Equal("routes.polyline.encodedPolyline", request.FieldMask);
-        using var body = JsonDocument.Parse(request.Body);
-        var root = body.RootElement;
-        Assert.Equal("DRIVE", root.GetProperty("travelMode").GetString());
-        Assert.Equal("TRAFFIC_UNAWARE", root.GetProperty("routingPreference").GetString());
-        Assert.Equal("HIGH_QUALITY", root.GetProperty("polylineQuality").GetString());
-        Assert.False(root.TryGetProperty("intermediates", out _));
-        AssertLatLng(root.GetProperty("origin"), Pickup);
-        AssertLatLng(root.GetProperty("destination"), Last);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Contains("maps.googleapis.com/maps/api/directions/json", handler.Requests[0].Url, StringComparison.Ordinal);
+        Assert.Contains("routes.googleapis.com", handler.Requests[1].Url, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task StopsBetweenPickupAndLastAreSentAsIntermediates()
+    public async Task PolylineRoundTrips()
     {
-        var handler = new StubHandler(_ => Json(
-            HttpStatusCode.OK,
-            """{"routes":[{"polyline":{"encodedPolyline":"abc"}}]}"""));
-
-        await Client(handler).TraceAsync([Pickup, Stop, Last], CancellationToken.None);
-
-        using var body = JsonDocument.Parse(Assert.Single(handler.Requests).Body);
-        var intermediates = body.RootElement.GetProperty("intermediates");
-        Assert.Equal(1, intermediates.GetArrayLength());
-        AssertLatLng(intermediates[0], Stop);
-        AssertLatLng(body.RootElement.GetProperty("origin"), Pickup);
-        AssertLatLng(body.RootElement.GetProperty("destination"), Last);
+        var original = new List<GeoPoint> { Pickup, Stop, Last };
+        var again = GoogleRoutesClient.DecodePolyline(GoogleRoutesClient.EncodePolyline(original));
+        Assert.Equal(original.Count, again.Count);
+        for (var i = 0; i < original.Count; i++)
+        {
+            Assert.Equal(original[i].Latitude, again[i].Latitude, 5);
+            Assert.Equal(original[i].Longitude, again[i].Longitude, 5);
+        }
     }
 
-    [Fact]
-    public async Task ARefusedKeySurfacesGooglesPermissionMessage()
+    private static string DirectionsBody(params string[] stepPolylines)
     {
-        var handler = new StubHandler(_ => Json(
-            HttpStatusCode.Forbidden,
-            """{"error":{"code":403,"message":"Requests to this API routes.googleapis.com method google.maps.routing.v2.Routes.ComputeRoutes are blocked.","status":"PERMISSION_DENIED"}}"""));
-
-        var error = await Assert.ThrowsAsync<GoogleRoutesException>(
-            () => Client(handler).TraceAsync([Pickup, Last], CancellationToken.None));
-
-        Assert.Equal(HttpStatusCode.Forbidden, error.Status);
-        Assert.Contains("blocked", error.Message, StringComparison.OrdinalIgnoreCase);
+        var steps = string.Join(",", stepPolylines.Select(points =>
+            "{\"polyline\":{\"points\":" + JsonSerializer.Serialize(points) + "}}"));
+        return "{\"status\":\"OK\",\"routes\":[{\"legs\":[{\"steps\":[" + steps
+            + "]}],\"overview_polyline\":{\"points\":\"short\"}}]}";
     }
 
     private static void AssertLatLng(JsonElement place, GeoPoint point)

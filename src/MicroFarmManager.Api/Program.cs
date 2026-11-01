@@ -17,6 +17,7 @@ using MicroFarmManager.Infrastructure;
 using MicroFarmManager.Infrastructure.Operations;
 using MicroFarmManager.Infrastructure.Push;
 using OpenTelemetry.Resources;
+using Swashbuckle.AspNetCore;
 using OpenTelemetry.Trace;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -80,7 +81,7 @@ builder.Services.Configure<HostOptions>(options =>
     options.BackgroundServiceExceptionBehavior = BackgroundServiceExceptionBehavior.Ignore;
 });
 
-builder.Services.AddOpenApi();
+builder.Services.AddApiDocs();
 builder.Services.AddProblemDetails();
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -242,7 +243,15 @@ app.UseIdempotencyBuffering();
 
 if (app.Environment.IsDevelopment())
 {
-    app.MapOpenApi().AllowAnonymous();
+    // The document and Swagger UI describe every route. They stay on the local
+    // API; production keeps the strict page policy and does not serve them.
+    app.MapOpenApi().AllowAnonymous().DisableRequestTimeout();
+    app.UseSwaggerUI(options =>
+    {
+        options.DocumentTitle = "MicroFarmManager API";
+        options.SwaggerEndpoint("/openapi/v1.json", "MicroFarmManager API");
+        options.ConfigObject.ValidatorUrl = null;
+    });
 }
 
 app.MapGet("/health", async (

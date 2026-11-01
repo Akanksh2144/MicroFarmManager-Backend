@@ -39,6 +39,11 @@ public static class DeliveryEndpoints
             .WithName("TraceDeliveryPath")
             .RequireAuthorization();
 
+        // Visit order for arbitrary pins (dispatch / delivery-test). Farm drag-order stays at /order.
+        app.MapPost("/api/v1/deliveries/stop-order", DeliveryPickup.OrderAsync)
+            .WithName("RankDeliveryStops")
+            .RequireAuthorization();
+
         app.MapPost(DemoDeliveryNotice.Path, DemoDeliveryNotice.SendAsync)
             .WithName("SendDemoDeliveryNotice")
             .RequireAuthorization();
