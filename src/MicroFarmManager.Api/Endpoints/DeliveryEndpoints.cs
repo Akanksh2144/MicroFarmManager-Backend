@@ -44,6 +44,11 @@ public static class DeliveryEndpoints
             .WithName("RankDeliveryStops")
             .RequireAuthorization();
 
+        // Address → pin for spreadsheet import (dispatch office has no farm membership).
+        app.MapGet("/api/v1/deliveries/place", DeliveryPickup.PlaceAsync)
+            .WithName("PlaceDeliveryPin")
+            .RequireAuthorization();
+
         app.MapPost(DemoDeliveryNotice.Path, DemoDeliveryNotice.SendAsync)
             .WithName("SendDemoDeliveryNotice")
             .RequireAuthorization();

@@ -47,7 +47,11 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
     };
 
     public Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken) =>
-        LookupAsync("geocode/json?address=" + Uri.EscapeDataString(address) + "&key=" + Uri.EscapeDataString(Key()), address, cancellationToken);
+        LookupAsync(
+            "geocode/json?address=" + Uri.EscapeDataString(address)
+                + "&region=in&key=" + Uri.EscapeDataString(Key()),
+            address,
+            cancellationToken);
 
     public Task<GeocodeHit?> ReverseGeocodeAsync(GeoPoint pin, CancellationToken cancellationToken) =>
         LookupAsync("geocode/json?latlng=" + Format(pin) + "&key=" + Uri.EscapeDataString(Key()), "Pinned place", cancellationToken);
