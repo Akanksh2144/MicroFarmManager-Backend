@@ -29,6 +29,7 @@ internal static class PostgresProblems
         ["uq_organizations_order_code"] = "Another farm already uses this code. Pick a different one.",
         ["uq_products_org_sku"] = "A product with this SKU already exists.",
         ["uq_products_org_name"] = "A product with this name already exists.",
+        ["uq_products_org_name_weight"] = "A product with this name and weight already exists.",
         ["uq_crops_org_sku"] = "A crop with this SKU already exists.",
         ["uq_crops_org_name"] = "A crop with this name already exists.",
         ["uq_consumables_org_sku"] = "A consumable with this SKU already exists.",
