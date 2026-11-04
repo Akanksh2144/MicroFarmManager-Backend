@@ -147,6 +147,7 @@ public sealed class PostgresProblemsTests
 {
     [Theory]
     [InlineData("uq_products_org_sku", "A product with this SKU already exists.")]
+    [InlineData("uq_products_org_name_weight", "A product with this name and weight already exists.")]
     [InlineData("uq_widgets_org_sku", "This SKU is already in use.")]
     [InlineData("uq_widgets_org_code", "This code is already in use.")]
     [InlineData("pk_widgets", PostgresProblems.DuplicateMessage)]
