@@ -363,7 +363,9 @@ public static class ProductEndpoints
         var hasBlend = request.BlendItems is { Count: > 0 };
         productType = EndpointHelpers.TrimOrNull(request.ProductType)?.ToLowerInvariant()
             ?? (hasBlend ? "blend_mix_cut" : "single_variety_cut");
-        sku = EndpointHelpers.ToCode(string.IsNullOrWhiteSpace(request.Sku) ? request.Name ?? string.Empty : request.Sku);
+        sku = EndpointHelpers.ToCode(string.IsNullOrWhiteSpace(request.Sku)
+            ? DefaultSku(request.Name, request.TargetNetWeightGrams)
+            : request.Sku);
 
         if (string.IsNullOrWhiteSpace(request.Name))
         {
@@ -409,6 +411,21 @@ public static class ProductEndpoints
         }
 
         return errors;
+    }
+
+    /// <summary>
+    /// A missing SKU follows the name. When the pack has a weight, the grams are part of the code
+    /// so two sizes of one name stay distinct.
+    /// </summary>
+    private static string DefaultSku(string? name, decimal? grams)
+    {
+        if (grams is not > 0)
+        {
+            return name ?? string.Empty;
+        }
+
+        var weight = grams.Value.ToString("0.########", System.Globalization.CultureInfo.InvariantCulture);
+        return string.IsNullOrWhiteSpace(name) ? weight : $"{name.Trim()} {weight}";
     }
 
     public static Dictionary<string, string[]> ValidateUpdate(UpdateProductRequest request, out string? sku, out string? hsn)

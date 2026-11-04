@@ -245,6 +245,30 @@ public sealed class B1ValidationTests
         Assert.Contains(nameof(CreateProductRequest.CropId), errors.Keys);
     }
 
+    [Theory]
+    [InlineData(null, "100", "sunflower-shoots-100")]
+    [InlineData(null, "200", "sunflower-shoots-200")]
+    [InlineData(null, "100.50", "sunflower-shoots-100-5")]
+    [InlineData("sun-100", "200", "sun-100")]
+    [InlineData("  ", "100", "sunflower-shoots-100")]
+    public void ANewWeightGetsItsOwnSku(string? sku, string grams, string expected)
+    {
+        ProductEndpoints.ValidateCreate(
+            new CreateProductRequest
+            {
+                Name = "Sunflower shoots",
+                Sku = sku,
+                UnitPrice = 120,
+                TargetNetWeightGrams = decimal.Parse(grams, System.Globalization.CultureInfo.InvariantCulture),
+                CropId = Guid.NewGuid(),
+            },
+            out _,
+            out var code,
+            out _);
+
+        Assert.Equal(expected, code);
+    }
+
     [Fact]
     public void SalePriceMustBeBelowTheRegularPrice()
     {
