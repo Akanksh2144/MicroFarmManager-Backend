@@ -9,7 +9,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Banners and categories the farm places on Shiso and the branded app.
+/// Banners, categories, and coupons the farm places on Shiso and the branded app.
 /// </summary>
 public static class StorefrontPanelEndpoints
 {
@@ -69,6 +69,26 @@ public static class StorefrontPanelEndpoints
         group.MapPut("/categories/order", (StorefrontOrderWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
             ReorderAsync("storefront_categories", request, user, dataSource, tenant.FarmId.Value, cancellationToken))
             .WithName("ReorderStorefrontCategories")
+            .RequirePermission(ManagePermissions);
+
+        group.MapGet("/coupons", (NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            ListCouponsAsync(dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("ListStorefrontCoupons")
+            .RequirePermission(ViewPermissions);
+
+        group.MapPost("/coupons", (StorefrontCouponWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SaveCouponAsync(null, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("CreateStorefrontCoupon")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPatch("/coupons/{id:guid}", (Guid id, StorefrontCouponWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SaveCouponAsync(id, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("UpdateStorefrontCoupon")
+            .RequirePermission(ManagePermissions);
+
+        group.MapDelete("/coupons/{id:guid}", (Guid id, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            DeleteAsync("storefront_coupons", id, "Coupon", user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("DeleteStorefrontCoupon")
             .RequirePermission(ManagePermissions);
 
         return app;
@@ -474,6 +494,117 @@ public static class StorefrontPanelEndpoints
         }, cancellationToken).ConfigureAwait(false);
     }
 
+    private static async Task<IResult> ListCouponsAsync(NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand("""
+            select id, code, percent, amount, publish_shiso, publish_branded, ends_on
+            from public.storefront_coupons
+            where organization_id = @org_id
+            order by code
+            """, connection);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        var rows = new List<StorefrontCouponDto>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(new StorefrontCouponDto(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetInt16(2),
+                reader.IsDBNull(3) ? null : reader.GetDecimal(3),
+                reader.GetBoolean(4),
+                reader.GetBoolean(5),
+                reader.IsDBNull(6) ? null : reader.GetFieldValue<DateOnly>(6)));
+        }
+
+        return Results.Ok(rows);
+    }
+
+    private static async Task<IResult> SaveCouponAsync(
+        Guid? id,
+        StorefrontCouponWrite request,
+        ClaimsPrincipal user,
+        NpgsqlDataSource dataSource,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        var code = EndpointHelpers.TrimOrNull(request.Code)?.ToUpperInvariant();
+        if (code is null || !Regex.IsMatch(code, "^[A-Z0-9]{1,20}$"))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Code), "Use letters and numbers, up to 20.");
+        }
+
+        var hasPercent = request.Percent is not null;
+        var hasAmount = request.Amount is not null;
+        if (hasPercent == hasAmount || (hasPercent && request.Percent is < 1 or > 100) || (hasAmount && request.Amount <= 0))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Percent), "Choose a percentage from 1 to 100, or an amount greater than zero.");
+        }
+
+        var apps = AppsError(request.PublishShiso, request.PublishBranded);
+        if (apps is not null) return apps;
+
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            if (request.PublishBranded && !await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
+            }
+
+            if (id is null)
+            {
+                await using var count = EndpointHelpers.Sql(connection, transaction, """
+                    select count(*) from public.storefront_coupons where organization_id = @org_id
+                    """);
+                count.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                if (Convert.ToInt32(await count.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) >= 100)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Code), "One hundred coupons is the limit.");
+                }
+
+                await using var insert = EndpointHelpers.Sql(connection, transaction, """
+                    insert into public.storefront_coupons
+                        (organization_id, code, percent, amount, publish_shiso, publish_branded, ends_on)
+                    values (@org_id, @code, @percent, @amount, @shiso, @branded, @ends_on)
+                    """);
+                insert.Parameters
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("code", NpgsqlDbType.Varchar, code)
+                    .AddTyped("percent", NpgsqlDbType.Smallint, (short?)request.Percent)
+                    .AddTyped("amount", NpgsqlDbType.Numeric, request.Amount)
+                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
+                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded)
+                    .AddTyped("ends_on", NpgsqlDbType.Date, request.EndsOn);
+                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await using var update = EndpointHelpers.Sql(connection, transaction, """
+                    update public.storefront_coupons
+                    set code = @code, percent = @percent, amount = @amount,
+                        publish_shiso = @shiso, publish_branded = @branded, ends_on = @ends_on, updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                update.Parameters
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("code", NpgsqlDbType.Varchar, code)
+                    .AddTyped("percent", NpgsqlDbType.Smallint, (short?)request.Percent)
+                    .AddTyped("amount", NpgsqlDbType.Numeric, request.Amount)
+                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
+                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded)
+                    .AddTyped("ends_on", NpgsqlDbType.Date, request.EndsOn);
+                if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+                {
+                    return EndpointHelpers.NotFound("Coupon not found.");
+                }
+            }
+
+            return Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     private static IResult? AppsError(bool shiso, bool branded) =>
         shiso || branded ? null : EndpointHelpers.Invalid("publishShiso", "Choose Shiso, the branded app, or both.");
 
@@ -543,3 +674,20 @@ public sealed record StorefrontCategoryDto(
 public sealed record StorefrontCategoryWrite(string Name, bool PublishShiso, bool PublishBranded, Guid[]? ProductIds);
 
 public sealed record StorefrontOrderWrite(Guid[]? Ids);
+
+public sealed record StorefrontCouponDto(
+    Guid Id,
+    string Code,
+    int? Percent,
+    decimal? Amount,
+    bool PublishShiso,
+    bool PublishBranded,
+    DateOnly? EndsOn);
+
+public sealed record StorefrontCouponWrite(
+    string Code,
+    int? Percent,
+    decimal? Amount,
+    bool PublishShiso,
+    bool PublishBranded,
+    DateOnly? EndsOn);
