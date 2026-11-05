@@ -235,6 +235,16 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         var bannerId = await IntegrationDatabase.ScalarAsync<Guid>(
             "select id from public.storefront_banners where organization_id = @id order by created_at desc limit 1",
             farm.OrganizationId);
+        await farm.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
+        {
+            code = "GREENS10",
+            percent = 10,
+            publishShiso = true,
+            publishBranded = false,
+        }, HttpStatusCode.NoContent);
+        var couponId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.storefront_coupons where organization_id = @id order by created_at desc limit 1",
+            farm.OrganizationId);
 
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
@@ -305,6 +315,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["organizations"] = farm.OrganizationId,
             ["banners"] = bannerId,
             ["categories"] = categoryId,
+            ["coupons"] = couponId,
         };
 
         var forbidden = ids.Values.Append(farm.OrganizationId).Append(farm.UserId).Append(farm.MembershipId).Distinct().ToArray();
