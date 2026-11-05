@@ -10,6 +10,9 @@ public sealed record ShopifyShop(string Name, string Currency);
 /// <param name="NextPageInfo">Cursor for the next page, or null on the last page.</param>
 public sealed record ShopifyOrderPage(IReadOnlyList<JsonElement> Orders, string? NextPageInfo);
 
+/// <param name="NextPageInfo">Cursor for the next page, or null on the last page.</param>
+public sealed record ShopifyProductPage(IReadOnlyList<JsonElement> Products, string? NextPageInfo);
+
 /// <summary>A Shopify Admin API call failed; <see cref="Exception.Message"/> is safe to show the farm.</summary>
 public sealed class ShopifyApiException(string message, HttpStatusCode? status = null) : Exception(message)
 {
@@ -38,6 +41,9 @@ public interface IShopifyClient
         DateTimeOffset createdAtMin,
         string? pageInfo,
         CancellationToken cancellationToken);
+
+    /// <summary>Active products, one page at a time. Pass the previous page's cursor to continue.</summary>
+    Task<ShopifyProductPage> ListProductsAsync(string shopDomain, string accessToken, string? pageInfo, CancellationToken cancellationToken);
 
     Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken);
 
@@ -121,6 +127,21 @@ public sealed partial class ShopifyClient(HttpClient http, IConfiguration config
         var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
         var orders = body.GetProperty("orders").EnumerateArray().Select(o => o.Clone()).ToList();
         return new(orders, NextPageInfo(response));
+    }
+
+    public async Task<ShopifyProductPage> ListProductsAsync(string shopDomain, string accessToken, string? pageInfo, CancellationToken cancellationToken)
+    {
+        var path = pageInfo is null
+            ? $"products.json?limit={PageSize}&status=active"
+            : $"products.json?limit={PageSize}&page_info={Uri.EscapeDataString(pageInfo)}";
+        using var response = await SendAsync(HttpMethod.Get, shopDomain, accessToken, path, null, cancellationToken);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        if (!body.TryGetProperty("products", out var products) || products.ValueKind != JsonValueKind.Array)
+        {
+            throw new ShopifyApiException("Shopify sent back something other than a list of products.");
+        }
+
+        return new(products.EnumerateArray().Select(p => p.Clone()).ToList(), NextPageInfo(response));
     }
 
     public async Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken)

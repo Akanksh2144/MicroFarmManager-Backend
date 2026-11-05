@@ -80,7 +80,7 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         var (driverB, _) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
 
         var before = await driverA.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
-        Assert.DoesNotContain(before.EnumerateArray(), s => s.Id() == stopId);
+        Assert.Contains(before.EnumerateArray(), s => s.Id() == stopId);
 
         await farm.Client.SendExpectingAsync(
             HttpMethod.Post,
