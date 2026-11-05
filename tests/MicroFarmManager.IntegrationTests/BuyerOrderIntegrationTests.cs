@@ -213,8 +213,14 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
 
         await shop.Farm.Client.SendExpectingAsync(
             HttpMethod.Patch, $"/api/v1/customers/{shop.CustomerId}/locations/{shop.CustomerLocationId}", new { paymentTerms = "prepaid" }, HttpStatusCode.OK);
-        await shop.Farm.Client.SendExpectingAsync(
+        var connected = await shop.Farm.Client.SendExpectingAsync(
             HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        var waiting = (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}")).GetProperty("payment");
+        Assert.False(waiting.GetProperty("onlinePayment").GetBoolean());
+        var held = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
+        await buyer.PostExpectingAsync($"{Orders}/{held.Id()}/payment", new { provider = "razorpay" }, HttpStatusCode.Conflict);
+
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
         var payment = (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}")).GetProperty("payment");
         Assert.Equal("prepay", payment.Text("mode"));
         Assert.True(payment.GetProperty("onlinePayment").GetBoolean());
@@ -266,8 +272,9 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
         await shop.Farm.Client.SendExpectingAsync(
             HttpMethod.Patch, $"/api/v1/customers/{shop.CustomerId}/locations/{shop.CustomerLocationId}", new { paymentTerms = "prepaid" }, HttpStatusCode.OK);
         var keyId = FakeRazorpayClient.NewKeyId();
-        await shop.Farm.Client.SendExpectingAsync(
+        var connected = await shop.Farm.Client.SendExpectingAsync(
             HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId, keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
         factory.Razorpay.SlowOrders(keyId, TimeSpan.FromMilliseconds(500));
         var order = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
 
@@ -285,8 +292,9 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
     {
         var shop = await ShopAsync("order-stripe");
         using var buyer = shop.Buyer;
-        await shop.Farm.Client.SendExpectingAsync(
+        var connected = await shop.Farm.Client.SendExpectingAsync(
             HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
         await shop.Farm.Client.SendExpectingAsync(
             HttpMethod.Put, "/api/v1/integrations/stripe", new { secretKey = FakeStripeClient.NewSecretKey() }, HttpStatusCode.OK);
         var payment = (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}")).GetProperty("payment");

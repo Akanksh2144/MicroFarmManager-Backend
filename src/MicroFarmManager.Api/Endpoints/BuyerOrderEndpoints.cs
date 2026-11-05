@@ -464,9 +464,11 @@ public static partial class BuyerOrderEndpoints
             return PaymentConflict("This order is already paid.");
         }
 
-        var razorpayKeys = requested is null or GatewayPayments.Razorpay
+        var razorpayAccount = requested is null or GatewayPayments.Razorpay
             ? await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken)
             : null;
+        // Keys alone do not take money. The first signed webhook is what turns Razorpay on.
+        var razorpayKeys = razorpayAccount is { Connection.WebhookVerifiedAt: not null } ? razorpayAccount : null;
         var stripeKeys = razorpayKeys is null && requested is null or GatewayPayments.Stripe
             ? await StripeEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken)
             : null;
