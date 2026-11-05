@@ -102,7 +102,7 @@ jobs:
           path: schema
           # github.token can only read this repository; while the schema repo
           # is private, DB_REPO_TOKEN must grant contents:read on it.
-          token: ${{ secrets.DB_REPO_TOKEN || github.token }}
+          ssh-key: ${{ secrets.DB_REPO_DEPLOY_KEY }}
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
