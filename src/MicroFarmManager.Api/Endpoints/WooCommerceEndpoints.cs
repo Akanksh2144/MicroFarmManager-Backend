@@ -457,6 +457,43 @@ public static partial class WooCommerceEndpoints
             });
         }).RequirePermission("orders:create");
 
+        group.MapPost("/catalog", async (
+            [FromServices] ITenantContext tenant,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] SecretBox secrets,
+            [FromServices] IWooCommerceClient woo,
+            CancellationToken cancellationToken) =>
+        {
+            if (!secrets.IsConfigured)
+            {
+                return NotConfigured();
+            }
+
+            var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
+            if (connection is null)
+            {
+                return NotConnected();
+            }
+
+            try
+            {
+                var result = await StorefrontCatalogImporter.ImportWooCommerceAsync(
+                    woo, dataSource, connection.OrganizationId, connection.Id, connection.StoreAddress, Credentials(secrets, connection), cancellationToken);
+                return Results.Ok(new
+                {
+                    created = result.Created,
+                    updated = result.Updated,
+                    skipped = result.Skipped,
+                    complete = result.Complete,
+                });
+            }
+            catch (Exception exception) when (exception is WooCommerceApiException or CryptographicException)
+            {
+                var message = exception is WooCommerceApiException ? exception.Message : "The stored WooCommerce keys could not be read. Connect the store again.";
+                return Results.Problem(message, statusCode: StatusCodes.Status502BadGateway, title: "WooCommerce product import failed");
+            }
+        }).RequirePermission("crops:manage");
+
         group.MapStorefrontImportRoutes(StorefrontProviders.WooCommerce);
 
         app.MapPost("/api/v1/integrations/woocommerce/webhooks/{connectionId:guid}", async (

@@ -277,6 +277,51 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
 
     private static DateTimeOffset BudgetOrderCreatedAt(int number) => RecentlyCreated.AddMinutes(number - 8100);
 
+    [IntegrationFact]
+    public async Task ImportingTheCatalogCreatesShopProductsFromSimpleAndVariableItems()
+    {
+        var farm = await factory.CreateFarmAsync("woo-catalog");
+        var store = NewStore();
+        await ConnectAsync(farm, store);
+        factory.WooCommerce.AddProduct(store, CatalogJson("""
+            {
+              "id": 10, "name": "Pea shoots", "type": "simple", "status": "publish", "sku": "pea-50",
+              "regular_price": "90.00", "weight": "0.05", "description": "<p>Sweet</p>",
+              "images": [{"src": "https://shop.example/pea.jpg"}]
+            }
+            """));
+        factory.WooCommerce.AddProduct(store, CatalogJson("""
+            { "id": 20, "name": "Broccoli", "type": "variable", "status": "publish", "sku": "", "images": [] }
+            """));
+        factory.WooCommerce.AddVariation(store, 20, CatalogJson("""
+            { "id": 21, "sku": "BROC-50", "regular_price": "60.00", "weight": "0.1", "description": "" }
+            """));
+        factory.WooCommerce.AddProduct(store, CatalogJson("""
+            { "id": 30, "name": "Loose", "type": "simple", "status": "publish", "sku": "", "regular_price": "10" }
+            """));
+
+        var result = await farm.Client.PostExpectingAsync($"{Path}/catalog", new { }, HttpStatusCode.OK);
+        Assert.Equal(2, result.GetProperty("created").GetInt32());
+        Assert.Equal(0, result.GetProperty("updated").GetInt32());
+        Assert.Equal(1, result.GetProperty("skipped").GetInt32());
+        Assert.True(result.GetProperty("complete").GetBoolean());
+
+        Assert.Equal(50m, await IntegrationDatabase.ScalarAsync<decimal>(
+            "select target_net_weight_grams from public.products where organization_id = @id and sku = 'pea-50'", farm.OrganizationId));
+        Assert.Equal(100m, await IntegrationDatabase.ScalarAsync<decimal>(
+            "select target_net_weight_grams from public.products where organization_id = @id and sku = 'broc-50'", farm.OrganizationId));
+        Assert.Equal("other", await IntegrationDatabase.ScalarAsync<string>(
+            "select product_type::text from public.products where organization_id = @id and sku = 'pea-50'", farm.OrganizationId));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.integration_product_mappings m join public.products p on p.id = m.product_id where p.organization_id = @id and m.external_key = 'pea-50'", farm.OrganizationId));
+    }
+
+    private static JsonElement CatalogJson(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.Clone();
+    }
+
     private static Task<string> LastSyncedAsync(Guid connectionId) =>
         IntegrationDatabase.ScalarAsync<string>(
             "select coalesce(last_synced_at::text, '') from public.integration_connections where id = @id", connectionId);

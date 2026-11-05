@@ -281,8 +281,16 @@ internal sealed class CatalogSeeder
 
         var product = await FindAsync(
             _db.Products,
-            product => product.Sku == entry.ProductSku || product.Name.ToLower() == entry.ProductName.ToLower(),
+            product => product.Sku == entry.ProductSku,
             cancellationToken).ConfigureAwait(false);
+        if (product is null)
+        {
+            product = await FindAsync(
+                _db.Products,
+                product => product.Name.ToLower() == entry.ProductName.ToLower()
+                    && product.TargetNetWeightGrams == entry.TargetNetWeightGrams,
+                cancellationToken).ConfigureAwait(false);
+        }
         if (product is null)
         {
             product = new ProductRecord

@@ -348,6 +348,67 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
             "select count(distinct external_order_id) from public.integration_order_imports where connection_id = @id", connectionId));
     }
 
+    [IntegrationFact]
+    public async Task ImportingTheCatalogCreatesShopProductsAndUpdatesAMatchingSku()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-catalog");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        await CreateProductWithSkuAsync(farm, "sun-100");
+        factory.Shopify.AddProduct(domain, CatalogJson("""
+            {
+              "id": 1, "title": "Sunflower shoots", "body_html": "<p>Cut today</p>", "status": "active",
+              "variants": [
+                {"id": 10, "title": "100g", "sku": "SUN-100", "price": "80.00", "grams": 100},
+                {"id": 11, "title": "200g", "sku": "SUN-200", "price": "140.00", "grams": 200},
+                {"id": 12, "title": "Default Title", "sku": "", "price": "1", "grams": 0}
+              ],
+              "images": [{"src": "https://cdn.example/sun.jpg"}]
+            }
+            """));
+        factory.Shopify.AddProduct(domain, CatalogJson("""
+            { "id": 2, "title": "Draft mix", "status": "draft", "variants": [
+              {"id": 20, "sku": "draft-1", "price": "5", "grams": 50}
+            ]}
+            """));
+
+        var result = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/catalog", new { }, HttpStatusCode.OK);
+        Assert.Equal(1, result.GetProperty("created").GetInt32());
+        Assert.Equal(1, result.GetProperty("updated").GetInt32());
+        Assert.Equal(1, result.GetProperty("skipped").GetInt32());
+        Assert.True(result.GetProperty("complete").GetBoolean());
+
+        Assert.Equal("Sunflower shoots", await IntegrationDatabase.ScalarAsync<string>(
+            "select name from public.products where organization_id = @id and sku = 'sun-100'", farm.OrganizationId));
+        Assert.Equal(80m, await IntegrationDatabase.ScalarAsync<decimal>(
+            "select unit_price from public.products where organization_id = @id and sku = 'sun-100'", farm.OrganizationId));
+        Assert.Equal("single_variety_cut", await IntegrationDatabase.ScalarAsync<string>(
+            "select product_type::text from public.products where organization_id = @id and sku = 'sun-100'", farm.OrganizationId));
+
+        Assert.Equal("other", await IntegrationDatabase.ScalarAsync<string>(
+            "select product_type::text from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
+        Assert.Equal(200m, await IntegrationDatabase.ScalarAsync<decimal>(
+            "select target_net_weight_grams from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
+        Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
+            "select publish_tatsoi from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
+        Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
+            "select publish_shiso from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
+        Assert.Equal("Cut today", await IntegrationDatabase.ScalarAsync<string>(
+            "select description from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.product_images i join public.products p on p.id = i.product_id where p.organization_id = @id and p.sku = 'sun-200'", farm.OrganizationId));
+
+        var again = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/catalog", new { }, HttpStatusCode.OK);
+        Assert.Equal(0, again.GetProperty("created").GetInt32());
+        Assert.Equal(2, again.GetProperty("updated").GetInt32());
+    }
+
+    private static JsonElement CatalogJson(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.Clone();
+    }
+
     private const int MaxSyncPages = 10;
 
     private static readonly DateTimeOffset RecentlyCreated = TruncatedNow().AddMinutes(-30);
