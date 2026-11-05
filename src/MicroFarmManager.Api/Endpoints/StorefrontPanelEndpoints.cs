@@ -1,0 +1,697 @@
+using System.Security.Claims;
+using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
+using Microsoft.AspNetCore.Mvc;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// Banners, flash sales, and categories the farm places on Shiso and the branded app.
+/// </summary>
+public static class StorefrontPanelEndpoints
+{
+    private static readonly string[] ViewPermissions = ["crops:view", "crops:manage"];
+    private static readonly string[] ManagePermissions = ["crops:manage"];
+    private static readonly string[] Destinations = ["none", "product", "flash_sales", "category", "refer"];
+
+    public static IEndpointRouteBuilder MapStorefrontPanelEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/v1/storefront").RequireAuthorization().RequireActiveMember();
+
+        group.MapGet("/banners", (NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            ListBannersAsync(dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("ListStorefrontBanners")
+            .RequirePermission(ViewPermissions);
+
+        group.MapPost("/banners", (StorefrontBannerWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SaveBannerAsync(null, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("CreateStorefrontBanner")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPatch("/banners/{id:guid}", (Guid id, StorefrontBannerWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SaveBannerAsync(id, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("UpdateStorefrontBanner")
+            .RequirePermission(ManagePermissions);
+
+        group.MapDelete("/banners/{id:guid}", (Guid id, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            DeleteAsync("storefront_banners", id, "Banner", user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("DeleteStorefrontBanner")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPut("/banners/order", (StorefrontOrderWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            ReorderAsync("storefront_banners", request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("ReorderStorefrontBanners")
+            .RequirePermission(ManagePermissions);
+
+        group.MapGet("/flash-sales", (NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            ListFlashSalesAsync(dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("ListStorefrontFlashSales")
+            .RequirePermission(ViewPermissions);
+
+        group.MapPost("/flash-sales", (StorefrontFlashSaleWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SaveFlashSaleAsync(null, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("CreateStorefrontFlashSale")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPatch("/flash-sales/{id:guid}", (Guid id, StorefrontFlashSaleWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SaveFlashSaleAsync(id, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("UpdateStorefrontFlashSale")
+            .RequirePermission(ManagePermissions);
+
+        group.MapDelete("/flash-sales/{id:guid}", (Guid id, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            DeleteAsync("storefront_flash_sales", id, "Flash sale", user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("DeleteStorefrontFlashSale")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPut("/flash-sales/order", (StorefrontOrderWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            ReorderAsync("storefront_flash_sales", request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("ReorderStorefrontFlashSales")
+            .RequirePermission(ManagePermissions);
+
+        group.MapGet("/categories", (NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            ListCategoriesAsync(dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("ListStorefrontCategories")
+            .RequirePermission(ViewPermissions);
+
+        group.MapPost("/categories", (StorefrontCategoryWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SaveCategoryAsync(null, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("CreateStorefrontCategory")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPatch("/categories/{id:guid}", (Guid id, StorefrontCategoryWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SaveCategoryAsync(id, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("UpdateStorefrontCategory")
+            .RequirePermission(ManagePermissions);
+
+        group.MapDelete("/categories/{id:guid}", (Guid id, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            DeleteCategoryAsync(id, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("DeleteStorefrontCategory")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPut("/categories/order", (StorefrontOrderWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            ReorderAsync("storefront_categories", request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("ReorderStorefrontCategories")
+            .RequirePermission(ManagePermissions);
+
+        return app;
+    }
+
+    private static async Task<IResult> ListBannersAsync(NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand("""
+            select b.id, b.storage_path, b.public_url, b.sort_order, b.publish_shiso, b.publish_branded,
+                   b.destination, b.product_id, p.name, b.category_id, c.name
+            from public.storefront_banners b
+            left join public.products p on p.id = b.product_id and p.organization_id = b.organization_id
+            left join public.storefront_categories c on c.id = b.category_id and c.organization_id = b.organization_id
+            where b.organization_id = @org_id
+            order by b.sort_order
+            """, connection);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        var rows = new List<StorefrontBannerDto>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(new StorefrontBannerDto(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetInt16(3),
+                reader.GetBoolean(4),
+                reader.GetBoolean(5),
+                reader.GetString(6),
+                reader.IsDBNull(7) ? null : reader.GetGuid(7),
+                reader.IsDBNull(8) ? null : reader.GetString(8),
+                reader.IsDBNull(9) ? null : reader.GetGuid(9),
+                reader.IsDBNull(10) ? null : reader.GetString(10)));
+        }
+
+        return Results.Ok(rows);
+    }
+
+    private static async Task<IResult> SaveBannerAsync(
+        Guid? id,
+        StorefrontBannerWrite request,
+        ClaimsPrincipal user,
+        NpgsqlDataSource dataSource,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        var destination = request.Destination?.Trim().ToLowerInvariant();
+        if (destination is null || !Destinations.Contains(destination))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Destination), "Choose where a tap goes.");
+        }
+
+        var apps = AppsError(request.PublishShiso, request.PublishBranded);
+        if (apps is not null) return apps;
+
+        if (destination is "none" or "flash_sales" or "refer")
+        {
+            if (request.ProductId is not null || request.CategoryId is not null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Destination), "That destination does not use a product or a category.");
+            }
+        }
+        else if (destination == "product")
+        {
+            if (request.ProductId is null || request.CategoryId is not null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.ProductId), "Choose a product.");
+            }
+        }
+        else if (request.CategoryId is null || request.ProductId is not null)
+        {
+            return EndpointHelpers.Invalid(nameof(request.CategoryId), "Choose a category.");
+        }
+
+        var path = EndpointHelpers.TrimOrNull(request.StoragePath);
+        var url = EndpointHelpers.TrimOrNull(request.PublicUrl);
+        if (path is null || !Regex.IsMatch(path, $"^{Regex.Escape(orgId.ToString())}/[0-9a-fA-F-]{{36}}\\.jpg$"))
+        {
+            return EndpointHelpers.Invalid(nameof(request.StoragePath), "Upload the banner photo first.");
+        }
+
+        if (url is null || !url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            return EndpointHelpers.Invalid(nameof(request.PublicUrl), "Upload the banner photo first.");
+        }
+
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            if (request.PublishBranded && !await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
+            }
+
+            if (request.ProductId is { } productId
+                && !await RowExistsAsync(connection, transaction, "products", productId, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.ProductId), "That product is not on this farm.");
+            }
+
+            if (request.CategoryId is { } categoryId
+                && !await RowExistsAsync(connection, transaction, "storefront_categories", categoryId, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.CategoryId), "That category is not on this farm.");
+            }
+
+            if (id is null)
+            {
+                var sort = await NextSortAsync(connection, transaction, "storefront_banners", orgId, 12, cancellationToken).ConfigureAwait(false);
+                if (sort is null) return EndpointHelpers.Invalid(nameof(request.StoragePath), "Twelve banners is the limit.");
+                await using var insert = EndpointHelpers.Sql(connection, transaction, """
+                    insert into public.storefront_banners
+                        (organization_id, storage_path, public_url, sort_order, publish_shiso, publish_branded,
+                         destination, product_id, category_id)
+                    values (@org_id, @path, @url, @sort, @shiso, @branded, @destination, @product_id, @category_id)
+                    returning id
+                    """);
+                insert.Parameters
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("path", NpgsqlDbType.Text, path)
+                    .AddTyped("url", NpgsqlDbType.Text, url)
+                    .AddTyped("sort", NpgsqlDbType.Smallint, sort.Value)
+                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
+                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded)
+                    .AddTyped("destination", NpgsqlDbType.Text, destination)
+                    .AddTyped("product_id", NpgsqlDbType.Uuid, request.ProductId)
+                    .AddTyped("category_id", NpgsqlDbType.Uuid, request.CategoryId);
+                await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await using var update = EndpointHelpers.Sql(connection, transaction, """
+                    update public.storefront_banners
+                    set storage_path = @path,
+                        public_url = @url,
+                        publish_shiso = @shiso,
+                        publish_branded = @branded,
+                        destination = @destination,
+                        product_id = @product_id,
+                        category_id = @category_id,
+                        updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                update.Parameters
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("path", NpgsqlDbType.Text, path)
+                    .AddTyped("url", NpgsqlDbType.Text, url)
+                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
+                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded)
+                    .AddTyped("destination", NpgsqlDbType.Text, destination)
+                    .AddTyped("product_id", NpgsqlDbType.Uuid, request.ProductId)
+                    .AddTyped("category_id", NpgsqlDbType.Uuid, request.CategoryId);
+                if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+                {
+                    return EndpointHelpers.NotFound("Banner not found.");
+                }
+            }
+
+            return Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IResult> ListFlashSalesAsync(NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand("""
+            select f.id, f.product_id, p.name, p.unit_price, p.sale_price, f.sort_order, f.publish_shiso, f.publish_branded
+            from public.storefront_flash_sales f
+            join public.products p on p.id = f.product_id and p.organization_id = f.organization_id
+            where f.organization_id = @org_id
+            order by f.sort_order
+            """, connection);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        var rows = new List<StorefrontFlashSaleDto>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(new StorefrontFlashSaleDto(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                reader.GetString(2),
+                reader.GetDecimal(3),
+                reader.IsDBNull(4) ? null : reader.GetDecimal(4),
+                reader.GetInt16(5),
+                reader.GetBoolean(6),
+                reader.GetBoolean(7)));
+        }
+
+        return Results.Ok(rows);
+    }
+
+    private static async Task<IResult> SaveFlashSaleAsync(
+        Guid? id,
+        StorefrontFlashSaleWrite request,
+        ClaimsPrincipal user,
+        NpgsqlDataSource dataSource,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        var apps = AppsError(request.PublishShiso, request.PublishBranded);
+        if (apps is not null) return apps;
+        if (request.ProductId == Guid.Empty)
+        {
+            return EndpointHelpers.Invalid(nameof(request.ProductId), "Choose a product.");
+        }
+
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            if (request.PublishBranded && !await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
+            }
+
+            if (!await RowExistsAsync(connection, transaction, "products", request.ProductId, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.ProductId), "That product is not on this farm.");
+            }
+
+            await using (var taken = EndpointHelpers.Sql(connection, transaction, """
+                select exists(
+                    select 1 from public.storefront_flash_sales
+                    where organization_id = @org_id and product_id = @product_id and id is distinct from @id)
+                """))
+            {
+                taken.Parameters
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("product_id", NpgsqlDbType.Uuid, request.ProductId)
+                    .AddTyped("id", NpgsqlDbType.Uuid, id);
+                if (await taken.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.ProductId), "That product is already in flash sales.");
+                }
+            }
+
+            if (id is null)
+            {
+                var sort = await NextSortAsync(connection, transaction, "storefront_flash_sales", orgId, 20, cancellationToken).ConfigureAwait(false);
+                if (sort is null) return EndpointHelpers.Invalid(nameof(request.ProductId), "Twenty flash sales is the limit.");
+                await using var insert = EndpointHelpers.Sql(connection, transaction, """
+                    insert into public.storefront_flash_sales
+                        (organization_id, product_id, sort_order, publish_shiso, publish_branded)
+                    values (@org_id, @product_id, @sort, @shiso, @branded)
+                    """);
+                insert.Parameters
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("product_id", NpgsqlDbType.Uuid, request.ProductId)
+                    .AddTyped("sort", NpgsqlDbType.Smallint, sort.Value)
+                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
+                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded);
+                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await using var update = EndpointHelpers.Sql(connection, transaction, """
+                    update public.storefront_flash_sales
+                    set product_id = @product_id,
+                        publish_shiso = @shiso,
+                        publish_branded = @branded,
+                        updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                update.Parameters
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("product_id", NpgsqlDbType.Uuid, request.ProductId)
+                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
+                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded);
+                if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+                {
+                    return EndpointHelpers.NotFound("Flash sale not found.");
+                }
+            }
+
+            return Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IResult> ListCategoriesAsync(NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        var categories = new List<StorefrontCategoryDto>();
+        await using (var command = new NpgsqlCommand("""
+            select id, name, sort_order, publish_shiso, publish_branded
+            from public.storefront_categories
+            where organization_id = @org_id
+            order by sort_order
+            """, connection))
+        {
+            command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                categories.Add(new StorefrontCategoryDto(
+                    reader.GetGuid(0),
+                    reader.GetString(1),
+                    reader.GetInt16(2),
+                    reader.GetBoolean(3),
+                    reader.GetBoolean(4),
+                    []));
+            }
+        }
+
+        var products = new Dictionary<Guid, List<StorefrontCategoryProductDto>>();
+        await using (var command = new NpgsqlCommand("""
+            select cp.category_id, cp.product_id, p.name, cp.sort_order
+            from public.storefront_category_products cp
+            join public.products p on p.id = cp.product_id and p.organization_id = cp.organization_id
+            where cp.organization_id = @org_id
+            order by cp.sort_order
+            """, connection))
+        {
+            command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var categoryId = reader.GetGuid(0);
+                if (!products.TryGetValue(categoryId, out var list))
+                {
+                    list = [];
+                    products[categoryId] = list;
+                }
+
+                list.Add(new StorefrontCategoryProductDto(reader.GetGuid(1), reader.GetString(2), reader.GetInt16(3)));
+            }
+        }
+
+        return Results.Ok(categories.Select(category => category with
+        {
+            Products = products.TryGetValue(category.Id, out var list) ? list : [],
+        }));
+    }
+
+    private static async Task<IResult> SaveCategoryAsync(
+        Guid? id,
+        StorefrontCategoryWrite request,
+        ClaimsPrincipal user,
+        NpgsqlDataSource dataSource,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        var name = EndpointHelpers.TrimOrNull(request.Name);
+        if (name is null || name.Length > 40)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Name), "Give the category a name, up to 40 characters.");
+        }
+
+        var apps = AppsError(request.PublishShiso, request.PublishBranded);
+        if (apps is not null) return apps;
+        var productIds = request.ProductIds?.Distinct().ToArray() ?? [];
+        if (productIds.Length > 50)
+        {
+            return EndpointHelpers.Invalid(nameof(request.ProductIds), "Fifty products is the limit.");
+        }
+
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            if (request.PublishBranded && !await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
+            }
+
+            foreach (var productId in productIds)
+            {
+                if (!await RowExistsAsync(connection, transaction, "products", productId, orgId, cancellationToken).ConfigureAwait(false))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.ProductIds), "One of those products is not on this farm.");
+                }
+            }
+
+            Guid categoryId;
+            if (id is null)
+            {
+                var sort = await NextSortAsync(connection, transaction, "storefront_categories", orgId, 30, cancellationToken).ConfigureAwait(false);
+                if (sort is null) return EndpointHelpers.Invalid(nameof(request.Name), "Thirty categories is the limit.");
+                await using var insert = EndpointHelpers.Sql(connection, transaction, """
+                    insert into public.storefront_categories
+                        (organization_id, name, sort_order, publish_shiso, publish_branded)
+                    values (@org_id, @name, @sort, @shiso, @branded)
+                    returning id
+                    """);
+                insert.Parameters
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("name", NpgsqlDbType.Varchar, name)
+                    .AddTyped("sort", NpgsqlDbType.Smallint, sort.Value)
+                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
+                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded);
+                categoryId = (Guid)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+            }
+            else
+            {
+                await using var update = EndpointHelpers.Sql(connection, transaction, """
+                    update public.storefront_categories
+                    set name = @name, publish_shiso = @shiso, publish_branded = @branded, updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                update.Parameters
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("name", NpgsqlDbType.Varchar, name)
+                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
+                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded);
+                if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+                {
+                    return EndpointHelpers.NotFound("Category not found.");
+                }
+
+                categoryId = id.Value;
+                await using var clear = EndpointHelpers.Sql(connection, transaction, """
+                    delete from public.storefront_category_products
+                    where category_id = @id and organization_id = @org_id
+                    """);
+                clear.Parameters.AddTyped("id", NpgsqlDbType.Uuid, categoryId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            for (var index = 0; index < productIds.Length; index++)
+            {
+                await using var link = EndpointHelpers.Sql(connection, transaction, """
+                    insert into public.storefront_category_products
+                        (category_id, organization_id, product_id, sort_order)
+                    values (@category_id, @org_id, @product_id, @sort)
+                    """);
+                link.Parameters
+                    .AddTyped("category_id", NpgsqlDbType.Uuid, categoryId)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("product_id", NpgsqlDbType.Uuid, productIds[index])
+                    .AddTyped("sort", NpgsqlDbType.Smallint, (short)(index + 1));
+                await link.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IResult> DeleteCategoryAsync(
+        Guid id, ClaimsPrincipal user, NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken) =>
+        await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            await using (var used = EndpointHelpers.Sql(connection, transaction, """
+                select exists(
+                    select 1 from public.storefront_banners
+                    where category_id = @id and organization_id = @org_id)
+                """))
+            {
+                used.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                if (await used.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true)
+                {
+                    return EndpointHelpers.InUse("A banner opens this category. Change that banner first.");
+                }
+            }
+
+            await using var delete = EndpointHelpers.Sql(connection, transaction, """
+                delete from public.storefront_categories where id = @id and organization_id = @org_id
+                """);
+            delete.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            if (await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            {
+                return EndpointHelpers.NotFound("Category not found.");
+            }
+
+            return Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<IResult> DeleteAsync(
+        string table, Guid id, string label, ClaimsPrincipal user, NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken) =>
+        await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            await using var delete = EndpointHelpers.Sql(connection, transaction, $"""
+                delete from public.{table} where id = @id and organization_id = @org_id
+                """);
+            delete.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            if (await delete.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            {
+                return EndpointHelpers.NotFound($"{label} not found.");
+            }
+
+            return Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
+
+    private static async Task<IResult> ReorderAsync(
+        string table, StorefrontOrderWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
+    {
+        var ids = request.Ids?.Distinct().ToArray() ?? [];
+        if (ids.Length == 0) return EndpointHelpers.Invalid(nameof(request.Ids), "Send the rows in their new order.");
+
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            var existing = new List<Guid>();
+            await using (var command = EndpointHelpers.Sql(connection, transaction, $"""
+                select id from public.{table} where organization_id = @org_id order by sort_order
+                """))
+            {
+                command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) existing.Add(reader.GetGuid(0));
+            }
+
+            if (existing.Count != ids.Length || existing.Except(ids).Any())
+            {
+                return EndpointHelpers.Invalid(nameof(request.Ids), "Send every row, once.");
+            }
+
+            for (var index = 0; index < ids.Length; index++)
+            {
+                await using var update = EndpointHelpers.Sql(connection, transaction, $"""
+                    update public.{table} set sort_order = @sort, updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                update.Parameters
+                    .AddTyped("sort", NpgsqlDbType.Smallint, (short)(index + 1))
+                    .AddTyped("id", NpgsqlDbType.Uuid, ids[index])
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static IResult? AppsError(bool shiso, bool branded) =>
+        shiso || branded ? null : EndpointHelpers.Invalid("publishShiso", "Choose Shiso, the branded app, or both.");
+
+    private static async Task<bool> BrandedAppActiveAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction,
+            "select branded_app_status from public.organizations where id = @org_id");
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is "active";
+    }
+
+    private static async Task<bool> RowExistsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, string table, Guid id, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction, $"""
+            select exists(select 1 from public.{table} where id = @id and organization_id = @org_id)
+            """);
+        command.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+    }
+
+    private static async Task<short?> NextSortAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, string table, Guid orgId, int limit, CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction, $"""
+            select coalesce(max(sort_order), 0) from public.{table} where organization_id = @org_id
+            """);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        var max = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+        return max >= limit ? null : (short)(max + 1);
+    }
+}
+
+public sealed record StorefrontBannerDto(
+    Guid Id,
+    string StoragePath,
+    string PublicUrl,
+    int SortOrder,
+    bool PublishShiso,
+    bool PublishBranded,
+    string Destination,
+    Guid? ProductId,
+    string? ProductName,
+    Guid? CategoryId,
+    string? CategoryName);
+
+public sealed record StorefrontBannerWrite(
+    string StoragePath,
+    string PublicUrl,
+    bool PublishShiso,
+    bool PublishBranded,
+    string Destination,
+    Guid? ProductId,
+    Guid? CategoryId);
+
+public sealed record StorefrontFlashSaleDto(
+    Guid Id,
+    Guid ProductId,
+    string ProductName,
+    decimal UnitPrice,
+    decimal? SalePrice,
+    int SortOrder,
+    bool PublishShiso,
+    bool PublishBranded);
+
+public sealed record StorefrontFlashSaleWrite(Guid ProductId, bool PublishShiso, bool PublishBranded);
+
+public sealed record StorefrontCategoryProductDto(Guid ProductId, string Name, int SortOrder);
+
+public sealed record StorefrontCategoryDto(
+    Guid Id,
+    string Name,
+    int SortOrder,
+    bool PublishShiso,
+    bool PublishBranded,
+    IReadOnlyList<StorefrontCategoryProductDto> Products);
+
+public sealed record StorefrontCategoryWrite(string Name, bool PublishShiso, bool PublishBranded, Guid[]? ProductIds);
+
+public sealed record StorefrontOrderWrite(Guid[]? Ids);

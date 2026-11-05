@@ -302,6 +302,7 @@ app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
 app.MapCatalogEndpoints();
 app.MapProductEndpoints();
+app.MapStorefrontPanelEndpoints();
 app.MapStarterCatalogEndpoints();
 app.MapCustomerEndpoints();
 app.MapOrderEndpoints();
