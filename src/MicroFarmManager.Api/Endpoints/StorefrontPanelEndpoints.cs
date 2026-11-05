@@ -498,7 +498,8 @@ public static class StorefrontPanelEndpoints
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = new NpgsqlCommand("""
-            select id, code, percent, amount, publish_shiso, publish_branded, ends_on
+            select id, code, percent, amount, publish_shiso, publish_branded, ends_on,
+                   description, customer_eligibility, min_amount, payment_method, max_discount, max_uses
             from public.storefront_coupons
             where organization_id = @org_id
             order by code
@@ -515,7 +516,13 @@ public static class StorefrontPanelEndpoints
                 reader.IsDBNull(3) ? null : reader.GetDecimal(3),
                 reader.GetBoolean(4),
                 reader.GetBoolean(5),
-                reader.IsDBNull(6) ? null : reader.GetFieldValue<DateOnly>(6)));
+                reader.IsDBNull(6) ? null : reader.GetFieldValue<DateOnly>(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7),
+                reader.GetString(8),
+                reader.IsDBNull(9) ? null : reader.GetDecimal(9),
+                reader.GetString(10),
+                reader.IsDBNull(11) ? null : reader.GetDecimal(11),
+                reader.IsDBNull(12) ? null : reader.GetInt32(12)));
         }
 
         return Results.Ok(rows);
@@ -542,6 +549,39 @@ public static class StorefrontPanelEndpoints
             return EndpointHelpers.Invalid(nameof(request.Percent), "Choose a percentage from 1 to 100, or an amount greater than zero.");
         }
 
+        var description = EndpointHelpers.TrimOrNull(request.Description);
+        if (description is { Length: > 80 })
+        {
+            return EndpointHelpers.Invalid(nameof(request.Description), "Keep the description to 80 characters.");
+        }
+
+        var eligibility = (EndpointHelpers.TrimOrNull(request.CustomerEligibility) ?? "all").ToLowerInvariant();
+        if (eligibility is not ("all" or "new" or "existing"))
+        {
+            return EndpointHelpers.Invalid(nameof(request.CustomerEligibility), "Choose all, new, or existing customers.");
+        }
+
+        if (request.MinAmount is <= 0)
+        {
+            return EndpointHelpers.Invalid(nameof(request.MinAmount), "Enter a minimum order greater than zero.");
+        }
+
+        var payment = (EndpointHelpers.TrimOrNull(request.PaymentMethod) ?? "any").ToLowerInvariant();
+        if (payment is not ("any" or "online" or "cod"))
+        {
+            return EndpointHelpers.Invalid(nameof(request.PaymentMethod), "Choose any payment method, online, or cash on delivery.");
+        }
+
+        if (request.MaxDiscount is <= 0 || (request.MaxDiscount is not null && !hasPercent))
+        {
+            return EndpointHelpers.Invalid(nameof(request.MaxDiscount), "A percentage can stop at an amount greater than zero.");
+        }
+
+        if (request.MaxUses is <= 0)
+        {
+            return EndpointHelpers.Invalid(nameof(request.MaxUses), "Enter a use limit greater than zero.");
+        }
+
         var apps = AppsError(request.PublishShiso, request.PublishBranded);
         if (apps is not null) return apps;
 
@@ -565,8 +605,10 @@ public static class StorefrontPanelEndpoints
 
                 await using var insert = EndpointHelpers.Sql(connection, transaction, """
                     insert into public.storefront_coupons
-                        (organization_id, code, percent, amount, publish_shiso, publish_branded, ends_on)
-                    values (@org_id, @code, @percent, @amount, @shiso, @branded, @ends_on)
+                        (organization_id, code, percent, amount, publish_shiso, publish_branded, ends_on,
+                         description, customer_eligibility, min_amount, payment_method, max_discount, max_uses)
+                    values (@org_id, @code, @percent, @amount, @shiso, @branded, @ends_on,
+                            @description, @eligibility, @min_amount, @payment, @max_discount, @max_uses)
                     """);
                 insert.Parameters
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
@@ -575,7 +617,13 @@ public static class StorefrontPanelEndpoints
                     .AddTyped("amount", NpgsqlDbType.Numeric, request.Amount)
                     .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
                     .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded)
-                    .AddTyped("ends_on", NpgsqlDbType.Date, request.EndsOn);
+                    .AddTyped("ends_on", NpgsqlDbType.Date, request.EndsOn)
+                    .AddTyped("description", NpgsqlDbType.Varchar, description)
+                    .AddTyped("eligibility", NpgsqlDbType.Text, eligibility)
+                    .AddTyped("min_amount", NpgsqlDbType.Numeric, request.MinAmount)
+                    .AddTyped("payment", NpgsqlDbType.Text, payment)
+                    .AddTyped("max_discount", NpgsqlDbType.Numeric, request.MaxDiscount)
+                    .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses);
                 await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
             else
@@ -583,7 +631,10 @@ public static class StorefrontPanelEndpoints
                 await using var update = EndpointHelpers.Sql(connection, transaction, """
                     update public.storefront_coupons
                     set code = @code, percent = @percent, amount = @amount,
-                        publish_shiso = @shiso, publish_branded = @branded, ends_on = @ends_on, updated_at = now()
+                        publish_shiso = @shiso, publish_branded = @branded, ends_on = @ends_on,
+                        description = @description, customer_eligibility = @eligibility,
+                        min_amount = @min_amount, payment_method = @payment,
+                        max_discount = @max_discount, max_uses = @max_uses, updated_at = now()
                     where id = @id and organization_id = @org_id
                     """);
                 update.Parameters
@@ -594,7 +645,13 @@ public static class StorefrontPanelEndpoints
                     .AddTyped("amount", NpgsqlDbType.Numeric, request.Amount)
                     .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
                     .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded)
-                    .AddTyped("ends_on", NpgsqlDbType.Date, request.EndsOn);
+                    .AddTyped("ends_on", NpgsqlDbType.Date, request.EndsOn)
+                    .AddTyped("description", NpgsqlDbType.Varchar, description)
+                    .AddTyped("eligibility", NpgsqlDbType.Text, eligibility)
+                    .AddTyped("min_amount", NpgsqlDbType.Numeric, request.MinAmount)
+                    .AddTyped("payment", NpgsqlDbType.Text, payment)
+                    .AddTyped("max_discount", NpgsqlDbType.Numeric, request.MaxDiscount)
+                    .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses);
                 if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
                 {
                     return EndpointHelpers.NotFound("Coupon not found.");
@@ -682,7 +739,13 @@ public sealed record StorefrontCouponDto(
     decimal? Amount,
     bool PublishShiso,
     bool PublishBranded,
-    DateOnly? EndsOn);
+    DateOnly? EndsOn,
+    string? Description,
+    string CustomerEligibility,
+    decimal? MinAmount,
+    string PaymentMethod,
+    decimal? MaxDiscount,
+    int? MaxUses);
 
 public sealed record StorefrontCouponWrite(
     string Code,
@@ -690,4 +753,10 @@ public sealed record StorefrontCouponWrite(
     decimal? Amount,
     bool PublishShiso,
     bool PublishBranded,
-    DateOnly? EndsOn);
+    DateOnly? EndsOn,
+    string? Description,
+    string? CustomerEligibility,
+    decimal? MinAmount,
+    string? PaymentMethod,
+    decimal? MaxDiscount,
+    int? MaxUses);
