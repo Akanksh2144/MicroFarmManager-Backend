@@ -9,7 +9,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Banners, flash sales, and categories the farm places on Shiso and the branded app.
+/// Banners and categories the farm places on Shiso and the branded app.
 /// </summary>
 public static class StorefrontPanelEndpoints
 {
@@ -44,31 +44,6 @@ public static class StorefrontPanelEndpoints
         group.MapPut("/banners/order", (StorefrontOrderWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
             ReorderAsync("storefront_banners", request, user, dataSource, tenant.FarmId.Value, cancellationToken))
             .WithName("ReorderStorefrontBanners")
-            .RequirePermission(ManagePermissions);
-
-        group.MapGet("/flash-sales", (NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
-            ListFlashSalesAsync(dataSource, tenant.FarmId.Value, cancellationToken))
-            .WithName("ListStorefrontFlashSales")
-            .RequirePermission(ViewPermissions);
-
-        group.MapPost("/flash-sales", (StorefrontFlashSaleWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
-            SaveFlashSaleAsync(null, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
-            .WithName("CreateStorefrontFlashSale")
-            .RequirePermission(ManagePermissions);
-
-        group.MapPatch("/flash-sales/{id:guid}", (Guid id, StorefrontFlashSaleWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
-            SaveFlashSaleAsync(id, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
-            .WithName("UpdateStorefrontFlashSale")
-            .RequirePermission(ManagePermissions);
-
-        group.MapDelete("/flash-sales/{id:guid}", (Guid id, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
-            DeleteAsync("storefront_flash_sales", id, "Flash sale", user, dataSource, tenant.FarmId.Value, cancellationToken))
-            .WithName("DeleteStorefrontFlashSale")
-            .RequirePermission(ManagePermissions);
-
-        group.MapPut("/flash-sales/order", (StorefrontOrderWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
-            ReorderAsync("storefront_flash_sales", request, user, dataSource, tenant.FarmId.Value, cancellationToken))
-            .WithName("ReorderStorefrontFlashSales")
             .RequirePermission(ManagePermissions);
 
         group.MapGet("/categories", (NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
@@ -250,121 +225,6 @@ public static class StorefrontPanelEndpoints
                 if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
                 {
                     return EndpointHelpers.NotFound("Banner not found.");
-                }
-            }
-
-            return Results.NoContent();
-        }, cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async Task<IResult> ListFlashSalesAsync(NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
-    {
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = new NpgsqlCommand("""
-            select f.id, f.product_id, p.name, p.unit_price, p.sale_price, f.sort_order, f.publish_shiso, f.publish_branded
-            from public.storefront_flash_sales f
-            join public.products p on p.id = f.product_id and p.organization_id = f.organization_id
-            where f.organization_id = @org_id
-            order by f.sort_order
-            """, connection);
-        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-        var rows = new List<StorefrontFlashSaleDto>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            rows.Add(new StorefrontFlashSaleDto(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.GetString(2),
-                reader.GetDecimal(3),
-                reader.IsDBNull(4) ? null : reader.GetDecimal(4),
-                reader.GetInt16(5),
-                reader.GetBoolean(6),
-                reader.GetBoolean(7)));
-        }
-
-        return Results.Ok(rows);
-    }
-
-    private static async Task<IResult> SaveFlashSaleAsync(
-        Guid? id,
-        StorefrontFlashSaleWrite request,
-        ClaimsPrincipal user,
-        NpgsqlDataSource dataSource,
-        Guid orgId,
-        CancellationToken cancellationToken)
-    {
-        var apps = AppsError(request.PublishShiso, request.PublishBranded);
-        if (apps is not null) return apps;
-        if (request.ProductId == Guid.Empty)
-        {
-            return EndpointHelpers.Invalid(nameof(request.ProductId), "Choose a product.");
-        }
-
-        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
-        {
-            if (request.PublishBranded && !await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
-            {
-                return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
-            }
-
-            if (!await RowExistsAsync(connection, transaction, "products", request.ProductId, orgId, cancellationToken).ConfigureAwait(false))
-            {
-                return EndpointHelpers.Invalid(nameof(request.ProductId), "That product is not on this farm.");
-            }
-
-            await using (var taken = EndpointHelpers.Sql(connection, transaction, """
-                select exists(
-                    select 1 from public.storefront_flash_sales
-                    where organization_id = @org_id and product_id = @product_id and id is distinct from @id)
-                """))
-            {
-                taken.Parameters
-                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                    .AddTyped("product_id", NpgsqlDbType.Uuid, request.ProductId)
-                    .AddTyped("id", NpgsqlDbType.Uuid, id);
-                if (await taken.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true)
-                {
-                    return EndpointHelpers.Invalid(nameof(request.ProductId), "That product is already in flash sales.");
-                }
-            }
-
-            if (id is null)
-            {
-                var sort = await NextSortAsync(connection, transaction, "storefront_flash_sales", orgId, 20, cancellationToken).ConfigureAwait(false);
-                if (sort is null) return EndpointHelpers.Invalid(nameof(request.ProductId), "Twenty flash sales is the limit.");
-                await using var insert = EndpointHelpers.Sql(connection, transaction, """
-                    insert into public.storefront_flash_sales
-                        (organization_id, product_id, sort_order, publish_shiso, publish_branded)
-                    values (@org_id, @product_id, @sort, @shiso, @branded)
-                    """);
-                insert.Parameters
-                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                    .AddTyped("product_id", NpgsqlDbType.Uuid, request.ProductId)
-                    .AddTyped("sort", NpgsqlDbType.Smallint, sort.Value)
-                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
-                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded);
-                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-            else
-            {
-                await using var update = EndpointHelpers.Sql(connection, transaction, """
-                    update public.storefront_flash_sales
-                    set product_id = @product_id,
-                        publish_shiso = @shiso,
-                        publish_branded = @branded,
-                        updated_at = now()
-                    where id = @id and organization_id = @org_id
-                    """);
-                update.Parameters
-                    .AddTyped("id", NpgsqlDbType.Uuid, id)
-                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                    .AddTyped("product_id", NpgsqlDbType.Uuid, request.ProductId)
-                    .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
-                    .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded);
-                if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
-                {
-                    return EndpointHelpers.NotFound("Flash sale not found.");
                 }
             }
 
@@ -669,18 +529,6 @@ public sealed record StorefrontBannerWrite(
     string Destination,
     Guid? ProductId,
     Guid? CategoryId);
-
-public sealed record StorefrontFlashSaleDto(
-    Guid Id,
-    Guid ProductId,
-    string ProductName,
-    decimal UnitPrice,
-    decimal? SalePrice,
-    int SortOrder,
-    bool PublishShiso,
-    bool PublishBranded);
-
-public sealed record StorefrontFlashSaleWrite(Guid ProductId, bool PublishShiso, bool PublishBranded);
 
 public sealed record StorefrontCategoryProductDto(Guid ProductId, string Name, int SortOrder);
 
