@@ -10,6 +10,7 @@ public sealed class FakeShopifyClient : IShopifyClient
     public const string ValidToken = "shpat_integration_token";
 
     private readonly ConcurrentDictionary<string, List<JsonElement>> _orders = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, List<JsonElement>> _products = new(StringComparer.OrdinalIgnoreCase);
 
     public const string ValidClientId = "integration-client-id";
 
@@ -25,6 +26,9 @@ public sealed class FakeShopifyClient : IShopifyClient
 
     public void AddOrder(string shopDomain, JsonElement order) =>
         _orders.GetOrAdd(shopDomain, _ => []).Add(order);
+
+    public void AddProduct(string shopDomain, JsonElement product) =>
+        _products.GetOrAdd(shopDomain, _ => []).Add(product);
 
     public Task<ShopifyShop> GetShopAsync(string shopDomain, string accessToken, CancellationToken cancellationToken) =>
         accessToken == ValidToken
@@ -63,6 +67,17 @@ public sealed class FakeShopifyClient : IShopifyClient
         var page = pageInfo is null ? 0 : int.Parse(pageInfo, System.Globalization.CultureInfo.InvariantCulture);
         var next = (page + 1) * paging.PageSize < orders.Count ? (page + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) : null;
         return new ShopifyOrderPage([.. orders.Skip(page * paging.PageSize).Take(paging.PageSize)], next);
+    }
+
+    public Task<ShopifyProductPage> ListProductsAsync(string shopDomain, string accessToken, string? pageInfo, CancellationToken cancellationToken)
+    {
+        if (accessToken != ValidToken)
+        {
+            throw new ShopifyApiException("Shopify did not accept the access token.");
+        }
+
+        var products = _products.TryGetValue(shopDomain, out var stored) ? stored : [];
+        return Task.FromResult(new ShopifyProductPage(products, null));
     }
 
     public Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken) =>

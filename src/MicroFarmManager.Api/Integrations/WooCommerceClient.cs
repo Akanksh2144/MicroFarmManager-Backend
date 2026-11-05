@@ -14,6 +14,10 @@ public sealed record WooCommerceCredentials(string ConsumerKey, string ConsumerS
 
 public sealed record WooCommerceOrderPage(IReadOnlyList<JsonElement> Orders, bool HasMore);
 
+public sealed record WooCommerceStoreSettings(string Currency, string WeightUnit);
+
+public sealed record WooCommerceProductPage(IReadOnlyList<JsonElement> Products, bool HasMore);
+
 /// <summary>A WooCommerce REST API call failed; <see cref="Exception.Message"/> is safe to show the farm.</summary>
 public sealed class WooCommerceApiException(string message, HttpStatusCode? status = null) : Exception(message)
 {
@@ -35,6 +39,15 @@ public interface IWooCommerceClient
         DateTimeOffset modifiedAfter,
         int page,
         CancellationToken cancellationToken);
+
+    /// <summary>The store's currency and the unit it uses for product weight.</summary>
+    Task<WooCommerceStoreSettings> GetSettingsAsync(string storeAddress, WooCommerceCredentials credentials, CancellationToken cancellationToken);
+
+    /// <summary>Published products, one page at a time from 1.</summary>
+    Task<WooCommerceProductPage> ListProductsAsync(string storeAddress, WooCommerceCredentials credentials, int page, CancellationToken cancellationToken);
+
+    /// <summary>Variations of one variable product, one page at a time from 1.</summary>
+    Task<WooCommerceProductPage> ListVariationsAsync(string storeAddress, WooCommerceCredentials credentials, long productId, int page, CancellationToken cancellationToken);
 
     Task<long> CreateWebhookAsync(
         string storeAddress,
@@ -138,6 +151,62 @@ public sealed class WooCommerceClient(HttpClient http) : IWooCommerceClient
             ? total
             : page;
         return new(orders, page < totalPages && orders.Count > 0);
+    }
+
+    public async Task<WooCommerceStoreSettings> GetSettingsAsync(string storeAddress, WooCommerceCredentials credentials, CancellationToken cancellationToken)
+    {
+        using var response = await SendAsync(HttpMethod.Get, storeAddress, credentials, "settings/general", null, cancellationToken);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        if (body.ValueKind != JsonValueKind.Array)
+        {
+            throw new WooCommerceApiException("WooCommerce sent back something other than its settings.");
+        }
+
+        var currency = "USD";
+        var weightUnit = "kg";
+        foreach (var setting in body.EnumerateArray())
+        {
+            var id = StorefrontJson.Text(setting, "id");
+            var value = StorefrontJson.Text(setting, "value");
+            if (id == "woocommerce_currency" && value is not null)
+            {
+                currency = value.ToUpperInvariant();
+            }
+            else if (id == "woocommerce_weight_unit" && value is not null)
+            {
+                weightUnit = value;
+            }
+        }
+
+        return new(currency, weightUnit);
+    }
+
+    public Task<WooCommerceProductPage> ListProductsAsync(string storeAddress, WooCommerceCredentials credentials, int page, CancellationToken cancellationToken) =>
+        ListCatalogAsync(storeAddress, credentials, $"products?per_page={PageSize}&page={page}&status=publish&orderby=id&order=asc", page, cancellationToken);
+
+    public Task<WooCommerceProductPage> ListVariationsAsync(string storeAddress, WooCommerceCredentials credentials, long productId, int page, CancellationToken cancellationToken) =>
+        ListCatalogAsync(storeAddress, credentials, $"products/{productId}/variations?per_page={PageSize}&page={page}&orderby=id&order=asc", page, cancellationToken);
+
+    private async Task<WooCommerceProductPage> ListCatalogAsync(
+        string storeAddress,
+        WooCommerceCredentials credentials,
+        string path,
+        int page,
+        CancellationToken cancellationToken)
+    {
+        using var response = await SendAsync(HttpMethod.Get, storeAddress, credentials, path, null, cancellationToken);
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        if (body.ValueKind != JsonValueKind.Array)
+        {
+            throw new WooCommerceApiException("WooCommerce sent back something other than a list of products.");
+        }
+
+        var products = body.EnumerateArray().Select(p => p.Clone()).ToList();
+        var totalPages = response.Headers.TryGetValues("X-WP-TotalPages", out var values)
+            && int.TryParse(values.FirstOrDefault(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var total)
+            ? total
+            : page;
+        return new(products, page < totalPages && products.Count > 0);
     }
 
     public async Task<long> CreateWebhookAsync(
