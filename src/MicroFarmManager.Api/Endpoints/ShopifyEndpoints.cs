@@ -476,6 +476,45 @@ public static partial class ShopifyEndpoints
             });
         }).RequirePermission("orders:create");
 
+        group.MapPost("/catalog", async (
+            [FromServices] ITenantContext tenant,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] SecretBox secrets,
+            [FromServices] IShopifyClient shopify,
+            [FromServices] ShopifyAccessTokens tokens,
+            [FromServices] ShopifyOAuth oauth,
+            CancellationToken cancellationToken) =>
+        {
+            if (!secrets.IsConfigured)
+            {
+                return NotConfigured();
+            }
+
+            var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
+            if (connection is null)
+            {
+                return NotConnected();
+            }
+
+            try
+            {
+                var token = await AccessTokenAsync(new TokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken);
+                var result = await StorefrontCatalogImporter.ImportShopifyAsync(
+                    shopify, dataSource, connection.OrganizationId, connection.Id, connection.ShopDomain, token, cancellationToken);
+                return Results.Ok(new
+                {
+                    created = result.Created,
+                    updated = result.Updated,
+                    skipped = result.Skipped,
+                    complete = result.Complete,
+                });
+            }
+            catch (ShopifyApiException exception)
+            {
+                return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Shopify product import failed");
+            }
+        }).RequirePermission("crops:manage");
+
         group.MapStorefrontImportRoutes(StorefrontProviders.Shopify);
 
         app.MapPost("/api/v1/integrations/shopify/webhooks/{connectionId:guid}", async (
