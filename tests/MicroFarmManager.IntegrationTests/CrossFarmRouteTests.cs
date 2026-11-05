@@ -214,6 +214,27 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         }, HttpStatusCode.Created);
         var locationId = await IntegrationDatabase.ScalarAsync<Guid>(
             "select id from public.customer_locations where customer_id = @id order by is_primary desc limit 1", customerId);
+        await farm.Client.PostExpectingAsync("/api/v1/storefront/categories", new
+        {
+            name = "Greens",
+            publishShiso = true,
+            publishBranded = false,
+            productIds = new[] { productId },
+        }, HttpStatusCode.NoContent);
+        var categoryId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.storefront_categories where organization_id = @id order by created_at desc limit 1",
+            farm.OrganizationId);
+        await farm.Client.PostExpectingAsync("/api/v1/storefront/banners", new
+        {
+            storagePath = $"{farm.OrganizationId}/{Guid.NewGuid():D}.jpg",
+            publicUrl = "https://example.com/banner.jpg",
+            publishShiso = true,
+            publishBranded = false,
+            destination = "none",
+        }, HttpStatusCode.NoContent);
+        var bannerId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.storefront_banners where organization_id = @id order by created_at desc limit 1",
+            farm.OrganizationId);
 
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
@@ -282,6 +303,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["memberships"] = farm.MembershipId,
             ["users"] = farm.UserId,
             ["organizations"] = farm.OrganizationId,
+            ["banners"] = bannerId,
+            ["categories"] = categoryId,
         };
 
         var forbidden = ids.Values.Append(farm.OrganizationId).Append(farm.UserId).Append(farm.MembershipId).Distinct().ToArray();
