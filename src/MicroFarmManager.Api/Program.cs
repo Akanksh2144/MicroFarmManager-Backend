@@ -303,6 +303,7 @@ app.MapOrganizationEndpoints();
 app.MapCatalogEndpoints();
 app.MapProductEndpoints();
 app.MapStorefrontPanelEndpoints();
+app.MapBrandedBannerEndpoints();
 app.MapBrandedAppSettingsEndpoints();
 app.MapStarterCatalogEndpoints();
 app.MapCustomerEndpoints();
