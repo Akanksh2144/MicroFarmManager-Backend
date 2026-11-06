@@ -124,25 +124,36 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             throw new GoogleRoutesException("A road needs two places.");
         }
 
-        // Directions step geometry is what we ship: Routes is often blocked on the
-        // platform key, and Directions overview alone looks like pin-to-pin chords.
+        // A two-wheeler uses the short lanes a car route goes around. Routes is
+        // often blocked on the platform key, so a miss falls back to Directions
+        // step geometry, then a car route. Directions overview alone looks like
+        // pin-to-pin chords, which is why that path keeps the step polylines.
+        try
+        {
+            return await TraceWithRoutesAsync(points, "TWO_WHEELER", cancellationToken).ConfigureAwait(false);
+        }
+        catch (GoogleRoutesException ex)
+        {
+            logger.LogWarning(ex, "Two-wheeler route could not draw {Places} places; trying driving directions.", points.Count);
+        }
+
         try
         {
             return await TraceWithDirectionsAsync(points, cancellationToken).ConfigureAwait(false);
         }
         catch (GoogleRoutesException ex)
         {
-            logger.LogWarning(ex, "Directions could not draw {Places} places; trying Routes.", points.Count);
-            return await TraceWithRoutesAsync(points, cancellationToken).ConfigureAwait(false);
+            logger.LogWarning(ex, "Directions could not draw {Places} places; trying a driving route.", points.Count);
+            return await TraceWithRoutesAsync(points, "DRIVE", cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private async Task<string> TraceWithRoutesAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    private async Task<string> TraceWithRoutesAsync(IReadOnlyList<GeoPoint> points, string travelMode, CancellationToken cancellationToken)
     {
         var payload = new TraceRequest(
             Place(points[0]),
             Place(points[^1]),
-            "DRIVE",
+            travelMode,
             "TRAFFIC_UNAWARE",
             "HIGH_QUALITY",
             points.Count > 2 ? points.Skip(1).Take(points.Count - 2).Select(Place).ToArray() : null);
