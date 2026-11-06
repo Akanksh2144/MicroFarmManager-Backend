@@ -554,7 +554,7 @@ public static class DeliveryRouting
         FacilityAccessScope scope,
         CancellationToken cancellationToken)
     {
-        await using var command = dataSource.CreateCommand("""
+        await using var command = dataSource.CreateCommand($"""
             select o.id, o.order_number, o.status::text, o.facility_id, o.delivery_stop_sequence,
                    o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
                    o.delivery_state_province, o.delivery_postal_code, o.delivery_country,
@@ -567,7 +567,9 @@ public static class DeliveryRouting
               and o.status in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery')
               and (
                     o.target_delivery_date = @day
-                 or (o.target_delivery_date < @day and o.status in ('packed', 'out_for_delivery'))
+                 or (o.target_delivery_date < @day
+                     and o.status in ('packed', 'out_for_delivery')
+                     and coalesce(o.internal_notes, '') not like '{DeliveryImport.NotesPrefix}%')
               )
             """);
         command.Parameters.AddWithValue("org_id", orgId);

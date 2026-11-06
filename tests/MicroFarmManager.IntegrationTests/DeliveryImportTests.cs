@@ -10,6 +10,27 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class DeliveryImportTests(ApiFactory factory)
 {
     [IntegrationFact]
+    public async Task ImportedSheetStaysOnItsDay()
+    {
+        var farm = await factory.CreateFarmAsync("import-day");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha", "9876543210", "2 packs sunflower", 17.41, 78.36),
+            Stop("Bala", "9123456780", "1 pack radish", 17.42, 78.37),
+        ]), HttpStatusCode.OK);
+
+        var listed = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Equal(2, listed.Count);
+
+        var next = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day.AddDays(1):yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Empty(next);
+    }
+
+    [IntegrationFact]
     public async Task ImportCreatesPackedStopsAndReuploadReplacesOpenOnes()
     {
         var farm = await factory.CreateFarmAsync("import");
