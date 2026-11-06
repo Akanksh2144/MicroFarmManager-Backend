@@ -111,7 +111,9 @@ public static class DeliveryEndpoints
                   and (@facility_id is null or o.facility_id = @facility_id)
                   and (
                         (o.target_delivery_date = @day and o.status in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery', 'delivered'))
-                     or (o.target_delivery_date < @day and o.status in ('packed', 'out_for_delivery'))
+                     or (o.target_delivery_date < @day
+                         and o.status in ('packed', 'out_for_delivery')
+                         and coalesce(o.internal_notes, '') not like '{DeliveryImport.NotesPrefix}%')
                   )
                   and (@see_all or o.assigned_driver_user_id = @user_id or o.assigned_driver_user_id is null)
                 order by o.delivery_stop_sequence nulls last, o.delivery_postal_code, o.created_at, o.id
