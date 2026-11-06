@@ -28,7 +28,9 @@ public static partial class BrandedAppSettingsEndpoints
         string? SupportPhone,
         string? SupportEmail,
         string? SupportWhatsapp,
-        string? SupportHours);
+        string? SupportHours,
+        bool? OnlinePaymentsEnabled,
+        bool? CodEnabled);
 
     public sealed record BrandedAppSettingsResponse(
         string? FaqUrl,
@@ -45,7 +47,9 @@ public static partial class BrandedAppSettingsEndpoints
         string? SupportPhone,
         string? SupportEmail,
         string? SupportWhatsapp,
-        string? SupportHours);
+        string? SupportHours,
+        bool OnlinePaymentsEnabled,
+        bool CodEnabled);
 
     public static IEndpointRouteBuilder MapBrandedAppSettingsEndpoints(this IEndpointRouteBuilder app)
     {
@@ -127,12 +131,14 @@ public static partial class BrandedAppSettingsEndpoints
                     organization_id, faq_url, privacy_policy_url, terms_of_use_url, shipping_returns_url,
                     cancellation_policy_url, delivery_charge, free_delivery_limit,
                     referrer_reward_kind, referrer_reward_value, referee_reward_kind, referee_reward_value,
-                    support_phone, support_email, support_whatsapp, support_hours)
+                    support_phone, support_email, support_whatsapp, support_hours,
+                    online_payments_enabled, cod_enabled)
                 values (
                     @org_id, @faq_url, @privacy_policy_url, @terms_of_use_url, @shipping_returns_url,
                     @cancellation_policy_url, @delivery_charge, @free_delivery_limit,
                     @referrer_reward_kind, @referrer_reward_value, @referee_reward_kind, @referee_reward_value,
-                    @support_phone, @support_email, @support_whatsapp, @support_hours)
+                    @support_phone, @support_email, @support_whatsapp, @support_hours,
+                    @online_payments_enabled, @cod_enabled)
                 on conflict (organization_id) do update set
                     faq_url = excluded.faq_url,
                     privacy_policy_url = excluded.privacy_policy_url,
@@ -149,12 +155,15 @@ public static partial class BrandedAppSettingsEndpoints
                     support_email = excluded.support_email,
                     support_whatsapp = excluded.support_whatsapp,
                     support_hours = excluded.support_hours,
+                    online_payments_enabled = excluded.online_payments_enabled,
+                    cod_enabled = excluded.cod_enabled,
                     updated_at = now()
                 returning
                     faq_url, privacy_policy_url, terms_of_use_url, shipping_returns_url, cancellation_policy_url,
                     delivery_charge, free_delivery_limit,
                     referrer_reward_kind, referrer_reward_value, referee_reward_kind, referee_reward_value,
-                    support_phone, support_email, support_whatsapp, support_hours
+                    support_phone, support_email, support_whatsapp, support_hours,
+                    online_payments_enabled, cod_enabled
                 """);
             Bind(command.Parameters, orgId, Normalize(request));
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -168,13 +177,16 @@ public static partial class BrandedAppSettingsEndpoints
         null, null,
         "fixed", null,
         "fixed", null,
-        null, null, null, null);
+        null, null, null, null,
+        true,
+        true);
 
     private const string SelectSql = """
         select faq_url, privacy_policy_url, terms_of_use_url, shipping_returns_url, cancellation_policy_url,
                delivery_charge, free_delivery_limit,
                referrer_reward_kind, referrer_reward_value, referee_reward_kind, referee_reward_value,
-               support_phone, support_email, support_whatsapp, support_hours
+               support_phone, support_email, support_whatsapp, support_hours,
+               online_payments_enabled, cod_enabled
         from public.branded_app_settings
         """;
 
@@ -193,7 +205,9 @@ public static partial class BrandedAppSettingsEndpoints
         Text(reader, 11),
         Text(reader, 12),
         Text(reader, 13),
-        Text(reader, 14));
+        Text(reader, 14),
+        reader.GetBoolean(15),
+        reader.GetBoolean(16));
 
     private static string? Text(NpgsqlDataReader reader, int ordinal) =>
         reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
@@ -214,6 +228,8 @@ public static partial class BrandedAppSettingsEndpoints
         SupportEmail = EndpointHelpers.TrimOrNull(request.SupportEmail)?.ToLowerInvariant(),
         SupportWhatsapp = EndpointHelpers.TrimOrNull(request.SupportWhatsapp),
         SupportHours = EndpointHelpers.TrimOrNull(request.SupportHours),
+        OnlinePaymentsEnabled = request.OnlinePaymentsEnabled ?? true,
+        CodEnabled = request.CodEnabled ?? true,
     };
 
     private static void Bind(NpgsqlParameterCollection parameters, Guid orgId, BrandedAppSettingsRequest request)
@@ -234,7 +250,9 @@ public static partial class BrandedAppSettingsEndpoints
             .AddTyped("support_phone", NpgsqlDbType.Text, request.SupportPhone)
             .AddTyped("support_email", NpgsqlDbType.Text, request.SupportEmail)
             .AddTyped("support_whatsapp", NpgsqlDbType.Text, request.SupportWhatsapp)
-            .AddTyped("support_hours", NpgsqlDbType.Text, request.SupportHours);
+            .AddTyped("support_hours", NpgsqlDbType.Text, request.SupportHours)
+            .AddTyped("online_payments_enabled", NpgsqlDbType.Boolean, request.OnlinePaymentsEnabled ?? true)
+            .AddTyped("cod_enabled", NpgsqlDbType.Boolean, request.CodEnabled ?? true);
     }
 
     private static string Kind(string? kind) =>

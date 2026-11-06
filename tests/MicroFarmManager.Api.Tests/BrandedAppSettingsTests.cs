@@ -13,7 +13,8 @@ public sealed class BrandedAppSettingsTests
             null, null,
             null, null,
             null, null,
-            "  ", null, null, "  "));
+            "  ", null, null, "  ",
+            null, null));
 
         Assert.Empty(errors);
     }
@@ -85,5 +86,7 @@ public sealed class BrandedAppSettingsTests
         "+91 98765 43210",
         "hello@farm.example",
         "+91 98765 43210",
-        "9am to 6pm");
+        "9am to 6pm",
+        true,
+        false);
 }
