@@ -381,7 +381,7 @@ public sealed class SalesOrderLineRecord
 
     public string LineKind { get; set; } = SalesOrderLineKinds.Product;
 
-    /// <summary>Null only on a delivery fee line.</summary>
+    /// <summary>Null on a delivery fee, and on a note line that is not a catalog product.</summary>
     public Guid? ProductId { get; set; }
 
     public short LineNumber { get; set; }
