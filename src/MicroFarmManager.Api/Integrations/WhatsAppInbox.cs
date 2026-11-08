@@ -338,7 +338,7 @@ public sealed partial class WhatsAppInbox(
 
     private async Task ApplyMarketingStopAsync(Guid organizationId, string waId, CancellationToken cancellationToken)
     {
-        var phone = waId.StartsWith('+', StringComparison.Ordinal) ? waId : "+" + waId;
+        var phone = waId.StartsWith("+", StringComparison.Ordinal) ? waId : "+" + waId;
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var suppress = new NpgsqlCommand("""
             insert into public.messaging_suppressions (organization_id, phone_e164, reason)
