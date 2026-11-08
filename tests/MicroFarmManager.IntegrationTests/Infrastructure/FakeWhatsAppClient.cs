@@ -33,5 +33,26 @@ public sealed class FakeWhatsAppClient : IWhatsAppClient
         return Task.FromResult($"wamid.out.{Guid.NewGuid():N}");
     }
 
+    public Task<string> SendTemplateAsync(
+        string phoneNumberId,
+        string accessToken,
+        string to,
+        string templateName,
+        string languageCode,
+        IReadOnlyList<object> bodyParameters,
+        CancellationToken cancellationToken)
+    {
+        _sent.Enqueue(new SentText(phoneNumberId, to, $"template:{templateName}:{languageCode}"));
+        return Task.FromResult($"wamid.tpl.{Guid.NewGuid():N}");
+    }
+
+    public Task<IReadOnlyList<WhatsAppTemplateInfo>> ListTemplatesAsync(
+        string wabaId,
+        string accessToken,
+        CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<WhatsAppTemplateInfo>>([
+            new("1", "weekly_restock", "en", "MARKETING", "approved", "{\"name\":\"weekly_restock\"}"),
+        ]);
+
     public sealed record SentText(string PhoneNumberId, string To, string Body);
 }
