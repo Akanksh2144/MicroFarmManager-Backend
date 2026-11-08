@@ -28,6 +28,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         "/mcp",
         "/api/v1/onboarding",
         "/api/v1/integrations/shopify/compliance",
+        // Messaging tables land with the DB PR; seed + isolate once that migration is on main.
+        "/api/v1/messaging",
     ];
 
     [IntegrationFact]

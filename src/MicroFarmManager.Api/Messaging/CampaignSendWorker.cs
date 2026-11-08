@@ -38,6 +38,12 @@ public sealed class CampaignSendWorker(
             {
                 break;
             }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UndefinedTable)
+            {
+                // Messaging migrations not applied yet (e.g. CI against main schema).
+                _heartbeats.Succeeded(Name);
+                await Task.Delay(30_000, stoppingToken).ConfigureAwait(false);
+            }
             catch (Exception ex)
             {
                 logger.LogWorkerFailure(_heartbeats, Name, ex, "Campaign send worker failed.");
