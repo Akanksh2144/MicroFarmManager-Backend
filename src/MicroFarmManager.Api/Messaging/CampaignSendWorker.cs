@@ -1,0 +1,475 @@
+using System.Text.Json;
+using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Infrastructure.Operations;
+using MicroFarmManager.Infrastructure.Push;
+using Npgsql;
+
+namespace MicroFarmManager.Api.Messaging;
+
+/// <summary>
+/// Drains messaging_campaign_recipients: commit sending before provider call,
+/// never auto-retry stuck sending (15m sweep to failed/unknown_outcome),
+/// re-check token ownership and consent at claim time.
+/// </summary>
+public sealed class CampaignSendWorker(
+    NpgsqlDataSource dataSource,
+    IPushSender push,
+    IWhatsAppClient whatsApp,
+    SecretBox secrets,
+    ILogger<CampaignSendWorker> logger,
+    WorkerHeartbeats? heartbeats = null) : BackgroundService
+{
+    private const string Name = "CampaignSend";
+
+    private readonly WorkerHeartbeats _heartbeats = heartbeats ?? new WorkerHeartbeats(TimeProvider.System);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await SweepStaleSendingAsync(stoppingToken).ConfigureAwait(false);
+                var didWork = await DrainBatchAsync(stoppingToken).ConfigureAwait(false);
+                _heartbeats.Succeeded(Name);
+                await Task.Delay(didWork ? 250 : 2000, stoppingToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWorkerFailure(_heartbeats, Name, ex, "Campaign send worker failed.");
+                await Task.Delay(5000, stoppingToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private async Task SweepStaleSendingAsync(CancellationToken cancellationToken)
+    {
+        await using var cmd = dataSource.CreateCommand("""
+            update public.messaging_campaign_recipients
+            set state = 'failed',
+                skip_reason = 'unknown_outcome',
+                error_message = 'Stuck in sending longer than 15 minutes',
+                claimed_until = null
+            where state = 'sending'
+              and sending_at < now() - make_interval(mins => @mins)
+            """);
+        cmd.Parameters.AddWithValue("mins", BrandedMessaging.StaleSendingMinutes);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> DrainBatchAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var tx = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+        await using var claim = new NpgsqlCommand("""
+            with next as (
+                select id
+                from public.messaging_campaign_recipients
+                where state = 'queued'
+                  and (claimed_until is null or claimed_until < now())
+                order by queued_at
+                for update skip locked
+                limit 25
+            )
+            update public.messaging_campaign_recipients r
+            set state = 'sending',
+                sending_at = now(),
+                claimed_until = now() + interval '5 minutes',
+                attempts = attempts + 1
+            from next
+            where r.id = next.id
+            returning r.id, r.campaign_id, r.organization_id, r.user_id, r.channel,
+                      r.resolved_address, r.attempts
+            """, connection, tx);
+
+        var batch = new List<ClaimedRow>();
+        await using (var reader = await claim.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                batch.Add(new ClaimedRow(
+                    reader.GetGuid(0),
+                    reader.GetGuid(1),
+                    reader.GetGuid(2),
+                    reader.GetGuid(3),
+                    reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.GetInt32(6)));
+            }
+        }
+
+        if (batch.Count == 0)
+        {
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return false;
+        }
+
+        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        foreach (var row in batch)
+        {
+            try
+            {
+                await ProcessAsync(row, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Campaign recipient {RecipientId} send failed.", row.Id);
+                await MarkFailedAsync(row.Id, "exception", ex.Message, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        await RefreshCampaignCountsAsync(batch.Select(b => b.CampaignId).Distinct(), cancellationToken)
+            .ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task ProcessAsync(ClaimedRow row, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(row.Address))
+        {
+            await MarkSkippedAsync(row.Id, "no_token", cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (row.Channel == "push")
+        {
+            await SendPushAsync(row, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await SendWhatsAppAsync(row, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task SendPushAsync(ClaimedRow row, CancellationToken cancellationToken)
+    {
+        var scope = BrandedMessaging.AppScope(row.OrganizationId);
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+        // Re-validate ownership immediately before send.
+        await using (var check = new NpgsqlCommand("""
+            select user_id, invalidated_at is null, permission
+            from public.app_device_tokens
+            where token = @token and app_scope = @scope
+            """, connection))
+        {
+            check.Parameters.AddWithValue("token", row.Address!);
+            check.Parameters.AddWithValue("scope", scope);
+            await using var reader = await check.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
+                || reader.GetGuid(0) != row.UserId
+                || !reader.GetBoolean(1)
+                || reader.GetString(2) != "granted")
+            {
+                await MarkSkippedAsync(row.Id, "token_rebound", cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        // Consent at send time.
+        if (!await HasMarketingConsentAsync(connection, row.OrganizationId, row.UserId, cancellationToken)
+            .ConfigureAwait(false))
+        {
+            await MarkSkippedAsync(row.Id, "no_consent", cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        string? title;
+        string? body;
+        string? deeplink;
+        await using (var camp = new NpgsqlCommand("""
+            select push_title, push_body, push_deeplink
+            from public.messaging_campaigns where id = @id
+            """, connection))
+        {
+            camp.Parameters.AddWithValue("id", row.CampaignId);
+            await using var reader = await camp.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                await MarkFailedAsync(row.Id, "missing_campaign", "Campaign missing", cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            title = reader.IsDBNull(0) ? "Update" : reader.GetString(0);
+            body = reader.IsDBNull(1) ? "" : reader.GetString(1);
+            deeplink = reader.IsDBNull(2) ? null : reader.GetString(2);
+        }
+
+        var data = new Dictionary<string, string>
+        {
+            ["campaignId"] = row.CampaignId.ToString("D"),
+        };
+        if (!string.IsNullOrWhiteSpace(deeplink))
+        {
+            data["route"] = deeplink;
+        }
+
+        PushResult result;
+        if (push is FcmSender fcm)
+        {
+            result = await fcm.SendAsync(
+                row.Address!,
+                title!,
+                body!,
+                data,
+                collapseKey: $"campaign_{row.CampaignId:N}",
+                cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            result = await push.SendAsync(row.Address!, title!, body!, data, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        switch (result)
+        {
+            case PushResult.Sent:
+                await MarkSentAsync(row, null, cancellationToken).ConfigureAwait(false);
+                break;
+            case PushResult.InvalidToken:
+                await InvalidateTokenAsync(row.Address!, cancellationToken).ConfigureAwait(false);
+                await MarkFailedAsync(row.Id, "token_invalid", "FCM unregistered token", cancellationToken)
+                    .ConfigureAwait(false);
+                break;
+            default:
+                if (row.Attempts >= 3)
+                {
+                    await MarkFailedAsync(row.Id, "fcm_failed", "FCM send failed", cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    await RequeueAsync(row.Id, cancellationToken).ConfigureAwait(false);
+                }
+
+                break;
+        }
+    }
+
+    private async Task SendWhatsAppAsync(ClaimedRow row, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+        if (!await HasMarketingConsentAsync(connection, row.OrganizationId, row.UserId, cancellationToken)
+            .ConfigureAwait(false))
+        {
+            await MarkSkippedAsync(row.Id, "no_consent", cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        await using (var suppressed = new NpgsqlCommand("""
+            select 1 from public.messaging_suppressions
+            where organization_id = @org and phone_e164 = @phone
+            """, connection))
+        {
+            suppressed.Parameters.AddWithValue("org", row.OrganizationId);
+            suppressed.Parameters.AddWithValue("phone", row.Address!);
+            if (await suppressed.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not null)
+            {
+                await MarkSkippedAsync(row.Id, "opted_out", cancellationToken).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        string? phoneNumberId;
+        string? accessToken;
+        string? templateName;
+        string? language;
+        string? varsJson;
+        await using (var load = new NpgsqlCommand("""
+            select wc.phone_number_id, wc.access_token_ciphertext,
+                   t.name, t.language, c.template_variables_json::text
+            from public.messaging_campaigns c
+            join public.whatsapp_connections wc on wc.organization_id = c.organization_id
+            left join public.whatsapp_templates t on t.id = c.template_id
+            where c.id = @id
+            """, connection))
+        {
+            load.Parameters.AddWithValue("id", row.CampaignId);
+            await using var reader = await load.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) || reader.IsDBNull(0))
+            {
+                await MarkSkippedAsync(row.Id, "no_whatsapp_connection", cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            phoneNumberId = reader.GetString(0);
+            var cipher = (byte[])reader[1];
+            accessToken = secrets.Open(cipher, WhatsAppInbox.TokenContext(row.OrganizationId));
+            if (reader.IsDBNull(2) || reader.IsDBNull(3))
+            {
+                await MarkFailedAsync(row.Id, "no_template", "Template missing", cancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            templateName = reader.GetString(2);
+            language = reader.GetString(3);
+            varsJson = reader.IsDBNull(4) ? null : reader.GetString(4);
+        }
+
+        var parameters = new List<object>();
+        if (!string.IsNullOrWhiteSpace(varsJson))
+        {
+            using var doc = JsonDocument.Parse(varsJson);
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                parameters.Add(new { type = "text", text = prop.Value.GetString() ?? "" });
+            }
+        }
+
+        try
+        {
+            var wamid = await whatsApp.SendTemplateAsync(
+                phoneNumberId!,
+                accessToken!,
+                row.Address!.TrimStart('+'),
+                templateName!,
+                language!,
+                parameters,
+                cancellationToken).ConfigureAwait(false);
+            await MarkSentAsync(row, wamid, cancellationToken).ConfigureAwait(false);
+        }
+        catch (WhatsAppApiException ex) when (ex.ErrorCode is 130429)
+        {
+            await RequeueAsync(row.Id, cancellationToken).ConfigureAwait(false);
+        }
+        catch (WhatsAppApiException ex)
+        {
+            await MarkFailedAsync(row.Id, ex.ErrorCode?.ToString() ?? "wa_error", ex.Message, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<bool> HasMarketingConsentAsync(
+        NpgsqlConnection connection,
+        Guid orgId,
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        var scope = BrandedMessaging.AppScope(orgId);
+        await using var cmd = new NpgsqlCommand("""
+            select marketing_consent_at is not null and marketing_opted_out_at is null
+            from public.app_accounts
+            where user_id = @user and app_id = @scope
+            """, connection);
+        cmd.Parameters.AddWithValue("user", userId);
+        cmd.Parameters.AddWithValue("scope", scope);
+        var result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is true;
+    }
+
+    private async Task InvalidateTokenAsync(string token, CancellationToken cancellationToken)
+    {
+        await using var inv = dataSource.CreateCommand("""
+            update public.app_device_tokens
+            set invalidated_at = now(), invalid_reason = 'unregistered'
+            where token = @token
+            """);
+        inv.Parameters.AddWithValue("token", token);
+        await inv.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task MarkSentAsync(ClaimedRow row, string? providerId, CancellationToken cancellationToken)
+    {
+        await using var cmd = dataSource.CreateCommand("""
+            update public.messaging_campaign_recipients
+            set state = 'sent', sent_at = now(), provider_message_id = @pmid, claimed_until = null
+            where id = @id and state = 'sending';
+
+            insert into public.messaging_send_audit (
+                organization_id, campaign_id, recipient_id, channel, provider_message_id)
+            values (@org, @campaign, @id, @channel, @pmid)
+            """);
+        cmd.Parameters.AddWithValue("id", row.Id);
+        cmd.Parameters.AddWithValue("pmid", (object?)providerId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("org", row.OrganizationId);
+        cmd.Parameters.AddWithValue("campaign", row.CampaignId);
+        cmd.Parameters.AddWithValue("channel", row.Channel);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task MarkFailedAsync(Guid id, string code, string message, CancellationToken cancellationToken)
+    {
+        await using var cmd = dataSource.CreateCommand("""
+            update public.messaging_campaign_recipients
+            set state = 'failed', error_code = @code, error_message = left(@message, 1000), claimed_until = null
+            where id = @id and state = 'sending'
+            """);
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("code", code);
+        cmd.Parameters.AddWithValue("message", message);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task MarkSkippedAsync(Guid id, string reason, CancellationToken cancellationToken)
+    {
+        await using var cmd = dataSource.CreateCommand("""
+            update public.messaging_campaign_recipients
+            set state = 'skipped', skip_reason = @reason, claimed_until = null
+            where id = @id and state = 'sending'
+            """);
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("reason", reason);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task RequeueAsync(Guid id, CancellationToken cancellationToken)
+    {
+        await using var cmd = dataSource.CreateCommand("""
+            update public.messaging_campaign_recipients
+            set state = 'queued',
+                claimed_until = now() + make_interval(secs => 30 * attempts),
+                sending_at = null
+            where id = @id and state = 'sending'
+            """);
+        cmd.Parameters.AddWithValue("id", id);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task RefreshCampaignCountsAsync(IEnumerable<Guid> campaignIds, CancellationToken cancellationToken)
+    {
+        foreach (var campaignId in campaignIds)
+        {
+            await using var cmd = dataSource.CreateCommand("""
+                update public.messaging_campaigns c
+                set sent_count = (select count(*)::int from public.messaging_campaign_recipients where campaign_id = c.id and state in ('sent', 'delivered', 'read')),
+                    failed_count = (select count(*)::int from public.messaging_campaign_recipients where campaign_id = c.id and state = 'failed'),
+                    skipped_count = (select count(*)::int from public.messaging_campaign_recipients where campaign_id = c.id and state = 'skipped'),
+                    delivered_count = (select count(*)::int from public.messaging_campaign_recipients where campaign_id = c.id and channel = 'whatsapp' and state in ('delivered', 'read')),
+                    status = case
+                        when not exists (
+                            select 1 from public.messaging_campaign_recipients
+                            where campaign_id = c.id and state in ('queued', 'sending')
+                        ) then 'sent'
+                        else c.status
+                    end,
+                    completed_at = case
+                        when not exists (
+                            select 1 from public.messaging_campaign_recipients
+                            where campaign_id = c.id and state in ('queued', 'sending')
+                        ) then coalesce(c.completed_at, now())
+                        else c.completed_at
+                    end
+                where c.id = @id
+                """);
+            cmd.Parameters.AddWithValue("id", campaignId);
+            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private sealed record ClaimedRow(
+        Guid Id,
+        Guid CampaignId,
+        Guid OrganizationId,
+        Guid UserId,
+        string Channel,
+        string? Address,
+        int Attempts);
+}

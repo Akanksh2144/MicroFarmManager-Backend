@@ -1,0 +1,846 @@
+using System.Security.Claims;
+using System.Text.Json;
+using MicroFarmManager.Api.Messaging;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Mvc;
+using Npgsql;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>Create, preview, send, and report branded-app messaging campaigns.</summary>
+public static class MessagingCampaignEndpoints
+{
+    private static readonly HashSet<string> Segments =
+        ["all", "no_order", "unreachable", "marketing_opted_in"];
+
+    public static IEndpointRouteBuilder MapMessagingCampaignEndpoints(this IEndpointRouteBuilder app)
+    {
+        var group = app.MapGroup("/api/v1/messaging/campaigns")
+            .RequireAuthorization()
+            .RequireActiveMember();
+
+        group.MapGet("/", List).RequirePermission("customers:view");
+        group.MapPost("/", Create).RequirePermission("customers:edit", "organization:manage");
+        group.MapGet("/{id:guid}", Get).RequirePermission("customers:view");
+        group.MapPost("/{id:guid}/preview", Preview).RequirePermission("customers:view");
+        group.MapPost("/{id:guid}/send", Send).RequirePermission("customers:edit", "organization:manage");
+        group.MapGet("/{id:guid}/recipients", Recipients).RequirePermission("customers:view");
+        group.MapPost("/{id:guid}/retry-failed", RetryFailed).RequirePermission("customers:edit", "organization:manage");
+
+        return app;
+    }
+
+    private static async Task<bool> ActiveAsync(NpgsqlConnection connection, Guid orgId, CancellationToken ct) =>
+        await BrandedMessaging.IsActiveAsync(connection, orgId, ct).ConfigureAwait(false);
+
+    private static async Task<IResult> List(
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
+        {
+            return BrandedMessaging.NotActive();
+        }
+
+        await using var cmd = new NpgsqlCommand("""
+            select id, name, channel_mode, status, total_recipients, sent_count, delivered_count,
+                   failed_count, skipped_count, created_at, started_at, completed_at
+            from public.messaging_campaigns
+            where organization_id = @org
+            order by created_at desc
+            limit 100
+            """, connection);
+        cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
+        var rows = new List<object>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(new
+            {
+                id = reader.GetGuid(0),
+                name = reader.GetString(1),
+                channelMode = reader.GetString(2),
+                status = reader.GetString(3),
+                totalRecipients = reader.GetInt32(4),
+                sentCount = reader.GetInt32(5),
+                deliveredCount = reader.GetInt32(6),
+                failedCount = reader.GetInt32(7),
+                skippedCount = reader.GetInt32(8),
+                createdAt = reader.GetDateTime(9),
+                startedAt = reader.IsDBNull(10) ? (DateTime?)null : reader.GetDateTime(10),
+                completedAt = reader.IsDBNull(11) ? (DateTime?)null : reader.GetDateTime(11),
+            });
+        }
+
+        return Results.Ok(rows);
+    }
+
+    private static async Task<IResult> Create(
+        [FromBody] CreateMessagingCampaignRequest request,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
+        {
+            return BrandedMessaging.NotActive();
+        }
+
+        var channel = request.ChannelMode?.Trim().ToLowerInvariant() ?? "";
+        if (channel is not ("push" or "whatsapp" or "both"))
+        {
+            return Results.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["channelMode"] = ["Must be push, whatsapp, or both."],
+            });
+        }
+
+        var name = string.IsNullOrWhiteSpace(request.Name)
+            ? $"Campaign {DateTime.UtcNow:yyyy-MM-dd HH:mm}"
+            : request.Name.Trim();
+        var segment = string.IsNullOrWhiteSpace(request.Segment) ? "all" : request.Segment.Trim();
+        if (!Segments.Contains(segment))
+        {
+            return Results.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["segment"] = ["Must be all, no_order, unreachable, or marketing_opted_in."],
+            });
+        }
+
+        if (channel is "push" or "both"
+            && (string.IsNullOrWhiteSpace(request.PushTitle) || string.IsNullOrWhiteSpace(request.PushBody)))
+        {
+            return Results.ValidationProblem(new Dictionary<string, string[]>
+            {
+                ["push"] = ["Push title and body are required for push campaigns."],
+            });
+        }
+
+        Guid? actor = OrganizationAuthorization.CallerId(user);
+        var filterJson = JsonSerializer.Serialize(new { segment, search = request.Search });
+        await using var cmd = new NpgsqlCommand("""
+            insert into public.messaging_campaigns (
+                organization_id, name, created_by, channel_mode, audience_filter_json,
+                push_title, push_body, push_image_url, push_deeplink,
+                template_id, template_variables_json, quiet_hours_override)
+            values (
+                @org, @name, @actor, @channel, @filter::jsonb,
+                @push_title, @push_body, @push_image, @push_deeplink,
+                @template_id, @template_vars::jsonb, @quiet_override)
+            returning id
+            """, connection);
+        cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
+        cmd.Parameters.AddWithValue("name", name);
+        cmd.Parameters.AddWithValue("actor", (object?)actor ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("channel", channel);
+        cmd.Parameters.AddWithValue("filter", filterJson);
+        cmd.Parameters.AddWithValue("push_title", (object?)request.PushTitle?.Trim() ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("push_body", (object?)request.PushBody?.Trim() ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("push_image", (object?)request.PushImageUrl?.Trim() ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("push_deeplink", (object?)request.PushDeeplink?.Trim() ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("template_id", (object?)request.TemplateId ?? DBNull.Value);
+        cmd.Parameters.AddWithValue(
+            "template_vars",
+            request.TemplateVariables is null
+                ? DBNull.Value
+                : JsonSerializer.Serialize(request.TemplateVariables));
+        cmd.Parameters.AddWithValue("quiet_override", request.QuietHoursOverride == true);
+        var id = (Guid)(await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        return Results.Created($"/api/v1/messaging/campaigns/{id}", new { id });
+    }
+
+    private static async Task<IResult> Get(
+        Guid id,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
+        {
+            return BrandedMessaging.NotActive();
+        }
+
+        await using var cmd = new NpgsqlCommand("""
+            select id, name, channel_mode, status, audience_filter_json::text,
+                   push_title, push_body, push_deeplink, template_id,
+                   total_recipients, sent_count, delivered_count, failed_count, skipped_count,
+                   created_at, started_at, completed_at, quiet_hours_override
+            from public.messaging_campaigns
+            where id = @id and organization_id = @org
+            """, connection);
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return Results.NotFound();
+        }
+
+        return Results.Ok(new
+        {
+            id = reader.GetGuid(0),
+            name = reader.GetString(1),
+            channelMode = reader.GetString(2),
+            status = reader.GetString(3),
+            audienceFilterJson = reader.GetString(4),
+            pushTitle = reader.IsDBNull(5) ? null : reader.GetString(5),
+            pushBody = reader.IsDBNull(6) ? null : reader.GetString(6),
+            pushDeeplink = reader.IsDBNull(7) ? null : reader.GetString(7),
+            templateId = reader.IsDBNull(8) ? (Guid?)null : reader.GetGuid(8),
+            totalRecipients = reader.GetInt32(9),
+            sentCount = reader.GetInt32(10),
+            deliveredCount = reader.GetInt32(11),
+            failedCount = reader.GetInt32(12),
+            skippedCount = reader.GetInt32(13),
+            createdAt = reader.GetDateTime(14),
+            startedAt = reader.IsDBNull(15) ? (DateTime?)null : reader.GetDateTime(15),
+            completedAt = reader.IsDBNull(16) ? (DateTime?)null : reader.GetDateTime(16),
+            quietHoursOverride = reader.GetBoolean(17),
+        });
+    }
+
+    private static async Task<IResult> Preview(
+        Guid id,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] MicroFarmDbContext db,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
+        {
+            return BrandedMessaging.NotActive();
+        }
+
+        var campaign = await LoadCampaignAsync(connection, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false);
+        if (campaign is null)
+        {
+            return Results.NotFound();
+        }
+
+        var counts = await CountAudienceAsync(connection, tenant.FarmId.Value, campaign, cancellationToken)
+            .ConfigureAwait(false);
+        var tier = await LoadWhatsAppTierAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false);
+        var used = await CountWhatsAppUniqueLast24hAsync(connection, tenant.FarmId.Value, cancellationToken)
+            .ConfigureAwait(false);
+        var tierLimit = BrandedMessaging.ParseTierLimit(tier);
+        var remaining = Math.Max(0, tierLimit == int.MaxValue ? int.MaxValue : tierLimit - used);
+        var wouldExceed = campaign.ChannelMode is "whatsapp" or "both"
+            && counts.WhatsApp > remaining;
+
+        var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
+        var farmLocal = FarmClock.LocalTimeInZone(DateTimeOffset.UtcNow, zones.Organization);
+        var quiet = BrandedMessaging.InQuietHours(farmLocal) && !campaign.QuietHoursOverride;
+
+        return Results.Ok(new
+        {
+            total = counts.Total,
+            push = counts.Push,
+            whatsapp = counts.WhatsApp,
+            unreachable = counts.Unreachable,
+            exceedsRecipientCap = counts.Total > BrandedMessaging.MaxRecipientsPerCampaign,
+            recipientCap = BrandedMessaging.MaxRecipientsPerCampaign,
+            whatsappTier = tier,
+            whatsappTierLimit = tierLimit == int.MaxValue ? null : (int?)tierLimit,
+            whatsappUsedLast24h = used,
+            whatsappRemaining = remaining == int.MaxValue ? null : (int?)remaining,
+            whatsappWouldExceedTier = wouldExceed,
+            quietHoursBlocked = quiet,
+            farmLocalHour = farmLocal.Hour,
+        });
+    }
+
+    private static async Task<IResult> Send(
+        Guid id,
+        [FromBody] SendMessagingCampaignRequest? request,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] MicroFarmDbContext db,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
+        {
+            return BrandedMessaging.NotActive();
+        }
+
+        await using var tx = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var campaign = await LoadCampaignAsync(connection, tenant.FarmId.Value, id, cancellationToken, tx)
+            .ConfigureAwait(false);
+        if (campaign is null)
+        {
+            return Results.NotFound();
+        }
+
+        if (campaign.Status is not "draft" and not "failed")
+        {
+            return Results.Conflict(new { error = "Only draft or failed campaigns can be sent." });
+        }
+
+        if (request?.QuietHoursOverride == true)
+        {
+            await using var ovr = new NpgsqlCommand("""
+                update public.messaging_campaigns set quiet_hours_override = true
+                where id = @id and organization_id = @org
+                """, connection, tx);
+            ovr.Parameters.AddWithValue("id", id);
+            ovr.Parameters.AddWithValue("org", tenant.FarmId.Value);
+            await ovr.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            campaign = campaign with { QuietHoursOverride = true };
+        }
+
+        var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
+        var farmLocal = FarmClock.LocalTimeInZone(DateTimeOffset.UtcNow, zones.Organization);
+        if (BrandedMessaging.InQuietHours(farmLocal) && !campaign.QuietHoursOverride)
+        {
+            return Results.Json(
+                new
+                {
+                    error = "Marketing sends are blocked outside 08:00–21:00 farm time. Pass quietHoursOverride to send anyway.",
+                    farmLocalHour = farmLocal.Hour,
+                },
+                statusCode: StatusCodes.Status409Conflict);
+        }
+
+        var counts = await CountAudienceAsync(connection, tenant.FarmId.Value, campaign, cancellationToken, tx)
+            .ConfigureAwait(false);
+        if (counts.Total > BrandedMessaging.MaxRecipientsPerCampaign)
+        {
+            return Results.Json(
+                new
+                {
+                    error = $"Campaign exceeds the {BrandedMessaging.MaxRecipientsPerCampaign} recipient cap.",
+                    total = counts.Total,
+                },
+                statusCode: StatusCodes.Status409Conflict);
+        }
+
+        if (campaign.ChannelMode is "whatsapp" or "both")
+        {
+            var tier = await LoadWhatsAppTierAsync(connection, tenant.FarmId.Value, cancellationToken, tx)
+                .ConfigureAwait(false);
+            var used = await CountWhatsAppUniqueLast24hAsync(connection, tenant.FarmId.Value, cancellationToken, tx)
+                .ConfigureAwait(false);
+            var limit = BrandedMessaging.ParseTierLimit(tier);
+            var remaining = limit == int.MaxValue ? int.MaxValue : Math.Max(0, limit - used);
+            if (counts.WhatsApp > remaining)
+            {
+                return Results.Json(
+                    new
+                    {
+                        error = $"Your WhatsApp tier allows {limit} unique customers per 24h. This campaign has {counts.WhatsApp}.",
+                        tierLimit = limit,
+                        usedLast24h = used,
+                        campaignWhatsApp = counts.WhatsApp,
+                    },
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+        }
+
+        var scope = BrandedMessaging.AppScope(tenant.FarmId.Value);
+        var users = await ListAudienceUserIdsAsync(connection, tenant.FarmId.Value, campaign, cancellationToken, tx)
+            .ConfigureAwait(false);
+
+        foreach (var userId in users)
+        {
+            if (campaign.ChannelMode is "push" or "both")
+            {
+                await InsertRecipientAsync(connection, tx, id, tenant.FarmId.Value, userId, "push", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (campaign.ChannelMode is "whatsapp" or "both")
+            {
+                await InsertRecipientAsync(connection, tx, id, tenant.FarmId.Value, userId, "whatsapp", cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        await using var upd = new NpgsqlCommand("""
+            update public.messaging_campaigns
+            set status = 'sending',
+                started_at = now(),
+                total_recipients = (select count(*)::int from public.messaging_campaign_recipients where campaign_id = @id)
+            where id = @id and organization_id = @org
+            """, connection, tx);
+        upd.Parameters.AddWithValue("id", id);
+        upd.Parameters.AddWithValue("org", tenant.FarmId.Value);
+        await upd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+
+        // Materialise addresses and skip ineligible at send time.
+        await ApplySendTimeGuardsAsync(connection, tx, id, tenant.FarmId.Value, scope, cancellationToken)
+            .ConfigureAwait(false);
+
+        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return Results.Accepted($"/api/v1/messaging/campaigns/{id}", new { id, status = "sending" });
+    }
+
+    private static async Task<IResult> Recipients(
+        Guid id,
+        [FromQuery] string? state,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
+        {
+            return BrandedMessaging.NotActive();
+        }
+
+        var stateFilter = string.IsNullOrWhiteSpace(state) ? "" : " and r.state = @state";
+        await using var cmd = new NpgsqlCommand($"""
+            select r.id, r.user_id, c.name, c.phone, r.channel, r.state, r.skip_reason,
+                   r.error_code, r.error_message, r.sent_at, r.delivered_at
+            from public.messaging_campaign_recipients r
+            join public.shiso_customers c on c.user_id = r.user_id
+            where r.campaign_id = @id and r.organization_id = @org
+            {stateFilter}
+            order by r.queued_at
+            limit 500
+            """, connection);
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
+        if (!string.IsNullOrWhiteSpace(state))
+        {
+            cmd.Parameters.AddWithValue("state", state.Trim());
+        }
+
+        var rows = new List<object>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(new
+            {
+                id = reader.GetGuid(0),
+                userId = reader.GetGuid(1),
+                name = reader.IsDBNull(2) ? null : reader.GetString(2),
+                phone = reader.IsDBNull(3) ? null : reader.GetString(3),
+                channel = reader.GetString(4),
+                state = reader.GetString(5),
+                skipReason = reader.IsDBNull(6) ? null : reader.GetString(6),
+                errorCode = reader.IsDBNull(7) ? null : reader.GetString(7),
+                errorMessage = reader.IsDBNull(8) ? null : reader.GetString(8),
+                sentAt = reader.IsDBNull(9) ? (DateTime?)null : reader.GetDateTime(9),
+                deliveredAt = reader.IsDBNull(10) ? (DateTime?)null : reader.GetDateTime(10),
+            });
+        }
+
+        return Results.Ok(rows);
+    }
+
+    private static async Task<IResult> RetryFailed(
+        Guid id,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
+        {
+            return BrandedMessaging.NotActive();
+        }
+
+        await using var cmd = new NpgsqlCommand("""
+            update public.messaging_campaign_recipients
+            set state = 'queued',
+                skip_reason = null,
+                error_code = null,
+                error_message = null,
+                claimed_until = null,
+                sending_at = null
+            where campaign_id = @id
+              and organization_id = @org
+              and state = 'failed';
+
+            update public.messaging_campaigns
+            set status = 'sending', completed_at = null
+            where id = @id and organization_id = @org
+              and exists (
+                  select 1 from public.messaging_campaign_recipients
+                  where campaign_id = @id and state = 'queued'
+              )
+            """, connection);
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        return Results.Accepted($"/api/v1/messaging/campaigns/{id}", new { id });
+    }
+
+    private static async Task InsertRecipientAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction tx,
+        Guid campaignId,
+        Guid orgId,
+        Guid userId,
+        string channel,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            insert into public.messaging_campaign_recipients (
+                campaign_id, organization_id, user_id, channel, state)
+            values (@campaign, @org, @user, @channel, 'queued')
+            on conflict (campaign_id, user_id, channel) do nothing
+            """, connection, tx);
+        cmd.Parameters.AddWithValue("campaign", campaignId);
+        cmd.Parameters.AddWithValue("org", orgId);
+        cmd.Parameters.AddWithValue("user", userId);
+        cmd.Parameters.AddWithValue("channel", channel);
+        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ApplySendTimeGuardsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction tx,
+        Guid campaignId,
+        Guid orgId,
+        string scope,
+        CancellationToken cancellationToken)
+    {
+        // Push: resolve token or skip.
+        await using (var push = new NpgsqlCommand("""
+            update public.messaging_campaign_recipients r
+            set resolved_address = t.token
+            from public.app_device_tokens t
+            where r.campaign_id = @campaign
+              and r.channel = 'push'
+              and r.state = 'queued'
+              and t.user_id = r.user_id
+              and t.app_scope = @scope
+              and t.invalidated_at is null
+              and t.permission = 'granted'
+              and t.last_seen_at >= now() - make_interval(days => @stale_days)
+            """, connection, tx))
+        {
+            push.Parameters.AddWithValue("campaign", campaignId);
+            push.Parameters.AddWithValue("scope", scope);
+            push.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
+            await push.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await using (var skipPush = new NpgsqlCommand("""
+            update public.messaging_campaign_recipients r
+            set state = 'skipped',
+                skip_reason = case
+                    when exists (
+                        select 1 from public.app_device_tokens t
+                        where t.user_id = r.user_id and t.app_scope = @scope
+                          and t.invalidated_at is null and t.permission = 'denied'
+                    ) then 'permission_denied'
+                    else 'no_token'
+                end
+            where r.campaign_id = @campaign and r.channel = 'push' and r.state = 'queued'
+              and r.resolved_address is null
+            """, connection, tx))
+        {
+            skipPush.Parameters.AddWithValue("campaign", campaignId);
+            skipPush.Parameters.AddWithValue("scope", scope);
+            await skipPush.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        // WhatsApp: phone + consent + suppression.
+        await using (var wa = new NpgsqlCommand("""
+            update public.messaging_campaign_recipients r
+            set resolved_address = c.phone
+            from public.shiso_customers c
+            join public.app_accounts a on a.user_id = c.user_id and a.app_id = @scope
+            where r.campaign_id = @campaign
+              and r.channel = 'whatsapp'
+              and r.state = 'queued'
+              and c.user_id = r.user_id
+              and c.phone is not null
+              and a.marketing_consent_at is not null
+              and a.marketing_opted_out_at is null
+              and not exists (
+                  select 1 from public.messaging_suppressions s
+                  where s.organization_id = @org and s.phone_e164 = c.phone
+              )
+            """, connection, tx))
+        {
+            wa.Parameters.AddWithValue("campaign", campaignId);
+            wa.Parameters.AddWithValue("scope", scope);
+            wa.Parameters.AddWithValue("org", orgId);
+            await wa.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await using (var skipWa = new NpgsqlCommand("""
+            update public.messaging_campaign_recipients r
+            set state = 'skipped',
+                skip_reason = case
+                    when exists (
+                        select 1 from public.shiso_customers c
+                        join public.messaging_suppressions s
+                          on s.organization_id = @org and s.phone_e164 = c.phone
+                        where c.user_id = r.user_id
+                    ) or exists (
+                        select 1 from public.app_accounts a
+                        where a.user_id = r.user_id and a.app_id = @scope
+                          and a.marketing_opted_out_at is not null
+                    ) then 'opted_out'
+                    when exists (
+                        select 1 from public.app_accounts a
+                        where a.user_id = r.user_id and a.app_id = @scope
+                          and a.marketing_consent_at is null
+                    ) then 'no_consent'
+                    when not exists (
+                        select 1 from public.shiso_customers c
+                        where c.user_id = r.user_id and c.phone is not null
+                    ) then 'invalid_phone'
+                    else 'no_whatsapp_connection'
+                end
+            where r.campaign_id = @campaign and r.channel = 'whatsapp' and r.state = 'queued'
+              and r.resolved_address is null
+            """, connection, tx))
+        {
+            skipWa.Parameters.AddWithValue("campaign", campaignId);
+            skipWa.Parameters.AddWithValue("scope", scope);
+            skipWa.Parameters.AddWithValue("org", orgId);
+            await skipWa.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await using var counts = new NpgsqlCommand("""
+            update public.messaging_campaigns c
+            set skipped_count = (
+                    select count(*)::int from public.messaging_campaign_recipients
+                    where campaign_id = c.id and state = 'skipped'),
+                total_recipients = (
+                    select count(*)::int from public.messaging_campaign_recipients
+                    where campaign_id = c.id)
+            where c.id = @campaign
+            """, connection, tx);
+        counts.Parameters.AddWithValue("campaign", campaignId);
+        await counts.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<CampaignRow?> LoadCampaignAsync(
+        NpgsqlConnection connection,
+        Guid orgId,
+        Guid id,
+        CancellationToken cancellationToken,
+        NpgsqlTransaction? tx = null)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select id, channel_mode, status, audience_filter_json::text, quiet_hours_override,
+                   push_title, push_body, push_deeplink, template_id, template_variables_json::text
+            from public.messaging_campaigns
+            where id = @id and organization_id = @org
+            """, connection, tx);
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("org", orgId);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        var filter = JsonDocument.Parse(reader.GetString(3));
+        var segment = filter.RootElement.TryGetProperty("segment", out var seg)
+            ? seg.GetString() ?? "all"
+            : "all";
+        var search = filter.RootElement.TryGetProperty("search", out var s) ? s.GetString() : null;
+        return new CampaignRow(
+            reader.GetGuid(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            segment,
+            search,
+            reader.GetBoolean(4),
+            reader.IsDBNull(5) ? null : reader.GetString(5),
+            reader.IsDBNull(6) ? null : reader.GetString(6),
+            reader.IsDBNull(7) ? null : reader.GetString(7),
+            reader.IsDBNull(8) ? null : reader.GetGuid(8),
+            reader.IsDBNull(9) ? null : reader.GetString(9));
+    }
+
+    private static async Task<(int Total, int Push, int WhatsApp, int Unreachable)> CountAudienceAsync(
+        NpgsqlConnection connection,
+        Guid orgId,
+        CampaignRow campaign,
+        CancellationToken cancellationToken,
+        NpgsqlTransaction? tx = null)
+    {
+        var users = await ListAudienceUserIdsAsync(connection, orgId, campaign, cancellationToken, tx)
+            .ConfigureAwait(false);
+        var scope = BrandedMessaging.AppScope(orgId);
+        var push = 0;
+        var wa = 0;
+        foreach (var userId in users)
+        {
+            await using var p = new NpgsqlCommand("""
+                select exists (
+                    select 1 from public.app_device_tokens
+                    where user_id = @user and app_scope = @scope and invalidated_at is null
+                      and permission = 'granted'
+                      and last_seen_at >= now() - make_interval(days => @stale)
+                ),
+                exists (
+                    select 1
+                    from public.shiso_customers c
+                    join public.app_accounts a on a.user_id = c.user_id and a.app_id = @scope
+                    where c.user_id = @user
+                      and c.phone is not null
+                      and a.marketing_consent_at is not null
+                      and a.marketing_opted_out_at is null
+                      and not exists (
+                          select 1 from public.messaging_suppressions s
+                          where s.organization_id = @org and s.phone_e164 = c.phone
+                      )
+                )
+                """, connection, tx);
+            p.Parameters.AddWithValue("user", userId);
+            p.Parameters.AddWithValue("scope", scope);
+            p.Parameters.AddWithValue("org", orgId);
+            p.Parameters.AddWithValue("stale", BrandedMessaging.TokenStaleDays);
+            await using var reader = await p.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            var hasPush = reader.GetBoolean(0);
+            var hasWa = reader.GetBoolean(1);
+            if (hasPush)
+            {
+                push++;
+            }
+
+            if (hasWa)
+            {
+                wa++;
+            }
+        }
+
+        var unreachable = campaign.ChannelMode switch
+        {
+            "push" => Math.Max(0, users.Count - push),
+            "whatsapp" => Math.Max(0, users.Count - wa),
+            _ => Math.Max(0, users.Count - Math.Max(push, wa)),
+        };
+
+        return (users.Count, push, wa, unreachable);
+    }
+
+    private static async Task<List<Guid>> ListAudienceUserIdsAsync(
+        NpgsqlConnection connection,
+        Guid orgId,
+        CampaignRow campaign,
+        CancellationToken cancellationToken,
+        NpgsqlTransaction? tx = null)
+    {
+        var scope = BrandedMessaging.AppScope(orgId);
+        var filter = campaign.Segment switch
+        {
+            "no_order" => " and a.orders_count = 0",
+            "marketing_opted_in" => " and a.marketing_consent_at is not null and a.marketing_opted_out_at is null",
+            "unreachable" => """
+                 and not exists (
+                     select 1 from public.app_device_tokens t
+                     where t.user_id = a.user_id and t.app_scope = @scope
+                       and t.invalidated_at is null and t.permission = 'granted'
+                       and t.last_seen_at >= now() - make_interval(days => @stale)
+                 )
+                 and (
+                     c.phone is null or a.marketing_opted_out_at is not null
+                     or exists (
+                         select 1 from public.messaging_suppressions s
+                         where s.organization_id = @org and s.phone_e164 = c.phone
+                     )
+                 )
+                """,
+            _ => "",
+        };
+        var searchSql = string.IsNullOrWhiteSpace(campaign.Search)
+            ? ""
+            : " and (c.name ilike @q or c.phone ilike @q)";
+        await using var cmd = new NpgsqlCommand($"""
+            select a.user_id
+            from public.app_accounts a
+            join public.shiso_customers c on c.user_id = a.user_id
+            where a.app_id = @scope
+            {filter}
+            {searchSql}
+            order by a.created_at desc
+            limit {BrandedMessaging.MaxRecipientsPerCampaign + 1}
+            """, connection, tx);
+        cmd.Parameters.AddWithValue("scope", scope);
+        cmd.Parameters.AddWithValue("org", orgId);
+        cmd.Parameters.AddWithValue("stale", BrandedMessaging.TokenStaleDays);
+        if (!string.IsNullOrWhiteSpace(campaign.Search))
+        {
+            cmd.Parameters.AddWithValue("q", "%" + campaign.Search.Trim() + "%");
+        }
+
+        var ids = new List<Guid>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            ids.Add(reader.GetGuid(0));
+        }
+
+        return ids;
+    }
+
+    private static async Task<string?> LoadWhatsAppTierAsync(
+        NpgsqlConnection connection,
+        Guid orgId,
+        CancellationToken cancellationToken,
+        NpgsqlTransaction? tx = null)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select messaging_limit_tier from public.whatsapp_connections
+            where organization_id = @org
+            """, connection, tx);
+        cmd.Parameters.AddWithValue("org", orgId);
+        return await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+    }
+
+    private static async Task<int> CountWhatsAppUniqueLast24hAsync(
+        NpgsqlConnection connection,
+        Guid orgId,
+        CancellationToken cancellationToken,
+        NpgsqlTransaction? tx = null)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select count(distinct user_id)::int
+            from public.messaging_campaign_recipients
+            where organization_id = @org
+              and channel = 'whatsapp'
+              and state in ('sent', 'delivered', 'read', 'sending')
+              and coalesce(sent_at, sending_at, queued_at) >= now() - interval '24 hours'
+            """, connection, tx);
+        cmd.Parameters.AddWithValue("org", orgId);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
+    }
+
+    private sealed record CampaignRow(
+        Guid Id,
+        string ChannelMode,
+        string Status,
+        string Segment,
+        string? Search,
+        bool QuietHoursOverride,
+        string? PushTitle,
+        string? PushBody,
+        string? PushDeeplink,
+        Guid? TemplateId,
+        string? TemplateVariablesJson);
+}
+
+public sealed record CreateMessagingCampaignRequest(
+    string? Name,
+    string? ChannelMode,
+    string? Segment,
+    string? Search,
+    string? PushTitle,
+    string? PushBody,
+    string? PushImageUrl,
+    string? PushDeeplink,
+    Guid? TemplateId,
+    IReadOnlyDictionary<string, string>? TemplateVariables,
+    bool? QuietHoursOverride);
+
+public sealed record SendMessagingCampaignRequest(bool? QuietHoursOverride);

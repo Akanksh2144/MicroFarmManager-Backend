@@ -27,7 +27,30 @@ public interface IWhatsAppClient
 
     /// <returns>The WhatsApp message id (wamid) of the sent message.</returns>
     Task<string> SendTextAsync(string phoneNumberId, string accessToken, string to, string body, CancellationToken cancellationToken);
+
+    /// <returns>The WhatsApp message id (wamid) of the sent template message.</returns>
+    Task<string> SendTemplateAsync(
+        string phoneNumberId,
+        string accessToken,
+        string to,
+        string templateName,
+        string languageCode,
+        IReadOnlyList<object> bodyParameters,
+        CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<WhatsAppTemplateInfo>> ListTemplatesAsync(
+        string wabaId,
+        string accessToken,
+        CancellationToken cancellationToken);
 }
+
+public sealed record WhatsAppTemplateInfo(
+    string MetaTemplateId,
+    string Name,
+    string Language,
+    string? Category,
+    string Status,
+    string ComponentsJson);
 
 public sealed class WhatsAppClient(HttpClient http, IConfiguration configuration) : IWhatsAppClient
 {
@@ -62,8 +85,79 @@ public sealed class WhatsAppClient(HttpClient http, IConfiguration configuration
                 text = new { preview_url = false, body },
             }),
         };
-        using var response = await SendAsync(request, accessToken, cancellationToken);
-        var json = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+        return await ReadMessageIdAsync(request, accessToken, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<string> SendTemplateAsync(
+        string phoneNumberId,
+        string accessToken,
+        string to,
+        string templateName,
+        string languageCode,
+        IReadOnlyList<object> bodyParameters,
+        CancellationToken cancellationToken)
+    {
+        var components = bodyParameters.Count == 0
+            ? Array.Empty<object>()
+            : new object[] { new { type = "body", parameters = bodyParameters } };
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"https://graph.facebook.com/{_version}/{Uri.EscapeDataString(phoneNumberId)}/messages")
+        {
+            Content = JsonContent.Create(new
+            {
+                messaging_product = "whatsapp",
+                to,
+                type = "template",
+                template = new
+                {
+                    name = templateName,
+                    language = new { code = languageCode },
+                    components,
+                },
+            }),
+        };
+        return await ReadMessageIdAsync(request, accessToken, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<WhatsAppTemplateInfo>> ListTemplatesAsync(
+        string wabaId,
+        string accessToken,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(
+            HttpMethod.Get,
+            $"https://graph.facebook.com/{_version}/{Uri.EscapeDataString(wabaId)}/message_templates?limit=100");
+        using var response = await SendAsync(request, accessToken, cancellationToken).ConfigureAwait(false);
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken).ConfigureAwait(false);
+        var list = new List<WhatsAppTemplateInfo>();
+        if (!json.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+        {
+            return list;
+        }
+
+        foreach (var item in data.EnumerateArray())
+        {
+            var id = item.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
+            var name = item.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? "" : "";
+            var language = item.TryGetProperty("language", out var langEl) ? langEl.GetString() ?? "" : "";
+            var category = item.TryGetProperty("category", out var catEl) ? catEl.GetString() : null;
+            var status = item.TryGetProperty("status", out var stEl)
+                ? (stEl.GetString() ?? "pending").ToLowerInvariant()
+                : "pending";
+            list.Add(new WhatsAppTemplateInfo(id, name, language, category, status, item.GetRawText()));
+        }
+
+        return list;
+    }
+
+    private async Task<string> ReadMessageIdAsync(
+        HttpRequestMessage request,
+        string accessToken,
+        CancellationToken cancellationToken)
+    {
+        using var response = await SendAsync(request, accessToken, cancellationToken).ConfigureAwait(false);
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken).ConfigureAwait(false);
         if (json.TryGetProperty("messages", out var messages)
             && messages.ValueKind == JsonValueKind.Array
             && messages.GetArrayLength() > 0
