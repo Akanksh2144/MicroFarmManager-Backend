@@ -122,6 +122,17 @@ public static class MessagingCampaignEndpoints
             });
         }
 
+        if (channel is "push" or "both")
+        {
+            var readiness = await BrandedMessaging
+                .LoadPushReadinessAsync(connection, tenant.FarmId.Value, cancellationToken)
+                .ConfigureAwait(false);
+            if (!readiness.PushReady)
+            {
+                return BrandedMessaging.PushNotReady(readiness);
+            }
+        }
+
         Guid? actor = OrganizationAuthorization.CallerId(user);
         var filterJson = JsonSerializer.Serialize(new { segment, search = request.Search });
         await using var cmd = new NpgsqlCommand("""
@@ -225,7 +236,15 @@ public static class MessagingCampaignEndpoints
             return Results.NotFound();
         }
 
-        var counts = await CountAudienceAsync(connection, tenant.FarmId.Value, campaign, cancellationToken)
+        var pushReadiness = await BrandedMessaging
+            .LoadPushReadinessAsync(connection, tenant.FarmId.Value, cancellationToken)
+            .ConfigureAwait(false);
+        var counts = await CountAudienceAsync(
+                connection,
+                tenant.FarmId.Value,
+                campaign,
+                pushReadiness.Platforms,
+                cancellationToken)
             .ConfigureAwait(false);
         var tier = await LoadWhatsAppTierAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false);
         var used = await CountWhatsAppUniqueLast24hAsync(connection, tenant.FarmId.Value, cancellationToken)
@@ -285,6 +304,18 @@ public static class MessagingCampaignEndpoints
             return Results.Conflict(new { error = "Only draft or failed campaigns can be sent." });
         }
 
+        BrandedMessaging.PushPlatformReadiness? pushReadiness = null;
+        if (campaign.ChannelMode is "push" or "both")
+        {
+            pushReadiness = await BrandedMessaging
+                .LoadPushReadinessAsync(connection, tenant.FarmId.Value, cancellationToken, tx)
+                .ConfigureAwait(false);
+            if (!pushReadiness.PushReady)
+            {
+                return BrandedMessaging.PushNotReady(pushReadiness);
+            }
+        }
+
         if (request?.QuietHoursOverride == true)
         {
             await using var ovr = new NpgsqlCommand("""
@@ -310,7 +341,13 @@ public static class MessagingCampaignEndpoints
                 statusCode: StatusCodes.Status409Conflict);
         }
 
-        var counts = await CountAudienceAsync(connection, tenant.FarmId.Value, campaign, cancellationToken, tx)
+        var counts = await CountAudienceAsync(
+                connection,
+                tenant.FarmId.Value,
+                campaign,
+                pushReadiness?.Platforms ?? ["ios", "android"],
+                cancellationToken,
+                tx)
             .ConfigureAwait(false);
         if (counts.Total > BrandedMessaging.MaxRecipientsPerCampaign)
         {
@@ -376,7 +413,14 @@ public static class MessagingCampaignEndpoints
         await upd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
         // Materialise addresses and skip ineligible at send time.
-        await ApplySendTimeGuardsAsync(connection, tx, id, tenant.FarmId.Value, scope, cancellationToken)
+        await ApplySendTimeGuardsAsync(
+                connection,
+                tx,
+                id,
+                tenant.FarmId.Value,
+                scope,
+                pushReadiness?.Platforms ?? ["ios", "android"],
+                cancellationToken)
             .ConfigureAwait(false);
 
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -503,9 +547,10 @@ public static class MessagingCampaignEndpoints
         Guid campaignId,
         Guid orgId,
         string scope,
+        string[] pushPlatforms,
         CancellationToken cancellationToken)
     {
-        // Push: resolve token or skip.
+        // Push: resolve token or skip (only platforms the farm declared).
         await using (var push = new NpgsqlCommand("""
             update public.messaging_campaign_recipients r
             set resolved_address = t.token
@@ -515,6 +560,7 @@ public static class MessagingCampaignEndpoints
               and r.state = 'queued'
               and t.user_id = r.user_id
               and t.app_scope = @scope
+              and t.platform = any(@platforms)
               and t.invalidated_at is null
               and t.permission = 'granted'
               and t.last_seen_at >= now() - make_interval(days => @stale_days)
@@ -522,6 +568,7 @@ public static class MessagingCampaignEndpoints
         {
             push.Parameters.AddWithValue("campaign", campaignId);
             push.Parameters.AddWithValue("scope", scope);
+            push.Parameters.AddWithValue("platforms", pushPlatforms);
             push.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
             await push.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -664,6 +711,7 @@ public static class MessagingCampaignEndpoints
         NpgsqlConnection connection,
         Guid orgId,
         CampaignRow campaign,
+        string[] pushPlatforms,
         CancellationToken cancellationToken,
         NpgsqlTransaction? tx = null)
     {
@@ -679,6 +727,7 @@ public static class MessagingCampaignEndpoints
                     select 1 from public.app_device_tokens
                     where user_id = @user and app_scope = @scope and invalidated_at is null
                       and permission = 'granted'
+                      and platform = any(@platforms)
                       and last_seen_at >= now() - make_interval(days => @stale)
                 ),
                 exists (
@@ -698,6 +747,7 @@ public static class MessagingCampaignEndpoints
             p.Parameters.AddWithValue("user", userId);
             p.Parameters.AddWithValue("scope", scope);
             p.Parameters.AddWithValue("org", orgId);
+            p.Parameters.AddWithValue("platforms", pushPlatforms);
             p.Parameters.AddWithValue("stale", BrandedMessaging.TokenStaleDays);
             await using var reader = await p.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
