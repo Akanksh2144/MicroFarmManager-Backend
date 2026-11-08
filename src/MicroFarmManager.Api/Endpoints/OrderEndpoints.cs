@@ -1304,11 +1304,14 @@ public sealed record OrderSummaryResponse(
         linesSetAside);
 }
 
-/// <summary>A product line. The delivery fee line is never sent as a line; it is the order's <c>DeliveryFee</c>.</summary>
+/// <summary>
+/// A product line. The delivery fee line is never sent as a line; it is the order's <c>DeliveryFee</c>.
+/// <see cref="ProductId"/> is null when the line is a note, such as a spreadsheet stop's pack text.
+/// </summary>
 public sealed record OrderLineResponse(
     Guid Id,
     short LineNumber,
-    Guid ProductId,
+    Guid? ProductId,
     string ProductName,
     string ProductSku,
     int QuantityOrdered,
@@ -1325,7 +1328,7 @@ public sealed record OrderLineResponse(
     public static OrderLineResponse From(SalesOrderLineRecord record) => new(
         record.Id,
         record.LineNumber,
-        record.ProductId ?? throw new InvalidOperationException($"Sales order line {record.Id} has no product."),
+        record.ProductId,
         record.ProductName,
         record.ProductSku,
         record.QuantityOrdered,
