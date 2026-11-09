@@ -30,6 +30,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         "/api/v1/integrations/shopify/compliance",
         // Messaging tables land with the DB PR; seed + isolate once that migration is on main.
         "/api/v1/messaging",
+        // Public branded catalog: anyone may read farm A's banners/plans by org id.
+        "/api/v1/branded",
     ];
 
     [IntegrationFact]
