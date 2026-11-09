@@ -15,6 +15,40 @@ public sealed class GoogleRoutesTests
     private static readonly GeoPoint Last = new(17.448, 78.392);
 
     [Fact]
+    public async Task ABuildingNameMissedByGeocodingIsFoundAsAPlaceNearThePickup()
+    {
+        var handler = new StubHandler(url =>
+        {
+            if (url.Contains("geocode/json", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, """{"status":"ZERO_RESULTS","results":[]}""");
+            }
+
+            return Json(HttpStatusCode.OK, """{"places":[{"location":{"latitude":17.39,"longitude":78.35},"formattedAddress":"NCC Urban, Manikonda"}]}""");
+        });
+
+        var hit = await Client(handler).GeocodeAsync("T6 1705 NCC Urban", CancellationToken.None, Pickup);
+
+        Assert.NotNull(hit);
+        Assert.Equal(17.39, hit.Latitude);
+        Assert.Equal(78.35, hit.Longitude);
+        Assert.Equal("NCC Urban, Manikonda", hit.Place);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Contains("geocode/json", handler.Requests[0].Url, StringComparison.Ordinal);
+        Assert.Contains("T6%201705%20NCC%20Urban", handler.Requests[0].Url, StringComparison.Ordinal);
+        var places = handler.Requests[1];
+        Assert.Contains("places.googleapis.com/v1/places:searchText", places.Url, StringComparison.Ordinal);
+        Assert.Equal("test-maps-key", places.ApiKey);
+        Assert.Equal("places.location,places.formattedAddress", places.FieldMask);
+        Assert.Contains("\"textQuery\":\"T6 1705 NCC Urban\"", places.Body, StringComparison.Ordinal);
+        Assert.Contains("\"regionCode\":\"IN\"", places.Body, StringComparison.Ordinal);
+        Assert.Contains("\"locationBias\"", places.Body, StringComparison.Ordinal);
+        Assert.Contains("17.4065", places.Body, StringComparison.Ordinal);
+        Assert.Contains("78.3892", places.Body, StringComparison.Ordinal);
+        Assert.Contains("30000", places.Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ADrawnRoadPrefersATwoWheelerRoute()
     {
         var handler = new StubHandler(url =>
