@@ -157,6 +157,12 @@ builder.Services.AddHttpClient<IEmailSender, ResendEmailSender>(client => client
 builder.Services.AddHttpClient<IInteraktWhatsApp, InteraktWhatsApp>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHostedService<BuyerWhatsAppWorker>();
 builder.Services.AddHostedService<BuyerStatementWorker>();
+if (!builder.Services.Any(d => d.ServiceType == typeof(MicroFarmManager.Infrastructure.Push.IPushSender)))
+{
+    builder.Services.AddSingleton<MicroFarmManager.Infrastructure.Push.IPushSender, MicroFarmManager.Api.Messaging.NullPushSender>();
+}
+
+builder.Services.AddHostedService<MicroFarmManager.Api.Messaging.CampaignSendWorker>();
 builder.Services.AddHostedService<WorkerHeartbeatReporter>();
 
 // The browser client is served from a different origin, so CORS is part of the
@@ -303,6 +309,8 @@ app.MapOrganizationEndpoints();
 app.MapCatalogEndpoints();
 app.MapProductEndpoints();
 app.MapStorefrontPanelEndpoints();
+app.MapBrandedBannerEndpoints();
+app.MapBrandedAppSettingsEndpoints();
 app.MapStarterCatalogEndpoints();
 app.MapCustomerEndpoints();
 app.MapOrderEndpoints();
@@ -329,6 +337,11 @@ app.MapStripeEndpoints();
 app.MapPaymentLinkEndpoints();
 app.MapOrderPaymentEndpoints();
 app.MapWhatsAppEndpoints();
+app.MapMessagingCustomerEndpoints();
+app.MapMessagingCampaignEndpoints();
+app.MapMessagingDeviceEndpoints();
+app.MapMessagingWhatsAppTemplateEndpoints();
+app.MapMessagingApnsEndpoints();
 app.MapReferralEndpoints();
 app.MapBuyerConnectEndpoints();
 app.MapBuyerRequestEndpoints();

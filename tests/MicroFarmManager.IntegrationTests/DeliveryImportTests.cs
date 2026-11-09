@@ -10,6 +10,80 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class DeliveryImportTests(ApiFactory factory)
 {
     [IntegrationFact]
+    public async Task ImportedSheetStaysOnItsDay()
+    {
+        var farm = await factory.CreateFarmAsync("import-day");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha", "9876543210", "2 packs sunflower", 17.41, 78.36),
+            Stop("Bala", "9123456780", "1 pack radish", 17.42, 78.37),
+        ]), HttpStatusCode.OK);
+
+        var listed = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Equal(2, listed.Count);
+
+        var next = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day.AddDays(1):yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Empty(next);
+    }
+
+    [IntegrationFact]
+    public async Task ImportKeepsThePackNoteAndDoesNotCreateAProduct()
+    {
+        var farm = await factory.CreateFarmAsync("import-note");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        var imported = await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha", "9876543210", "2 packs sunflower", 17.41, 78.36),
+            Stop("Bala", "9123456780", "   ", 17.42, 78.37),
+        ]), HttpStatusCode.OK);
+        Assert.Equal(2, imported.GetProperty("created").GetInt32());
+
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.products where organization_id = @id",
+            farm.OrganizationId));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            """
+            select count(*)
+            from public.sales_order_lines l
+            join public.sales_orders o on o.id = l.sales_order_id and o.organization_id = l.organization_id
+            where o.organization_id = @id
+              and o.delivery_recipient_name = 'Asha'
+              and l.product_id is null
+              and l.product_sku = ''
+              and l.product_name = '2 packs sunflower'
+              and l.quantity_ordered = 1
+              and l.unit_price = 0
+            """,
+            farm.OrganizationId));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            """
+            select count(*)
+            from public.sales_order_lines l
+            join public.sales_orders o on o.id = l.sales_order_id and o.organization_id = l.organization_id
+            where o.organization_id = @id
+              and o.delivery_recipient_name = 'Bala'
+              and l.product_id is null
+              and l.product_name = 'Delivery stop'
+            """,
+            farm.OrganizationId));
+
+        var listed = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Equal(2, listed.Count);
+        Assert.All(listed, stop => Assert.Equal(1, stop.GetProperty("lineCount").GetInt32()));
+
+        var orderId = listed.Single(stop => stop.Text("recipientName") == "Asha").Id();
+        var detail = await farm.Client.GetExpectingOkAsync($"/api/v1/orders/{orderId}");
+        var line = Assert.Single(detail.GetProperty("lines").EnumerateArray());
+        Assert.Equal(JsonValueKind.Null, line.GetProperty("productId").ValueKind);
+        Assert.Equal("2 packs sunflower", line.GetProperty("productName").GetString());
+    }
+
+    [IntegrationFact]
     public async Task ImportCreatesPackedStopsAndReuploadReplacesOpenOnes()
     {
         var farm = await factory.CreateFarmAsync("import");

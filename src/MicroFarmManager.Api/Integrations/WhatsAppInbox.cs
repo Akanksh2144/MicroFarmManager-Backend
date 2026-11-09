@@ -62,6 +62,13 @@ public sealed partial class WhatsAppInbox(
 
     public async Task ReceiveAsync(WhatsAppConnection connection, WhatsAppInboundMessage message, CancellationToken cancellationToken)
     {
+        if (IsMarketingStop(message.Body))
+        {
+            await ApplyMarketingStopAsync(connection.OrganizationId, message.WaId, cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
         Guid requestId;
         bool created;
         await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
@@ -319,6 +326,50 @@ public sealed partial class WhatsAppInbox(
     {
         var trimmed = EndpointHelpers.TrimOrNull(value);
         return trimmed is not null && trimmed.Length > max ? trimmed[..max] : trimmed;
+    }
+
+    private static bool IsMarketingStop(string? body)
+    {
+        var text = body?.Trim() ?? "";
+        return text.Equals("STOP", StringComparison.OrdinalIgnoreCase)
+            || text.Equals("UNSUBSCRIBE", StringComparison.OrdinalIgnoreCase)
+            || text.Equals("CANCEL", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task ApplyMarketingStopAsync(Guid organizationId, string waId, CancellationToken cancellationToken)
+    {
+        var phone = waId.StartsWith("+", StringComparison.Ordinal) ? waId : "+" + waId;
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var suppress = new NpgsqlCommand("""
+            insert into public.messaging_suppressions (organization_id, phone_e164, reason)
+            values (@org, @phone, 'stop')
+            on conflict (organization_id, phone_e164) do nothing
+            """, conn);
+        suppress.Parameters.AddWithValue("org", organizationId);
+        suppress.Parameters.AddWithValue("phone", phone);
+        try
+        {
+            await suppress.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (PostgresException)
+        {
+            // Phone may not match E.164 check; still try opt-out by digits.
+        }
+
+        var scope = $"branded:{organizationId:D}";
+        await using var optOut = new NpgsqlCommand("""
+            update public.app_accounts a
+            set marketing_opted_out_at = coalesce(a.marketing_opted_out_at, now())
+            from public.shiso_customers c
+            where a.user_id = c.user_id
+              and a.app_id = @scope
+              and (c.phone = @phone or c.phone = @wa or right(regexp_replace(coalesce(c.phone, ''), '\D', '', 'g'), 10)
+                   = right(regexp_replace(@wa, '\D', '', 'g'), 10))
+            """, conn);
+        optOut.Parameters.AddWithValue("scope", scope);
+        optOut.Parameters.AddWithValue("phone", phone);
+        optOut.Parameters.AddWithValue("wa", waId);
+        await optOut.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     [GeneratedRegex(@"^\s*\[[^\]]*\]\s*$")]

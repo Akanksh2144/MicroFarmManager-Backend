@@ -15,7 +15,66 @@ public sealed class GoogleRoutesTests
     private static readonly GeoPoint Last = new(17.448, 78.392);
 
     [Fact]
-    public async Task ADrawnRoadPrefersDirectionsStepGeometry()
+    public async Task ABuildingNameMissedByGeocodingIsFoundAsAPlaceNearThePickup()
+    {
+        var handler = new StubHandler(url =>
+        {
+            if (url.Contains("geocode/json", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, """{"status":"ZERO_RESULTS","results":[]}""");
+            }
+
+            return Json(HttpStatusCode.OK, """{"places":[{"location":{"latitude":17.39,"longitude":78.35},"formattedAddress":"NCC Urban, Manikonda"}]}""");
+        });
+
+        var hit = await Client(handler).GeocodeAsync("T6 1705 NCC Urban", CancellationToken.None, Pickup);
+
+        Assert.NotNull(hit);
+        Assert.Equal(17.39, hit.Latitude);
+        Assert.Equal(78.35, hit.Longitude);
+        Assert.Equal("NCC Urban, Manikonda", hit.Place);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Contains("geocode/json", handler.Requests[0].Url, StringComparison.Ordinal);
+        Assert.Contains("T6%201705%20NCC%20Urban", handler.Requests[0].Url, StringComparison.Ordinal);
+        var places = handler.Requests[1];
+        Assert.Contains("places.googleapis.com/v1/places:searchText", places.Url, StringComparison.Ordinal);
+        Assert.Equal("test-maps-key", places.ApiKey);
+        Assert.Equal("places.location,places.formattedAddress", places.FieldMask);
+        Assert.Contains("\"textQuery\":\"T6 1705 NCC Urban\"", places.Body, StringComparison.Ordinal);
+        Assert.Contains("\"regionCode\":\"IN\"", places.Body, StringComparison.Ordinal);
+        Assert.Contains("\"locationBias\"", places.Body, StringComparison.Ordinal);
+        Assert.Contains("17.4065", places.Body, StringComparison.Ordinal);
+        Assert.Contains("78.3892", places.Body, StringComparison.Ordinal);
+        Assert.Contains("30000", places.Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ADrawnRoadPrefersATwoWheelerRoute()
+    {
+        var handler = new StubHandler(url =>
+        {
+            if (url.Contains("routes.googleapis.com", StringComparison.Ordinal))
+            {
+                return Json(HttpStatusCode.OK, """{"routes":[{"polyline":{"encodedPolyline":"twoWheelerRoad"}}]}""");
+            }
+
+            return Json(HttpStatusCode.Forbidden, """{"error":{"message":"blocked"}}""");
+        });
+
+        var overview = await Client(handler).TraceAsync([Pickup, Stop, Last], CancellationToken.None);
+
+        Assert.Equal("twoWheelerRoad", overview);
+        var sent = Assert.Single(handler.Requests);
+        Assert.Contains("routes.googleapis.com", sent.Url, StringComparison.Ordinal);
+        Assert.Contains("\"travelMode\":\"TWO_WHEELER\"", sent.Body, StringComparison.Ordinal);
+        Assert.Contains("\"routingPreference\":\"TRAFFIC_UNAWARE\"", sent.Body, StringComparison.Ordinal);
+        Assert.Contains("\"polylineQuality\":\"HIGH_QUALITY\"", sent.Body, StringComparison.Ordinal);
+        Assert.Contains("17.43", sent.Body, StringComparison.Ordinal);
+        Assert.Contains("78.41", sent.Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RoutesFailureFallsBackToDirectionsStepGeometry()
     {
         var step = GoogleRoutesClient.EncodePolyline([Pickup, new(17.42, 78.39), Last]);
         var handler = new StubHandler(url =>
@@ -31,8 +90,10 @@ public sealed class GoogleRoutesTests
         var overview = await Client(handler).TraceAsync([Pickup, Last], CancellationToken.None);
 
         Assert.Equal(step, overview);
-        Assert.Contains("directions/json", Assert.Single(handler.Requests).Url, StringComparison.Ordinal);
-        Assert.Contains("key=test-maps-key", handler.Requests[0].Url, StringComparison.Ordinal);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Contains("\"travelMode\":\"TWO_WHEELER\"", handler.Requests[0].Body, StringComparison.Ordinal);
+        Assert.Contains("directions/json", handler.Requests[1].Url, StringComparison.Ordinal);
+        Assert.Contains("key=test-maps-key", handler.Requests[1].Url, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -51,7 +112,7 @@ public sealed class GoogleRoutesTests
 
         await Client(handler).TraceAsync([Pickup, Stop, Last], CancellationToken.None);
 
-        var url = Assert.Single(handler.Requests).Url;
+        var url = handler.Requests.Single(request => request.Url.Contains("directions/json", StringComparison.Ordinal)).Url;
         Assert.Contains("waypoints=", url, StringComparison.Ordinal);
         Assert.Contains(Uri.EscapeDataString($"{Stop.Latitude.ToString(System.Globalization.CultureInfo.InvariantCulture)},{Stop.Longitude.ToString(System.Globalization.CultureInfo.InvariantCulture)}"), url, StringComparison.Ordinal);
     }
@@ -76,17 +137,25 @@ public sealed class GoogleRoutesTests
         var decoded = GoogleRoutesClient.DecodePolyline(overview);
 
         Assert.True(decoded.Count > 2, "step geometry should beat a two-point chord");
-        Assert.Contains("maps.googleapis.com/maps/api/directions/json", handler.Requests[0].Url, StringComparison.Ordinal);
+        Assert.Contains("routes.googleapis.com", handler.Requests[0].Url, StringComparison.Ordinal);
+        Assert.Contains("maps.googleapis.com/maps/api/directions/json", handler.Requests[1].Url, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task DirectionsFailureFallsBackToRoutes()
+    public async Task DirectionsFailureFallsBackToADrivingRoute()
     {
+        var routesCalls = 0;
         var handler = new StubHandler(url =>
         {
             if (url.Contains("maps.googleapis.com/maps/api/directions/json", StringComparison.Ordinal))
             {
                 return Json(HttpStatusCode.OK, """{"status":"REQUEST_DENIED","error_message":"Directions blocked."}""");
+            }
+
+            routesCalls++;
+            if (routesCalls == 1)
+            {
+                return Json(HttpStatusCode.Forbidden, """{"error":{"message":"Two-wheeler blocked."}}""");
             }
 
             return Json(
@@ -97,9 +166,10 @@ public sealed class GoogleRoutesTests
         var overview = await Client(handler).TraceAsync([Pickup, Last], CancellationToken.None);
 
         Assert.Equal("_p~iF~ps|U_ulLnnqC", overview);
-        Assert.Equal(2, handler.Requests.Count);
-        Assert.Contains("maps.googleapis.com/maps/api/directions/json", handler.Requests[0].Url, StringComparison.Ordinal);
-        Assert.Contains("routes.googleapis.com", handler.Requests[1].Url, StringComparison.Ordinal);
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Contains("\"travelMode\":\"TWO_WHEELER\"", handler.Requests[0].Body, StringComparison.Ordinal);
+        Assert.Contains("maps.googleapis.com/maps/api/directions/json", handler.Requests[1].Url, StringComparison.Ordinal);
+        Assert.Contains("\"travelMode\":\"DRIVE\"", handler.Requests[2].Body, StringComparison.Ordinal);
     }
 
     [Fact]

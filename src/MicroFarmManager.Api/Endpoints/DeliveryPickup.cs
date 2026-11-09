@@ -172,11 +172,14 @@ public static class DeliveryPickup
         string? address,
         double? latitude,
         double? longitude,
+        double? nearLatitude,
+        double? nearLongitude,
         [FromServices] IGoogleRoutes google,
         CancellationToken cancellationToken)
     {
         var typed = address?.Trim();
         var hasPin = latitude is not null || longitude is not null;
+        var hasNear = nearLatitude is not null || nearLongitude is not null;
         if (string.IsNullOrEmpty(typed) && !hasPin)
         {
             return EndpointHelpers.Invalid(nameof(address), "Enter a place or a pin.");
@@ -187,11 +190,17 @@ public static class DeliveryPickup
             return EndpointHelpers.Invalid(nameof(latitude), "Location is out of range.");
         }
 
+        if (hasNear && (nearLatitude is null or < -90 or > 90 || nearLongitude is null or < -180 or > 180))
+        {
+            return EndpointHelpers.Invalid(nameof(nearLatitude), "Location is out of range.");
+        }
+
         try
         {
-            var hit = hasPin
+            var near = hasNear ? new GeoPoint(nearLatitude!.Value, nearLongitude!.Value) : (GeoPoint?)null;
+            var hit = string.IsNullOrEmpty(typed) || hasPin
                 ? await google.ReverseGeocodeAsync(new GeoPoint(latitude!.Value, longitude!.Value), cancellationToken).ConfigureAwait(false)
-                : await google.GeocodeAsync(typed!, cancellationToken).ConfigureAwait(false);
+                : await google.GeocodeAsync(typed, cancellationToken, near).ConfigureAwait(false);
             if (hit is null)
             {
                 return EndpointHelpers.Invalid(nameof(address), "That place could not be found on the map.");

@@ -92,16 +92,25 @@ public sealed class FcmSender : IPushSender, IDisposable
         _foreignTokens = new ForeignTokenGuard(time);
     }
 
+    public Task<PushResult> SendAsync(
+        string deviceToken,
+        string title,
+        string body,
+        IReadOnlyDictionary<string, string> data,
+        CancellationToken cancellationToken) =>
+        SendAsync(deviceToken, title, body, data, collapseKey: null, cancellationToken);
+
     public async Task<PushResult> SendAsync(
         string deviceToken,
         string title,
         string body,
         IReadOnlyDictionary<string, string> data,
+        string? collapseKey,
         CancellationToken cancellationToken)
     {
         try
         {
-            return await SendCoreAsync(deviceToken, title, body, data, cancellationToken).ConfigureAwait(false);
+            return await SendCoreAsync(deviceToken, title, body, data, collapseKey, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -115,9 +124,13 @@ public sealed class FcmSender : IPushSender, IDisposable
         string title,
         string body,
         IReadOnlyDictionary<string, string> data,
+        string? collapseKey,
         CancellationToken cancellationToken)
     {
         var accessToken = await GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        object android = string.IsNullOrWhiteSpace(collapseKey)
+            ? new { priority = "high" }
+            : new { priority = "high", collapse_key = collapseKey, ttl = "86400s" };
         using var request = new HttpRequestMessage(HttpMethod.Post, $"https://fcm.googleapis.com/v1/projects/{_account.ProjectId}/messages:send")
         {
             Content = JsonContent.Create(new
@@ -127,8 +140,8 @@ public sealed class FcmSender : IPushSender, IDisposable
                     token = deviceToken,
                     notification = new { title, body },
                     data,
-                    android = new { priority = "high" },
-                    apns = new { payload = new { aps = new { sound = "default" } } },
+                    android,
+                    apns = new { payload = new { aps = new { sound = "default", badge = 1 } } },
                 },
             }),
         };

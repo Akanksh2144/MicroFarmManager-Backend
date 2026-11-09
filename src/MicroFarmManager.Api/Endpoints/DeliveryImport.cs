@@ -19,10 +19,10 @@ namespace MicroFarmManager.Api.Endpoints;
 public static partial class DeliveryImport
 {
     public const int MaxStops = 300;
-    public const string ProductSku = "route-pack";
-    public const string ProductName = "Imported route pack";
     public const string NotesPrefix = "spreadsheet:";
     const int MaxOrderNumberAttempts = 8;
+    const int StopLineNameLength = 150;
+    const string StopLineFallback = "Delivery stop";
 
     public static bool IsSpreadsheetNotes(string? notes) =>
         !string.IsNullOrEmpty(notes) && notes.StartsWith(NotesPrefix, StringComparison.Ordinal);
@@ -86,7 +86,6 @@ public static partial class DeliveryImport
                     return EndpointHelpers.Invalid("facilityId", "Facility not found.");
                 }
 
-                var product = await EnsureProductAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
                 var pickupUpdated = await SavePickupAsync(
                     connection, transaction, orgId, facilityId, body.Pickup, cancellationToken).ConfigureAwait(false);
 
@@ -105,7 +104,7 @@ public static partial class DeliveryImport
                 {
                     keep.Add(row.Notes);
                     var applied = await UpsertStopAsync(
-                        connection, transaction, orgId, facility, day, product, row, cancellationToken)
+                        connection, transaction, orgId, facility, day, row, cancellationToken)
                         .ConfigureAwait(false);
                     if (row.DriverId is Guid driverId && applied is StopApply.Created or StopApply.Updated)
                     {
@@ -341,49 +340,6 @@ public static partial class DeliveryImport
             (Text(4) ?? "INR").Trim());
     }
 
-    static async Task<(Guid Id, string Sku)> EnsureProductAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        Guid orgId,
-        CancellationToken cancellationToken)
-    {
-        await using (var find = EndpointHelpers.Sql(connection, transaction, """
-            select id, sku
-            from public.products
-            where organization_id = @org_id and sku = @sku
-            limit 1
-            """))
-        {
-            find.Parameters.AddWithValue("org_id", orgId);
-            find.Parameters.AddWithValue("sku", ProductSku);
-            await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                return (reader.GetGuid(0), reader.GetString(1));
-            }
-        }
-
-        await using var insert = EndpointHelpers.Sql(connection, transaction, """
-            insert into public.products (
-                organization_id, name, sku, product_type, target_net_weight_grams, unit_price, currency,
-                expected_shelf_life_days, description, is_active)
-            values (
-                @org_id, @name, @sku, 'other'::public.product_type, 1, 0,
-                (select currency from public.organizations where id = @org_id),
-                10, @description, true)
-            on conflict on constraint uq_products_org_sku do update
-                set is_active = true
-            returning id, sku
-            """);
-        insert.Parameters.AddWithValue("org_id", orgId);
-        insert.Parameters.AddWithValue("name", ProductName);
-        insert.Parameters.AddWithValue("sku", ProductSku);
-        insert.Parameters.AddWithValue("description", "Placeholder for spreadsheet-imported delivery stops.");
-        await using var created = await insert.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        await created.ReadAsync(cancellationToken).ConfigureAwait(false);
-        return (created.GetGuid(0), created.GetString(1));
-    }
-
     static async Task<bool> SavePickupAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -421,10 +377,10 @@ public static partial class DeliveryImport
         Guid orgId,
         FacilityRow facility,
         DateOnly day,
-        (Guid Id, string Sku) product,
         ParsedStop row,
         CancellationToken cancellationToken)
     {
+        var lineName = Clip(row.PackDetails, StopLineNameLength) ?? StopLineFallback;
         var existing = await FindImportedAsync(connection, transaction, orgId, day, row.Notes, cancellationToken)
             .ConfigureAwait(false);
         var customerId = await UpsertCustomerAsync(connection, transaction, orgId, facility, row, cancellationToken)
@@ -480,6 +436,8 @@ public static partial class DeliveryImport
             update.Parameters.AddWithValue("id", found.Id);
             update.Parameters.AddWithValue("org_id", orgId);
             await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await RenameNoteLineAsync(connection, transaction, orgId, found.Id, lineName, cancellationToken)
+                .ConfigureAwait(false);
             return StopApply.Updated;
         }
 
@@ -544,17 +502,43 @@ public static partial class DeliveryImport
 
         await using var line = EndpointHelpers.Sql(connection, transaction, """
             insert into public.sales_order_lines (
-                organization_id, sales_order_id, product_id, line_number, product_name, product_sku,
+                organization_id, sales_order_id, line_number, product_name, product_sku,
                 quantity_ordered, unit_price)
-            values (@org_id, @order_id, @product_id, 1, @name, @sku, 1, 0)
+            values (@org_id, @order_id, 1, @name, '', 1, 0)
             """);
         line.Parameters.AddWithValue("org_id", orgId);
         line.Parameters.AddWithValue("order_id", orderId);
-        line.Parameters.AddWithValue("product_id", product.Id);
-        line.Parameters.AddWithValue("name", ProductName);
-        line.Parameters.AddWithValue("sku", product.Sku);
+        line.Parameters.AddWithValue("name", lineName);
         await line.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         return StopApply.Created;
+    }
+
+    /// <summary>
+    /// A spreadsheet stop's line is the pack note, not a catalog product.
+    /// A line that already points at a real product is left alone.
+    /// </summary>
+    static async Task RenameNoteLineAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid orderId,
+        string lineName,
+        CancellationToken cancellationToken)
+    {
+        await using var note = EndpointHelpers.Sql(connection, transaction, """
+            update public.sales_order_lines
+            set product_name = @name,
+                product_sku = '',
+                updated_at = now()
+            where sales_order_id = @id
+              and organization_id = @org_id
+              and line_number = 1
+              and product_id is null
+            """);
+        note.Parameters.AddWithValue("name", lineName);
+        note.Parameters.AddWithValue("id", orderId);
+        note.Parameters.AddWithValue("org_id", orgId);
+        await note.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     static async Task<(Guid Id, string Status)?> FindImportedAsync(
