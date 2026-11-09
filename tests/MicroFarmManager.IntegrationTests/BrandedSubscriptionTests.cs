@@ -21,7 +21,6 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
             boxMode = "farm_mix",
             daysMode = "farm_fixed",
             deliveryWeekdays = new[] { 1 },
-            nextHarvestDate = "2026-06-01",
             varieties = Array.Empty<string>(),
         }, HttpStatusCode.OK);
 
@@ -48,7 +47,7 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
         Assert.Equal("farm_mix", catalog.GetProperty("settings").Text("boxMode"));
         Assert.Equal("farm_fixed", catalog.GetProperty("settings").Text("daysMode"));
         Assert.Equal(1, catalog.GetProperty("settings").GetProperty("deliveryWeekdays")[0].GetInt32());
-        Assert.Equal("2026-06-01", catalog.GetProperty("settings").Text("nextHarvestDate"));
+        Assert.False(catalog.GetProperty("settings").TryGetProperty("nextHarvestDate", out _));
 
         var plans = catalog.GetProperty("plans");
         Assert.Equal(1, plans.GetArrayLength());
@@ -114,14 +113,57 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task SubscribersStartEmpty()
+    public async Task PurchaseAwaitsConfirmationThenBecomesActive()
     {
-        var farm = await factory.CreateFarmAsync("branded-plans-subs");
+        var farm = await factory.CreateFarmAsync("branded-plans-confirm");
         await IntegrationDatabase.ExecuteAsync(
             "update public.organizations set branded_app_status = 'active' where id = @id",
             ("id", farm.OrganizationId));
 
-        var rows = await farm.Client.GetExpectingOkAsync("/api/v1/storefront/subscription-subscribers");
-        Assert.Equal(0, rows.GetArrayLength());
+        await farm.Client.SendExpectingAsync(HttpMethod.Put, "/api/v1/storefront/subscription-settings", new
+        {
+            boxMode = "farm_mix",
+            daysMode = "farm_fixed",
+            deliveryWeekdays = new[] { 1 },
+            varieties = Array.Empty<string>(),
+        }, HttpStatusCode.OK);
+
+        var plan = await farm.Client.PostExpectingAsync("/api/v1/storefront/subscription-plans", new
+        {
+            name = "Single · 1 month",
+            boxSizeGrams = 100,
+            deliveryCount = 4,
+            price = 999,
+            isVisible = true,
+        }, HttpStatusCode.OK);
+
+        var customerId = await farm.CreateCustomerAsync("Plan Buyer");
+
+        var purchase = await farm.Client.PostExpectingAsync("/api/v1/storefront/subscription-purchases", new
+        {
+            customerId,
+            planId = plan.GetProperty("id").GetGuid(),
+        }, HttpStatusCode.OK);
+
+        Assert.Equal("awaiting_confirmation", purchase.Text("status"));
+        Assert.Equal(JsonValueKind.Null, purchase.GetProperty("firstDeliveryDate").ValueKind);
+        Assert.Equal(customerId, purchase.GetProperty("customerId").GetGuid());
+
+        var listed = await farm.Client.GetExpectingOkAsync("/api/v1/storefront/subscription-purchases");
+        Assert.Equal(1, listed.GetArrayLength());
+        Assert.Equal("awaiting_confirmation", listed[0].Text("status"));
+
+        // 2026-06-01 is a Monday (weekday 1).
+        var confirmed = await farm.Client.PostExpectingAsync(
+            $"/api/v1/storefront/subscription-purchases/{purchase.GetProperty("id").GetGuid()}/confirm",
+            new { firstDeliveryDate = "2026-06-01" },
+            HttpStatusCode.OK);
+
+        Assert.Equal("active", confirmed.Text("status"));
+        Assert.Equal("2026-06-01", confirmed.Text("firstDeliveryDate"));
+        Assert.Equal("2026-06-01", confirmed.Text("nextDeliveryDate"));
+
+        var after = await farm.Client.GetExpectingOkAsync("/api/v1/storefront/subscription-purchases");
+        Assert.Equal("active", after[0].Text("status"));
     }
 }
