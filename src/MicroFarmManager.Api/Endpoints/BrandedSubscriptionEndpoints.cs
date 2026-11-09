@@ -1,0 +1,910 @@
+using System.Security.Claims;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
+using Microsoft.AspNetCore.Mvc;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// Prepaid plans a branded farm sells, plus farm-wide box/days settings.
+/// Purchases start awaiting confirmation; the farm sets the first delivery date.
+/// </summary>
+public static class BrandedSubscriptionEndpoints
+{
+    private static readonly string[] ViewPermissions = ["crops:view", "crops:manage"];
+    private static readonly string[] ManagePermissions = ["crops:manage"];
+    private const int PlanLimit = 50;
+
+    public static IEndpointRouteBuilder MapBrandedSubscriptionEndpoints(this IEndpointRouteBuilder app)
+    {
+        app.MapGet("/api/v1/branded/{orgId:guid}/subscription-plans", ListPublicAsync)
+            .WithName("ListBrandedSubscriptionPlans")
+            .AllowAnonymous()
+            .Produces<BrandedSubscriptionCatalogDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
+        var group = app.MapGroup("/api/v1/storefront").RequireAuthorization().RequireActiveMember();
+
+        group.MapGet("/subscription-settings", GetSettingsAsync)
+            .WithName("GetBrandedSubscriptionSettings")
+            .RequirePermission(ViewPermissions);
+
+        group.MapPut("/subscription-settings", PutSettingsAsync)
+            .WithName("PutBrandedSubscriptionSettings")
+            .RequirePermission(ManagePermissions);
+
+        group.MapGet("/subscription-plans", ListFarmPlansAsync)
+            .WithName("ListStorefrontSubscriptionPlans")
+            .RequirePermission(ViewPermissions);
+
+        group.MapPost("/subscription-plans", (BrandedSubscriptionPlanWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SavePlanAsync(null, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("CreateStorefrontSubscriptionPlan")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPatch("/subscription-plans/{id:guid}", (Guid id, BrandedSubscriptionPlanWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            SavePlanAsync(id, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("UpdateStorefrontSubscriptionPlan")
+            .RequirePermission(ManagePermissions);
+
+        group.MapDelete("/subscription-plans/{id:guid}", DeletePlanAsync)
+            .WithName("DeleteStorefrontSubscriptionPlan")
+            .RequirePermission(ManagePermissions);
+
+        group.MapGet("/subscription-purchases", ListPurchasesAsync)
+            .WithName("ListStorefrontSubscriptionPurchases")
+            .RequirePermission(ViewPermissions);
+
+        group.MapPost("/subscription-purchases", CreatePurchaseAsync)
+            .WithName("CreateStorefrontSubscriptionPurchase")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPost("/subscription-purchases/{id:guid}/confirm", ConfirmPurchaseAsync)
+            .WithName("ConfirmStorefrontSubscriptionPurchase")
+            .RequirePermission(ManagePermissions);
+
+        return app;
+    }
+
+    private static async Task<IResult> ListPublicAsync(Guid orgId, NpgsqlDataSource dataSource, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using (var status = new NpgsqlCommand(
+            "select branded_app_status from public.organizations where id = @org_id", connection))
+        {
+            status.Parameters.AddWithValue("org_id", orgId);
+            if (await status.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not "active")
+            {
+                return Results.NotFound();
+            }
+        }
+
+        var settings = await ReadSettingsAsync(connection, orgId, cancellationToken).ConfigureAwait(false);
+        var plans = new List<BrandedSubscriptionPlanDto>();
+        await using (var command = new NpgsqlCommand("""
+            select id, name, box_size_grams, delivery_count, price, is_visible, sort_order
+            from public.branded_subscription_plans
+            where organization_id = @org_id and is_visible
+            order by sort_order, created_at
+            """, connection))
+        {
+            command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                plans.Add(ReadPlan(reader));
+            }
+        }
+
+        return Results.Ok(new BrandedSubscriptionCatalogDto(settings, plans));
+    }
+
+    private static async Task<IResult> GetSettingsAsync(
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return Results.Ok(await ReadSettingsAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false));
+    }
+
+    private static async Task<IResult> PutSettingsAsync(
+        BrandedSubscriptionSettingsWrite request,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        var errors = ValidateSettings(request);
+        if (errors.Count > 0)
+        {
+            return Results.ValidationProblem(errors);
+        }
+
+        var orgId = tenant.FarmId.Value;
+        var weekdays = NormalizeWeekdays(request.DeliveryWeekdays);
+        var varieties = NormalizeVarieties(request.Varieties);
+
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            if (!await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid("brandedAppStatus", "The branded app add-on is not active.");
+            }
+
+            await using var command = EndpointHelpers.Sql(connection, transaction, """
+                insert into public.branded_app_settings (
+                    organization_id,
+                    subscription_box_mode,
+                    subscription_days_mode,
+                    subscription_delivery_weekdays,
+                    subscription_varieties)
+                values (
+                    @org_id,
+                    @box_mode,
+                    @days_mode,
+                    @weekdays,
+                    @varieties)
+                on conflict (organization_id) do update set
+                    subscription_box_mode = excluded.subscription_box_mode,
+                    subscription_days_mode = excluded.subscription_days_mode,
+                    subscription_delivery_weekdays = excluded.subscription_delivery_weekdays,
+                    subscription_varieties = excluded.subscription_varieties,
+                    updated_at = now()
+                returning
+                    subscription_box_mode,
+                    subscription_days_mode,
+                    subscription_delivery_weekdays,
+                    subscription_varieties
+                """);
+            command.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("box_mode", NpgsqlDbType.Text, request.BoxMode.Trim().ToLowerInvariant())
+                .AddTyped("days_mode", NpgsqlDbType.Text, request.DaysMode.Trim().ToLowerInvariant())
+                .AddTyped("weekdays", NpgsqlDbType.Array | NpgsqlDbType.Smallint, weekdays)
+                .AddTyped("varieties", NpgsqlDbType.Array | NpgsqlDbType.Text, varieties);
+
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            return Results.Ok(ReadSettings(reader));
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IResult> ListFarmPlansAsync(
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand("""
+            select id, name, box_size_grams, delivery_count, price, is_visible, sort_order
+            from public.branded_subscription_plans
+            where organization_id = @org_id
+            order by sort_order, created_at
+            """, connection);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+        var rows = new List<BrandedSubscriptionPlanDto>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(ReadPlan(reader));
+        }
+
+        return Results.Ok(rows);
+    }
+
+    private static async Task<IResult> SavePlanAsync(
+        Guid? id,
+        BrandedSubscriptionPlanWrite request,
+        ClaimsPrincipal user,
+        NpgsqlDataSource dataSource,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        var name = EndpointHelpers.TrimOrNull(request.Name);
+        if (name is null || name.Length > 60)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Name), "Give the plan a name, up to 60 characters.");
+        }
+
+        if (request.BoxSizeGrams is < 1 or > 5000)
+        {
+            return EndpointHelpers.Invalid(nameof(request.BoxSizeGrams), "Enter a box size from 1 to 5,000 grams.");
+        }
+
+        if (request.DeliveryCount is < 1 or > 520)
+        {
+            return EndpointHelpers.Invalid(nameof(request.DeliveryCount), "Enter how many deliveries, from 1 to 520.");
+        }
+
+        if (request.Price is null or <= 0)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Price), "Enter a price greater than zero.");
+        }
+
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            if (!await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid("brandedAppStatus", "The branded app add-on is not active.");
+            }
+
+            if (id is null)
+            {
+                await using var next = EndpointHelpers.Sql(connection, transaction, """
+                    select coalesce(max(sort_order), 0), count(*)
+                    from public.branded_subscription_plans
+                    where organization_id = @org_id
+                    """);
+                next.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                await using var countReader = await next.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await countReader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                var sortOrder = Convert.ToInt16(countReader.GetValue(0));
+                var count = Convert.ToInt32(countReader.GetValue(1));
+                await countReader.CloseAsync().ConfigureAwait(false);
+
+                if (count >= PlanLimit)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.Name), "Fifty plans is the limit.");
+                }
+
+                await using var insert = EndpointHelpers.Sql(connection, transaction, """
+                    insert into public.branded_subscription_plans
+                        (organization_id, name, box_size_grams, delivery_count, price, is_visible, sort_order)
+                    values
+                        (@org_id, @name, @box_size, @delivery_count, @price, @is_visible, @sort_order)
+                    returning id, name, box_size_grams, delivery_count, price, is_visible, sort_order
+                    """);
+                insert.Parameters
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("name", NpgsqlDbType.Text, name)
+                    .AddTyped("box_size", NpgsqlDbType.Integer, request.BoxSizeGrams)
+                    .AddTyped("delivery_count", NpgsqlDbType.Integer, request.DeliveryCount)
+                    .AddTyped("price", NpgsqlDbType.Numeric, request.Price)
+                    .AddTyped("is_visible", NpgsqlDbType.Boolean, request.IsVisible)
+                    .AddTyped("sort_order", NpgsqlDbType.Smallint, (short)(sortOrder + 1));
+                await using var reader = await insert.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                return Results.Ok(ReadPlan(reader));
+            }
+
+            await using var update = EndpointHelpers.Sql(connection, transaction, """
+                update public.branded_subscription_plans
+                set name = @name,
+                    box_size_grams = @box_size,
+                    delivery_count = @delivery_count,
+                    price = @price,
+                    is_visible = @is_visible,
+                    updated_at = now()
+                where id = @id and organization_id = @org_id
+                returning id, name, box_size_grams, delivery_count, price, is_visible, sort_order
+                """);
+            update.Parameters
+                .AddTyped("id", NpgsqlDbType.Uuid, id)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("name", NpgsqlDbType.Text, name)
+                .AddTyped("box_size", NpgsqlDbType.Integer, request.BoxSizeGrams)
+                .AddTyped("delivery_count", NpgsqlDbType.Integer, request.DeliveryCount)
+                .AddTyped("price", NpgsqlDbType.Numeric, request.Price)
+                .AddTyped("is_visible", NpgsqlDbType.Boolean, request.IsVisible);
+            await using var updated = await update.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await updated.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.NotFound("Plan not found.");
+            }
+
+            return Results.Ok(ReadPlan(updated));
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IResult> DeletePlanAsync(
+        Guid id,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        var orgId = tenant.FarmId.Value;
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            if (!await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid("brandedAppStatus", "The branded app add-on is not active.");
+            }
+
+            await using var command = EndpointHelpers.Sql(connection, transaction, """
+                delete from public.branded_subscription_plans
+                where id = @id and organization_id = @org_id
+                """);
+            command.Parameters
+                .AddTyped("id", NpgsqlDbType.Uuid, id)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            {
+                return EndpointHelpers.NotFound("Plan not found.");
+            }
+
+            return Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IResult> ListPurchasesAsync(
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand("""
+            select
+                p.id,
+                p.customer_id,
+                c.name,
+                p.plan_id,
+                pl.name,
+                p.status,
+                p.boxes_done,
+                p.boxes_total,
+                p.first_delivery_date,
+                p.next_delivery_date,
+                p.paid_amount,
+                p.created_at
+            from public.branded_subscription_purchases p
+            join public.customers c
+                on c.id = p.customer_id and c.organization_id = p.organization_id
+            join public.branded_subscription_plans pl
+                on pl.id = p.plan_id
+            where p.organization_id = @org_id
+            order by
+                case p.status
+                    when 'awaiting_confirmation' then 0
+                    when 'active' then 1
+                    when 'paused' then 2
+                    else 3
+                end,
+                p.created_at desc
+            """, connection);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+        var rows = new List<BrandedSubscriptionPurchaseDto>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(ReadPurchase(reader));
+        }
+
+        return Results.Ok(rows);
+    }
+
+    private static async Task<IResult> CreatePurchaseAsync(
+        BrandedSubscriptionPurchaseWrite request,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        if (request.CustomerId == Guid.Empty)
+        {
+            return EndpointHelpers.Invalid(nameof(request.CustomerId), "Pick a customer.");
+        }
+
+        if (request.PlanId == Guid.Empty)
+        {
+            return EndpointHelpers.Invalid(nameof(request.PlanId), "Pick a plan.");
+        }
+
+        var varieties = NormalizeVarieties(request.Varieties);
+        if (varieties.Length > 40 || varieties.Any(name => name.Length > 40))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Varieties), "Keep varieties to forty names of forty characters.");
+        }
+
+        short? weekday = null;
+        if (request.DeliveryWeekday is not null)
+        {
+            if (request.DeliveryWeekday is < 0 or > 6)
+            {
+                return EndpointHelpers.Invalid(nameof(request.DeliveryWeekday), "Use a weekday from Sunday (0) to Saturday (6).");
+            }
+
+            weekday = (short)request.DeliveryWeekday.Value;
+        }
+
+        var orgId = tenant.FarmId.Value;
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            if (!await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid("brandedAppStatus", "The branded app add-on is not active.");
+            }
+
+            await using var planCmd = EndpointHelpers.Sql(connection, transaction, """
+                select name, delivery_count, price
+                from public.branded_subscription_plans
+                where id = @plan_id and organization_id = @org_id
+                """);
+            planCmd.Parameters
+                .AddTyped("plan_id", NpgsqlDbType.Uuid, request.PlanId)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var planReader = await planCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await planReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.NotFound("Plan not found.");
+            }
+
+            var planName = planReader.GetString(0);
+            var boxesTotal = planReader.GetInt32(1);
+            var paidAmount = planReader.GetDecimal(2);
+            await planReader.CloseAsync().ConfigureAwait(false);
+
+            await using var customerCmd = EndpointHelpers.Sql(connection, transaction, """
+                select name from public.customers
+                where id = @customer_id and organization_id = @org_id and is_active
+                """);
+            customerCmd.Parameters
+                .AddTyped("customer_id", NpgsqlDbType.Uuid, request.CustomerId)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            var customerName = await customerCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+            if (customerName is null)
+            {
+                return EndpointHelpers.NotFound("Customer not found.");
+            }
+
+            await using var settingsCmd = EndpointHelpers.Sql(connection, transaction, """
+                select subscription_days_mode, subscription_delivery_weekdays, subscription_box_mode
+                from public.branded_app_settings
+                where organization_id = @org_id
+                """);
+            settingsCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var settingsReader = await settingsCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            string daysMode = "farm_fixed";
+            short[] deliveryWeekdays = [];
+            string boxMode = "farm_mix";
+            if (await settingsReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                daysMode = settingsReader.GetString(0);
+                deliveryWeekdays = settingsReader.IsDBNull(1)
+                    ? []
+                    : settingsReader.GetFieldValue<short[]>(1);
+                boxMode = settingsReader.GetString(2);
+            }
+
+            await settingsReader.CloseAsync().ConfigureAwait(false);
+
+            if (deliveryWeekdays.Length == 0)
+            {
+                return EndpointHelpers.Invalid("deliveryWeekdays", "Set delivery days on Plans before recording a purchase.");
+            }
+
+            if (daysMode == "customer_picks")
+            {
+                if (weekday is null)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.DeliveryWeekday), "Pick a delivery weekday.");
+                }
+
+                if (!deliveryWeekdays.Contains(weekday.Value))
+                {
+                    return EndpointHelpers.Invalid(nameof(request.DeliveryWeekday), "That weekday is not one you deliver.");
+                }
+            }
+            else
+            {
+                weekday = null;
+            }
+
+            if (boxMode == "customer_varieties" && varieties.Length == 0)
+            {
+                return EndpointHelpers.Invalid(nameof(request.Varieties), "Name at least one variety for this purchase.");
+            }
+
+            if (boxMode != "customer_varieties")
+            {
+                varieties = [];
+            }
+
+            await using var insert = EndpointHelpers.Sql(connection, transaction, """
+                insert into public.branded_subscription_purchases (
+                    organization_id,
+                    plan_id,
+                    customer_id,
+                    status,
+                    boxes_total,
+                    boxes_done,
+                    delivery_weekday,
+                    varieties,
+                    paid_amount)
+                values (
+                    @org_id,
+                    @plan_id,
+                    @customer_id,
+                    'awaiting_confirmation',
+                    @boxes_total,
+                    0,
+                    @weekday,
+                    @varieties,
+                    @paid_amount)
+                returning
+                    id,
+                    customer_id,
+                    plan_id,
+                    status,
+                    boxes_done,
+                    boxes_total,
+                    first_delivery_date,
+                    next_delivery_date,
+                    paid_amount,
+                    created_at
+                """);
+            insert.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("plan_id", NpgsqlDbType.Uuid, request.PlanId)
+                .AddTyped("customer_id", NpgsqlDbType.Uuid, request.CustomerId)
+                .AddTyped("boxes_total", NpgsqlDbType.Integer, boxesTotal)
+                .AddTyped("weekday", NpgsqlDbType.Smallint, weekday)
+                .AddTyped("varieties", NpgsqlDbType.Array | NpgsqlDbType.Text, varieties)
+                .AddTyped("paid_amount", NpgsqlDbType.Numeric, paidAmount);
+
+            await using var reader = await insert.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            return Results.Ok(new BrandedSubscriptionPurchaseDto(
+                reader.GetGuid(0),
+                reader.GetGuid(1),
+                customerName,
+                reader.GetGuid(2),
+                planName,
+                reader.GetString(3),
+                reader.GetInt32(4),
+                reader.GetInt32(5),
+                reader.IsDBNull(6) ? null : reader.GetFieldValue<DateOnly>(6),
+                reader.IsDBNull(7) ? null : reader.GetFieldValue<DateOnly>(7),
+                reader.GetDecimal(8),
+                reader.GetFieldValue<DateTimeOffset>(9)));
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IResult> ConfirmPurchaseAsync(
+        Guid id,
+        BrandedSubscriptionConfirmWrite request,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        if (request.FirstDeliveryDate == default)
+        {
+            return EndpointHelpers.Invalid(nameof(request.FirstDeliveryDate), "Pick the first delivery date.");
+        }
+
+        var orgId = tenant.FarmId.Value;
+        var callerId = OrganizationAuthorization.CallerId(user);
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
+        {
+            if (!await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid("brandedAppStatus", "The branded app add-on is not active.");
+            }
+
+            await using var load = EndpointHelpers.Sql(connection, transaction, """
+                select
+                    p.status,
+                    p.delivery_weekday,
+                    p.plan_id,
+                    c.name,
+                    pl.name,
+                    p.customer_id,
+                    p.boxes_done,
+                    p.boxes_total,
+                    p.paid_amount,
+                    p.created_at
+                from public.branded_subscription_purchases p
+                join public.customers c
+                    on c.id = p.customer_id and c.organization_id = p.organization_id
+                join public.branded_subscription_plans pl
+                    on pl.id = p.plan_id
+                where p.id = @id and p.organization_id = @org_id
+                for update of p
+                """);
+            load.Parameters
+                .AddTyped("id", NpgsqlDbType.Uuid, id)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var loaded = await load.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await loaded.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.NotFound("Purchase not found.");
+            }
+
+            var status = loaded.GetString(0);
+            short? purchaseWeekday = loaded.IsDBNull(1) ? null : loaded.GetFieldValue<short>(1);
+            var confirmedPlanId = loaded.GetGuid(2);
+            var customerName = loaded.GetString(3);
+            var planName = loaded.GetString(4);
+            var customerId = loaded.GetGuid(5);
+            var boxesDone = loaded.GetInt32(6);
+            var boxesTotal = loaded.GetInt32(7);
+            var paidAmount = loaded.GetDecimal(8);
+            var createdAt = loaded.GetFieldValue<DateTimeOffset>(9);
+            await loaded.CloseAsync().ConfigureAwait(false);
+
+            if (status != "awaiting_confirmation")
+            {
+                return EndpointHelpers.Invalid("status", "This purchase is already confirmed.");
+            }
+
+            await using var settingsCmd = EndpointHelpers.Sql(connection, transaction, """
+                select subscription_days_mode, subscription_delivery_weekdays
+                from public.branded_app_settings
+                where organization_id = @org_id
+                """);
+            settingsCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var settingsReader = await settingsCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            string daysMode = "farm_fixed";
+            short[] deliveryWeekdays = [];
+            if (await settingsReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                daysMode = settingsReader.GetString(0);
+                deliveryWeekdays = settingsReader.IsDBNull(1)
+                    ? []
+                    : settingsReader.GetFieldValue<short[]>(1);
+            }
+
+            await settingsReader.CloseAsync().ConfigureAwait(false);
+
+            if (deliveryWeekdays.Length == 0)
+            {
+                return EndpointHelpers.Invalid("deliveryWeekdays", "Set delivery days on Plans before confirming.");
+            }
+
+            var firstDate = request.FirstDeliveryDate;
+            var weekdayOfDate = (short)((int)firstDate.DayOfWeek);
+            if (daysMode == "customer_picks")
+            {
+                if (purchaseWeekday is null)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.FirstDeliveryDate), "This purchase has no delivery weekday.");
+                }
+
+                if (weekdayOfDate != purchaseWeekday.Value)
+                {
+                    return EndpointHelpers.Invalid(
+                        nameof(request.FirstDeliveryDate),
+                        "Pick a date that falls on the customer's delivery weekday.");
+                }
+            }
+            else if (!deliveryWeekdays.Contains(weekdayOfDate))
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.FirstDeliveryDate),
+                    "Pick a date on one of your delivery weekdays.");
+            }
+
+            await using var update = EndpointHelpers.Sql(connection, transaction, """
+                update public.branded_subscription_purchases
+                set status = 'active',
+                    first_delivery_date = @first_date,
+                    next_delivery_date = @first_date,
+                    confirmed_at = now(),
+                    confirmed_by_user_id = @caller_id,
+                    updated_at = now()
+                where id = @id and organization_id = @org_id
+                returning id
+                """);
+            update.Parameters
+                .AddTyped("id", NpgsqlDbType.Uuid, id)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("first_date", NpgsqlDbType.Date, firstDate)
+                .AddTyped("caller_id", NpgsqlDbType.Uuid, callerId);
+            if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            {
+                return EndpointHelpers.NotFound("Purchase not found.");
+            }
+
+            return Results.Ok(new BrandedSubscriptionPurchaseDto(
+                id,
+                customerId,
+                customerName,
+                confirmedPlanId,
+                planName,
+                "active",
+                boxesDone,
+                boxesTotal,
+                firstDate,
+                firstDate,
+                paidAmount,
+                createdAt));
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static Dictionary<string, string[]> ValidateSettings(BrandedSubscriptionSettingsWrite request)
+    {
+        var errors = new Dictionary<string, string[]>();
+        var boxMode = EndpointHelpers.TrimOrNull(request.BoxMode)?.ToLowerInvariant();
+        if (boxMode is not ("farm_mix" or "customer_varieties"))
+        {
+            errors["boxMode"] = ["Choose farm mix or customer varieties."];
+        }
+
+        var daysMode = EndpointHelpers.TrimOrNull(request.DaysMode)?.ToLowerInvariant();
+        if (daysMode is not ("farm_fixed" or "customer_picks"))
+        {
+            errors["daysMode"] = ["Choose farm-fixed days or customer picks a day."];
+        }
+
+        var weekdays = NormalizeWeekdays(request.DeliveryWeekdays);
+        if (weekdays.Any(day => day is < 0 or > 6))
+        {
+            errors["deliveryWeekdays"] = ["Use weekdays from Sunday (0) to Saturday (6)."];
+        }
+        else if (weekdays.Length > 7)
+        {
+            errors["deliveryWeekdays"] = ["Seven delivery days is the limit."];
+        }
+
+        var varieties = NormalizeVarieties(request.Varieties);
+        if (varieties.Length > 40)
+        {
+            errors["varieties"] = ["Forty varieties is the limit."];
+        }
+        else if (varieties.Any(name => name.Length > 40))
+        {
+            errors["varieties"] = ["Keep each variety name to 40 characters."];
+        }
+        else if (boxMode == "customer_varieties" && varieties.Length == 0)
+        {
+            errors["varieties"] = ["List the varieties a customer can name."];
+        }
+
+        if (daysMode is "farm_fixed" or "customer_picks" && weekdays.Length == 0)
+        {
+            errors["deliveryWeekdays"] = ["Pick at least one delivery day."];
+        }
+
+        return errors;
+    }
+
+    private static short[] NormalizeWeekdays(int[]? weekdays) =>
+        (weekdays ?? [])
+            .Select(day => (short)day)
+            .Distinct()
+            .OrderBy(day => day)
+            .ToArray();
+
+    private static string[] NormalizeVarieties(string[]? varieties) =>
+        (varieties ?? [])
+            .Select(name => name.Trim())
+            .Where(name => name.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(40)
+            .ToArray();
+
+    private static async Task<BrandedSubscriptionSettingsDto> ReadSettingsAsync(
+        NpgsqlConnection connection,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            select subscription_box_mode, subscription_days_mode, subscription_delivery_weekdays,
+                   subscription_varieties
+            from public.branded_app_settings
+            where organization_id = @org_id
+            """, connection);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return EmptySettings();
+        }
+
+        return ReadSettings(reader);
+    }
+
+    private static BrandedSubscriptionSettingsDto EmptySettings() => new(
+        "farm_mix",
+        "farm_fixed",
+        Array.Empty<int>(),
+        Array.Empty<string>());
+
+    private static BrandedSubscriptionSettingsDto ReadSettings(NpgsqlDataReader reader)
+    {
+        var weekdays = reader.IsDBNull(2)
+            ? Array.Empty<int>()
+            : reader.GetFieldValue<short[]>(2).Select(day => (int)day).ToArray();
+        var varieties = reader.IsDBNull(3)
+            ? Array.Empty<string>()
+            : reader.GetFieldValue<string[]>(3);
+        return new BrandedSubscriptionSettingsDto(
+            reader.GetString(0),
+            reader.GetString(1),
+            weekdays,
+            varieties);
+    }
+
+    private static BrandedSubscriptionPlanDto ReadPlan(NpgsqlDataReader reader) => new(
+        reader.GetGuid(0),
+        reader.GetString(1),
+        reader.GetInt32(2),
+        reader.GetInt32(3),
+        reader.GetDecimal(4),
+        reader.GetBoolean(5),
+        reader.GetInt16(6));
+
+    private static BrandedSubscriptionPurchaseDto ReadPurchase(NpgsqlDataReader reader) => new(
+        reader.GetGuid(0),
+        reader.GetGuid(1),
+        reader.GetString(2),
+        reader.GetGuid(3),
+        reader.GetString(4),
+        reader.GetString(5),
+        reader.GetInt32(6),
+        reader.GetInt32(7),
+        reader.IsDBNull(8) ? null : reader.GetFieldValue<DateOnly>(8),
+        reader.IsDBNull(9) ? null : reader.GetFieldValue<DateOnly>(9),
+        reader.GetDecimal(10),
+        reader.GetFieldValue<DateTimeOffset>(11));
+
+    private static async Task<bool> BrandedAppActiveAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction,
+            "select branded_app_status from public.organizations where id = @org_id");
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is "active";
+    }
+}
+
+public sealed record BrandedSubscriptionCatalogDto(
+    BrandedSubscriptionSettingsDto Settings,
+    IReadOnlyList<BrandedSubscriptionPlanDto> Plans);
+
+public sealed record BrandedSubscriptionSettingsDto(
+    string BoxMode,
+    string DaysMode,
+    IReadOnlyList<int> DeliveryWeekdays,
+    IReadOnlyList<string> Varieties);
+
+public sealed record BrandedSubscriptionSettingsWrite(
+    string BoxMode,
+    string DaysMode,
+    int[]? DeliveryWeekdays,
+    string[]? Varieties);
+
+public sealed record BrandedSubscriptionPlanDto(
+    Guid Id,
+    string Name,
+    int BoxSizeGrams,
+    int DeliveryCount,
+    decimal Price,
+    bool IsVisible,
+    int SortOrder);
+
+public sealed record BrandedSubscriptionPlanWrite(
+    string Name,
+    int BoxSizeGrams,
+    int DeliveryCount,
+    decimal? Price,
+    bool IsVisible);
+
+public sealed record BrandedSubscriptionPurchaseDto(
+    Guid Id,
+    Guid CustomerId,
+    string CustomerName,
+    Guid PlanId,
+    string PlanName,
+    string Status,
+    int BoxesDone,
+    int BoxesTotal,
+    DateOnly? FirstDeliveryDate,
+    DateOnly? NextDeliveryDate,
+    decimal PaidAmount,
+    DateTimeOffset CreatedAt);
+
+public sealed record BrandedSubscriptionPurchaseWrite(
+    Guid CustomerId,
+    Guid PlanId,
+    int? DeliveryWeekday,
+    string[]? Varieties);
+
+public sealed record BrandedSubscriptionConfirmWrite(DateOnly FirstDeliveryDate);
