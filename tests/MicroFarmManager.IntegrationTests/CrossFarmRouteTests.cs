@@ -248,6 +248,32 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             "select id from public.storefront_coupons where organization_id = @id order by created_at desc limit 1",
             farm.OrganizationId);
 
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.organizations set branded_app_status = 'active' where id = @id",
+            ("id", farm.OrganizationId));
+        await farm.Client.SendExpectingAsync(HttpMethod.Put, "/api/v1/storefront/subscription-settings", new
+        {
+            boxMode = "farm_mix",
+            daysMode = "farm_fixed",
+            deliveryWeekdays = new[] { 1 },
+            varieties = Array.Empty<string>(),
+        }, HttpStatusCode.OK);
+        var subscriptionPlan = await farm.Client.PostExpectingAsync("/api/v1/storefront/subscription-plans", new
+        {
+            name = "Cross-farm plan",
+            boxSizeGrams = 100,
+            deliveryCount = 4,
+            price = 999,
+            isVisible = true,
+        }, HttpStatusCode.OK);
+        var subscriptionPlanId = subscriptionPlan.Id();
+        var subscriptionPurchase = await farm.Client.PostExpectingAsync("/api/v1/storefront/subscription-purchases", new
+        {
+            customerId,
+            planId = subscriptionPlanId,
+        }, HttpStatusCode.OK);
+        var subscriptionPurchaseId = subscriptionPurchase.Id();
+
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
             ["cropId"] = cropId,
@@ -280,6 +306,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["userId"] = farm.UserId,
             ["organizationId"] = farm.OrganizationId,
             ["orgId"] = farm.OrganizationId,
+            ["planId"] = subscriptionPlanId,
+            ["purchaseId"] = subscriptionPurchaseId,
         };
 
         var segments = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
@@ -318,6 +346,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["banners"] = bannerId,
             ["categories"] = categoryId,
             ["coupons"] = couponId,
+            ["subscription-plans"] = subscriptionPlanId,
+            ["subscription-purchases"] = subscriptionPurchaseId,
         };
 
         var forbidden = ids.Values.Append(farm.OrganizationId).Append(farm.UserId).Append(farm.MembershipId).Distinct().ToArray();
