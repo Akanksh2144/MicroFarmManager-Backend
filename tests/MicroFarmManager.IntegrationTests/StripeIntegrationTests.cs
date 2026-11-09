@@ -103,8 +103,9 @@ public sealed class StripeIntegrationTests(ApiFactory factory)
     public async Task FarmPicksTheGatewayPerOrderAndCanCancelOrCheckAStripeLink()
     {
         var farm = await factory.CreateFarmAsync("stripe-both");
-        await farm.Client.SendExpectingAsync(
+        var razorpay = await farm.Client.SendExpectingAsync(
             HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, farm.OrganizationId, razorpay);
         await ConnectAsync(farm);
         var orderId = await CreateOrderAsync(farm);
         var linksPath = $"/api/v1/orders/{orderId}/payment-links";

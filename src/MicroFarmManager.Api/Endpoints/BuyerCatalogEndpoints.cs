@@ -207,11 +207,14 @@ public static class BuyerCatalogEndpoints
         outlet.PaymentMode == PaymentModes.Credit && overdue > 0,
         outlet.UpiId);
 
-    /// <summary>A select expression: the farm's connected payment gateways, as a sorted text[].</summary>
+    /// <summary>
+    /// A select expression: the farm's payment gateways the app can charge, as a sorted text[].
+    /// Razorpay counts only after a signed webhook has arrived. Stripe counts once its keys are stored.
+    /// </summary>
     public static string PaymentProvidersSql(string organizationIdColumn) => $"""
         array(select ic.provider::text from public.integration_connections ic
               where ic.organization_id = {organizationIdColumn}
-                and ((ic.provider = 'razorpay' and ic.credential_type = 'razorpay_keys')
+                and ((ic.provider = 'razorpay' and ic.credential_type = 'razorpay_keys' and ic.webhook_verified_at is not null)
                      or (ic.provider = 'stripe' and ic.credential_type = 'stripe_keys'))
               order by ic.provider)
         """;
@@ -483,7 +486,7 @@ public sealed record BuyerCatalogTerms(
 public sealed record BuyerDeliveryDate(DateOnly Date, DateTime CutoffAt);
 
 /// <param name="Mode">prepay, on_delivery or credit.</param>
-/// <param name="OnlinePayment">The farm takes payment in the app (Razorpay or Stripe is connected).</param>
+/// <param name="OnlinePayment">The farm takes payment in the app (Razorpay's webhook is live, or Stripe is connected).</param>
 /// <param name="PaymentProviders">razorpay and/or stripe.</param>
 /// <param name="Overdue">What the outlet owes on invoices past their due date.</param>
 /// <param name="CreditPaused">Credit terms are paused by an overdue invoice: new orders are billed on delivery until it is paid.</param>

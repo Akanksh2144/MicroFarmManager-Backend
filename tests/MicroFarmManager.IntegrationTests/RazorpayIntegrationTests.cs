@@ -56,6 +56,7 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     {
         var farm = await factory.CreateFarmAsync("rzp-hook");
         var (secret, connectionId) = await ConnectAsync(farm);
+        await RazorpayWebhook.ProveAsync(factory, connectionId, secret);
         var orderId = await CreateOrderAsync(farm);
         var linksPath = $"/api/v1/orders/{orderId}/payment-links";
 
@@ -102,7 +103,8 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     public async Task FarmCanCancelALinkAndCheckStatusWithoutAWebhook()
     {
         var farm = await factory.CreateFarmAsync("rzp-refresh");
-        await ConnectAsync(farm);
+        var (secret, connectionId) = await ConnectAsync(farm);
+        await RazorpayWebhook.ProveAsync(factory, connectionId, secret);
         var orderId = await CreateOrderAsync(farm);
         var linksPath = $"/api/v1/orders/{orderId}/payment-links";
 
@@ -130,7 +132,8 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     public async Task MembersLimitedToAnotherFacilityCannotReachItsOrdersPaymentLinks()
     {
         var farm = await factory.CreateFarmAsync("rzp-facility");
-        await ConnectAsync(farm);
+        var (secret, connectionId) = await ConnectAsync(farm);
+        await RazorpayWebhook.ProveAsync(factory, connectionId, secret);
         var orderId = await CreateOrderAsync(farm);
         var linksPath = $"/api/v1/orders/{orderId}/payment-links";
         var link = await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Created);
@@ -155,6 +158,23 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
         await insider.PostExpectingAsync($"{linksPath}/{link.Id()}/refresh", new { }, HttpStatusCode.OK);
         var cancelled = await insider.PostExpectingAsync($"{linksPath}/{link.Id()}/cancel", new { }, HttpStatusCode.OK);
         Assert.Equal("cancelled", cancelled.Text("status"));
+    }
+
+    [IntegrationFact]
+    public async Task PaymentLinksWaitUntilTheWebhookIsLive()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-webhook");
+        var (secret, connectionId) = await ConnectAsync(farm);
+        var orderId = await CreateOrderAsync(farm);
+        var linksPath = $"/api/v1/orders/{orderId}/payment-links";
+
+        var refused = await farm.Client.PostExpectingAsync(linksPath, new { provider = "razorpay" }, HttpStatusCode.Conflict);
+        Assert.Contains("webhook", refused.Text("detail"), StringComparison.OrdinalIgnoreCase);
+        await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Conflict);
+
+        await RazorpayWebhook.ProveAsync(factory, connectionId, secret);
+        var link = await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Created);
+        Assert.Equal("razorpay", link.Text("provider"));
     }
 
     [IntegrationFact]

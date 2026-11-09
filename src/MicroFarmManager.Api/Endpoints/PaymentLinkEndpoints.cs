@@ -110,14 +110,21 @@ public static class PaymentLinkEndpoints
                 return Conflict("This order is already settled.");
             }
 
-            var razorpayKeys = requested is null or GatewayPayments.Razorpay
+            var razorpayAccount = requested is null or GatewayPayments.Razorpay
                 ? await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken)
                 : null;
+            // Keys alone do not take money. The first signed webhook is what turns Razorpay on.
+            var razorpayKeys = razorpayAccount is { Connection.WebhookVerifiedAt: not null } ? razorpayAccount : null;
             var stripeKeys = razorpayKeys is null && requested is null or GatewayPayments.Stripe
                 ? await StripeEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken)
                 : null;
             if (razorpayKeys is null && stripeKeys is null)
             {
+                if (razorpayAccount is not null)
+                {
+                    return Conflict("Add the Razorpay webhook in Settings before sending a payment link.");
+                }
+
                 return requested switch
                 {
                     GatewayPayments.Razorpay => RazorpayEndpoints.NotConnected(),
