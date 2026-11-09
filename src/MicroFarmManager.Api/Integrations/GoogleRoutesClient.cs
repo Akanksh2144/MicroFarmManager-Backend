@@ -26,7 +26,11 @@ public sealed class GoogleRoutesException(string message, HttpStatusCode? status
 /// <summary>Geocoding and driving directions. The key stays on the API.</summary>
 public interface IGoogleRoutes
 {
-    Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken);
+    /// <summary>
+    /// Forward lookup. Geocoding first; a miss falls through to Places Text Search.
+    /// <paramref name="near"/> biases that search, about 30 km around a pin the caller already has.
+    /// </summary>
+    Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken, GeoPoint? near = null);
 
     Task<GeocodeHit?> ReverseGeocodeAsync(GeoPoint pin, CancellationToken cancellationToken);
 
@@ -41,17 +45,22 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
 {
     private static readonly Uri BaseUri = new("https://maps.googleapis.com/maps/api/");
     private static readonly Uri ComputeRoutesUri = new("https://routes.googleapis.com/directions/v2:computeRoutes");
+    private static readonly Uri SearchTextUri = new("https://places.googleapis.com/v1/places:searchText");
+    private const double PlaceBiasMeters = 30_000;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
 
-    public Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken) =>
-        LookupAsync(
+    public async Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken, GeoPoint? near = null)
+    {
+        var hit = await LookupAsync(
             "geocode/json?address=" + Uri.EscapeDataString(address)
                 + "&region=in&key=" + Uri.EscapeDataString(Key()),
             address,
-            cancellationToken);
+            cancellationToken).ConfigureAwait(false);
+        return hit ?? await SearchPlaceAsync(address, near, cancellationToken).ConfigureAwait(false);
+    }
 
     public Task<GeocodeHit?> ReverseGeocodeAsync(GeoPoint pin, CancellationToken cancellationToken) =>
         LookupAsync("geocode/json?latlng=" + Format(pin) + "&key=" + Uri.EscapeDataString(Key()), "Pinned place", cancellationToken);
@@ -77,6 +86,53 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             location.GetProperty("lng").GetDouble(),
             result.TryGetProperty("partial_match", out var partial) && partial.GetBoolean(),
             result.GetProperty("formatted_address").GetString() ?? fallback);
+    }
+
+    /// <summary>
+    /// What the Maps app search uses. A tower name with no area is a place, not a postal address.
+    /// </summary>
+    private async Task<GeocodeHit?> SearchPlaceAsync(string address, GeoPoint? near, CancellationToken cancellationToken)
+    {
+        var payload = new PlaceSearchRequest(
+            address,
+            "IN",
+            near is { } pin
+                ? new PlaceLocationBias(new PlaceCircle(new PlaceLatLng(pin.Latitude, pin.Longitude), PlaceBiasMeters))
+                : null);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, SearchTextUri)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload, Json), System.Text.Encoding.UTF8, "application/json"),
+        };
+        request.Headers.TryAddWithoutValidation("X-Goog-Api-Key", Key());
+        request.Headers.TryAddWithoutValidation("X-Goog-FieldMask", "places.location,places.formattedAddress");
+
+        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode || string.IsNullOrWhiteSpace(body))
+        {
+            logger.LogWarning("Places search for {Address} returned {Status}.", address, (int)response.StatusCode);
+            return null;
+        }
+
+        using var json = JsonDocument.Parse(body);
+        if (!json.RootElement.TryGetProperty("places", out var places) || places.ValueKind != JsonValueKind.Array || places.GetArrayLength() == 0)
+        {
+            return null;
+        }
+
+        var place = places[0];
+        if (!place.TryGetProperty("location", out var location)
+            || !location.TryGetProperty("latitude", out var latitude)
+            || !location.TryGetProperty("longitude", out var longitude))
+        {
+            return null;
+        }
+
+        var formatted = place.TryGetProperty("formattedAddress", out var formattedAddress)
+            ? formattedAddress.GetString()
+            : null;
+        return new GeocodeHit(latitude.GetDouble(), longitude.GetDouble(), false, string.IsNullOrWhiteSpace(formatted) ? address : formatted);
     }
 
     public async Task<DrivePath> DriveAsync(
@@ -394,6 +450,14 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
     private sealed record TraceLocation(TraceLatLng LatLng);
 
     private sealed record TraceLatLng(double Latitude, double Longitude);
+
+    private sealed record PlaceSearchRequest(string TextQuery, string RegionCode, PlaceLocationBias? LocationBias);
+
+    private sealed record PlaceLocationBias(PlaceCircle Circle);
+
+    private sealed record PlaceCircle(PlaceLatLng Center, double Radius);
+
+    private sealed record PlaceLatLng(double Latitude, double Longitude);
 
     private string Key() =>
         configuration["GOOGLE_MAPS_API_KEY"] is { Length: > 0 } key

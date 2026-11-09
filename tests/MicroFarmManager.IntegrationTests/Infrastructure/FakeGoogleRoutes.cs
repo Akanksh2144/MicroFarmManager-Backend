@@ -23,7 +23,7 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
     public Task<GeocodeHit?> ReverseGeocodeAsync(GeoPoint pin, CancellationToken cancellationToken) =>
         Task.FromResult<GeocodeHit?>(new GeocodeHit(pin.Latitude, pin.Longitude, false, "Gate"));
 
-    public Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken)
+    public Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken, GeoPoint? near = null)
     {
         Interlocked.Increment(ref _geocodeCalls);
         var pin = Pin.Match(address);
