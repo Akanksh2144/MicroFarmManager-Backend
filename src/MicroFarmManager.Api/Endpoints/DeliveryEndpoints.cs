@@ -552,6 +552,8 @@ public static class DeliveryEndpoints
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
+            [FromServices] IInteraktWhatsApp whatsApp,
+            [FromServices] ILoggerFactory logs,
             CancellationToken cancellationToken) =>
         {
             if (caller.UserId is not { } userId)
@@ -598,6 +600,10 @@ public static class DeliveryEndpoints
             {
                 await TrayMovements.RecordAsync(conn, null, orgId, id, null, request?.TraysCollected, userId, cancellationToken).ConfigureAwait(false);
             }
+
+            await MgmDeliveredWhatsApp.TryNotifyAsync(
+                whatsApp, dataSource, orgId, id, logs.CreateLogger("MgmDeliveredWhatsApp"), cancellationToken)
+                .ConfigureAwait(false);
 
             realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = "delivered" });
             return Results.NoContent();

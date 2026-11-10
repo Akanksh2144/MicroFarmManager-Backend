@@ -173,6 +173,7 @@ public static class DemoDeliveryNotice
         try
         {
             await whatsApp.SendDeliveredAsync(mobile.Value.CountryCode, mobile.Value.Number, customerName, cancellationToken);
+            logger.LogInformation("Demo delivery WhatsApp sent to {Phone}.", mobile.Value.Number);
             return "sent";
         }
         catch (Exception ex) when (ex is InteraktSendException or HttpRequestException)

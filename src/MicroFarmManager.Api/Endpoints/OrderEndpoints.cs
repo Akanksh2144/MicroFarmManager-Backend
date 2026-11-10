@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -631,6 +632,8 @@ public static partial class OrderEndpoints
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
             [FromServices] IPermissionChecker permissions,
+            [FromServices] IInteraktWhatsApp whatsApp,
+            [FromServices] ILoggerFactory logs,
             CancellationToken cancellationToken) =>
         {
             if (OrganizationAuthorization.CallerId(user) is not { } userId)
@@ -676,9 +679,18 @@ public static partial class OrderEndpoints
 
             if (targetStatus == SalesOrderStatus.Delivered)
             {
+                var orgId = tenant.FarmId.Value;
                 var delivered = await DeliverViaDatabaseAsync(
-                    dataSource, tenant.FarmId.Value, userId, id, PgEnum.Label(order.Status), request.Reason, cancellationToken).ConfigureAwait(false);
-                return delivered is Ok ? await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false) : delivered;
+                    dataSource, orgId, userId, id, PgEnum.Label(order.Status), request.Reason, cancellationToken).ConfigureAwait(false);
+                if (delivered is not Ok)
+                {
+                    return delivered;
+                }
+
+                await MgmDeliveredWhatsApp.TryNotifyAsync(
+                    whatsApp, dataSource, orgId, id, logs.CreateLogger("MgmDeliveredWhatsApp"), cancellationToken)
+                    .ConfigureAwait(false);
+                return await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false);
             }
 
             if (targetStatus == SalesOrderStatus.Packed
