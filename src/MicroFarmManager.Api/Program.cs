@@ -312,6 +312,7 @@ app.MapStorefrontPanelEndpoints();
 app.MapBrandedBannerEndpoints();
 app.MapBrandedAppSettingsEndpoints();
 app.MapBrandedSubscriptionEndpoints();
+app.MapCustomerSubscriptionSettingsEndpoints();
 app.MapStarterCatalogEndpoints();
 app.MapCustomerEndpoints();
 app.MapOrderEndpoints();
