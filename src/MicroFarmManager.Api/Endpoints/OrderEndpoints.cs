@@ -819,7 +819,8 @@ public static partial class OrderEndpoints
     /// <summary>
     /// Delivers under the order row lock that allocate_sales_order_line also
     /// takes: reserved stock is consumed by fulfill_sales_order, stock shipped
-    /// through packaged-stock dispatch counts as fulfilled, and an order that
+    /// through packaged-stock dispatch counts as fulfilled, spreadsheet imports
+    /// (no inventory) mark delivered without set-aside, and any other order that
     /// no stock has left for cannot be delivered.
     /// </summary>
 
@@ -843,13 +844,21 @@ public static partial class OrderEndpoints
             }
 
             string? lockedStatus;
+            string? internalNotes;
             await using (var lockOrder = new NpgsqlCommand(
-                "select status::text from public.sales_orders where id = @id and organization_id = @org_id for update",
+                "select status::text, internal_notes from public.sales_orders where id = @id and organization_id = @org_id for update",
                 connection, transaction))
             {
                 lockOrder.Parameters.AddWithValue("id", orderId);
                 lockOrder.Parameters.AddWithValue("org_id", orgId);
-                lockedStatus = await lockOrder.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+                await using var locked = await lockOrder.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                if (!await locked.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    return Results.NotFound();
+                }
+
+                lockedStatus = locked.GetString(0);
+                internalNotes = locked.IsDBNull(1) ? null : locked.GetString(1);
             }
 
             if (lockedStatus != expectedStatus)
@@ -878,23 +887,27 @@ public static partial class OrderEndpoints
                 hasDispatches = reader.GetBoolean(1);
             }
 
+            // Spreadsheet stops skip inventory on purpose; they only need a status change.
+            var spreadsheetImport = DeliveryImport.IsSpreadsheetNotes(internalNotes);
+            const string StatusOnlyDeliver = """
+                update public.sales_orders so
+                set status = 'delivered', fulfillment_status = 'fulfilled',
+                    actual_delivery_date = greatest((now() at time zone coalesce((
+                        select z.name from pg_catalog.pg_timezone_names z
+                        where z.name = (
+                            select coalesce(nullif(btrim(f.timezone), ''), nullif(btrim(o.timezone), ''))
+                            from public.organizations o
+                            left join public.facilities f on f.id = so.facility_id and f.organization_id = o.id
+                            where o.id = so.organization_id)
+                        limit 1), 'UTC'))::date, so.order_date),
+                    updated_by_user_id = @user_id, updated_at = now()
+                where so.id = @id and so.organization_id = @org_id
+                """;
+
             var sql = hasAllocations
                 ? "select public.fulfill_sales_order(@org_id, @id, @notes)"
-                : hasDispatches
-                    ? """
-                      update public.sales_orders so
-                      set status = 'delivered', fulfillment_status = 'fulfilled',
-                          actual_delivery_date = greatest((now() at time zone coalesce((
-                              select z.name from pg_catalog.pg_timezone_names z
-                              where z.name = (
-                                  select coalesce(nullif(btrim(f.timezone), ''), nullif(btrim(o.timezone), ''))
-                                  from public.organizations o
-                                  left join public.facilities f on f.id = so.facility_id and f.organization_id = o.id
-                                  where o.id = so.organization_id)
-                              limit 1), 'UTC'))::date, so.order_date),
-                          updated_by_user_id = @user_id, updated_at = now()
-                      where so.id = @id and so.organization_id = @org_id
-                      """
+                : hasDispatches || spreadsheetImport
+                    ? StatusOnlyDeliver
                     : null;
 
             if (sql is null)

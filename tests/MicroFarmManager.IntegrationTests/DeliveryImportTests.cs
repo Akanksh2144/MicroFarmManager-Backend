@@ -31,6 +31,37 @@ public sealed class DeliveryImportTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task SpreadsheetStopCanBeDeliveredWithoutSettingAsidePacks()
+    {
+        var farm = await factory.CreateFarmAsync("import-deliver");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Asha", "9876543210", "2 packs sunflower", 17.41, 78.36),
+        ]), HttpStatusCode.OK);
+
+        var stop = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .Single();
+        Assert.Equal("packed", stop.Text("status"));
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            """
+            select count(*) from public.sales_order_allocations
+            where organization_id = @id
+            """,
+            farm.OrganizationId));
+
+        await farm.Client.PostExpectingAsync(
+            $"/api/v1/deliveries/{stop.Id()}/deliver",
+            new { recipientName = "Asha" },
+            HttpStatusCode.NoContent);
+
+        var after = (await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}"))
+            .EnumerateArray()
+            .Single();
+        Assert.Equal("delivered", after.Text("status"));
+    }
+
+    [IntegrationFact]
     public async Task ImportKeepsThePackNoteAndDoesNotCreateAProduct()
     {
         var farm = await factory.CreateFarmAsync("import-note");
