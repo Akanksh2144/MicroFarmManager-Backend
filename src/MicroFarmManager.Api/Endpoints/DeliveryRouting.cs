@@ -59,6 +59,10 @@ public static class DeliveryRouting
             .RequirePermission(Dispatchers)
             .WithIdempotency();
 
+        group.MapGet("/spreadsheet-template", DeliverySpreadsheetTemplate.Get)
+            .WithName("DownloadDeliverySpreadsheetTemplate")
+            .RequirePermission(Dispatchers);
+
         return group;
     }
 
