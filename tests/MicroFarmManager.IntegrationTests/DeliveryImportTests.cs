@@ -313,6 +313,30 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         await response.AssertStatusAsync(HttpStatusCode.Forbidden);
     }
 
+    [IntegrationFact]
+    public async Task DispatcherCanDownloadTheSpreadsheetTemplate()
+    {
+        var farm = await factory.CreateFarmAsync("import-template");
+        using var response = await farm.Client.GetAsync("/api/v1/deliveries/spreadsheet-template");
+        await response.AssertStatusAsync(HttpStatusCode.OK);
+        Assert.Equal(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            response.Content.Headers.ContentType?.MediaType);
+        var bytes = await response.Content.ReadAsByteArrayAsync();
+        Assert.True(bytes.Length > 100);
+        Assert.Equal(0x50, bytes[0]);
+        Assert.Equal(0x4B, bytes[1]);
+    }
+
+    [IntegrationFact]
+    public async Task DriverCannotDownloadTheSpreadsheetTemplate()
+    {
+        var farm = await factory.CreateFarmAsync("import-template-forbid");
+        var (driver, _) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
+        using var response = await driver.GetAsync("/api/v1/deliveries/spreadsheet-template");
+        await response.AssertStatusAsync(HttpStatusCode.Forbidden);
+    }
+
     static object Body(DateOnly day, object[] stops, bool pickup = false) => new
     {
         date = day,
