@@ -9,7 +9,6 @@ public sealed class BrandedAppSettingsTests
     public void BlankSettingsAreValid()
     {
         var errors = BrandedAppSettingsEndpoints.Validate(new BrandedAppSettingsEndpoints.BrandedAppSettingsRequest(
-            null, null, null, null, null,
             null, null,
             null, null,
             null, null,
@@ -32,7 +31,6 @@ public sealed class BrandedAppSettingsTests
     {
         var request = Sample() with
         {
-            FaqUrl = "not a link",
             DeliveryCharge = -1,
             FreeDeliveryLimit = 1.234m,
             ReferrerRewardKind = "points",
@@ -46,7 +44,6 @@ public sealed class BrandedAppSettingsTests
 
         var errors = BrandedAppSettingsEndpoints.Validate(request);
 
-        Assert.Equal("Enter a link starting with http:// or https://.", errors["faqUrl"][0]);
         Assert.Contains("deliveryCharge", errors.Keys);
         Assert.Contains("freeDeliveryLimit", errors.Keys);
         Assert.Contains("referrerRewardKind", errors.Keys);
@@ -72,11 +69,6 @@ public sealed class BrandedAppSettingsTests
     }
 
     private static BrandedAppSettingsEndpoints.BrandedAppSettingsRequest Sample() => new(
-        "https://farm.example/faq",
-        "https://farm.example/privacy",
-        "https://farm.example/terms",
-        "https://farm.example/shipping",
-        "https://farm.example/cancellation",
         40,
         499,
         "fixed",
