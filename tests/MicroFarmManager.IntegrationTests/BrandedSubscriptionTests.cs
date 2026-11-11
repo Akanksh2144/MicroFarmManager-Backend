@@ -31,6 +31,7 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
             deliveryCount = 4,
             price = 999,
             isVisible = true,
+            bullets = new[] { "Fresh every week", "Pause any box", "Farm picks the mix" },
         }, HttpStatusCode.OK);
         await farm.Client.PostExpectingAsync("/api/v1/storefront/subscription-plans", new
         {
@@ -39,6 +40,7 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
             deliveryCount = 4,
             price = 999,
             isVisible = false,
+            bullets = Array.Empty<string>(),
         }, HttpStatusCode.OK);
 
         using var anonymous = factory.CreateClient();
@@ -57,6 +59,29 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
         Assert.Equal(4, plans[0].GetProperty("deliveryCount").GetInt32());
         Assert.Equal(999, plans[0].GetProperty("price").GetDecimal());
         Assert.True(plans[0].GetProperty("isVisible").GetBoolean());
+        Assert.Equal(3, plans[0].GetProperty("bullets").GetArrayLength());
+        Assert.Equal("Fresh every week", plans[0].GetProperty("bullets")[0].GetString());
+        Assert.Equal("Pause any box", plans[0].GetProperty("bullets")[1].GetString());
+        Assert.Equal("Farm picks the mix", plans[0].GetProperty("bullets")[2].GetString());
+    }
+
+    [IntegrationFact]
+    public async Task PlanRejectsMoreThanFourBullets()
+    {
+        var farm = await factory.CreateFarmAsync("branded-plans-bullets");
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.organizations set branded_app_status = 'active' where id = @id",
+            ("id", farm.OrganizationId));
+
+        await farm.Client.PostExpectingAsync("/api/v1/storefront/subscription-plans", new
+        {
+            name = "Too many lines",
+            boxSizeGrams = 100,
+            deliveryCount = 4,
+            price = 999,
+            isVisible = true,
+            bullets = new[] { "One", "Two", "Three", "Four", "Five" },
+        }, HttpStatusCode.BadRequest);
     }
 
     [IntegrationFact]
@@ -90,6 +115,7 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
             deliveryCount = 12,
             price = 5299,
             isVisible = true,
+            bullets = new[] { "Shared box", "Twelve deliveries" },
         }, HttpStatusCode.OK);
         var id = created.GetProperty("id").GetGuid();
 
@@ -100,6 +126,7 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
             deliveryCount = 12,
             price = 5299,
             isVisible = false,
+            bullets = new[] { "Shared box", "Twelve deliveries" },
         }, HttpStatusCode.OK);
         Assert.False(hidden.GetProperty("isVisible").GetBoolean());
 
@@ -135,6 +162,7 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
             deliveryCount = 4,
             price = 999,
             isVisible = true,
+            bullets = Array.Empty<string>(),
         }, HttpStatusCode.OK);
 
         var customerId = await farm.CreateCustomerAsync("Plan Buyer");
