@@ -111,32 +111,81 @@ public static class OperationalAlertScanner
         string? ZoneOf(Guid farmId) => timeZones.GetValueOrDefault(farmId);
         DateOnly TodayFor(Guid farmId) => FarmClock.TodayInZone(ZoneOf(farmId), now);
 
+        var deliveryOrders = upcomingOrders
+            .Where(o => o.TargetDeliveryDate <= TodayFor(o.OrganizationId).AddDays(1))
+            .ToList();
+
+        var customerIds = deliveryOrders.Select(o => o.CustomerId).Distinct().ToList();
+        var customerNames = customerIds.Count == 0
+            ? new Dictionary<Guid, string>()
+            : await db.Customers
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .Where(c => customerIds.Contains(c.Id))
+                .Select(c => new { c.Id, c.Name })
+                .ToDictionaryAsync(c => c.Id, c => c.Name, cancellationToken)
+                .ConfigureAwait(false);
+
+        var orderIds = deliveryOrders.Select(o => o.Id).ToList();
+        var orderProducts = orderIds.Count == 0
+            ? new Dictionary<Guid, List<string>>()
+            : (await db.SalesOrderLines
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .Where(l => orderIds.Contains(l.SalesOrderId) && l.LineKind == SalesOrderLineKinds.Product)
+                .OrderBy(l => l.LineNumber)
+                .Select(l => new { l.SalesOrderId, l.ProductName })
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false))
+            .GroupBy(l => l.SalesOrderId)
+            .ToDictionary(
+                g => g.Key,
+                g => g.Select(x => x.ProductName).Where(n => !string.IsNullOrWhiteSpace(n)).ToList());
+
+        var productIds = expiringStock.Select(s => s.ProductId).Distinct().ToList();
+        var productNames = productIds.Count == 0
+            ? new Dictionary<Guid, string>()
+            : await db.Products
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .Where(p => productIds.Contains(p.Id))
+                .Select(p => new { p.Id, p.Name })
+                .ToDictionaryAsync(p => p.Id, p => p.Name, cancellationToken)
+                .ConfigureAwait(false);
+
         var alerts = new List<SystemAlertRecord>();
 
         foreach (var b in overdueBatches)
         {
             var plannedLocal = FarmClock.LocalTimeInZone(b.PlannedHarvestAt, ZoneOf(b.OrganizationId));
+            var trays = b.TrayCountStarted ?? b.TrayCountPlanned;
+            var crop = string.IsNullOrWhiteSpace(b.CropName) ? "Batch" : b.CropName.Trim();
             alerts.Add(NewAlert(
                 b.OrganizationId,
                 b.FacilityId,
                 HarvestOverdue,
                 "critical",
                 "Harvest overdue",
-                $"Due {plannedLocal:d MMM} · {plannedLocal:HH:mm}",
+                $"{crop}, {trays} trays due {plannedLocal:d MMM} at {plannedLocal:HH:mm}",
                 "batch",
                 b.Id,
                 now));
         }
 
-        foreach (var o in upcomingOrders.Where(o => o.TargetDeliveryDate <= TodayFor(o.OrganizationId).AddDays(1)))
+        foreach (var o in deliveryOrders)
         {
+            var who = !string.IsNullOrWhiteSpace(o.DeliveryRecipientName)
+                ? o.DeliveryRecipientName.Trim()
+                : customerNames.GetValueOrDefault(o.CustomerId)?.Trim();
+            if (string.IsNullOrWhiteSpace(who)) who = "Customer";
+            var what = SummarizeProducts(orderProducts.GetValueOrDefault(o.Id));
             alerts.Add(NewAlert(
                 o.OrganizationId,
                 o.FacilityId,
                 OrderCutoff,
                 "warning",
                 "Delivery due soon",
-                $"Scheduled {o.TargetDeliveryDate:d MMM}",
+                $"{what} for {who} on {o.TargetDeliveryDate:d MMM}",
                 "order",
                 o.Id,
                 now));
@@ -151,13 +200,15 @@ public static class OperationalAlertScanner
             }
 
             var isExpired = s.BestByDate < today;
+            var product = productNames.GetValueOrDefault(s.ProductId)?.Trim();
+            if (string.IsNullOrWhiteSpace(product)) product = "Stock";
             alerts.Add(NewAlert(
                 s.OrganizationId,
                 s.FacilityId,
                 StockExpiry,
                 isExpired ? "critical" : "warning",
                 isExpired ? "Stock expired" : "Stock expiring",
-                $"{s.UnitsOnHand} packs · best by {s.BestByDate:d MMM}",
+                $"{product}, {s.UnitsOnHand} packs best by {s.BestByDate:d MMM}",
                 "packaged_stock",
                 s.Id,
                 now));
@@ -165,6 +216,19 @@ public static class OperationalAlertScanner
 
         db.SystemAlerts.AddRange(alerts);
         return alerts;
+    }
+
+    private static string SummarizeProducts(List<string>? names)
+    {
+        if (names is null || names.Count == 0) return "order";
+        var distinct = names
+            .Select(n => n.Trim())
+            .Where(n => n.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (distinct.Count == 0) return "order";
+        if (distinct.Count == 1) return distinct[0];
+        return $"{distinct[0]} +{distinct.Count - 1}";
     }
 
     private static SystemAlertRecord NewAlert(
