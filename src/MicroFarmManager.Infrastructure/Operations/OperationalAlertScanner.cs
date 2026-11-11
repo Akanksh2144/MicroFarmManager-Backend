@@ -166,7 +166,7 @@ public static class OperationalAlertScanner
                 HarvestOverdue,
                 "critical",
                 "Harvest overdue",
-                $"{crop} · {trays} trays · due {plannedLocal:d MMM} · {plannedLocal:HH:mm}",
+                $"{crop}, {trays} trays due {plannedLocal:d MMM} at {plannedLocal:HH:mm}",
                 "batch",
                 b.Id,
                 now));
@@ -185,7 +185,7 @@ public static class OperationalAlertScanner
                 OrderCutoff,
                 "warning",
                 "Delivery due soon",
-                $"{who} · {what} · {o.TargetDeliveryDate:d MMM}",
+                $"{what} for {who} on {o.TargetDeliveryDate:d MMM}",
                 "order",
                 o.Id,
                 now));
@@ -208,7 +208,7 @@ public static class OperationalAlertScanner
                 StockExpiry,
                 isExpired ? "critical" : "warning",
                 isExpired ? "Stock expired" : "Stock expiring",
-                $"{product} · {s.UnitsOnHand} packs · best by {s.BestByDate:d MMM}",
+                $"{product}, {s.UnitsOnHand} packs best by {s.BestByDate:d MMM}",
                 "packaged_stock",
                 s.Id,
                 now));
