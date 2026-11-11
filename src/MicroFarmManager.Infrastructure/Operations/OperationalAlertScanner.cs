@@ -121,8 +121,8 @@ public static class OperationalAlertScanner
                 b.FacilityId,
                 HarvestOverdue,
                 "critical",
-                $"Harvest Overdue: {b.BatchNumber}",
-                $"Batch {b.BatchNumber} was scheduled for harvest at {plannedLocal:yyyy-MM-dd HH:mm}. Quality and yield may deteriorate if not cut immediately.",
+                "Harvest overdue",
+                $"Due {plannedLocal:d MMM} · {plannedLocal:HH:mm}",
                 "batch",
                 b.Id,
                 now));
@@ -135,8 +135,8 @@ public static class OperationalAlertScanner
                 o.FacilityId,
                 OrderCutoff,
                 "warning",
-                $"Approaching Delivery Cutoff: {o.OrderNumber.ToUpperInvariant()}",
-                $"Sales order {o.OrderNumber.ToUpperInvariant()} is scheduled for delivery on {o.TargetDeliveryDate:yyyy-MM-dd}. Verify harvest allocations and packaging status.",
+                "Delivery due soon",
+                $"Scheduled {o.TargetDeliveryDate:d MMM}",
                 "order",
                 o.Id,
                 now));
@@ -156,8 +156,8 @@ public static class OperationalAlertScanner
                 s.FacilityId,
                 StockExpiry,
                 isExpired ? "critical" : "warning",
-                $"Cold Storage Alert: Lot {s.PackageLotNumber}",
-                $"{s.UnitsOnHand} units in Lot {s.PackageLotNumber} {(isExpired ? "expired" : "expire")} on {s.BestByDate:yyyy-MM-dd}.",
+                isExpired ? "Stock expired" : "Stock expiring",
+                $"{s.UnitsOnHand} packs · best by {s.BestByDate:d MMM}",
                 "packaged_stock",
                 s.Id,
                 now));
