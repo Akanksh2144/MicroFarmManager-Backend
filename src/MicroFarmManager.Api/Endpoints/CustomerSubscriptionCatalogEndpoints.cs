@@ -9,7 +9,8 @@ namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
 /// Shared prepaid catalog: plans, sizes, terms, and priced cards.
-/// Public catalog is not gated on branded_app_status so Shiso can browse it.
+/// Shiso reads the catalog without a branded-app add-on. A branded app reads the
+/// same catalog only while its add-on is active.
 /// </summary>
 public static class CustomerSubscriptionCatalogEndpoints
 {
@@ -21,6 +22,12 @@ public static class CustomerSubscriptionCatalogEndpoints
     {
         app.MapGet("/api/v1/customer-subscriptions/catalog/{orgId:guid}", ListPublicAsync)
             .WithName("ListCustomerSubscriptionCatalog")
+            .AllowAnonymous()
+            .Produces<CustomerSubscriptionCatalogDto>(StatusCodes.Status200OK)
+            .ProducesProblem(StatusCodes.Status404NotFound);
+
+        app.MapGet("/api/v1/branded/{orgId:guid}/subscription-catalog", ListBrandedCatalogAsync)
+            .WithName("ListBrandedSubscriptionCatalog")
             .AllowAnonymous()
             .Produces<CustomerSubscriptionCatalogDto>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status404NotFound);
@@ -65,6 +72,22 @@ public static class CustomerSubscriptionCatalogEndpoints
         {
             exists.Parameters.AddWithValue("org_id", orgId);
             if (await exists.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+            {
+                return Results.NotFound();
+            }
+        }
+
+        return Results.Ok(await ReadCatalogAsync(connection, orgId, visibleOnly: true, cancellationToken).ConfigureAwait(false));
+    }
+
+    private static async Task<IResult> ListBrandedCatalogAsync(Guid orgId, NpgsqlDataSource dataSource, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using (var status = new NpgsqlCommand(
+            "select branded_app_status from public.organizations where id = @org_id", connection))
+        {
+            status.Parameters.AddWithValue("org_id", orgId);
+            if (await status.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not "active")
             {
                 return Results.NotFound();
             }
