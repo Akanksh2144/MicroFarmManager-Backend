@@ -30,7 +30,107 @@ public static class MessagingCustomerEndpoints
         group.MapGet("/{userId:guid}", GetCustomer).RequirePermission("customers:view");
         group.MapPatch("/{userId:guid}", PatchCustomer).RequirePermission("customers:edit", "organization:manage");
 
+        // App reach for the unified Customers table. Not gated on branded_app_status so Shiso
+        // customers still show their source and WhatsApp reach; messagingEnabled tells the UI
+        // whether campaigns can be sent.
+        var reach = app.MapGroup("/api/v1/customers/reach")
+            .RequireAuthorization()
+            .RequireActiveMember();
+        reach.MapGet("/", ListCustomerReach).RequirePermission("customers:view");
+
         return app;
+    }
+
+    private static async Task<IResult> ListCustomerReach(
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        var orgId = tenant.FarmId.Value;
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        var messagingEnabled = await BrandedMessaging.IsActiveAsync(connection, orgId, cancellationToken)
+            .ConfigureAwait(false);
+        var readiness = await BrandedMessaging.LoadPushReadinessAsync(connection, orgId, cancellationToken)
+            .ConfigureAwait(false);
+        var scope = BrandedMessaging.AppScope(orgId);
+
+        await using var cmd = new NpgsqlCommand($"""
+            select l.customer_id,
+                   l.user_id,
+                   ba.user_id is not null as in_branded_app,
+                   (
+                       exists (
+                           select 1 from public.app_customer_memberships m
+                           where m.user_id = l.user_id and m.organization_id = @org and m.scope = 'shiso'
+                       )
+                       or exists (
+                           select 1 from public.sales_orders o
+                           where o.consumer_user_id = l.user_id and o.organization_id = @org
+                             and o.app_scope = 'shiso'
+                       )
+                   ) as in_shiso,
+                   least(
+                       ba.created_at,
+                       (select min(m.first_opened_at) from public.app_customer_memberships m
+                        where m.user_id = l.user_id and m.organization_id = @org),
+                       l.created_at
+                   ) as joined_at,
+                   greatest(ba.last_seen_at, sa.last_seen_at) as last_seen_at,
+                   exists (
+                       select 1 from public.app_device_tokens t
+                       where t.user_id = l.user_id
+                         and t.app_scope = @scope
+                         and t.platform = any(@platforms)
+                         and t.invalidated_at is null
+                         and t.permission = 'granted'
+                         and t.last_seen_at >= now() - make_interval(days => @stale_days)
+                   ) as push_reachable,
+                   (
+                       c.phone is not null
+                       and {BrandedMessaging.WhatsAppConsentSql("l.user_id")}
+                       and not exists (
+                           select 1 from public.messaging_suppressions s
+                           where s.organization_id = @org and s.phone_e164 = c.phone
+                       )
+                   ) as whatsapp_reachable,
+                   ({BrandedMessaging.WhatsAppConsentSql("l.user_id")}) as marketing_opted_in
+            from public.app_customer_farm_links l
+            join public.customers cu on cu.id = l.customer_id and cu.organization_id = l.organization_id
+            join public.shiso_customers c on c.user_id = l.user_id
+            left join public.app_accounts ba on ba.user_id = l.user_id and ba.app_id = @scope
+            left join public.app_accounts sa on sa.user_id = l.user_id and sa.app_id = 'shiso'
+            where l.organization_id = @org
+            """, connection);
+        cmd.Parameters.AddWithValue("org", orgId);
+        cmd.Parameters.AddWithValue("scope", scope);
+        cmd.Parameters.AddWithValue("platforms", readiness.Platforms);
+        cmd.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
+
+        var items = new List<object>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            items.Add(new
+            {
+                customerId = reader.GetGuid(0),
+                userId = reader.GetGuid(1),
+                inBrandedApp = reader.GetBoolean(2),
+                inShiso = reader.GetBoolean(3),
+                joinedAt = reader.IsDBNull(4) ? (DateTime?)null : reader.GetDateTime(4),
+                lastSeenAt = reader.IsDBNull(5) ? (DateTime?)null : reader.GetDateTime(5),
+                pushReachable = reader.GetBoolean(6),
+                whatsappReachable = reader.GetBoolean(7),
+                marketingOptedIn = reader.GetBoolean(8),
+            });
+        }
+
+        return Results.Ok(new
+        {
+            messagingEnabled,
+            pushReady = readiness.PushReady,
+            pushMissing = readiness.Missing,
+            items,
+        });
     }
 
     private static async Task<IResult> RequireActive(

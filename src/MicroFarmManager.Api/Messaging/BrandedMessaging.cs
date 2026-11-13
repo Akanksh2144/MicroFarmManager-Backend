@@ -17,6 +17,29 @@ public static class BrandedMessaging
 
     public static string AppScope(Guid organizationId) => $"branded:{organizationId:D}";
 
+    /// <summary>App ids whose marketing consent counts for WhatsApp to this farm's customers.</summary>
+    public const string ShisoAppId = "shiso";
+
+    /// <summary>
+    /// SQL predicate: the user has marketing consent in the farm's branded app or in Shiso,
+    /// and has not opted out in either. Requires an <c>@scope</c> parameter (branded app scope).
+    /// Push never uses this: Shiso customers are not reachable by the farm via push.
+    /// </summary>
+    public static string WhatsAppConsentSql(string userIdExpression) => $"""
+        exists (
+            select 1 from public.app_accounts wc
+            where wc.user_id = {userIdExpression}
+              and wc.app_id in (@scope, 'shiso')
+              and wc.marketing_consent_at is not null
+        )
+        and not exists (
+            select 1 from public.app_accounts wo
+            where wo.user_id = {userIdExpression}
+              and wo.app_id in (@scope, 'shiso')
+              and wo.marketing_opted_out_at is not null
+        )
+        """;
+
     public static async Task<bool> IsActiveAsync(
         NpgsqlConnection connection,
         Guid organizationId,

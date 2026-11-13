@@ -113,6 +113,19 @@ public static class MessagingCampaignEndpoints
             });
         }
 
+        Guid[]? customerIds = null;
+        if (request.CustomerIds is not null)
+        {
+            customerIds = request.CustomerIds.Where(x => x != Guid.Empty).Distinct().ToArray();
+            if (customerIds.Length == 0 || customerIds.Length > BrandedMessaging.MaxRecipientsPerCampaign)
+            {
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    ["customerIds"] = [$"Select between 1 and {BrandedMessaging.MaxRecipientsPerCampaign} customers."],
+                });
+            }
+        }
+
         if (channel is "push" or "both"
             && (string.IsNullOrWhiteSpace(request.PushTitle) || string.IsNullOrWhiteSpace(request.PushBody)))
         {
@@ -134,7 +147,10 @@ public static class MessagingCampaignEndpoints
         }
 
         Guid? actor = OrganizationAuthorization.CallerId(user);
-        var filterJson = JsonSerializer.Serialize(new { segment, search = request.Search });
+        // Customer selection from the Customers table wins over segment/search.
+        var filterJson = customerIds is not null
+            ? JsonSerializer.Serialize(new { customerIds })
+            : JsonSerializer.Serialize(new { segment, search = request.Search });
         await using var cmd = new NpgsqlCommand("""
             insert into public.messaging_campaigns (
                 organization_id, name, created_by, channel_mode, audience_filter_json,
@@ -594,18 +610,17 @@ public static class MessagingCampaignEndpoints
         }
 
         // WhatsApp: phone + consent + suppression.
-        await using (var wa = new NpgsqlCommand("""
+        // Consent may come from the branded app or Shiso (Shiso customers: WhatsApp yes, push no).
+        await using (var wa = new NpgsqlCommand($"""
             update public.messaging_campaign_recipients r
             set resolved_address = c.phone
             from public.shiso_customers c
-            join public.app_accounts a on a.user_id = c.user_id and a.app_id = @scope
             where r.campaign_id = @campaign
               and r.channel = 'whatsapp'
               and r.state = 'queued'
               and c.user_id = r.user_id
               and c.phone is not null
-              and a.marketing_consent_at is not null
-              and a.marketing_opted_out_at is null
+              and {BrandedMessaging.WhatsAppConsentSql("c.user_id")}
               and not exists (
                   select 1 from public.messaging_suppressions s
                   where s.organization_id = @org and s.phone_e164 = c.phone
@@ -629,13 +644,13 @@ public static class MessagingCampaignEndpoints
                         where c.user_id = r.user_id
                     ) or exists (
                         select 1 from public.app_accounts a
-                        where a.user_id = r.user_id and a.app_id = @scope
+                        where a.user_id = r.user_id and a.app_id in (@scope, 'shiso')
                           and a.marketing_opted_out_at is not null
                     ) then 'opted_out'
-                    when exists (
+                    when not exists (
                         select 1 from public.app_accounts a
-                        where a.user_id = r.user_id and a.app_id = @scope
-                          and a.marketing_consent_at is null
+                        where a.user_id = r.user_id and a.app_id in (@scope, 'shiso')
+                          and a.marketing_consent_at is not null
                     ) then 'no_consent'
                     when not exists (
                         select 1 from public.shiso_customers c
@@ -693,6 +708,15 @@ public static class MessagingCampaignEndpoints
             ? seg.GetString() ?? "all"
             : "all";
         var search = filter.RootElement.TryGetProperty("search", out var s) ? s.GetString() : null;
+        Guid[]? customerIds = null;
+        if (filter.RootElement.TryGetProperty("customerIds", out var ids) && ids.ValueKind == JsonValueKind.Array)
+        {
+            customerIds = ids.EnumerateArray()
+                .Select(x => x.TryGetGuid(out var g) ? g : Guid.Empty)
+                .Where(g => g != Guid.Empty)
+                .ToArray();
+        }
+
         return new CampaignRow(
             reader.GetGuid(0),
             reader.GetString(1),
@@ -704,7 +728,8 @@ public static class MessagingCampaignEndpoints
             reader.IsDBNull(6) ? null : reader.GetString(6),
             reader.IsDBNull(7) ? null : reader.GetString(7),
             reader.IsDBNull(8) ? null : reader.GetGuid(8),
-            reader.IsDBNull(9) ? null : reader.GetString(9));
+            reader.IsDBNull(9) ? null : reader.GetString(9),
+            customerIds);
     }
 
     private static async Task<(int Total, int Push, int WhatsApp, int Unreachable)> CountAudienceAsync(
@@ -722,7 +747,7 @@ public static class MessagingCampaignEndpoints
         var wa = 0;
         foreach (var userId in users)
         {
-            await using var p = new NpgsqlCommand("""
+            await using var p = new NpgsqlCommand($"""
                 select exists (
                     select 1 from public.app_device_tokens
                     where user_id = @user and app_scope = @scope and invalidated_at is null
@@ -733,11 +758,9 @@ public static class MessagingCampaignEndpoints
                 exists (
                     select 1
                     from public.shiso_customers c
-                    join public.app_accounts a on a.user_id = c.user_id and a.app_id = @scope
                     where c.user_id = @user
                       and c.phone is not null
-                      and a.marketing_consent_at is not null
-                      and a.marketing_opted_out_at is null
+                      and {BrandedMessaging.WhatsAppConsentSql("c.user_id")}
                       and not exists (
                           select 1 from public.messaging_suppressions s
                           where s.organization_id = @org and s.phone_e164 = c.phone
@@ -782,6 +805,33 @@ public static class MessagingCampaignEndpoints
         NpgsqlTransaction? tx = null)
     {
         var scope = BrandedMessaging.AppScope(orgId);
+        if (campaign.CustomerIds is not null)
+        {
+            // Selected rows of the unified Customers table: every app user linked to one of
+            // these farm customers (branded app or Shiso).
+            await using var byCustomer = new NpgsqlCommand($"""
+                select distinct l.user_id
+                from public.app_customer_farm_links l
+                join public.customers cu on cu.id = l.customer_id and cu.organization_id = l.organization_id
+                where l.organization_id = @org
+                  and l.customer_id = any(@customer_ids)
+                  and cu.is_active
+                limit {BrandedMessaging.MaxRecipientsPerCampaign + 1}
+                """, connection, tx);
+            byCustomer.Parameters.AddWithValue("org", orgId);
+            byCustomer.Parameters.AddWithValue("customer_ids", campaign.CustomerIds);
+            var selected = new List<Guid>();
+            await using (var r = await byCustomer.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (await r.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    selected.Add(r.GetGuid(0));
+                }
+            }
+
+            return selected;
+        }
+
         var filter = campaign.Segment switch
         {
             "no_order" => " and a.orders_count = 0",
@@ -877,7 +927,8 @@ public static class MessagingCampaignEndpoints
         string? PushBody,
         string? PushDeeplink,
         Guid? TemplateId,
-        string? TemplateVariablesJson);
+        string? TemplateVariablesJson,
+        Guid[]? CustomerIds = null);
 }
 
 public sealed record CreateMessagingCampaignRequest(
@@ -891,6 +942,7 @@ public sealed record CreateMessagingCampaignRequest(
     string? PushDeeplink,
     Guid? TemplateId,
     IReadOnlyDictionary<string, string>? TemplateVariables,
-    bool? QuietHoursOverride);
+    bool? QuietHoursOverride,
+    IReadOnlyList<Guid>? CustomerIds = null);
 
 public sealed record SendMessagingCampaignRequest(bool? QuietHoursOverride);

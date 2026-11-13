@@ -177,8 +177,8 @@ public sealed class CampaignSendWorker(
             }
         }
 
-        // Consent at send time.
-        if (!await HasMarketingConsentAsync(connection, row.OrganizationId, row.UserId, cancellationToken)
+        // Consent at send time (push: branded app only).
+        if (!await HasMarketingConsentAsync(connection, row.OrganizationId, row.UserId, "push", cancellationToken)
             .ConfigureAwait(false))
         {
             await MarkSkippedAsync(row.Id, "no_consent", cancellationToken).ConfigureAwait(false);
@@ -262,7 +262,7 @@ public sealed class CampaignSendWorker(
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
 
-        if (!await HasMarketingConsentAsync(connection, row.OrganizationId, row.UserId, cancellationToken)
+        if (!await HasMarketingConsentAsync(connection, row.OrganizationId, row.UserId, "whatsapp", cancellationToken)
             .ConfigureAwait(false))
         {
             await MarkSkippedAsync(row.Id, "no_consent", cancellationToken).ConfigureAwait(false);
@@ -353,18 +353,29 @@ public sealed class CampaignSendWorker(
         }
     }
 
+    /// <summary>
+    /// Push: consent on the farm's branded app account. WhatsApp: consent on the branded app or
+    /// Shiso account (Shiso customers of this farm can be reached on WhatsApp, never push),
+    /// with no opt-out on either.
+    /// </summary>
     private static async Task<bool> HasMarketingConsentAsync(
         NpgsqlConnection connection,
         Guid orgId,
         Guid userId,
+        string channel,
         CancellationToken cancellationToken)
     {
         var scope = BrandedMessaging.AppScope(orgId);
-        await using var cmd = new NpgsqlCommand("""
-            select marketing_consent_at is not null and marketing_opted_out_at is null
-            from public.app_accounts
-            where user_id = @user and app_id = @scope
-            """, connection);
+        var sql = channel == "whatsapp"
+            ? $"select {BrandedMessaging.WhatsAppConsentSql("@user")}"
+            : """
+                select coalesce((
+                    select marketing_consent_at is not null and marketing_opted_out_at is null
+                    from public.app_accounts
+                    where user_id = @user and app_id = @scope
+                ), false)
+                """;
+        await using var cmd = new NpgsqlCommand(sql, connection);
         cmd.Parameters.AddWithValue("user", userId);
         cmd.Parameters.AddWithValue("scope", scope);
         var result = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
