@@ -85,6 +85,82 @@ public sealed class BrandedSubscriptionTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task BrandedCatalogRequiresAnActiveAppAndHidesInactiveCards()
+    {
+        var farm = await factory.CreateFarmAsync("branded-catalog");
+        var planId = Guid.NewGuid();
+        var hiddenPlanId = Guid.NewGuid();
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.customer_subscription_plans
+                (id, organization_id, name, group_by, is_active, sort_order)
+            values
+                (@plan, @id, 'Prepaid box', 'size', true, 0),
+                (@hidden, @id, 'Hidden box', 'size', false, 1)
+            """,
+            ("plan", planId),
+            ("hidden", hiddenPlanId),
+            ("id", farm.OrganizationId));
+
+        using var anonymous = factory.CreateClient();
+        using (var missing = await anonymous.GetAsync($"/api/v1/branded/{farm.OrganizationId}/subscription-catalog"))
+        {
+            await missing.AssertStatusAsync(HttpStatusCode.NotFound);
+        }
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.organizations set branded_app_status = 'active' where id = @id",
+            ("id", farm.OrganizationId));
+
+        var size = await farm.Client.PostExpectingAsync(
+            $"/api/v1/customer-subscriptions/plans/{planId}/sizes",
+            new { name = "Single", boxSizeGrams = 100 },
+            HttpStatusCode.OK);
+        var card = await farm.Client.PostExpectingAsync(
+            $"/api/v1/customer-subscriptions/plans/{planId}/cards",
+            new
+            {
+                name = "Single, 1 month",
+                sizeId = size.Id(),
+                deliveriesTotal = 4,
+                priceTotal = 999,
+                isActive = true,
+            },
+            HttpStatusCode.OK);
+        await farm.Client.PostExpectingAsync(
+            $"/api/v1/customer-subscriptions/plans/{planId}/cards",
+            new
+            {
+                name = "Paused",
+                sizeId = size.Id(),
+                deliveriesTotal = 4,
+                priceTotal = 499,
+                isActive = false,
+            },
+            HttpStatusCode.OK);
+
+        var catalog = await anonymous.GetExpectingOkAsync($"/api/v1/branded/{farm.OrganizationId}/subscription-catalog");
+        var plans = catalog.GetProperty("plans");
+        Assert.Equal(1, plans.GetArrayLength());
+        Assert.Equal(planId, plans[0].GetProperty("id").GetGuid());
+        Assert.Equal("Prepaid box", plans[0].Text("name"));
+        Assert.Equal("size", plans[0].Text("groupBy"));
+        Assert.False(plans[0].TryGetProperty("boxSizeGrams", out _));
+        Assert.False(plans[0].TryGetProperty("price", out _));
+
+        var sizes = plans[0].GetProperty("sizes");
+        Assert.Equal(1, sizes.GetArrayLength());
+        Assert.Equal("Single", sizes[0].Text("name"));
+        Assert.Equal(100, sizes[0].GetProperty("boxSizeGrams").GetInt32());
+
+        var cards = plans[0].GetProperty("cards");
+        Assert.Equal(1, cards.GetArrayLength());
+        Assert.Equal(card.Id(), cards[0].GetProperty("id").GetGuid());
+        Assert.Equal(size.Id(), cards[0].GetProperty("sizeId").GetGuid());
+        Assert.Equal(999, cards[0].GetProperty("priceTotal").GetDecimal());
+        Assert.Equal(4, cards[0].GetProperty("deliveriesTotal").GetInt32());
+    }
+
+    [IntegrationFact]
     public async Task InactiveFarmIsNotFound()
     {
         var farm = await factory.CreateFarmAsync("branded-plans-off");
