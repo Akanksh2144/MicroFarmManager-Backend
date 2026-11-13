@@ -241,14 +241,15 @@ public static class MeEndpoints
                 jsonb_agg(distinct r.code order by r.code)
                     filter (where r.code is not null),
                 '[]'::jsonb
-            ) as role_codes
+            ) as role_codes,
+            o.logo_url
         from public.organization_memberships m
         join public.organizations o on o.id = m.organization_id
         left join public.membership_roles mr
           on mr.membership_id = m.id and mr.organization_id = m.organization_id
         left join public.roles r on r.id = mr.role_id and r.is_active
         where m.user_id = @user_id
-        group by m.id, o.name, o.slug
+        group by m.id, o.name, o.slug, o.logo_url
         order by m.created_at, m.id;
         """;
 
@@ -287,7 +288,8 @@ public static class MeEndpoints
         reader.GetBoolean(5),
         reader.GetString(6),
         reader.GetString(7),
-        JsonSerializer.Deserialize<string[]>(reader.GetFieldValue<string>(8)) ?? []);
+        JsonSerializer.Deserialize<string[]>(reader.GetFieldValue<string>(8)) ?? [],
+        reader.IsDBNull(9) ? null : reader.GetString(9));
 
     private static async Task<IResult> SetActiveOrganizationAsync(
         SetActiveOrganizationRequest request,
@@ -389,7 +391,8 @@ public sealed record MembershipSummary(
     bool AllFacilitiesAccess,
     string OrganizationName,
     string OrganizationSlug,
-    IReadOnlyList<string> Roles);
+    IReadOnlyList<string> Roles,
+    string? LogoUrl);
 
 public sealed record SessionResponse(
     Guid UserId,
