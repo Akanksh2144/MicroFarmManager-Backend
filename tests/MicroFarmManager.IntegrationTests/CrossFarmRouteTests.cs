@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Microsoft.AspNetCore.Routing;
@@ -97,6 +98,56 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
 
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures.Take(80))
             + (failures.Count > 80 ? $"{Environment.NewLine}... and {failures.Count - 80} more" : ""));
+    }
+
+    [IntegrationFact]
+    public async Task FarmCanCreateAPlanAndAnotherFarmCannotChangeIt()
+    {
+        var farm = await factory.CreateFarmAsync("sub-plan-a");
+        var other = await factory.CreateFarmAsync("sub-plan-b");
+
+        await farm.Client.PostExpectingAsync("/api/v1/customer-subscriptions/plans", new
+        {
+            name = "Bad group",
+            groupBy = "weight",
+        }, HttpStatusCode.BadRequest);
+
+        var created = await farm.Client.PostExpectingAsync("/api/v1/customer-subscriptions/plans", new
+        {
+            name = "Weekly box",
+            description = "Greens each week",
+            groupBy = "size",
+            isActive = true,
+        }, HttpStatusCode.OK);
+        Assert.Equal("Weekly box", created.GetProperty("name").GetString());
+        Assert.Equal("size", created.GetProperty("groupBy").GetString());
+        Assert.False(created.TryGetProperty("sizes", out _));
+        var planId = created.Id();
+
+        var loaded = await farm.Client.GetExpectingOkAsync($"/api/v1/customer-subscriptions/plans/{planId}");
+        Assert.Equal(planId, loaded.Id());
+        Assert.Equal(0, loaded.GetProperty("sizes").GetArrayLength());
+        Assert.Equal(0, loaded.GetProperty("cards").GetArrayLength());
+
+        await other.Client.SendExpectingAsync(
+            HttpMethod.Patch,
+            $"/api/v1/customer-subscriptions/plans/{planId}",
+            new { name = "Stolen" },
+            HttpStatusCode.NotFound);
+        await other.Client.SendExpectingAsync(
+            HttpMethod.Delete,
+            $"/api/v1/customer-subscriptions/plans/{planId}",
+            null,
+            HttpStatusCode.NotFound);
+
+        var cleared = await farm.Client.SendExpectingAsync(
+            HttpMethod.Patch,
+            $"/api/v1/customer-subscriptions/plans/{planId}",
+            new { name = "Family box", description = (string?)null },
+            HttpStatusCode.OK);
+        Assert.Equal("Family box", cleared.GetProperty("name").GetString());
+        Assert.Equal(JsonValueKind.Null, cleared.GetProperty("description").ValueKind);
+        Assert.Equal("size", cleared.GetProperty("groupBy").GetString());
     }
 
     private static async Task AssertBodyCarriedIdsAsync(TestFarm other, Seeded seeded, List<string> failures)
