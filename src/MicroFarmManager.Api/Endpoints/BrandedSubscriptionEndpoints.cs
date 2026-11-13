@@ -84,7 +84,7 @@ public static class BrandedSubscriptionEndpoints
         var settings = await ReadSettingsAsync(connection, orgId, cancellationToken).ConfigureAwait(false);
         var plans = new List<BrandedSubscriptionPlanDto>();
         await using (var command = new NpgsqlCommand("""
-            select id, name, box_size_grams, delivery_count, price, is_visible, sort_order
+            select id, name, box_size_grams, delivery_count, price, is_visible, sort_order, bullets
             from public.branded_subscription_plans
             where organization_id = @org_id and is_visible
             order by sort_order, created_at
@@ -179,7 +179,7 @@ public static class BrandedSubscriptionEndpoints
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = new NpgsqlCommand("""
-            select id, name, box_size_grams, delivery_count, price, is_visible, sort_order
+            select id, name, box_size_grams, delivery_count, price, is_visible, sort_order, bullets
             from public.branded_subscription_plans
             where organization_id = @org_id
             order by sort_order, created_at
@@ -224,6 +224,17 @@ public static class BrandedSubscriptionEndpoints
             return EndpointHelpers.Invalid(nameof(request.Price), "Enter a price greater than zero.");
         }
 
+        var bullets = NormalizeBullets(request.Bullets);
+        if (bullets.Length > 4)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Bullets), "Add up to four highlights.");
+        }
+
+        if (bullets.Any(line => line.Length > 80))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Bullets), "Keep each highlight to 80 characters.");
+        }
+
         return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
         {
             if (!await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
@@ -252,10 +263,10 @@ public static class BrandedSubscriptionEndpoints
 
                 await using var insert = EndpointHelpers.Sql(connection, transaction, """
                     insert into public.branded_subscription_plans
-                        (organization_id, name, box_size_grams, delivery_count, price, is_visible, sort_order)
+                        (organization_id, name, box_size_grams, delivery_count, price, is_visible, sort_order, bullets)
                     values
-                        (@org_id, @name, @box_size, @delivery_count, @price, @is_visible, @sort_order)
-                    returning id, name, box_size_grams, delivery_count, price, is_visible, sort_order
+                        (@org_id, @name, @box_size, @delivery_count, @price, @is_visible, @sort_order, @bullets)
+                    returning id, name, box_size_grams, delivery_count, price, is_visible, sort_order, bullets
                     """);
                 insert.Parameters
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
@@ -264,7 +275,8 @@ public static class BrandedSubscriptionEndpoints
                     .AddTyped("delivery_count", NpgsqlDbType.Integer, request.DeliveryCount)
                     .AddTyped("price", NpgsqlDbType.Numeric, request.Price)
                     .AddTyped("is_visible", NpgsqlDbType.Boolean, request.IsVisible)
-                    .AddTyped("sort_order", NpgsqlDbType.Smallint, (short)(sortOrder + 1));
+                    .AddTyped("sort_order", NpgsqlDbType.Smallint, (short)(sortOrder + 1))
+                    .AddTyped("bullets", NpgsqlDbType.Array | NpgsqlDbType.Text, bullets);
                 await using var reader = await insert.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
                 await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
                 return Results.Ok(ReadPlan(reader));
@@ -277,9 +289,10 @@ public static class BrandedSubscriptionEndpoints
                     delivery_count = @delivery_count,
                     price = @price,
                     is_visible = @is_visible,
+                    bullets = @bullets,
                     updated_at = now()
                 where id = @id and organization_id = @org_id
-                returning id, name, box_size_grams, delivery_count, price, is_visible, sort_order
+                returning id, name, box_size_grams, delivery_count, price, is_visible, sort_order, bullets
                 """);
             update.Parameters
                 .AddTyped("id", NpgsqlDbType.Uuid, id)
@@ -288,7 +301,8 @@ public static class BrandedSubscriptionEndpoints
                 .AddTyped("box_size", NpgsqlDbType.Integer, request.BoxSizeGrams)
                 .AddTyped("delivery_count", NpgsqlDbType.Integer, request.DeliveryCount)
                 .AddTyped("price", NpgsqlDbType.Numeric, request.Price)
-                .AddTyped("is_visible", NpgsqlDbType.Boolean, request.IsVisible);
+                .AddTyped("is_visible", NpgsqlDbType.Boolean, request.IsVisible)
+                .AddTyped("bullets", NpgsqlDbType.Array | NpgsqlDbType.Text, bullets);
             await using var updated = await update.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             if (!await updated.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -346,6 +360,7 @@ public static class BrandedSubscriptionEndpoints
                 p.status,
                 p.boxes_done,
                 p.boxes_total,
+                p.box_size_grams,
                 p.first_delivery_date,
                 p.next_delivery_date,
                 p.paid_amount,
@@ -419,7 +434,7 @@ public static class BrandedSubscriptionEndpoints
             }
 
             await using var planCmd = EndpointHelpers.Sql(connection, transaction, """
-                select name, delivery_count, price
+                select name, delivery_count, price, box_size_grams
                 from public.branded_subscription_plans
                 where id = @plan_id and organization_id = @org_id
                 """);
@@ -435,6 +450,7 @@ public static class BrandedSubscriptionEndpoints
             var planName = planReader.GetString(0);
             var boxesTotal = planReader.GetInt32(1);
             var paidAmount = planReader.GetDecimal(2);
+            var boxSizeGrams = planReader.GetInt32(3);
             await planReader.CloseAsync().ConfigureAwait(false);
 
             await using var customerCmd = EndpointHelpers.Sql(connection, transaction, """
@@ -511,6 +527,7 @@ public static class BrandedSubscriptionEndpoints
                     status,
                     boxes_total,
                     boxes_done,
+                    box_size_grams,
                     delivery_weekday,
                     varieties,
                     paid_amount)
@@ -521,6 +538,7 @@ public static class BrandedSubscriptionEndpoints
                     'awaiting_confirmation',
                     @boxes_total,
                     0,
+                    @box_size,
                     @weekday,
                     @varieties,
                     @paid_amount)
@@ -531,6 +549,7 @@ public static class BrandedSubscriptionEndpoints
                     status,
                     boxes_done,
                     boxes_total,
+                    box_size_grams,
                     first_delivery_date,
                     next_delivery_date,
                     paid_amount,
@@ -541,6 +560,7 @@ public static class BrandedSubscriptionEndpoints
                 .AddTyped("plan_id", NpgsqlDbType.Uuid, request.PlanId)
                 .AddTyped("customer_id", NpgsqlDbType.Uuid, request.CustomerId)
                 .AddTyped("boxes_total", NpgsqlDbType.Integer, boxesTotal)
+                .AddTyped("box_size", NpgsqlDbType.Integer, boxSizeGrams)
                 .AddTyped("weekday", NpgsqlDbType.Smallint, weekday)
                 .AddTyped("varieties", NpgsqlDbType.Array | NpgsqlDbType.Text, varieties)
                 .AddTyped("paid_amount", NpgsqlDbType.Numeric, paidAmount);
@@ -556,10 +576,11 @@ public static class BrandedSubscriptionEndpoints
                 reader.GetString(3),
                 reader.GetInt32(4),
                 reader.GetInt32(5),
-                reader.IsDBNull(6) ? null : reader.GetFieldValue<DateOnly>(6),
+                reader.GetInt32(6),
                 reader.IsDBNull(7) ? null : reader.GetFieldValue<DateOnly>(7),
-                reader.GetDecimal(8),
-                reader.GetFieldValue<DateTimeOffset>(9)));
+                reader.IsDBNull(8) ? null : reader.GetFieldValue<DateOnly>(8),
+                reader.GetDecimal(9),
+                reader.GetFieldValue<DateTimeOffset>(10)));
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -595,6 +616,7 @@ public static class BrandedSubscriptionEndpoints
                     p.customer_id,
                     p.boxes_done,
                     p.boxes_total,
+                    p.box_size_grams,
                     p.paid_amount,
                     p.created_at
                 from public.branded_subscription_purchases p
@@ -622,8 +644,9 @@ public static class BrandedSubscriptionEndpoints
             var customerId = loaded.GetGuid(5);
             var boxesDone = loaded.GetInt32(6);
             var boxesTotal = loaded.GetInt32(7);
-            var paidAmount = loaded.GetDecimal(8);
-            var createdAt = loaded.GetFieldValue<DateTimeOffset>(9);
+            var boxSizeGrams = loaded.GetInt32(8);
+            var paidAmount = loaded.GetDecimal(9);
+            var createdAt = loaded.GetFieldValue<DateTimeOffset>(10);
             await loaded.CloseAsync().ConfigureAwait(false);
 
             if (status != "awaiting_confirmation")
@@ -708,6 +731,7 @@ public static class BrandedSubscriptionEndpoints
                 "active",
                 boxesDone,
                 boxesTotal,
+                boxSizeGrams,
                 firstDate,
                 firstDate,
                 paidAmount,
@@ -777,6 +801,12 @@ public static class BrandedSubscriptionEndpoints
             .Take(40)
             .ToArray();
 
+    private static string[] NormalizeBullets(string[]? bullets) =>
+        (bullets ?? [])
+            .Select(line => line.Trim())
+            .Where(line => line.Length > 0)
+            .ToArray();
+
     private static async Task<BrandedSubscriptionSettingsDto> ReadSettingsAsync(
         NpgsqlConnection connection,
         Guid orgId,
@@ -826,7 +856,8 @@ public static class BrandedSubscriptionEndpoints
         reader.GetInt32(3),
         reader.GetDecimal(4),
         reader.GetBoolean(5),
-        reader.GetInt16(6));
+        reader.GetInt16(6),
+        reader.IsDBNull(7) ? Array.Empty<string>() : reader.GetFieldValue<string[]>(7));
 
     private static BrandedSubscriptionPurchaseDto ReadPurchase(NpgsqlDataReader reader) => new(
         reader.GetGuid(0),
@@ -837,10 +868,11 @@ public static class BrandedSubscriptionEndpoints
         reader.GetString(5),
         reader.GetInt32(6),
         reader.GetInt32(7),
-        reader.IsDBNull(8) ? null : reader.GetFieldValue<DateOnly>(8),
+        reader.GetInt32(8),
         reader.IsDBNull(9) ? null : reader.GetFieldValue<DateOnly>(9),
-        reader.GetDecimal(10),
-        reader.GetFieldValue<DateTimeOffset>(11));
+        reader.IsDBNull(10) ? null : reader.GetFieldValue<DateOnly>(10),
+        reader.GetDecimal(11),
+        reader.GetFieldValue<DateTimeOffset>(12));
 
     private static async Task<bool> BrandedAppActiveAsync(
         NpgsqlConnection connection,
@@ -878,14 +910,16 @@ public sealed record BrandedSubscriptionPlanDto(
     int DeliveryCount,
     decimal Price,
     bool IsVisible,
-    int SortOrder);
+    int SortOrder,
+    IReadOnlyList<string> Bullets);
 
 public sealed record BrandedSubscriptionPlanWrite(
     string Name,
     int BoxSizeGrams,
     int DeliveryCount,
     decimal? Price,
-    bool IsVisible);
+    bool IsVisible,
+    string[]? Bullets);
 
 public sealed record BrandedSubscriptionPurchaseDto(
     Guid Id,
@@ -896,6 +930,7 @@ public sealed record BrandedSubscriptionPurchaseDto(
     string Status,
     int BoxesDone,
     int BoxesTotal,
+    int BoxSizeGrams,
     DateOnly? FirstDeliveryDate,
     DateOnly? NextDeliveryDate,
     decimal PaidAmount,

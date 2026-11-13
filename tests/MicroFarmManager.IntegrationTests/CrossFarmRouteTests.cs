@@ -32,6 +32,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         "/api/v1/messaging",
         // Public branded catalog: anyone may read farm A's banners/plans by org id.
         "/api/v1/branded",
+        // Shared prepaid catalog browse: ungated by design so Shiso can read it.
+        "/api/v1/customer-subscriptions/catalog",
     ];
 
     [IntegrationFact]
@@ -276,6 +278,35 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         }, HttpStatusCode.OK);
         var subscriptionPurchaseId = subscriptionPurchase.Id();
 
+        await IntegrationDatabase.ExecuteAsync(
+            """
+            insert into public.customer_subscription_plans (organization_id, name, description, group_by, sort_order)
+            select @id, 'Prepaid box', null, 'size', 0
+            where not exists (
+                select 1 from public.customer_subscription_plans where organization_id = @id
+            )
+            """,
+            ("id", farm.OrganizationId));
+        var catalogPlanId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.customer_subscription_plans where organization_id = @id order by sort_order, created_at limit 1",
+            farm.OrganizationId);
+        var catalogSize = await farm.Client.PostExpectingAsync(
+            $"/api/v1/customer-subscriptions/plans/{catalogPlanId}/sizes",
+            new { name = "Single", boxSizeGrams = 100 },
+            HttpStatusCode.OK);
+        var catalogSizeId = catalogSize.Id();
+        var catalogCard = await farm.Client.PostExpectingAsync(
+            $"/api/v1/customer-subscriptions/plans/{catalogPlanId}/cards",
+            new
+            {
+                name = "Single, 1 month",
+                sizeId = catalogSizeId,
+                deliveriesTotal = 4,
+                priceTotal = 999,
+            },
+            HttpStatusCode.OK);
+        var catalogCardId = catalogCard.Id();
+
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
             ["cropId"] = cropId,
@@ -308,8 +339,10 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["userId"] = farm.UserId,
             ["organizationId"] = farm.OrganizationId,
             ["orgId"] = farm.OrganizationId,
-            ["planId"] = subscriptionPlanId,
+            ["planId"] = catalogPlanId,
             ["purchaseId"] = subscriptionPurchaseId,
+            ["sizeId"] = catalogSizeId,
+            ["cardId"] = catalogCardId,
         };
 
         var segments = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
@@ -350,6 +383,9 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["coupons"] = couponId,
             ["subscription-plans"] = subscriptionPlanId,
             ["subscription-purchases"] = subscriptionPurchaseId,
+            ["sizes"] = catalogSizeId,
+            ["cards"] = catalogCardId,
+            ["plans"] = catalogPlanId,
         };
 
         var forbidden = ids.Values.Append(farm.OrganizationId).Append(farm.UserId).Append(farm.MembershipId).Distinct().ToArray();

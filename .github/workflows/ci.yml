@@ -82,17 +82,23 @@ jobs:
         uses: actions/checkout@v7
 
       # Prefer a same-named branch in the schema repo (paired PRs), else main.
+      # Probe with the deploy key: github.token cannot see the private DB repo.
       - name: Resolve database schema ref
         id: db_ref
         env:
-          GH_TOKEN: ${{ secrets.DB_REPO_TOKEN || github.token }}
+          DB_REPO_DEPLOY_KEY: ${{ secrets.DB_REPO_DEPLOY_KEY }}
         run: |
           branch="${{ github.head_ref || github.ref_name }}"
-          if [ -n "$branch" ] && gh api "repos/Akanksh2144/MicroFarmManager-DB/branches/$branch" --silent >/dev/null 2>&1; then
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DB_REPO_DEPLOY_KEY" > ~/.ssh/db_deploy_key
+          chmod 600 ~/.ssh/db_deploy_key
+          export GIT_SSH_COMMAND='ssh -i ~/.ssh/db_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
+          if [ -n "$branch" ] && git ls-remote --heads git@github.com:Akanksh2144/MicroFarmManager-DB.git "$branch" | grep -q .; then
             echo "ref=$branch" >> "$GITHUB_OUTPUT"
           else
             echo "ref=main" >> "$GITHUB_OUTPUT"
           fi
+          echo "Resolved schema ref to $(tail -n1 "$GITHUB_OUTPUT" | cut -d= -f2-)"
 
       - name: Checkout database schema
         uses: actions/checkout@v7
