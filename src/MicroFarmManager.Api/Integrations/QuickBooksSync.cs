@@ -350,6 +350,7 @@ public sealed class QuickBooksSync(
             where o.organization_id = @org
               and o.status = 'delivered'
               and coalesce(o.actual_delivery_date, o.target_delivery_date) >= @from
+              and (o.internal_notes is null or o.internal_notes not like 'spreadsheet:%')
               and (r.id is null or (r.status = 'failed' and r.attempts < @max))
             order by coalesce(o.actual_delivery_date, o.target_delivery_date), o.created_at, o.id
             limit @take
