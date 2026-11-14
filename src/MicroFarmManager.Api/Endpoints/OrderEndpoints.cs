@@ -633,6 +633,7 @@ public static partial class OrderEndpoints
             [FromServices] ITenantContext tenant,
             [FromServices] IPermissionChecker permissions,
             [FromServices] IInteraktWhatsApp whatsApp,
+            [FromServices] IEmailSender email,
             [FromServices] ILoggerFactory logs,
             CancellationToken cancellationToken) =>
         {
@@ -688,7 +689,7 @@ public static partial class OrderEndpoints
                 }
 
                 await MgmDeliveredWhatsApp.TryNotifyAsync(
-                    whatsApp, dataSource, orgId, id, logs.CreateLogger("MgmDeliveredWhatsApp"), cancellationToken)
+                    whatsApp, email, dataSource, orgId, id, logs.CreateLogger("MgmDeliveredWhatsApp"), cancellationToken)
                     .ConfigureAwait(false);
                 return await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false);
             }
