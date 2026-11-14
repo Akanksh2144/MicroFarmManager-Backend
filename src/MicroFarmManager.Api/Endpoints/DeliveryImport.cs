@@ -12,14 +12,19 @@ namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
 /// Turns a dispatcher-parsed spreadsheet into packed farm orders for one day.
-/// Customers are upserted by phone; inventory is skipped. Re-upload replaces
-/// that day's still-open imported stops and leaves out-for-delivery and
-/// delivered alone.
+/// A stop attaches to a customer only when that phone or email is already on
+/// the farm, and that customer is left unchanged. Anyone else shares one
+/// inactive holder, because an order needs a customer. Inventory is skipped.
+/// Re-upload replaces that day's still-open imported stops and leaves
+/// out-for-delivery and delivered alone.
 /// </summary>
 public static partial class DeliveryImport
 {
     public const int MaxStops = 300;
     public const string NotesPrefix = "spreadsheet:";
+    /// <summary>Account number of the inactive customer spreadsheet stops share when they match nobody.</summary>
+    public const string RouteHolderAccount = "spreadsheet-stops";
+    const string RouteHolderName = "Delivery stops";
     const int MaxOrderNumberAttempts = 8;
     const int StopLineNameLength = 150;
     const string StopLineFallback = "Delivery stop";
@@ -383,7 +388,7 @@ public static partial class DeliveryImport
         var lineName = Clip(row.PackDetails, StopLineNameLength) ?? StopLineFallback;
         var existing = await FindImportedAsync(connection, transaction, orgId, day, row.Notes, cancellationToken)
             .ConfigureAwait(false);
-        var customerId = await UpsertCustomerAsync(connection, transaction, orgId, facility, row, cancellationToken)
+        var customerId = await ResolveCustomerAsync(connection, transaction, orgId, facility, row, cancellationToken)
             .ConfigureAwait(false);
         var line1 = row.Address ?? facility.Line1;
         var city = facility.City;
@@ -571,7 +576,11 @@ public static partial class DeliveryImport
         return (reader.GetGuid(0), reader.GetString(1));
     }
 
-    static async Task<Guid> UpsertCustomerAsync(
+    /// <summary>
+    /// A spreadsheet row is not a customer. Link a person who is already on the farm, and leave them as they are.
+    /// Otherwise use the one inactive holder this farm keeps for route stops.
+    /// </summary>
+    static async Task<Guid> ResolveCustomerAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid orgId,
@@ -579,11 +588,31 @@ public static partial class DeliveryImport
         ParsedStop row,
         CancellationToken cancellationToken)
     {
-        Guid? existing = null;
-        await using (var find = EndpointHelpers.Sql(connection, transaction, """
+        if (await FindCustomerAsync(connection, transaction, orgId, row, cancellationToken).ConfigureAwait(false) is { } id)
+        {
+            return id;
+        }
+
+        return await RouteHolderAsync(connection, transaction, orgId, facility, cancellationToken).ConfigureAwait(false);
+    }
+
+    static async Task<Guid?> FindCustomerAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        ParsedStop row,
+        CancellationToken cancellationToken)
+    {
+        if (row.PhoneDigits is null && row.Email is null)
+        {
+            return null;
+        }
+
+        await using var find = EndpointHelpers.Sql(connection, transaction, """
             select id
             from public.customers
             where organization_id = @org_id
+              and account_number is distinct from @holder
               and (
                 (@digits::text is not null
                  and right(regexp_replace(coalesce(phone, ''), '\D', '', 'g'), 10) = @digits)
@@ -598,63 +627,81 @@ public static partial class DeliveryImport
               is_active desc,
               created_at
             limit 1
-            """))
-        {
-            find.Parameters.AddWithValue("org_id", orgId);
-            find.Parameters.AddTyped("digits", NpgsqlDbType.Text, row.PhoneDigits);
-            find.Parameters.AddTyped("email", NpgsqlDbType.Text, row.Email);
-            await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                existing = reader.GetGuid(0);
-            }
-        }
-
-        var line1 = row.Address ?? facility.Line1;
-        if (existing is { } id)
-        {
-            await using var update = EndpointHelpers.Sql(connection, transaction, """
-                update public.customers
-                set name = @name,
-                    contact_name = @contact,
-                    phone = coalesce(@phone, phone),
-                    email = coalesce(@email, email),
-                    delivery_address_line1 = @line1,
-                    is_active = true,
-                    updated_at = now()
-                where id = @id and organization_id = @org_id
-                """);
-            update.Parameters.AddWithValue("name", row.Name);
-            update.Parameters.AddWithValue("contact", Clip(row.Name, 100)!);
-            update.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, row.Phone);
-            update.Parameters.AddTyped("email", NpgsqlDbType.Varchar, row.Email);
-            update.Parameters.AddWithValue("line1", line1);
-            update.Parameters.AddWithValue("id", id);
-            update.Parameters.AddWithValue("org_id", orgId);
-            await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            return id;
-        }
-
-        await using var insert = EndpointHelpers.Sql(connection, transaction, """
-            insert into public.customers (
-                organization_id, name, customer_type, contact_name, email, phone, currency,
-                delivery_address_line1, delivery_city, delivery_postal_code, delivery_country)
-            values (
-                @org_id, @name, 'direct_consumer'::public.customer_type, @contact, @email, @phone, @currency,
-                @line1, @city, @postal, @country)
-            returning id
             """);
-        insert.Parameters.AddWithValue("org_id", orgId);
-        insert.Parameters.AddWithValue("name", row.Name);
-        insert.Parameters.AddWithValue("contact", Clip(row.Name, 100)!);
-        insert.Parameters.AddTyped("email", NpgsqlDbType.Varchar, row.Email);
-        insert.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, row.Phone);
-        insert.Parameters.AddWithValue("currency", facility.Currency);
-        insert.Parameters.AddWithValue("line1", line1);
-        insert.Parameters.AddWithValue("city", facility.City);
-        insert.Parameters.AddWithValue("postal", facility.PostalCode);
-        insert.Parameters.AddWithValue("country", facility.Country.Length == 2 ? facility.Country : "IN");
-        return (Guid)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        find.Parameters.AddWithValue("org_id", orgId);
+        find.Parameters.AddWithValue("holder", RouteHolderAccount);
+        find.Parameters.AddTyped("digits", NpgsqlDbType.Text, row.PhoneDigits);
+        find.Parameters.AddTyped("email", NpgsqlDbType.Text, row.Email);
+        await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? reader.GetGuid(0) : null;
+    }
+
+    static async Task<Guid> RouteHolderAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        FacilityRow facility,
+        CancellationToken cancellationToken)
+    {
+        if (await FindHolderAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false) is { } existing)
+        {
+            return existing;
+        }
+
+        await transaction.SaveAsync("route_holder", cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await using var insert = EndpointHelpers.Sql(connection, transaction, """
+                insert into public.customers (
+                    organization_id, name, account_number, customer_type, currency,
+                    delivery_address_line1, delivery_city, delivery_postal_code, delivery_country,
+                    is_active)
+                values (
+                    @org_id, @name, @account, 'direct_consumer'::public.customer_type, @currency,
+                    @line1, @city, @postal, @country,
+                    false)
+                returning id
+                """);
+            insert.Parameters.AddWithValue("org_id", orgId);
+            insert.Parameters.AddWithValue("name", RouteHolderName);
+            insert.Parameters.AddWithValue("account", RouteHolderAccount);
+            insert.Parameters.AddWithValue("currency", facility.Currency);
+            insert.Parameters.AddWithValue("line1", facility.Line1);
+            insert.Parameters.AddWithValue("city", facility.City);
+            insert.Parameters.AddWithValue("postal", facility.PostalCode);
+            insert.Parameters.AddWithValue("country", facility.Country.Length == 2 ? facility.Country : "IN");
+            return (Guid)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        }
+        catch (PostgresException exception) when (
+            exception.SqlState == PostgresErrorCodes.UniqueViolation
+            && exception.ConstraintName == "uq_customers_org_account")
+        {
+            await transaction.RollbackAsync("route_holder", cancellationToken).ConfigureAwait(false);
+            if (await FindHolderAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false) is { } id)
+            {
+                return id;
+            }
+
+            throw;
+        }
+    }
+
+    static async Task<Guid?> FindHolderAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        await using var find = EndpointHelpers.Sql(connection, transaction, """
+            select id
+            from public.customers
+            where organization_id = @org_id and account_number = @account
+            limit 1
+            """);
+        find.Parameters.AddWithValue("org_id", orgId);
+        find.Parameters.AddWithValue("account", RouteHolderAccount);
+        await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? reader.GetGuid(0) : null;
     }
 
     static async Task<int> CancelLeftoversAsync(

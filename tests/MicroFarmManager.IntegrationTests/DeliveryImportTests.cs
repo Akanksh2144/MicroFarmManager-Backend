@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -163,9 +164,10 @@ public sealed class DeliveryImportTests(ApiFactory factory)
 
         Assert.Equal("out_for_delivery", await IntegrationDatabase.ScalarAsync<string>(
             "select status::text from public.sales_orders where id = @id", asha.Id()));
-        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
             "select count(*) from public.customers where organization_id = @id and phone like '%9876543210%'",
             farm.OrganizationId));
+        Assert.Equal(1L, await HolderCountAsync(farm.OrganizationId));
     }
 
     [IntegrationFact]
@@ -218,9 +220,105 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         Assert.Contains(listed, stop => stop.Text("customerName") == "Asha Rao");
         Assert.Contains(listed, stop => stop.Text("instructions") == "2 packs sunflower");
         Assert.Contains(listed, stop => stop.Text("instructions") == "1 pack radish");
-        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
             "select count(*) from public.customers where organization_id = @id and phone like '%9876543210%'",
             farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task ImportLinksAnExistingCustomerAndDoesNotCreatePeople()
+    {
+        var farm = await factory.CreateFarmAsync("import-no-customers");
+        var customer = await farm.Client.PostExpectingAsync("/api/v1/customers", new
+        {
+            name = "Kitchen Name",
+            customerType = "restaurant",
+            phone = "9876543210",
+            email = "kitchen@example.test",
+            currency = "INR",
+            deliveryCountry = "IN",
+            deliveryAddressLine1 = "12 MG Road",
+            deliveryCity = "Bengaluru",
+            deliveryPostalCode = "560001",
+        }, HttpStatusCode.Created);
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Sheet Name", "9876543210", "sunflower", 17.41, 78.36),
+        ]), HttpStatusCode.OK);
+
+        Assert.Equal(customer.Id(), await IntegrationDatabase.ScalarAsync<Guid>(
+            """
+            select customer_id from public.sales_orders
+            where organization_id = @id and delivery_recipient_name = 'Sheet Name'
+            """,
+            farm.OrganizationId));
+        await AssertCustomerUnchangedAsync(farm.OrganizationId);
+
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
+            Stop("Sheet Name Updated", "9876543210", "radish", 17.44, 78.39),
+        ]), HttpStatusCode.OK);
+        Assert.Equal(customer.Id(), await IntegrationDatabase.ScalarAsync<Guid>(
+            """
+            select customer_id from public.sales_orders
+            where organization_id = @id and delivery_recipient_name = 'Sheet Name Updated'
+            """,
+            farm.OrganizationId));
+        await AssertCustomerUnchangedAsync(farm.OrganizationId);
+
+        var next = day.AddDays(1);
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(next, [
+            Stop("New Person", "9000000099", "pea", 17.45, 78.40),
+        ]), HttpStatusCode.OK);
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(next, [
+            Stop("New Person", "9000000099", "pea", 17.45, 78.40),
+            Stop("Another Person", "9000000088", "mix", 17.46, 78.41),
+        ]), HttpStatusCode.OK);
+
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            """
+            select count(*) from public.customers
+            where organization_id = @id
+              and (phone like '%9000000099%' or phone like '%9000000088%'
+                   or name in ('Sheet Name', 'Sheet Name Updated', 'New Person', 'Another Person'))
+            """,
+            farm.OrganizationId));
+        Assert.Equal(1L, await HolderCountAsync(farm.OrganizationId));
+        await AssertCustomerUnchangedAsync(farm.OrganizationId);
+
+        var listed = (await farm.Client.GetExpectingOkAsync("/api/v1/customers?includeInactive=true"))
+            .EnumerateArray()
+            .ToList();
+        Assert.Contains(listed, row => row.Text("name") == "Kitchen Name");
+        Assert.DoesNotContain(listed, row => row.Text("accountNumber") == DeliveryImport.RouteHolderAccount);
+        var searched = await farm.Client.GetExpectingOkAsync("/api/v1/customers?includeInactive=true&search=Delivery");
+        Assert.DoesNotContain(searched.EnumerateArray(), row => row.Text("accountNumber") == DeliveryImport.RouteHolderAccount);
+    }
+
+    static Task<long> HolderCountAsync(Guid organizationId) =>
+        IntegrationDatabase.ScalarAsync<long>(
+            $"""
+            select count(*) from public.customers
+            where organization_id = @id
+              and account_number = '{DeliveryImport.RouteHolderAccount}'
+              and name = 'Delivery stops'
+              and is_active = false
+              and phone is null
+              and email is null
+            """,
+            organizationId);
+
+    static async Task AssertCustomerUnchangedAsync(Guid organizationId)
+    {
+        Assert.Equal("Kitchen Name", await IntegrationDatabase.ScalarAsync<string>(
+            "select name from public.customers where organization_id = @id and phone = '9876543210'",
+            organizationId));
+        Assert.Equal("12 MG Road", await IntegrationDatabase.ScalarAsync<string>(
+            "select delivery_address_line1 from public.customers where organization_id = @id and phone = '9876543210'",
+            organizationId));
+        Assert.Equal("kitchen@example.test", await IntegrationDatabase.ScalarAsync<string>(
+            "select email from public.customers where organization_id = @id and phone = '9876543210'",
+            organizationId));
     }
 
     [IntegrationFact]

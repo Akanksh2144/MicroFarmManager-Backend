@@ -31,7 +31,8 @@ public static class CustomerEndpoints
             bool? includeInactive,
             CancellationToken cancellationToken) =>
         {
-            var query = db.Customers.AsNoTracking();
+            var query = db.Customers.AsNoTracking()
+                .Where(c => c.AccountNumber == null || c.AccountNumber != DeliveryImport.RouteHolderAccount);
 
             if (includeInactive != true)
             {
