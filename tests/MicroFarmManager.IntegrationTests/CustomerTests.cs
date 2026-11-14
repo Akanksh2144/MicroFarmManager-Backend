@@ -84,6 +84,26 @@ public sealed class CustomerTests(ApiFactory factory)
         Assert.Empty(Days(await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}")));
     }
 
+    [IntegrationFact]
+    public async Task DeletingACustomerArchivesThem()
+    {
+        var farm = await factory.CreateFarmAsync("archive-customer");
+        var customerId = await CreateCustomerAsync(farm, "Archive Cafe");
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Delete, $"/api/v1/customers/{customerId}", null, HttpStatusCode.NoContent);
+
+        var active = await farm.Client.GetExpectingOkAsync("/api/v1/customers");
+        Assert.DoesNotContain(active.EnumerateArray(), row => row.Id() == customerId);
+
+        var all = await farm.Client.GetExpectingOkAsync("/api/v1/customers?includeInactive=true");
+        var archived = all.EnumerateArray().Single(row => row.Id() == customerId);
+        Assert.False(archived.GetProperty("isActive").GetBoolean());
+
+        var restored = await farm.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/customers/{customerId}", new { isActive = true }, HttpStatusCode.OK);
+        Assert.True(restored.GetProperty("isActive").GetBoolean());
+    }
+
     private static int[] Days(JsonElement customer) =>
         [.. customer.GetProperty("preferredDeliveryDays").EnumerateArray().Select(day => day.GetInt32())];
 

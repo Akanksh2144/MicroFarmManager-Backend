@@ -346,19 +346,8 @@ public static class CustomerEndpoints
                 return Results.NotFound();
             }
 
-            var hasOrders = await db.SalesOrders
-                .AnyAsync(o => o.CustomerId == id, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (hasOrders)
-            {
-                // Soft deactivate to preserve historical order references
-                customer.IsActive = false;
-            }
-            else
-            {
-                db.Customers.Remove(customer);
-            }
+            // The row stays so orders and the name remain, and Archived can restore it.
+            customer.IsActive = false;
 
             return await EndpointHelpers.SaveAsync(
                 db,
