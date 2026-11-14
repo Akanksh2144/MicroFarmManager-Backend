@@ -553,6 +553,7 @@ public static class DeliveryEndpoints
             [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             [FromServices] IInteraktWhatsApp whatsApp,
+            [FromServices] IEmailSender email,
             [FromServices] ILoggerFactory logs,
             CancellationToken cancellationToken) =>
         {
@@ -602,7 +603,7 @@ public static class DeliveryEndpoints
             }
 
             await MgmDeliveredWhatsApp.TryNotifyAsync(
-                whatsApp, dataSource, orgId, id, logs.CreateLogger("MgmDeliveredWhatsApp"), cancellationToken)
+                whatsApp, email, dataSource, orgId, id, logs.CreateLogger("MgmDeliveredWhatsApp"), cancellationToken)
                 .ConfigureAwait(false);
 
             realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = "delivered" });
