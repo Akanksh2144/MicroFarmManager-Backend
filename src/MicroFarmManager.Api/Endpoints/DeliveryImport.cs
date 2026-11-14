@@ -12,17 +12,16 @@ namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
 /// Turns a dispatcher-parsed spreadsheet into packed farm orders for one day.
-/// A stop attaches to a customer only when that phone or email is already on
-/// the farm, and that customer is left unchanged. Anyone else shares one
-/// inactive holder, because an order needs a customer. Inventory is skipped.
-/// Re-upload replaces that day's still-open imported stops and leaves
-/// out-for-delivery and delivered alone.
+/// A stop is not a customer. Every stop shares one inactive holder, because an
+/// order needs a customer id. Name, phone, and address stay on the stop.
+/// Inventory is skipped. Re-upload replaces that day's still-open imported
+/// stops and leaves out-for-delivery and delivered alone.
 /// </summary>
 public static partial class DeliveryImport
 {
     public const int MaxStops = 300;
     public const string NotesPrefix = "spreadsheet:";
-    /// <summary>Account number of the inactive customer spreadsheet stops share when they match nobody.</summary>
+    /// <summary>Account number of the inactive customer every spreadsheet stop uses.</summary>
     public const string RouteHolderAccount = "spreadsheet-stops";
     const string RouteHolderName = "Delivery stops";
     const int MaxOrderNumberAttempts = 8;
@@ -388,7 +387,7 @@ public static partial class DeliveryImport
         var lineName = Clip(row.PackDetails, StopLineNameLength) ?? StopLineFallback;
         var existing = await FindImportedAsync(connection, transaction, orgId, day, row.Notes, cancellationToken)
             .ConfigureAwait(false);
-        var customerId = await ResolveCustomerAsync(connection, transaction, orgId, facility, row, cancellationToken)
+        var customerId = await RouteHolderAsync(connection, transaction, orgId, facility, cancellationToken)
             .ConfigureAwait(false);
         var line1 = row.Address ?? facility.Line1;
         var city = facility.City;
@@ -577,65 +576,8 @@ public static partial class DeliveryImport
     }
 
     /// <summary>
-    /// A spreadsheet row is not a customer. Link a person who is already on the farm, and leave them as they are.
-    /// Otherwise use the one inactive holder this farm keeps for route stops.
+    /// A spreadsheet row is not a customer. Every stop on a farm shares this one inactive holder.
     /// </summary>
-    static async Task<Guid> ResolveCustomerAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        Guid orgId,
-        FacilityRow facility,
-        ParsedStop row,
-        CancellationToken cancellationToken)
-    {
-        if (await FindCustomerAsync(connection, transaction, orgId, row, cancellationToken).ConfigureAwait(false) is { } id)
-        {
-            return id;
-        }
-
-        return await RouteHolderAsync(connection, transaction, orgId, facility, cancellationToken).ConfigureAwait(false);
-    }
-
-    static async Task<Guid?> FindCustomerAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        Guid orgId,
-        ParsedStop row,
-        CancellationToken cancellationToken)
-    {
-        if (row.PhoneDigits is null && row.Email is null)
-        {
-            return null;
-        }
-
-        await using var find = EndpointHelpers.Sql(connection, transaction, """
-            select id
-            from public.customers
-            where organization_id = @org_id
-              and account_number is distinct from @holder
-              and (
-                (@digits::text is not null
-                 and right(regexp_replace(coalesce(phone, ''), '\D', '', 'g'), 10) = @digits)
-                or (@email::text is not null and lower(email) = @email)
-              )
-            order by
-              case
-                when @digits::text is not null
-                     and right(regexp_replace(coalesce(phone, ''), '\D', '', 'g'), 10) = @digits then 0
-                else 1
-              end,
-              is_active desc,
-              created_at
-            limit 1
-            """);
-        find.Parameters.AddWithValue("org_id", orgId);
-        find.Parameters.AddWithValue("holder", RouteHolderAccount);
-        find.Parameters.AddTyped("digits", NpgsqlDbType.Text, row.PhoneDigits);
-        find.Parameters.AddTyped("email", NpgsqlDbType.Text, row.Email);
-        await using var reader = await find.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? reader.GetGuid(0) : null;
-    }
-
     static async Task<Guid> RouteHolderAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,

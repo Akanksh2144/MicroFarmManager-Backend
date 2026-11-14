@@ -226,7 +226,7 @@ public sealed class DeliveryImportTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task ImportLinksAnExistingCustomerAndDoesNotCreatePeople()
+    public async Task ImportDoesNotAttachStopsToAnExistingCustomer()
     {
         var farm = await factory.CreateFarmAsync("import-no-customers");
         var customer = await farm.Client.PostExpectingAsync("/api/v1/customers", new
@@ -247,23 +247,14 @@ public sealed class DeliveryImportTests(ApiFactory factory)
             Stop("Sheet Name", "9876543210", "sunflower", 17.41, 78.36),
         ]), HttpStatusCode.OK);
 
-        Assert.Equal(customer.Id(), await IntegrationDatabase.ScalarAsync<Guid>(
-            """
-            select customer_id from public.sales_orders
-            where organization_id = @id and delivery_recipient_name = 'Sheet Name'
-            """,
-            farm.OrganizationId));
+        Assert.NotEqual(customer.Id(), await StopCustomerIdAsync(farm.OrganizationId, "Sheet Name"));
+        Assert.Equal(await HolderIdAsync(farm.OrganizationId), await StopCustomerIdAsync(farm.OrganizationId, "Sheet Name"));
         await AssertCustomerUnchangedAsync(farm.OrganizationId);
 
         await farm.Client.PostExpectingAsync("/api/v1/deliveries/import", Body(day, [
             Stop("Sheet Name Updated", "9876543210", "radish", 17.44, 78.39),
         ]), HttpStatusCode.OK);
-        Assert.Equal(customer.Id(), await IntegrationDatabase.ScalarAsync<Guid>(
-            """
-            select customer_id from public.sales_orders
-            where organization_id = @id and delivery_recipient_name = 'Sheet Name Updated'
-            """,
-            farm.OrganizationId));
+        Assert.Equal(await HolderIdAsync(farm.OrganizationId), await StopCustomerIdAsync(farm.OrganizationId, "Sheet Name Updated"));
         await AssertCustomerUnchangedAsync(farm.OrganizationId);
 
         var next = day.AddDays(1);
@@ -294,6 +285,16 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         var searched = await farm.Client.GetExpectingOkAsync("/api/v1/customers?includeInactive=true&search=Delivery");
         Assert.DoesNotContain(searched.EnumerateArray(), row => row.Text("accountNumber") == DeliveryImport.RouteHolderAccount);
     }
+
+    static Task<Guid> HolderIdAsync(Guid organizationId) =>
+        IntegrationDatabase.ScalarAsync<Guid>(
+            $"select id from public.customers where organization_id = @id and account_number = '{DeliveryImport.RouteHolderAccount}'",
+            organizationId);
+
+    static Task<Guid> StopCustomerIdAsync(Guid organizationId, string recipientName) =>
+        IntegrationDatabase.ScalarAsync<Guid>(
+            $"select customer_id from public.sales_orders where organization_id = @id and delivery_recipient_name = '{recipientName.Replace("'", "''", StringComparison.Ordinal)}'",
+            organizationId);
 
     static Task<long> HolderCountAsync(Guid organizationId) =>
         IntegrationDatabase.ScalarAsync<long>(
