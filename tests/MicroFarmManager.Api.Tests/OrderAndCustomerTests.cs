@@ -93,6 +93,8 @@ public sealed class OrderAndCustomerValidationTests
             BillingAddressSameAsDelivery = true,
             Notes = "Prefers delivery before 10 AM",
             IsActive = true,
+            CreatedAt = DateTimeOffset.Parse("2026-11-01T08:15:00Z"),
+            UpdatedAt = DateTimeOffset.Parse("2026-11-14T18:38:25Z"),
         };
 
         var response = CustomerResponse.From(record);
@@ -105,6 +107,8 @@ public sealed class OrderAndCustomerValidationTests
         Assert.Equal(5000m, response.CreditLimit);
         Assert.Equal(10m, response.StandardDiscountPercent);
         Assert.True(response.IsActive);
+        Assert.Equal(record.CreatedAt, response.CreatedAt);
+        Assert.Equal(record.UpdatedAt, response.UpdatedAt);
     }
 
     [Fact]
