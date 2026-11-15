@@ -566,7 +566,9 @@ public sealed record CustomerResponse(
     string? BillingStateProvince,
     string? BillingPostalCode,
     string? BillingCountry,
-    IReadOnlyList<int> PreferredDeliveryDays)
+    IReadOnlyList<int> PreferredDeliveryDays,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt)
 {
     public static CustomerResponse From(CustomerRecord record) => new(
         record.Id,
@@ -603,5 +605,7 @@ public sealed record CustomerResponse(
         record.BillingStateProvince,
         record.BillingPostalCode,
         record.BillingCountry,
-        record.PreferredDeliveryDays?.Select(day => (int)day).Order().ToArray() ?? []);
+        record.PreferredDeliveryDays?.Select(day => (int)day).Order().ToArray() ?? [],
+        record.CreatedAt,
+        record.UpdatedAt);
 }
