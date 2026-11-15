@@ -127,8 +127,8 @@ public static class MessagingCustomerEndpoints
         return Results.Ok(new
         {
             messagingEnabled,
-            pushReady = readiness.PushReady,
-            pushMissing = readiness.Missing,
+            pushReady = messagingEnabled,
+            pushMissing = (string?)null,
             items,
         });
     }
