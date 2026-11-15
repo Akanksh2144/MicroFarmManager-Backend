@@ -135,17 +135,6 @@ public static class MessagingCampaignEndpoints
             });
         }
 
-        if (channel is "push" or "both")
-        {
-            var readiness = await BrandedMessaging
-                .LoadPushReadinessAsync(connection, tenant.FarmId.Value, cancellationToken)
-                .ConfigureAwait(false);
-            if (!readiness.PushReady)
-            {
-                return BrandedMessaging.PushNotReady(readiness);
-            }
-        }
-
         Guid? actor = OrganizationAuthorization.CallerId(user);
         // Customer selection from the Customers table wins over segment/search.
         var filterJson = customerIds is not null
@@ -320,17 +309,9 @@ public static class MessagingCampaignEndpoints
             return Results.Conflict(new { error = "Only draft or failed campaigns can be sent." });
         }
 
-        BrandedMessaging.PushPlatformReadiness? pushReadiness = null;
-        if (campaign.ChannelMode is "push" or "both")
-        {
-            pushReadiness = await BrandedMessaging
+        var pushPlatforms = (await BrandedMessaging
                 .LoadPushReadinessAsync(connection, tenant.FarmId.Value, cancellationToken, tx)
-                .ConfigureAwait(false);
-            if (!pushReadiness.PushReady)
-            {
-                return BrandedMessaging.PushNotReady(pushReadiness);
-            }
-        }
+                .ConfigureAwait(false)).Platforms;
 
         if (request?.QuietHoursOverride == true)
         {
@@ -361,7 +342,7 @@ public static class MessagingCampaignEndpoints
                 connection,
                 tenant.FarmId.Value,
                 campaign,
-                pushReadiness?.Platforms ?? ["ios", "android"],
+                pushPlatforms,
                 cancellationToken,
                 tx)
             .ConfigureAwait(false);
@@ -435,7 +416,7 @@ public static class MessagingCampaignEndpoints
                 id,
                 tenant.FarmId.Value,
                 scope,
-                pushReadiness?.Platforms ?? ["ios", "android"],
+                pushPlatforms,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -566,7 +547,7 @@ public static class MessagingCampaignEndpoints
         string[] pushPlatforms,
         CancellationToken cancellationToken)
     {
-        // Push: resolve token or skip (only platforms the farm declared).
+        // Push: resolve a token on iOS or Android, or skip.
         await using (var push = new NpgsqlCommand("""
             update public.messaging_campaign_recipients r
             set resolved_address = t.token
