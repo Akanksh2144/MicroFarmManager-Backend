@@ -351,6 +351,7 @@ app.MapBuyerRequestEndpoints();
 app.MapBuyerBusinessEndpoints();
 app.MapBuyerCatalogEndpoints();
 app.MapBuyerOrderEndpoints();
+app.MapAppCheckoutEndpoints();
 app.MapBuyerCreditEndpoints();
 app.MapBuyerInvoiceEndpoints();
 app.MapBuyerLedgerEndpoints();

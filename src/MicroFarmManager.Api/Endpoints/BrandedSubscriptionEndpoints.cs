@@ -350,35 +350,79 @@ public static class BrandedSubscriptionEndpoints
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = new NpgsqlCommand("""
+        var includeCards = await AppCheckoutEndpoints.PurchaseTableExistsAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        var cardRows = includeCards
+            ? """
+              union all
+              select
+                  p.id,
+                  p.customer_id,
+                  c.name,
+                  p.variant_id,
+                  v.name,
+                  p.status,
+                  p.boxes_done,
+                  p.boxes_total,
+                  p.box_size_grams,
+                  p.first_delivery_date,
+                  p.next_delivery_date,
+                  p.paid_amount,
+                  p.created_at
+              from public.customer_subscription_purchases p
+              join public.customers c
+                  on c.id = p.customer_id and c.organization_id = p.organization_id
+              join public.customer_subscription_variants v
+                  on v.id = p.variant_id and v.organization_id = p.organization_id
+              where p.organization_id = @org_id
+                and p.status <> 'awaiting_payment'
+              """
+            : "";
+        await using var command = new NpgsqlCommand($"""
             select
-                p.id,
-                p.customer_id,
-                c.name,
-                p.plan_id,
-                pl.name,
-                p.status,
-                p.boxes_done,
-                p.boxes_total,
-                p.box_size_grams,
-                p.first_delivery_date,
-                p.next_delivery_date,
-                p.paid_amount,
-                p.created_at
-            from public.branded_subscription_purchases p
-            join public.customers c
-                on c.id = p.customer_id and c.organization_id = p.organization_id
-            join public.branded_subscription_plans pl
-                on pl.id = p.plan_id
-            where p.organization_id = @org_id
+                id,
+                customer_id,
+                customer_name,
+                plan_id,
+                plan_name,
+                status,
+                boxes_done,
+                boxes_total,
+                box_size_grams,
+                first_delivery_date,
+                next_delivery_date,
+                paid_amount,
+                created_at
+            from (
+                select
+                    p.id,
+                    p.customer_id,
+                    c.name as customer_name,
+                    p.plan_id,
+                    pl.name as plan_name,
+                    p.status,
+                    p.boxes_done,
+                    p.boxes_total,
+                    p.box_size_grams,
+                    p.first_delivery_date,
+                    p.next_delivery_date,
+                    p.paid_amount,
+                    p.created_at
+                from public.branded_subscription_purchases p
+                join public.customers c
+                    on c.id = p.customer_id and c.organization_id = p.organization_id
+                join public.branded_subscription_plans pl
+                    on pl.id = p.plan_id
+                where p.organization_id = @org_id
+                {cardRows}
+            ) purchases
             order by
-                case p.status
+                case status
                     when 'awaiting_confirmation' then 0
                     when 'active' then 1
                     when 'paused' then 2
                     else 3
                 end,
-                p.created_at desc
+                created_at desc
             """, connection);
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
         var rows = new List<BrandedSubscriptionPurchaseDto>();
@@ -601,6 +645,12 @@ public static class BrandedSubscriptionEndpoints
         var callerId = OrganizationAuthorization.CallerId(user);
         return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
         {
+            if (await AppCheckoutEndpoints.PurchaseTableExistsAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+                && await ConfirmCardPurchaseAsync(connection, transaction, orgId, id, request, callerId, cancellationToken).ConfigureAwait(false) is { } card)
+            {
+                return card;
+            }
+
             if (!await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
             {
                 return EndpointHelpers.Invalid("brandedAppStatus", "The branded app add-on is not active.");
@@ -873,6 +923,153 @@ public static class BrandedSubscriptionEndpoints
         reader.IsDBNull(10) ? null : reader.GetFieldValue<DateOnly>(10),
         reader.GetDecimal(11),
         reader.GetFieldValue<DateTimeOffset>(12));
+
+    /// <summary>
+    /// Confirms a prepaid card bought in Shiso or a branded app. Returns null when this id
+    /// is not one of those purchases, so the staff purchase path can run.
+    /// </summary>
+    private static async Task<IResult?> ConfirmCardPurchaseAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid id,
+        BrandedSubscriptionConfirmWrite request,
+        Guid? callerId,
+        CancellationToken cancellationToken)
+    {
+        await using var load = EndpointHelpers.Sql(connection, transaction, """
+            select
+                p.status,
+                p.delivery_weekday,
+                p.variant_id,
+                c.name,
+                v.name,
+                p.customer_id,
+                p.boxes_done,
+                p.boxes_total,
+                p.box_size_grams,
+                p.paid_amount,
+                p.created_at
+            from public.customer_subscription_purchases p
+            join public.customers c
+                on c.id = p.customer_id and c.organization_id = p.organization_id
+            join public.customer_subscription_variants v
+                on v.id = p.variant_id and v.organization_id = p.organization_id
+            where p.id = @id and p.organization_id = @org_id
+            for update of p
+            """);
+        load.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, id)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var loaded = await load.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await loaded.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
+        var status = loaded.GetString(0);
+        short? purchaseWeekday = loaded.IsDBNull(1) ? null : loaded.GetFieldValue<short>(1);
+        var variantId = loaded.GetGuid(2);
+        var customerName = loaded.GetString(3);
+        var cardName = loaded.GetString(4);
+        var customerId = loaded.GetGuid(5);
+        var boxesDone = loaded.GetInt32(6);
+        var boxesTotal = loaded.GetInt32(7);
+        var boxSizeGrams = loaded.GetInt32(8);
+        var paidAmount = loaded.GetDecimal(9);
+        var createdAt = loaded.GetFieldValue<DateTimeOffset>(10);
+        await loaded.CloseAsync().ConfigureAwait(false);
+
+        if (status == "awaiting_payment")
+        {
+            return EndpointHelpers.Invalid("status", "This purchase is not paid yet.");
+        }
+
+        if (status != "awaiting_confirmation")
+        {
+            return EndpointHelpers.Invalid("status", "This purchase is already confirmed.");
+        }
+
+        await using var settingsCmd = EndpointHelpers.Sql(connection, transaction, """
+            select delivery_days_mode, delivery_weekdays
+            from public.customer_subscription_settings
+            where organization_id = @org_id
+            """);
+        settingsCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var settingsReader = await settingsCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        var daysMode = "farm_assigns";
+        short[] deliveryWeekdays = [1, 2, 3, 4, 5];
+        if (await settingsReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            daysMode = settingsReader.GetString(0);
+            deliveryWeekdays = settingsReader.IsDBNull(1) ? [] : settingsReader.GetFieldValue<short[]>(1);
+        }
+
+        await settingsReader.CloseAsync().ConfigureAwait(false);
+
+        if (deliveryWeekdays.Length == 0)
+        {
+            return EndpointHelpers.Invalid("deliveryWeekdays", "Set delivery days on Plans before confirming.");
+        }
+
+        var firstDate = request.FirstDeliveryDate;
+        var weekdayOfDate = (short)(int)firstDate.DayOfWeek;
+        if (daysMode == "customer_picks")
+        {
+            if (purchaseWeekday is null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.FirstDeliveryDate), "This purchase has no delivery weekday.");
+            }
+
+            if (weekdayOfDate != purchaseWeekday.Value)
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.FirstDeliveryDate),
+                    "Pick a date that falls on the customer's delivery weekday.");
+            }
+        }
+        else if (!deliveryWeekdays.Contains(weekdayOfDate))
+        {
+            return EndpointHelpers.Invalid(
+                nameof(request.FirstDeliveryDate),
+                "Pick a date on one of your delivery weekdays.");
+        }
+
+        await using var update = EndpointHelpers.Sql(connection, transaction, """
+            update public.customer_subscription_purchases
+            set status = 'active',
+                first_delivery_date = @first_date,
+                next_delivery_date = @first_date,
+                confirmed_at = now(),
+                confirmed_by_user_id = @caller_id,
+                updated_at = now()
+            where id = @id and organization_id = @org_id
+            """);
+        update.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, id)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("first_date", NpgsqlDbType.Date, firstDate)
+            .AddTyped("caller_id", NpgsqlDbType.Uuid, callerId);
+        if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+        {
+            return EndpointHelpers.NotFound("Purchase not found.");
+        }
+
+        return Results.Ok(new BrandedSubscriptionPurchaseDto(
+            id,
+            customerId,
+            customerName,
+            variantId,
+            cardName,
+            "active",
+            boxesDone,
+            boxesTotal,
+            boxSizeGrams,
+            firstDate,
+            firstDate,
+            paidAmount,
+            createdAt));
+    }
 
     private static async Task<bool> BrandedAppActiveAsync(
         NpgsqlConnection connection,

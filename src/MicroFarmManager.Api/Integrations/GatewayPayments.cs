@@ -182,7 +182,13 @@ public static class GatewayPayments
                      reference_number, notes)
                 select so.organization_id, so.customer_id, so.id, @number, @method::public.payment_method_type, 'succeeded',
                        @currency, @amount, 0, (now() at time zone coalesce(nullif(org.timezone, ''), 'UTC'))::date, @provider, @transaction_id, @fee,
-                       so.order_number, @notes
+                       so.order_number,
+                       case
+                           when so.app_scope = 'shiso' then 'Paid in Shiso with ' || @gateway
+                           when so.app_scope = 'branded' then 'Paid in the farm app with ' || @gateway
+                           when @checkout then 'Paid in Tatsoi with ' || @gateway
+                           else 'Paid by ' || @gateway || ' payment link'
+                       end
                 from public.sales_orders so
                 join public.organizations org on org.id = so.organization_id
                 where so.id = @order_id and so.organization_id = @org_id
@@ -200,7 +206,8 @@ public static class GatewayPayments
             insert.Parameters.AddWithValue("provider", link.Provider);
             insert.Parameters.AddWithValue("transaction_id", payment.Id);
             insert.Parameters.AddWithValue("fee", payment.Fee);
-            insert.Parameters.AddWithValue("notes", link.Kind == CheckoutKind ? $"Paid in Tatsoi with {gateway}" : $"Paid by {gateway} payment link");
+            insert.Parameters.AddWithValue("gateway", gateway);
+            insert.Parameters.AddWithValue("checkout", link.Kind == CheckoutKind);
             insert.Parameters.AddWithValue("order_id", link.SalesOrderId);
             insert.Parameters.AddWithValue("org_id", link.OrganizationId);
             recorded += await insert.ExecuteNonQueryAsync(cancellationToken);
