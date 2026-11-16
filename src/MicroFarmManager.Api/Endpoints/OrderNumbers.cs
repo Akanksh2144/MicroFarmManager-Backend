@@ -16,6 +16,8 @@ public static class OrderNumbers
     public const string Tatsoi = "ts";
     public const string Shopify = "shopify";
     public const string WooCommerce = "woo";
+    public const string Shiso = "shiso";
+    public const string Branded = "branded";
 
     public static Task<string> NextAsync(MicroFarmDbContext db, Guid organizationId, string prefix, CancellationToken cancellationToken) =>
         db.Database

@@ -324,7 +324,19 @@ public static partial class StripeEndpoints
             var message = paid
                 ? "Thank you. The farm has been told you paid."
                 : "No money was taken. You can try again from the same link while it is open.";
-            var redirect = client == "tatsoi" ? $"tatsoi://payment?result={(paid ? "paid" : "cancelled")}" : null;
+            var scheme = client switch
+            {
+                "tatsoi" => "tatsoi",
+                "shiso" => "shiso",
+                _ => null,
+            };
+            var redirect = scheme is null ? null : $"{scheme}://payment?result={(paid ? "paid" : "cancelled")}";
+            var appName = scheme switch
+            {
+                "tatsoi" => "Tatsoi",
+                "shiso" => "Shiso",
+                _ => null,
+            };
             var html = $$"""
                 <!doctype html>
                 <html lang="en">
@@ -338,7 +350,7 @@ public static partial class StripeEndpoints
                 <body>
                 <h1>{{heading}}</h1>
                 <p>{{message}}</p>
-                {{(redirect is null ? "" : $"<p><a href=\"{redirect}\">Back to Tatsoi</a></p>")}}
+                {{(redirect is null ? "" : $"<p><a href=\"{redirect}\">Back to {appName}</a></p>")}}
                 </body>
                 </html>
                 """;
@@ -408,11 +420,12 @@ public static partial class StripeEndpoints
     }
 
     /// <summary>The URLs Stripe Checkout returns the payer to.</summary>
-    public static (string Success, string Cancel) ReturnUrls(HttpContext http, IConfiguration configuration, bool tatsoi)
+    public static (string Success, string Cancel) ReturnUrls(HttpContext http, IConfiguration configuration, bool tatsoi, string? app = null)
     {
         var baseUrl = $"{StorefrontImportEndpoints.PublicBaseUrl(http, configuration)}{ReturnPath}";
-        var app = tatsoi ? "&app=tatsoi" : "";
-        return ($"{baseUrl}?result=paid{app}", $"{baseUrl}?result=cancelled{app}");
+        var client = app ?? (tatsoi ? "tatsoi" : null);
+        var suffix = client is null ? "" : "&app=" + Uri.EscapeDataString(client);
+        return ($"{baseUrl}?result=paid{suffix}", $"{baseUrl}?result=cancelled{suffix}");
     }
 
     private static async Task<(GatewayPayments.Outcome?, Guid?)> HandleEventAsync(

@@ -87,7 +87,9 @@ public static class OrderPayments
             """, conn, tx);
         cmd.Parameters.AddWithValue("order_id", orderId);
         cmd.Parameters.AddWithValue("org_id", organizationId);
-        return await cmd.ExecuteScalarAsync(cancellationToken) as string;
+        var status = await cmd.ExecuteScalarAsync(cancellationToken) as string;
+        await AppCheckoutEndpoints.PromotePaidPurchaseAsync(conn, tx, organizationId, orderId, cancellationToken);
+        return status;
     }
 
     /// <summary>

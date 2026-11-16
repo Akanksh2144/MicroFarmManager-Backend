@@ -199,10 +199,11 @@ internal static class OrderChannels
     public const string Farm = "farm";
     public const string Tatsoi = "tatsoi";
     public const string Shiso = "shiso";
+    public const string App = "app";
     public const string Shopify = "shopify";
     public const string WooCommerce = "woocommerce";
 
-    public static readonly string[] All = [Farm, Tatsoi, Shiso, Shopify, WooCommerce];
+    public static readonly string[] All = [Farm, Tatsoi, Shiso, App, Shopify, WooCommerce];
 
     /// <summary>Joins the storefront import, if any, as <c>imp</c> for an order aliased <c>so</c>.</summary>
     public const string ImportJoin = """
@@ -217,12 +218,15 @@ internal static class OrderChannels
         """;
 
     /// <summary>
-    /// The channel of an order aliased <c>so</c> with <see cref="ImportJoin"/> joined. Orders without
-    /// a Tatsoi or storefront link fall back to what their number says. Shiso numbers still read as
-    /// Shiso; that app's order tables are gone. No braces: EF reads them as format placeholders in raw SQL.
+    /// The channel of an order aliased <c>so</c> with <see cref="ImportJoin"/> joined. App scope wins
+    /// before the number guess: Shiso stays Shiso, and a branded checkout is the Farm app. Orders
+    /// without a scope, a Tatsoi row, or a storefront link fall back to what their number says.
+    /// No braces: EF reads them as format placeholders in raw SQL.
     /// </summary>
     public const string ChannelSql = """
-        (case when exists (select 1 from public.buyer_orders bo
+        (case when so.app_scope = 'shiso' then 'shiso'
+              when so.app_scope = 'branded' then 'app'
+              when exists (select 1 from public.buyer_orders bo
                             where bo.sales_order_id = so.id and bo.organization_id = so.organization_id) then 'tatsoi'
               when imp.provider in ('shopify', 'woocommerce') then imp.provider
               when so.order_number ~ '^(ts-|t[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'tatsoi'
