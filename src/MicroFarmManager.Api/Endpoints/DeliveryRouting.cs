@@ -416,18 +416,8 @@ public static class DeliveryRouting
             return ([], true);
         }
 
-        if (pins.Count == 1)
-        {
-            var only = pins[0];
-            foreach (var stop in only.Stops)
-            {
-                stop.LegSeconds = null;
-                stop.LegMeters = null;
-            }
-
-            return (only.Stops.ToList(), true);
-        }
-
+        // Always end at the farm pickup (return to hub). One pin still goes through Compute Routes
+        // so the drive home is planned; 25+ pins use Route Optimization with the same end.
         if (pins.Count <= MaxRoutesApiPins)
         {
             return await ArrangeWithComputeRoutesAsync(
@@ -452,6 +442,8 @@ public static class DeliveryRouting
             pins,
             startLatitude,
             startLongitude,
+            farmLatitude,
+            farmLongitude,
             keepSavedOrderOnFailure,
             cancellationToken).ConfigureAwait(false);
     }
@@ -469,15 +461,13 @@ public static class DeliveryRouting
         bool keepSavedOrderOnFailure,
         CancellationToken cancellationToken)
     {
-        var destination = pins.MaxBy(pin => Meters(farmLatitude, farmLongitude, pin.Latitude, pin.Longitude))!;
-        var waypoints = pins.Where(pin => !ReferenceEquals(pin, destination)).ToList();
         DrivePath? path = null;
         try
         {
             path = await google.DriveAsync(
                 new GeoPoint(startLatitude, startLongitude),
-                new GeoPoint(destination.Latitude, destination.Longitude),
-                waypoints.Select(pin => new GeoPoint(pin.Latitude, pin.Longitude)).ToList(),
+                new GeoPoint(farmLatitude, farmLongitude),
+                pins.Select(pin => new GeoPoint(pin.Latitude, pin.Longitude)).ToList(),
                 cancellationToken).ConfigureAwait(false);
         }
         catch (GoogleRoutesException ex)
@@ -489,9 +479,10 @@ public static class DeliveryRouting
                 ex.GoogleStatus ?? "none");
         }
 
-        if (path is not null && WaypointOrderFits(path, waypoints.Count))
+        if (path is not null && WaypointOrderFits(path, pins.Count))
         {
-            return (ExpandVisit(path.WaypointOrder.Select(index => waypoints[index]).Append(destination).ToList(), path.Legs), true);
+            // Legs are start→stop1 … lastStop→pickup. ExpandVisit uses one leg per customer pin.
+            return (ExpandVisit(path.WaypointOrder.Select(index => pins[index]).ToList(), path.Legs), true);
         }
 
         if (path is not null)
@@ -520,6 +511,8 @@ public static class DeliveryRouting
         List<RoutePin> pins,
         double startLatitude,
         double startLongitude,
+        double farmLatitude,
+        double farmLongitude,
         bool keepSavedOrderOnFailure,
         CancellationToken cancellationToken)
     {
@@ -528,6 +521,7 @@ public static class DeliveryRouting
         {
             tour = await google.OptimizeTourAsync(
                 new GeoPoint(startLatitude, startLongitude),
+                new GeoPoint(farmLatitude, farmLongitude),
                 pins.Select(pin => new GeoPoint(pin.Latitude, pin.Longitude)).ToList(),
                 cancellationToken).ConfigureAwait(false);
         }
