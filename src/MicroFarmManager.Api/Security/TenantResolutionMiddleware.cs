@@ -84,6 +84,7 @@ public sealed class TenantResolutionMiddleware
     /// signup screen and the platform-admin referral review are not farm-scoped either, and neither is
     /// a Tatsoi buyer looking up which farm a connect code belongs to or asking to buy from it.
     /// Shiso and branded-app checkout is the same kind of call: a household token, not a farm member.
+    /// Device register is the same: the body carries appScope (shiso or branded:org), not a staff farm_id.
     /// </summary>
     public static bool IsPreTenantRequest(HttpRequest request) =>
         IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request) || IsReferralPlatformRequest(request)
@@ -135,7 +136,8 @@ public sealed class TenantResolutionMiddleware
             && request.Path.Equals("/api/v1/me", StringComparison.OrdinalIgnoreCase))
         || (HttpMethods.IsPost(request.Method)
             && request.Path.Equals("/api/v1/me/active-organization", StringComparison.OrdinalIgnoreCase))
-        || request.Path.StartsWithSegments("/api/v1/me/invitations", StringComparison.OrdinalIgnoreCase);
+        || request.Path.StartsWithSegments("/api/v1/me/invitations", StringComparison.OrdinalIgnoreCase)
+        || request.Path.StartsWithSegments("/api/v1/me/devices", StringComparison.OrdinalIgnoreCase);
 }
 
 public static class TenantResolutionMiddlewareExtensions
