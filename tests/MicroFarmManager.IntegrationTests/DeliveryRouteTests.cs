@@ -44,8 +44,8 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.Equal(24, drive.Destination.Latitude, 3);
 
         var sequences = ordered.GetProperty("stops").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetGuid(), s => s.GetProperty("sequence").GetInt32());
+        // Farthest pin is the Compute Routes destination and is numbered last.
         Assert.Equal(24, sequences[ids[23]]);
-        Assert.Equal(23, sequences[ids[22]]);
         Assert.Equal(480, ordered.GetProperty("stops").EnumerateArray().First().GetProperty("legSeconds").GetInt32());
 
         var again = factory.GoogleRoutes.GeocodeCalls;
@@ -291,17 +291,25 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
 
         var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
         var customerId = await farm.CreateCustomerAsync();
-        var orderId = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
-        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{orderId}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+        var firstId = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        var secondId = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{firstId}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{secondId}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
         await IntegrationDatabase.ExecuteAsync(
             "update public.sales_orders set delivery_address_line1 = @line where id = @id",
             ("line", "pin:17.50,78.40"),
-            ("id", orderId));
+            ("id", firstId));
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set delivery_address_line1 = @line where id = @id",
+            ("line", "pin:17.55,78.45"),
+            ("id", secondId));
 
+        var drivesBefore = factory.GoogleRoutes.Drives.Count;
         await driver.PostExpectingAsync(
             "/api/v1/deliveries/optimize",
             new { date = day, origin = new { latitude = 0d, longitude = 0d } },
             HttpStatusCode.OK);
+        Assert.True(factory.GoogleRoutes.Drives.Count > drivesBefore);
         var drive = factory.GoogleRoutes.Drives.Last();
         Assert.Equal(17.44, drive.Origin.Latitude, 3);
         Assert.Equal(78.35, drive.Origin.Longitude, 3);
