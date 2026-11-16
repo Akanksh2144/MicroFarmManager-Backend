@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Security.Claims;
-using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
