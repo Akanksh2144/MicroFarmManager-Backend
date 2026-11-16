@@ -20,6 +20,8 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
 
     public ConcurrentQueue<DriveCall> Drives { get; } = [];
 
+    public ConcurrentQueue<TourCall> Tours { get; } = [];
+
     public Task<GeocodeHit?> ReverseGeocodeAsync(GeoPoint pin, CancellationToken cancellationToken) =>
         Task.FromResult<GeocodeHit?>(new GeocodeHit(pin.Latitude, pin.Longitude, false, "Gate"));
 
@@ -50,6 +52,20 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
 
         var legs = Enumerable.Range(0, waypoints.Count + 1).Select(_ => new DriveLeg(480, 1200)).ToList();
         return Task.FromResult(new DrivePath(Enumerable.Range(0, waypoints.Count).ToList(), legs));
+    }
+
+    public Task<TourPath> OptimizeTourAsync(GeoPoint start, IReadOnlyList<GeoPoint> deliveries, CancellationToken cancellationToken)
+    {
+        Tours.Enqueue(new TourCall(start, deliveries.ToList()));
+        if (deliveries.Any(point => point.Latitude == 64.04))
+        {
+            throw new GoogleRoutesException("Google could not order these stops.", googleStatus: "INVALID_ARGUMENT");
+        }
+
+        var order = Enumerable.Range(0, deliveries.Count).ToList();
+        var legs = order.Select(_ => new DriveLeg(480, 1200)).ToList();
+        var overview = Encode(new[] { start }.Concat(deliveries).ToList());
+        return Task.FromResult(new TourPath(order, legs, overview));
     }
 
     public Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken) =>
@@ -86,4 +102,6 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
     }
 
     public sealed record DriveCall(GeoPoint Origin, GeoPoint Destination, IReadOnlyList<GeoPoint> Waypoints);
+
+    public sealed record TourCall(GeoPoint Start, IReadOnlyList<GeoPoint> Deliveries);
 }

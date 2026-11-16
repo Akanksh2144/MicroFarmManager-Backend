@@ -1,11 +1,9 @@
 using System.Text;
 using System.Text.RegularExpressions;
-using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.Logging;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -40,8 +38,6 @@ public static partial class DeliveryImport
         [FromServices] ITenantContext tenant,
         [FromServices] ICallerContext caller,
         [FromServices] IRealtimeEventService realtime,
-        [FromServices] IGoogleRoutes google,
-        [FromServices] ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
         if (caller.UserId is not { } userId)
@@ -78,8 +74,6 @@ public static partial class DeliveryImport
             return parsed.Error;
         }
 
-        var logger = loggerFactory.CreateLogger("DeliveryRouting");
-        var routeDrivers = new HashSet<Guid>();
         ImportResponse? imported = null;
         var result = await EndpointHelpers.ExecuteAsCallerAsync(
             dataSource,
@@ -114,10 +108,6 @@ public static partial class DeliveryImport
                     var applied = await UpsertStopAsync(
                         connection, transaction, orgId, facility, day, row, cancellationToken)
                         .ConfigureAwait(false);
-                    if (row.DriverId is Guid driverId && applied is StopApply.Created or StopApply.Updated)
-                    {
-                        routeDrivers.Add(driverId);
-                    }
 
                     if (applied == StopApply.Created)
                     {
@@ -135,6 +125,7 @@ public static partial class DeliveryImport
 
                 var cancelled = await CancelLeftoversAsync(
                     connection, transaction, orgId, day, keep, cancellationToken).ConfigureAwait(false);
+                // Routes are not ordered on import. Dispatcher runs Optimize deliberately.
                 imported = new ImportResponse(day, created, updated, cancelled, skipped, pickupUpdated, true, []);
                 return Results.Ok(imported);
             },
@@ -143,29 +134,6 @@ public static partial class DeliveryImport
         if (result is IStatusCodeHttpResult { StatusCode: 200 } && imported is not null)
         {
             realtime.Publish(orgId, "delivery.updated", new { date = day, source = "spreadsheet" });
-            var unordered = new List<string>();
-            foreach (var driverId in routeDrivers)
-            {
-                var outcome = await DeliveryRouting.TryOptimizeAssignedDriverAsync(
-                    http,
-                    dataSource,
-                    google,
-                    realtime,
-                    logger,
-                    orgId,
-                    userId,
-                    driverId,
-                    day,
-                    facilityId,
-                    keepSavedOrderOnFailure: false,
-                    cancellationToken).ConfigureAwait(false);
-                if (!outcome.FromGoogle && !unordered.Contains(outcome.DriverName))
-                {
-                    unordered.Add(outcome.DriverName);
-                }
-            }
-
-            return Results.Ok(imported with { RoutesOrdered = unordered.Count == 0, UnorderedDrivers = unordered });
         }
 
         return result;

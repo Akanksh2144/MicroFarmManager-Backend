@@ -1,7 +1,10 @@
 using System.Globalization;
 using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Google.Apis.Auth.OAuth2;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
@@ -16,6 +19,11 @@ public sealed record DriveLeg(int Seconds, int Meters);
 
 /// <param name="WaypointOrder">Indexes into the waypoints that were sent, best order first.</param>
 public sealed record DrivePath(IReadOnlyList<int> WaypointOrder, IReadOnlyList<DriveLeg> Legs);
+
+/// <param name="VisitOrder">Indexes into the delivery pins that were sent, visit order first.</param>
+/// <param name="Legs">One leg into each visit, from the start through the last stop.</param>
+/// <param name="OverviewPolyline">Joined transition polylines when Google returned them.</param>
+public sealed record TourPath(IReadOnlyList<int> VisitOrder, IReadOnlyList<DriveLeg> Legs, string? OverviewPolyline);
 
 /// <summary>Google could not order the route. The message is safe to show the driver.</summary>
 public sealed class GoogleRoutesException(string message, HttpStatusCode? status = null, string? googleStatus = null) : Exception(message)
@@ -39,6 +47,12 @@ public interface IGoogleRoutes
 
     Task<DrivePath> DriveAsync(GeoPoint origin, GeoPoint destination, IReadOnlyList<GeoPoint> waypoints, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Single-vehicle Route Optimization for the full set of delivery pins.
+    /// <paramref name="deliveries"/> indexes become <see cref="TourPath.VisitOrder"/>.
+    /// </summary>
+    Task<TourPath> OptimizeTourAsync(GeoPoint start, IReadOnlyList<GeoPoint> deliveries, CancellationToken cancellationToken);
+
     /// <summary>The driving road through these places, in the order given. An encoded overview polyline.</summary>
     Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken);
 }
@@ -49,11 +63,16 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
     private static readonly Uri BaseUri = new("https://maps.googleapis.com/maps/api/");
     private static readonly Uri ComputeRoutesUri = new("https://routes.googleapis.com/directions/v2:computeRoutes");
     private static readonly Uri SearchTextUri = new("https://places.googleapis.com/v1/places:searchText");
+    private static readonly Uri OptimizeToursUri = new("https://routeoptimization.googleapis.com/v1/");
+    private static readonly string[] RouteOptimizationScopes = ["https://www.googleapis.com/auth/cloud-platform"];
     private const double PlaceBiasMeters = 30_000;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
+
+    private readonly SemaphoreSlim _credentialGate = new(1, 1);
+    private GoogleCredential? _routeOptimizationCredential;
 
     public async Task<GeocodeHit?> GeocodeAsync(string address, CancellationToken cancellationToken, GeoPoint? near = null)
     {
@@ -184,6 +203,232 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
         return new DrivePath(order, legs);
     }
 
+    public async Task<TourPath> OptimizeTourAsync(
+        GeoPoint start,
+        IReadOnlyList<GeoPoint> deliveries,
+        CancellationToken cancellationToken)
+    {
+        if (deliveries.Count == 0)
+        {
+            return new TourPath([], [], null);
+        }
+
+        var (projectId, accessToken) = await RouteOptimizationAuthAsync(cancellationToken).ConfigureAwait(false);
+        var startTime = DateTime.UtcNow;
+        var endTime = startTime.AddHours(16);
+        var shipments = deliveries.Select((pin, index) => new
+        {
+            label = index.ToString(CultureInfo.InvariantCulture),
+            deliveries = new[]
+            {
+                new { arrivalLocation = new { latitude = pin.Latitude, longitude = pin.Longitude } },
+            },
+            penaltyCost = 1_000_000d,
+        }).ToArray();
+        var payload = new
+        {
+            model = new
+            {
+                shipments,
+                vehicles = new[]
+                {
+                    new
+                    {
+                        label = "driver",
+                        startLocation = new { latitude = start.Latitude, longitude = start.Longitude },
+                        costPerKilometer = 1d,
+                    },
+                },
+                globalStartTime = startTime.ToString("O"),
+                globalEndTime = endTime.ToString("O"),
+            },
+            populateTransitionPolylines = true,
+            searchMode = "CONSUME_ALL_AVAILABLE_TIME",
+        };
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            new Uri(OptimizeToursUri, $"projects/{Uri.EscapeDataString(projectId)}:optimizeTours"))
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload, Json), Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+
+        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode || string.IsNullOrWhiteSpace(body))
+        {
+            throw RouteNotOrdered(body, response.StatusCode, deliveries.Count);
+        }
+
+        using var json = JsonDocument.Parse(body);
+        if (!json.RootElement.TryGetProperty("routes", out var routes)
+            || routes.ValueKind != JsonValueKind.Array
+            || routes.GetArrayLength() == 0)
+        {
+            logger.LogWarning("Route Optimization returned no route for {Stops} stops.", deliveries.Count);
+            throw new GoogleRoutesException("Google could not order these stops. Try again in a moment.", response.StatusCode, "NO_ROUTE");
+        }
+
+        var route = routes[0];
+        var visitOrder = new List<int>();
+        if (route.TryGetProperty("visits", out var visits) && visits.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var visit in visits.EnumerateArray())
+            {
+                if (visit.TryGetProperty("isPickup", out var pickup) && pickup.ValueKind == JsonValueKind.True)
+                {
+                    continue;
+                }
+
+                int index;
+                if (visit.TryGetProperty("shipmentIndex", out var shipmentIndex) && shipmentIndex.ValueKind == JsonValueKind.Number)
+                {
+                    index = shipmentIndex.GetInt32();
+                }
+                else if (visit.TryGetProperty("shipmentLabel", out var shipmentLabel)
+                    && int.TryParse(shipmentLabel.GetString(), CultureInfo.InvariantCulture, out var labeled))
+                {
+                    index = labeled;
+                }
+                else
+                {
+                    continue;
+                }
+
+                if (index < 0 || index >= deliveries.Count || visitOrder.Contains(index))
+                {
+                    continue;
+                }
+
+                visitOrder.Add(index);
+            }
+        }
+
+        if (visitOrder.Count != deliveries.Count || visitOrder.Distinct().Count() != deliveries.Count)
+        {
+            logger.LogWarning(
+                "Route Optimization returned {Visited} of {Stops} stops for the driver.",
+                visitOrder.Count,
+                deliveries.Count);
+            throw new GoogleRoutesException("Google could not order these stops. Try again in a moment.", response.StatusCode, "PARTIAL_ROUTE");
+        }
+
+        var legs = new List<DriveLeg>();
+        var polylineParts = new List<string>();
+        if (route.TryGetProperty("transitions", out var transitions) && transitions.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var transition in transitions.EnumerateArray())
+            {
+                var seconds = ReadDurationSeconds(transition, "travelDuration");
+                var meters = transition.TryGetProperty("travelDistanceMeters", out var distance)
+                    ? (int)Math.Round(distance.GetDouble())
+                    : 0;
+                legs.Add(new DriveLeg(seconds, meters));
+                if (transition.TryGetProperty("routePolyline", out var poly)
+                    && poly.TryGetProperty("points", out var points)
+                    && points.GetString() is { Length: > 0 } encoded)
+                {
+                    polylineParts.Add(encoded);
+                }
+            }
+        }
+
+        // transitions include start→first … last→end. Drop a trailing return-home leg if present.
+        while (legs.Count > visitOrder.Count)
+        {
+            legs.RemoveAt(legs.Count - 1);
+        }
+
+        if (legs.Count != visitOrder.Count)
+        {
+            logger.LogWarning(
+                "Route Optimization returned {Legs} legs for {Stops} stops.",
+                legs.Count,
+                visitOrder.Count);
+            throw new GoogleRoutesException("Google could not order these stops. Try again in a moment.", response.StatusCode, "BAD_LEGS");
+        }
+
+        string? overview = null;
+        if (polylineParts.Count > 0)
+        {
+            try
+            {
+                var points = polylineParts.SelectMany(DecodePolyline).ToList();
+                overview = points.Count >= 2 ? EncodePolyline(points) : null;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Could not join Route Optimization transition polylines.");
+            }
+        }
+
+        if (overview is null)
+        {
+            try
+            {
+                var ordered = new List<GeoPoint> { start };
+                ordered.AddRange(visitOrder.Select(index => deliveries[index]));
+                overview = await TraceAsync(ordered, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Could not trace road geometry for the Route Optimization order.");
+            }
+        }
+
+        return new TourPath(visitOrder, legs, overview);
+    }
+
+    private async Task<(string ProjectId, string AccessToken)> RouteOptimizationAuthAsync(CancellationToken cancellationToken)
+    {
+        await _credentialGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_routeOptimizationCredential is null)
+            {
+                // Prefer a dedicated RO key; fall back to the Firebase push SA already in Parameter Store.
+                var json = configuration["GOOGLE_ROUTE_OPTIMIZATION_CREDENTIALS"]
+                    ?? configuration["Push:FirebaseServiceAccountJson"];
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    throw new GoogleRoutesException("Route Optimization is not configured.", HttpStatusCode.ServiceUnavailable, "NOT_CONFIGURED");
+                }
+
+                _routeOptimizationCredential = GoogleCredential.FromJson(json).CreateScoped(RouteOptimizationScopes);
+            }
+
+            var token = await _routeOptimizationCredential.UnderlyingCredential
+                .GetAccessTokenForRequestAsync(cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
+            var projectId = configuration["GOOGLE_CLOUD_PROJECT"];
+            if (string.IsNullOrWhiteSpace(projectId)
+                && _routeOptimizationCredential.UnderlyingCredential is ServiceAccountCredential serviceAccount)
+            {
+                projectId = serviceAccount.ProjectId;
+            }
+
+            if (string.IsNullOrWhiteSpace(projectId))
+            {
+                var raw = configuration["GOOGLE_ROUTE_OPTIMIZATION_CREDENTIALS"]
+                    ?? configuration["Push:FirebaseServiceAccountJson"];
+                using var doc = JsonDocument.Parse(raw!);
+                projectId = doc.RootElement.TryGetProperty("project_id", out var id) ? id.GetString() : null;
+            }
+
+            if (string.IsNullOrWhiteSpace(projectId) || string.IsNullOrWhiteSpace(token))
+            {
+                throw new GoogleRoutesException("Route Optimization is not configured.", HttpStatusCode.ServiceUnavailable, "NOT_CONFIGURED");
+            }
+
+            return (projectId, token);
+        }
+        finally
+        {
+            _credentialGate.Release();
+        }
+    }
+
     private GoogleRoutesException RouteNotOrdered(string body, HttpStatusCode status, int waypoints)
     {
         var parsed = ReadGoogleError(body);
@@ -199,9 +444,9 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             parsed.Status);
     }
 
-    private static int ReadDurationSeconds(JsonElement leg)
+    private static int ReadDurationSeconds(JsonElement parent, string propertyName)
     {
-        if (!leg.TryGetProperty("duration", out var duration))
+        if (!parent.TryGetProperty(propertyName, out var duration))
         {
             return 0;
         }
@@ -214,6 +459,8 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
 
         return (int)Math.Round(double.Parse(text[..^1], CultureInfo.InvariantCulture));
     }
+
+    private static int ReadDurationSeconds(JsonElement leg) => ReadDurationSeconds(leg, "duration");
 
     private static int ReadMeters(JsonElement leg) =>
         leg.TryGetProperty("distanceMeters", out var meters) ? meters.GetInt32() : 0;
