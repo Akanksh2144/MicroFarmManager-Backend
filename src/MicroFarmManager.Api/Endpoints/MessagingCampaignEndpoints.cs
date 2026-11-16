@@ -47,11 +47,22 @@ public static class MessagingCampaignEndpoints
         }
 
         await using var cmd = new NpgsqlCommand("""
-            select id, name, channel_mode, status, total_recipients, sent_count, delivered_count,
-                   failed_count, skipped_count, created_at, started_at, completed_at
-            from public.messaging_campaigns
-            where organization_id = @org
-            order by created_at desc
+            select c.id, c.name, c.channel_mode, c.status, c.total_recipients, c.sent_count, c.delivered_count,
+                   c.failed_count, c.skipped_count, c.created_at, c.started_at, c.completed_at,
+                   coalesce((
+                       select jsonb_object_agg(s.skip_reason, s.n)
+                       from (
+                           select r.skip_reason, count(*)::int as n
+                           from public.messaging_campaign_recipients r
+                           where r.campaign_id = c.id
+                             and r.state = 'skipped'
+                             and r.skip_reason is not null
+                           group by r.skip_reason
+                       ) s
+                   ), '{}'::jsonb)::text
+            from public.messaging_campaigns c
+            where c.organization_id = @org
+            order by c.created_at desc
             limit 100
             """, connection);
         cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
@@ -73,6 +84,10 @@ public static class MessagingCampaignEndpoints
                 createdAt = reader.GetDateTime(9),
                 startedAt = reader.IsDBNull(10) ? (DateTime?)null : reader.GetDateTime(10),
                 completedAt = reader.IsDBNull(11) ? (DateTime?)null : reader.GetDateTime(11),
+                skipReasons = reader.IsDBNull(12)
+                    ? new Dictionary<string, int>()
+                    : JsonSerializer.Deserialize<Dictionary<string, int>>(reader.GetString(12))
+                      ?? new Dictionary<string, int>(),
             });
         }
 
@@ -241,14 +256,11 @@ public static class MessagingCampaignEndpoints
             return Results.NotFound();
         }
 
-        var pushReadiness = await BrandedMessaging
-            .LoadPushReadinessAsync(connection, tenant.FarmId.Value, cancellationToken)
-            .ConfigureAwait(false);
         var counts = await CountAudienceAsync(
                 connection,
                 tenant.FarmId.Value,
                 campaign,
-                pushReadiness.Platforms,
+                BrandedMessaging.PushPlatforms,
                 cancellationToken)
             .ConfigureAwait(false);
         var tier = await LoadWhatsAppTierAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false);
@@ -309,10 +321,6 @@ public static class MessagingCampaignEndpoints
             return Results.Conflict(new { error = "Only draft or failed campaigns can be sent." });
         }
 
-        var pushPlatforms = (await BrandedMessaging
-                .LoadPushReadinessAsync(connection, tenant.FarmId.Value, cancellationToken, tx)
-                .ConfigureAwait(false)).Platforms;
-
         if (request?.QuietHoursOverride == true)
         {
             await using var ovr = new NpgsqlCommand("""
@@ -342,7 +350,7 @@ public static class MessagingCampaignEndpoints
                 connection,
                 tenant.FarmId.Value,
                 campaign,
-                pushPlatforms,
+                BrandedMessaging.PushPlatforms,
                 cancellationToken,
                 tx)
             .ConfigureAwait(false);
@@ -416,7 +424,7 @@ public static class MessagingCampaignEndpoints
                 id,
                 tenant.FarmId.Value,
                 scope,
-                pushPlatforms,
+                BrandedMessaging.PushPlatforms,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -547,20 +555,28 @@ public static class MessagingCampaignEndpoints
         string[] pushPlatforms,
         CancellationToken cancellationToken)
     {
-        // Push: resolve a token on iOS or Android, or skip.
+        // One address keeps the row queued. The worker sends to every live token.
         await using (var push = new NpgsqlCommand("""
             update public.messaging_campaign_recipients r
             set resolved_address = t.token
-            from public.app_device_tokens t
+            from (
+                select distinct on (t.user_id) t.user_id, t.token
+                from public.app_device_tokens t
+                join public.app_accounts consent
+                  on consent.user_id = t.user_id and consent.app_id = t.app_scope
+                where t.app_scope = @scope
+                  and t.platform = any(@platforms)
+                  and t.invalidated_at is null
+                  and t.permission = 'granted'
+                  and t.last_seen_at >= now() - make_interval(days => @stale_days)
+                  and consent.marketing_consent_at is not null
+                  and consent.marketing_opted_out_at is null
+                order by t.user_id, t.last_seen_at desc
+            ) t
             where r.campaign_id = @campaign
               and r.channel = 'push'
               and r.state = 'queued'
               and t.user_id = r.user_id
-              and t.app_scope = @scope
-              and t.platform = any(@platforms)
-              and t.invalidated_at is null
-              and t.permission = 'granted'
-              and t.last_seen_at >= now() - make_interval(days => @stale_days)
             """, connection, tx))
         {
             push.Parameters.AddWithValue("campaign", campaignId);
@@ -577,8 +593,38 @@ public static class MessagingCampaignEndpoints
                     when exists (
                         select 1 from public.app_device_tokens t
                         where t.user_id = r.user_id and t.app_scope = @scope
+                          and t.invalidated_at is not null and t.invalid_reason = 'account_deleted'
+                    ) and not exists (
+                        select 1 from public.app_device_tokens t
+                        where t.user_id = r.user_id and t.app_scope = @scope
+                          and t.invalidated_at is null and t.permission = 'granted'
+                    ) then 'account_deleted'
+                    when not exists (
+                        select 1 from public.app_accounts a
+                        where a.user_id = r.user_id and a.app_id = @scope
+                          and a.marketing_consent_at is not null
+                          and a.marketing_opted_out_at is null
+                    ) then 'no_consent'
+                    when exists (
+                        select 1 from public.app_device_tokens t
+                        where t.user_id = r.user_id and t.app_scope = @scope
+                          and t.invalidated_at is not null and t.invalid_reason = 'logged_out'
+                    ) and not exists (
+                        select 1 from public.app_device_tokens t
+                        where t.user_id = r.user_id and t.app_scope = @scope
+                          and t.invalidated_at is null and t.permission = 'granted'
+                    ) then 'logged_out'
+                    when exists (
+                        select 1 from public.app_device_tokens t
+                        where t.user_id = r.user_id and t.app_scope = @scope
                           and t.invalidated_at is null and t.permission = 'denied'
                     ) then 'permission_denied'
+                    when exists (
+                        select 1 from public.app_device_tokens t
+                        where t.user_id = r.user_id and t.app_scope = @scope
+                          and t.invalidated_at is null and t.permission = 'granted'
+                          and t.last_seen_at < now() - make_interval(days => @stale_days)
+                    ) then 'stale'
                     else 'no_token'
                 end
             where r.campaign_id = @campaign and r.channel = 'push' and r.state = 'queued'
@@ -587,6 +633,7 @@ public static class MessagingCampaignEndpoints
         {
             skipPush.Parameters.AddWithValue("campaign", campaignId);
             skipPush.Parameters.AddWithValue("scope", scope);
+            skipPush.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
             await skipPush.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -729,13 +776,7 @@ public static class MessagingCampaignEndpoints
         foreach (var userId in users)
         {
             await using var p = new NpgsqlCommand($"""
-                select exists (
-                    select 1 from public.app_device_tokens
-                    where user_id = @user and app_scope = @scope and invalidated_at is null
-                      and permission = 'granted'
-                      and platform = any(@platforms)
-                      and last_seen_at >= now() - make_interval(days => @stale)
-                ),
+                select {BrandedMessaging.PushTokenEligibleSql("@user")},
                 exists (
                     select 1
                     from public.shiso_customers c
@@ -752,7 +793,7 @@ public static class MessagingCampaignEndpoints
             p.Parameters.AddWithValue("scope", scope);
             p.Parameters.AddWithValue("org", orgId);
             p.Parameters.AddWithValue("platforms", pushPlatforms);
-            p.Parameters.AddWithValue("stale", BrandedMessaging.TokenStaleDays);
+            p.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
             await using var reader = await p.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
             var hasPush = reader.GetBoolean(0);
@@ -817,13 +858,8 @@ public static class MessagingCampaignEndpoints
         {
             "no_order" => " and a.orders_count = 0",
             "marketing_opted_in" => " and a.marketing_consent_at is not null and a.marketing_opted_out_at is null",
-            "unreachable" => """
-                 and not exists (
-                     select 1 from public.app_device_tokens t
-                     where t.user_id = a.user_id and t.app_scope = @scope
-                       and t.invalidated_at is null and t.permission = 'granted'
-                       and t.last_seen_at >= now() - make_interval(days => @stale)
-                 )
+            "unreachable" => $"""
+                 and not {BrandedMessaging.PushTokenEligibleSql("a.user_id")}
                  and (
                      c.phone is null or a.marketing_opted_out_at is not null
                      or exists (
@@ -849,7 +885,8 @@ public static class MessagingCampaignEndpoints
             """, connection, tx);
         cmd.Parameters.AddWithValue("scope", scope);
         cmd.Parameters.AddWithValue("org", orgId);
-        cmd.Parameters.AddWithValue("stale", BrandedMessaging.TokenStaleDays);
+        cmd.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
+        cmd.Parameters.AddWithValue("platforms", BrandedMessaging.PushPlatforms);
         if (!string.IsNullOrWhiteSpace(campaign.Search))
         {
             cmd.Parameters.AddWithValue("q", "%" + campaign.Search.Trim() + "%");

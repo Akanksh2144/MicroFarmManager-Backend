@@ -15,7 +15,34 @@ public static class BrandedMessaging
 
     public const int TokenStaleDays = 90;
 
+    /// <summary>
+    /// Android is on as soon as the branded app is approved. iOS uses the APNs
+    /// key already on the shared Firebase project. Farms do not upload a key.
+    /// </summary>
+    public static readonly string[] PushPlatforms = ["android", "ios"];
+
     public static string AppScope(Guid organizationId) => $"branded:{organizationId:D}";
+
+    /// <summary>
+    /// A branded-app token the campaign worker will send to. Needs @scope,
+    /// @platforms, and @stale_days. Consent is the branded app account only.
+    /// </summary>
+    public static string PushTokenEligibleSql(string userIdExpression) => $"""
+        exists (
+            select 1
+            from public.app_device_tokens t
+            join public.app_accounts consent
+              on consent.user_id = t.user_id and consent.app_id = t.app_scope
+            where t.user_id = {userIdExpression}
+              and t.app_scope = @scope
+              and t.platform = any(@platforms)
+              and t.invalidated_at is null
+              and t.permission = 'granted'
+              and t.last_seen_at >= now() - make_interval(days => @stale_days)
+              and consent.marketing_consent_at is not null
+              and consent.marketing_opted_out_at is null
+        )
+        """;
 
     /// <summary>App ids whose marketing consent counts for WhatsApp to this farm's customers.</summary>
     public const string ShisoAppId = "shiso";
