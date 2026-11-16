@@ -6,6 +6,7 @@ using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -219,6 +220,7 @@ public static class DeliveryEndpoints
             [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             [FromServices] IGoogleRoutes google,
+            [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
             if (caller.UserId is not { } userId)
@@ -308,6 +310,7 @@ public static class DeliveryEndpoints
                 assignedByUserId = userId,
             });
 
+            var logger = loggerFactory.CreateLogger("DeliveryRouting");
             if (request.DriverUserId is { } assignedDriver)
             {
                 await DeliveryRouting.TryOptimizeAssignedDriverAsync(
@@ -315,11 +318,30 @@ public static class DeliveryEndpoints
                     dataSource,
                     google,
                     realtime,
+                    logger,
                     orgId,
                     userId,
                     assignedDriver,
                     stop.TargetDeliveryDate,
                     stop.FacilityId,
+                    keepSavedOrderOnFailure: true,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            if (stop.DriverUserId is { } previousDriver && previousDriver != request.DriverUserId)
+            {
+                await DeliveryRouting.TryOptimizeAssignedDriverAsync(
+                    http,
+                    dataSource,
+                    google,
+                    realtime,
+                    logger,
+                    orgId,
+                    userId,
+                    previousDriver,
+                    stop.TargetDeliveryDate,
+                    stop.FacilityId,
+                    keepSavedOrderOnFailure: false,
                     cancellationToken).ConfigureAwait(false);
             }
 

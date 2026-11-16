@@ -32,13 +32,13 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         var before = factory.GoogleRoutes.GeocodeCalls;
         var origin = new { latitude = 0d, longitude = 77.5d };
         var ordered = await driver.PostExpectingAsync("/api/v1/deliveries/optimize", new { date = day, origin }, HttpStatusCode.OK);
-        Assert.Equal(25, ordered.GetProperty("ordered").GetInt32());
-        Assert.Equal(1, ordered.GetProperty("leftAfter").GetInt32());
+        Assert.Equal(26, ordered.GetProperty("ordered").GetInt32());
+        Assert.Equal(0, ordered.GetProperty("leftAfter").GetInt32());
         Assert.Equal(26, factory.GoogleRoutes.GeocodeCalls - before);
 
         var drive = factory.GoogleRoutes.Drives.First(call => call.Origin.Longitude == 77.5 && call.Origin.Latitude == 0);
-        Assert.Equal(24, drive.Waypoints.Count);
-        Assert.Equal(25, drive.Destination.Latitude, 3);
+        Assert.Equal(25, drive.Waypoints.Count);
+        Assert.Equal(26, drive.Destination.Latitude, 3);
 
         var sequences = ordered.GetProperty("stops").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetGuid(), s => s.GetProperty("sequence").GetInt32());
         Assert.Equal(26, sequences[ids[25]]);
@@ -87,7 +87,8 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.StartsWith("Understood", stops[fuzzy].GetProperty("geocodedPlace").GetString());
         var missingNumber = await IntegrationDatabase.ScalarAsync<string>("select order_number from public.sales_orders where id = @id", missing);
         Assert.Contains(missingNumber, ordered.GetProperty("unplaced").EnumerateArray().Select(item => item.GetString()));
-        Assert.True(stops[missing].GetProperty("sequence").GetInt32() > stops[placed].GetProperty("sequence").GetInt32());
+        Assert.Equal(0, stops[missing].GetProperty("sequence").GetInt32());
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>("select delivery_stop_sequence is null from public.sales_orders where id = @id", missing));
         Assert.True(await IntegrationDatabase.ScalarAsync<bool>("select delivery_geocode_partial from public.sales_orders where id = @id", fuzzy));
     }
 
@@ -107,6 +108,89 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         await driver.SendExpectingAsync(HttpMethod.Post, "/api/v1/deliveries/order", new { stopIds = new[] { second, first } }, HttpStatusCode.NoContent);
         Assert.Equal((short)1, await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", second));
         Assert.Equal((short)2, await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", first));
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>("select delivery_leg_meters is null from public.sales_orders where id = @id", second));
+    }
+
+    [IntegrationFact]
+    public async Task TwoStopsOnOnePinStayConsecutive()
+    {
+        var farm = await factory.CreateFarmAsync("same-pin");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(8);
+        var (driver, driverId) = await InviteAsync(farm);
+        var facilityId = farm.RequireFacility();
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.facilities set pickup_latitude = 17, pickup_longitude = 78 where id = @id",
+            ("id", facilityId));
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var customerId = await farm.CreateCustomerAsync();
+        var gateA = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        var gateB = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        var other = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set delivery_address_line1 = @line, delivery_latitude = @lat, delivery_longitude = @lng, delivery_geocoded_address = delivery_address_line1 where id = @id",
+            ("line", "pin:17.1,78.1"),
+            ("lat", 17.1d),
+            ("lng", 78.1d),
+            ("id", gateA));
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set delivery_address_line1 = @line, delivery_latitude = @lat, delivery_longitude = @lng, delivery_geocoded_address = delivery_address_line1 where id = @id",
+            ("line", "pin:17.1,78.1"),
+            ("lat", 17.1d),
+            ("lng", 78.1d),
+            ("id", gateB));
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set delivery_address_line1 = @line, delivery_latitude = @lat, delivery_longitude = @lng, delivery_geocoded_address = delivery_address_line1 where id = @id",
+            ("line", "pin:17.4,78.4"),
+            ("lat", 17.4d),
+            ("lng", 78.4d),
+            ("id", other));
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{gateA}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{gateB}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{other}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+
+        var seqA = await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", gateA);
+        var seqB = await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", gateB);
+        Assert.Equal(1, Math.Abs(seqA - seqB));
+    }
+
+    [IntegrationFact]
+    public async Task AFailedGoogleCallKeepsTheSavedOrderAndMarksIt()
+    {
+        var farm = await factory.CreateFarmAsync("route-fail");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(9);
+        var (_, driverId) = await InviteAsync(farm);
+        var facilityId = farm.RequireFacility();
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.facilities set pickup_latitude = 17, pickup_longitude = 78 where id = @id",
+            ("id", facilityId));
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var customerId = await farm.CreateCustomerAsync();
+        var first = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        var second = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        var added = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set delivery_address_line1 = 'pin:17.2,78.2', delivery_latitude = 17.2, delivery_longitude = 78.2, delivery_geocoded_address = delivery_address_line1 where id = @id",
+            ("id", first));
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set delivery_address_line1 = 'pin:17.3,78.3', delivery_latitude = 17.3, delivery_longitude = 78.3, delivery_geocoded_address = delivery_address_line1 where id = @id",
+            ("id", second));
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{first}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{second}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+        var firstSequence = await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", first);
+        var secondSequence = await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", second);
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set delivery_address_line1 = 'pin:64.04,78.9', delivery_latitude = 64.04, delivery_longitude = 78.9, delivery_geocoded_address = delivery_address_line1 where id = @id",
+            ("id", added));
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{added}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+
+        Assert.Equal(firstSequence, await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", first));
+        Assert.Equal(secondSequence, await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", second));
+        Assert.True(await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", added) > Math.Max(firstSequence, secondSequence));
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select delivery_leg_seconds is null and delivery_leg_meters = 0 from public.sales_orders where id = @id",
+            added));
     }
 
     [IntegrationFact]

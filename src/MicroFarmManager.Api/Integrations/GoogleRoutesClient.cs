@@ -18,9 +18,12 @@ public sealed record DriveLeg(int Seconds, int Meters);
 public sealed record DrivePath(IReadOnlyList<int> WaypointOrder, IReadOnlyList<DriveLeg> Legs);
 
 /// <summary>Google could not order the route. The message is safe to show the driver.</summary>
-public sealed class GoogleRoutesException(string message, HttpStatusCode? status = null) : Exception(message)
+public sealed class GoogleRoutesException(string message, HttpStatusCode? status = null, string? googleStatus = null) : Exception(message)
 {
     public HttpStatusCode? Status { get; } = status;
+
+    /// <summary>The status string Google returned, such as ZERO_RESULTS or INVALID_ARGUMENT.</summary>
+    public string? GoogleStatus { get; } = googleStatus;
 }
 
 /// <summary>Geocoding and driving directions. The key stays on the API.</summary>
@@ -141,37 +144,86 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
         IReadOnlyList<GeoPoint> waypoints,
         CancellationToken cancellationToken)
     {
-        var query = new List<string>
+        var payload = new ComputeRouteRequest(
+            Place(origin),
+            Place(destination),
+            "DRIVE",
+            waypoints.Count > 0,
+            waypoints.Count > 0 ? waypoints.Select(Place).ToArray() : null);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, ComputeRoutesUri)
         {
-            "origin=" + Format(origin),
-            "destination=" + Format(destination),
-            "mode=driving",
-            "departure_time=now",
-            "key=" + Uri.EscapeDataString(Key()),
+            Content = new StringContent(JsonSerializer.Serialize(payload, Json), System.Text.Encoding.UTF8, "application/json"),
         };
-        if (waypoints.Count > 0)
+        request.Headers.TryAddWithoutValidation("X-Goog-Api-Key", Key());
+        request.Headers.TryAddWithoutValidation(
+            "X-Goog-FieldMask",
+            "routes.optimizedIntermediateWaypointIndex,routes.legs.duration,routes.legs.distanceMeters");
+
+        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode || string.IsNullOrWhiteSpace(body))
         {
-            query.Add("waypoints=" + Uri.EscapeDataString("optimize:true|" + string.Join("|", waypoints.Select(Format))));
+            throw RouteNotOrdered(body, response.StatusCode, waypoints.Count);
         }
 
-        using var json = await GetAsync("directions/json?" + string.Join("&", query), cancellationToken).ConfigureAwait(false);
-        var status = json.RootElement.GetProperty("status").GetString();
-        if (status is not "OK" || json.RootElement.GetProperty("routes").GetArrayLength() == 0)
+        using var json = JsonDocument.Parse(body);
+        if (!json.RootElement.TryGetProperty("routes", out var routes) || routes.ValueKind != JsonValueKind.Array || routes.GetArrayLength() == 0)
         {
-            throw new GoogleRoutesException("Google could not order these stops. Try again in a moment.");
+            logger.LogWarning("Compute Routes returned no route for {Waypoints} waypoints.", waypoints.Count);
+            throw new GoogleRoutesException("Google could not order these stops. Try again in a moment.", response.StatusCode, "NO_ROUTE");
         }
 
-        var route = json.RootElement.GetProperty("routes")[0];
-        var order = route.TryGetProperty("waypoint_order", out var waypointOrder)
+        var route = routes[0];
+        var order = route.TryGetProperty("optimizedIntermediateWaypointIndex", out var waypointOrder)
             ? waypointOrder.EnumerateArray().Select(item => item.GetInt32()).ToList()
             : [];
-        var legs = route.GetProperty("legs").EnumerateArray().Select(leg =>
-        {
-            var duration = leg.TryGetProperty("duration_in_traffic", out var traffic) ? traffic : leg.GetProperty("duration");
-            return new DriveLeg(duration.GetProperty("value").GetInt32(), leg.GetProperty("distance").GetProperty("value").GetInt32());
-        }).ToList();
+        var legs = route.TryGetProperty("legs", out var legArray)
+            ? legArray.EnumerateArray().Select(leg => new DriveLeg(ReadDurationSeconds(leg), ReadMeters(leg))).ToList()
+            : [];
         return new DrivePath(order, legs);
     }
+
+    private GoogleRoutesException RouteNotOrdered(string body, HttpStatusCode status, int waypoints)
+    {
+        var parsed = ReadGoogleError(body);
+        logger.LogWarning(
+            "Compute Routes returned {Status} {GoogleStatus} for {Waypoints} waypoints: {Detail}",
+            (int)status,
+            parsed.Status ?? "none",
+            waypoints,
+            parsed.Message ?? "empty body");
+        return new GoogleRoutesException(
+            "Google could not order these stops. Try again in a moment.",
+            status,
+            parsed.Status);
+    }
+
+    private static int ReadDurationSeconds(JsonElement leg)
+    {
+        if (!leg.TryGetProperty("duration", out var duration))
+        {
+            return 0;
+        }
+
+        var text = duration.GetString();
+        if (string.IsNullOrWhiteSpace(text) || !text.EndsWith('s'))
+        {
+            return 0;
+        }
+
+        return (int)Math.Round(double.Parse(text[..^1], CultureInfo.InvariantCulture));
+    }
+
+    private static int ReadMeters(JsonElement leg) =>
+        leg.TryGetProperty("distanceMeters", out var meters) ? meters.GetInt32() : 0;
+
+    private sealed record ComputeRouteRequest(
+        TracePlace Origin,
+        TracePlace Destination,
+        string TravelMode,
+        bool OptimizeWaypointOrder,
+        IReadOnlyList<TracePlace>? Intermediates);
 
     public async Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
     {
