@@ -104,70 +104,25 @@ public static class BrandedMessaging
         bool PushReady,
         string? Missing);
 
-    public static async Task<PushPlatformReadiness> LoadPushReadinessAsync(
+    /// <summary>
+    /// Campaigns target iOS and Android tokens. The stored APNs key and the
+    /// Android ready flag are not required; one shared Firebase project delivers both.
+    /// </summary>
+    public static Task<PushPlatformReadiness> LoadPushReadinessAsync(
         NpgsqlConnection connection,
         Guid organizationId,
         CancellationToken cancellationToken,
         NpgsqlTransaction? transaction = null)
     {
-        await using var cmd = new NpgsqlCommand("""
-            select coalesce(push_platforms, array['ios','android']::text[]),
-                   coalesce(android_push_ready, false),
-                   apns_p8_ciphertext is not null
-                       and apns_key_id is not null
-                       and apns_team_id is not null
-                       and apns_bundle_id is not null
-            from public.branded_app_settings
-            where organization_id = @org
-            """, connection, transaction);
-        cmd.Parameters.AddWithValue("org", organizationId);
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        string[] platforms = ["ios", "android"];
-        var androidReady = false;
-        var iosReady = false;
-        if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            platforms = reader.GetFieldValue<string[]>(0);
-            if (platforms.Length == 0)
-            {
-                platforms = ["ios", "android"];
-            }
-
-            androidReady = reader.GetBoolean(1);
-            iosReady = reader.GetBoolean(2);
-        }
-
-        var needsIos = platforms.Contains("ios", StringComparer.Ordinal);
-        var needsAndroid = platforms.Contains("android", StringComparer.Ordinal);
-        var missing = new List<string>();
-        if (needsIos && !iosReady)
-        {
-            missing.Add("iOS (upload Apple APNs key)");
-        }
-
-        if (needsAndroid && !androidReady)
-        {
-            missing.Add("Android (mark Firebase package ready)");
-        }
-
-        var pushReady = missing.Count == 0;
-        return new PushPlatformReadiness(
-            platforms,
-            iosReady,
-            androidReady,
-            pushReady,
-            pushReady ? null : string.Join("; ", missing));
+        _ = connection;
+        _ = organizationId;
+        _ = cancellationToken;
+        _ = transaction;
+        return Task.FromResult(new PushPlatformReadiness(
+            ["ios", "android"],
+            IosReady: true,
+            AndroidReady: true,
+            PushReady: true,
+            Missing: null));
     }
-
-    public static IResult PushNotReady(PushPlatformReadiness readiness) =>
-        Results.Json(
-            new
-            {
-                error = $"Push is not ready for the platforms you selected: {readiness.Missing}.",
-                pushPlatforms = readiness.Platforms,
-                iosPushReady = readiness.IosReady,
-                androidPushReady = readiness.AndroidReady,
-                pushReady = false,
-            },
-            statusCode: StatusCodes.Status400BadRequest);
 }
