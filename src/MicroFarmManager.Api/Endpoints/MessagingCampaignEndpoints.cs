@@ -49,6 +49,7 @@ public static class MessagingCampaignEndpoints
         await using var cmd = new NpgsqlCommand("""
             select c.id, c.name, c.channel_mode, c.status, c.total_recipients, c.sent_count, c.delivered_count,
                    c.failed_count, c.skipped_count, c.created_at, c.started_at, c.completed_at,
+                   c.push_title, c.push_body,
                    coalesce((
                        select jsonb_object_agg(s.skip_reason, s.n)
                        from (
@@ -84,9 +85,11 @@ public static class MessagingCampaignEndpoints
                 createdAt = reader.GetDateTime(9),
                 startedAt = reader.IsDBNull(10) ? (DateTime?)null : reader.GetDateTime(10),
                 completedAt = reader.IsDBNull(11) ? (DateTime?)null : reader.GetDateTime(11),
-                skipReasons = reader.IsDBNull(12)
+                pushTitle = reader.IsDBNull(12) ? null : reader.GetString(12),
+                pushBody = reader.IsDBNull(13) ? null : reader.GetString(13),
+                skipReasons = reader.IsDBNull(14)
                     ? new Dictionary<string, int>()
-                    : JsonSerializer.Deserialize<Dictionary<string, int>>(reader.GetString(12))
+                    : JsonSerializer.Deserialize<Dictionary<string, int>>(reader.GetString(14))
                       ?? new Dictionary<string, int>(),
             });
         }

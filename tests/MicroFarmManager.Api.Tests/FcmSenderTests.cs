@@ -149,6 +149,41 @@ public sealed class FcmSenderTests
     private static Task<PushResult> Send(FcmSender sender, string token) =>
         sender.SendAsync(token, "Title", "Body", new Dictionary<string, string>(), CancellationToken.None);
 
+    [Fact]
+    public async Task ImageUrlIsIncludedOnNotificationAndroidAndApns()
+    {
+        using var rsa = RSA.Create(2048);
+        var account = new FirebaseServiceAccount(
+            "test-project",
+            "push@test-project.iam.gserviceaccount.com",
+            rsa.ExportPkcs8PrivateKeyPem(),
+            "https://oauth2.example.test/token");
+        var handler = new CapturingFcmHandler();
+        using var sender = new FcmSender(account, NullLogger<FcmSender>.Instance, handler, TimeProvider.System);
+
+        Assert.Equal(
+            PushResult.Sent,
+            await sender.SendAsync(
+                "ok-1",
+                "Hi",
+                "Hello",
+                new Dictionary<string, string>(),
+                collapseKey: "campaign_1",
+                imageUrl: "https://cdn.example/push.png",
+                CancellationToken.None));
+
+        using var document = System.Text.Json.JsonDocument.Parse(Assert.Single(handler.SendBodies));
+        var message = document.RootElement.GetProperty("message");
+        Assert.Equal("https://cdn.example/push.png", message.GetProperty("notification").GetProperty("image").GetString());
+        Assert.Equal(
+            "https://cdn.example/push.png",
+            message.GetProperty("android").GetProperty("notification").GetProperty("image").GetString());
+        Assert.Equal(
+            "https://cdn.example/push.png",
+            message.GetProperty("apns").GetProperty("fcm_options").GetProperty("image").GetString());
+        Assert.Equal(1, message.GetProperty("apns").GetProperty("payload").GetProperty("aps").GetProperty("mutable_content").GetInt32());
+    }
+
     private sealed class FakeFcmHandler : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -168,6 +203,29 @@ public sealed class FcmSenderTests
 
         private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
             new(status) { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+    }
+
+    private sealed class CapturingFcmHandler : HttpMessageHandler
+    {
+        public List<string> SendBodies { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.AbsolutePath == "/token")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"access_token":"t","expires_in":3600}""", System.Text.Encoding.UTF8, "application/json"),
+                };
+            }
+
+            var payload = await request.Content!.ReadAsStringAsync(cancellationToken);
+            SendBodies.Add(payload);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"name":"projects/test-project/messages/1"}""", System.Text.Encoding.UTF8, "application/json"),
+            };
+        }
     }
 
     private sealed class CapturingLogger : ILogger<FcmSender>

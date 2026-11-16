@@ -214,8 +214,9 @@ public sealed class CampaignSendWorker(
         string? title;
         string? body;
         string? deeplink;
+        string? imageUrl;
         await using (var camp = new NpgsqlCommand("""
-            select push_title, push_body, push_deeplink
+            select push_title, push_body, push_deeplink, push_image_url
             from public.messaging_campaigns where id = @id
             """, connection))
         {
@@ -231,6 +232,7 @@ public sealed class CampaignSendWorker(
             title = reader.IsDBNull(0) ? "Update" : reader.GetString(0);
             body = reader.IsDBNull(1) ? "" : reader.GetString(1);
             deeplink = reader.IsDBNull(2) ? null : reader.GetString(2);
+            imageUrl = reader.IsDBNull(3) ? null : reader.GetString(3);
         }
 
         var data = new Dictionary<string, string>
@@ -256,6 +258,7 @@ public sealed class CampaignSendWorker(
                     body!,
                     data,
                     collapseKey: $"campaign_{row.CampaignId:N}",
+                    imageUrl,
                     cancellationToken).ConfigureAwait(false);
             }
             else
