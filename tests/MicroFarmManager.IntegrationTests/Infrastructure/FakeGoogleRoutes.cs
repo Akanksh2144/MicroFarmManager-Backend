@@ -43,6 +43,11 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
     public Task<DrivePath> DriveAsync(GeoPoint origin, GeoPoint destination, IReadOnlyList<GeoPoint> waypoints, CancellationToken cancellationToken)
     {
         Drives.Enqueue(new DriveCall(origin, destination, waypoints.ToList()));
+        if (destination.Latitude == 64.04 || waypoints.Any(point => point.Latitude == 64.04))
+        {
+            throw new GoogleRoutesException("Google could not order these stops.", googleStatus: "INVALID_ARGUMENT");
+        }
+
         var legs = Enumerable.Range(0, waypoints.Count + 1).Select(_ => new DriveLeg(480, 1200)).ToList();
         return Task.FromResult(new DrivePath(Enumerable.Range(0, waypoints.Count).ToList(), legs));
     }
