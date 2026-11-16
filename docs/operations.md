@@ -7,6 +7,15 @@ them changes, the others must change in the same sitting or the API goes down.
 | --- | --- | --- |
 | AWS SSM Parameter Store (`ap-south-1`) | `ConnectionStrings__Postgres` | API database connection (Supabase pooler, port 5432) |
 | AWS SSM Parameter Store (`ap-south-1`) | `Supabase__Url` | Validating access tokens |
+| AWS SSM Parameter Store (`ap-south-1`) | `GOOGLE_MAPS_API_KEY` | Geocoding, Places, Compute Routes, Trace |
+| AWS SSM Parameter Store (`ap-south-1`) | `GOOGLE_ROUTE_OPTIMIZATION_CREDENTIALS` | Optional dedicated service account JSON for Route Optimization. When missing, the API reuses `Push__FirebaseServiceAccountJson` (`microfarm-apps`). |
+| AWS SSM Parameter Store (`ap-south-1`) | `GOOGLE_CLOUD_PROJECT` | Optional GCP project id for Route Optimization (defaults to `project_id` in the service account JSON) |
+
+Route Optimization for long driver days (≥25 unique pins) calls `optimizeTours` on project `microfarm-apps`. Enable the API once in Google Cloud:
+
+https://console.developers.google.com/apis/api/routeoptimization.googleapis.com/overview?project=microfarm-apps
+
+The Firebase Admin SDK service account needs permission to call that API (Cloud Route Optimization User, or broader Cloud Platform).
 | GitHub secret (web repo) | `SUPABASE_DB_URL` | Nightly encrypted backup workflow |
 | GitHub secret (web repo) | `BACKUP_PASSPHRASE` | Encrypting the nightly backup |
 | Vercel (web project) | `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_API_URL` | Browser sign-in and API calls |

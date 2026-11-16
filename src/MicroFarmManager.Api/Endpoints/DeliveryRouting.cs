@@ -15,8 +15,11 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class DeliveryRouting
 {
-    /// <summary>Farm, 25 stops along the way, and one last stop. Compute Routes allows 25 intermediate waypoints.</summary>
-    public const int MaxStopsPerCall = 26;
+    /// <summary>
+    /// Unique pins at or below this use Compute Routes. Above this uses Single Vehicle Route Optimization.
+    /// Google's hard ceiling is 26 deliveries in one Compute Routes call; 24 leaves headroom.
+    /// </summary>
+    public const int MaxRoutesApiPins = 24;
 
     /// <summary>
     /// Stored when the numbers are nearest-next. The column check rejects a negative, and a real
@@ -92,18 +95,61 @@ public static class DeliveryRouting
             return Results.Unauthorized();
         }
 
-        if (request.Origin is null)
-        {
-            return EndpointHelpers.Invalid(nameof(request.Origin), "Say where the driver is starting from.");
-        }
-
-        if (request.Origin.Latitude is < -90 or > 90 || request.Origin.Longitude is < -180 or > 180)
+        if (request.Origin is { } origin
+            && (origin.Latitude is < -90 or > 90 || origin.Longitude is < -180 or > 180))
         {
             return EndpointHelpers.Invalid(nameof(request.Origin), "Location is out of range.");
         }
 
+        var logger = loggerFactory.CreateLogger("DeliveryRouting");
+        var orgId = tenant.FarmId.Value;
+        var isDispatcher = await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken).ConfigureAwait(false);
+        var day = request.Date ?? await FarmCalendar.TodayAsync(db, null, cancellationToken).ConfigureAwait(false);
+        var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+
+        if (request.AllDrivers == true)
+        {
+            if (!isDispatcher)
+            {
+                return Results.Problem(
+                    title: "Forbidden",
+                    detail: "Only a dispatcher can optimize every driver's route.",
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            var drivers = await LoadAssignedDriversAsync(dataSource, orgId, day, scope, cancellationToken).ConfigureAwait(false);
+            var unordered = new List<string>();
+            var ordered = 0;
+            foreach (var driver in drivers)
+            {
+                var outcome = await TryOptimizeAssignedDriverAsync(
+                    http,
+                    dataSource,
+                    google,
+                    realtime,
+                    logger,
+                    orgId,
+                    userId,
+                    driver.Id,
+                    day,
+                    driver.FacilityId,
+                    keepSavedOrderOnFailure: true,
+                    cancellationToken).ConfigureAwait(false);
+                if (outcome.FromGoogle)
+                {
+                    ordered++;
+                }
+                else if (!unordered.Contains(outcome.DriverName))
+                {
+                    unordered.Add(outcome.DriverName);
+                }
+            }
+
+            return Results.Ok(new OptimizeDayResponse(unordered.Count == 0, unordered, ordered));
+        }
+
         var target = request.DriverUserId ?? userId;
-        if (target != userId && !await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken).ConfigureAwait(false))
+        if (target != userId && !isDispatcher)
         {
             return Results.Problem(
                 title: "Forbidden",
@@ -111,19 +157,15 @@ public static class DeliveryRouting
                 statusCode: StatusCodes.Status403Forbidden);
         }
 
-        var logger = loggerFactory.CreateLogger("DeliveryRouting");
-        var orgId = tenant.FarmId.Value;
         if (target != userId && !await IsActiveDriverAsync(dataSource, orgId, target, cancellationToken).ConfigureAwait(false))
         {
             return EndpointHelpers.Invalid(nameof(request.DriverUserId), "That person is not an active driver in this organization.");
         }
 
-        var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
-        var day = request.Date ?? await FarmCalendar.TodayAsync(db, null, cancellationToken).ConfigureAwait(false);
         var stops = await LoadRouteAsync(dataSource, orgId, target, day, scope, cancellationToken).ConfigureAwait(false);
         if (stops.Count == 0)
         {
-            return Results.Ok(new OptimizeRouteResponse(0, 0, 0, 0, [], []));
+            return Results.Ok(new OptimizeRouteResponse(0, 0, 0, 0, [], [], true, null));
         }
 
         var facilityIds = stops.Select(stop => stop.FacilityId).Distinct().Take(2).ToList();
@@ -132,8 +174,13 @@ public static class DeliveryRouting
             orgId,
             facilityIds.Count == 1 ? facilityIds[0] : null,
             cancellationToken).ConfigureAwait(false);
-        var originLatitude = pickupOrigin?.Latitude ?? request.Origin.Latitude;
-        var originLongitude = pickupOrigin?.Longitude ?? request.Origin.Longitude;
+        if (pickupOrigin is null && request.Origin is null)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Origin), "Set the farm pickup pin, or say where the driver is starting from.");
+        }
+
+        var originLatitude = pickupOrigin?.Latitude ?? request.Origin!.Latitude;
+        var originLongitude = pickupOrigin?.Longitude ?? request.Origin!.Longitude;
 
         var saved = await OrderAndSaveAsync(
             dataSource,
@@ -147,7 +194,7 @@ public static class DeliveryRouting
             day,
             originLatitude,
             originLongitude,
-            keepSavedOrderOnFailure: false,
+            keepSavedOrderOnFailure: true,
             cancellationToken).ConfigureAwait(false);
 
         return Results.Ok(saved.Response);
@@ -346,7 +393,9 @@ public static class DeliveryRouting
                     stop.LegSeconds,
                     stop.LegMeters,
                     stop.Partial,
-                    stop.Partial ? stop.Place : null)).ToList()));
+                    stop.Partial ? stop.Place : null)).ToList(),
+                fromGoogle,
+                null));
     }
 
     private static async Task<(List<RouteStop> Ordered, bool FromGoogle)> ArrangeAsync(
@@ -367,104 +416,184 @@ public static class DeliveryRouting
             return ([], true);
         }
 
-        if (pins.Count > MaxStopsPerCall)
+        if (pins.Count == 1)
         {
-            pins.Sort((a, b) =>
+            var only = pins[0];
+            foreach (var stop in only.Stops)
             {
-                var bearing = Math.Atan2(a.Latitude - farmLatitude, a.Longitude - farmLongitude)
-                    .CompareTo(Math.Atan2(b.Latitude - farmLatitude, b.Longitude - farmLongitude));
-                return bearing != 0 ? bearing : a.FirstId.CompareTo(b.FirstId);
-            });
+                stop.LegSeconds = null;
+                stop.LegMeters = null;
+            }
+
+            return (only.Stops.ToList(), true);
         }
 
-        var slices = new List<List<RoutePin>>();
-        for (var i = 0; i < pins.Count; i += MaxStopsPerCall)
+        if (pins.Count <= MaxRoutesApiPins)
         {
-            slices.Add(pins.Skip(i).Take(MaxStopsPerCall).ToList());
+            return await ArrangeWithComputeRoutesAsync(
+                google,
+                logger,
+                driverUserId,
+                placed,
+                pins,
+                startLatitude,
+                startLongitude,
+                farmLatitude,
+                farmLongitude,
+                keepSavedOrderOnFailure,
+                cancellationToken).ConfigureAwait(false);
         }
 
+        return await ArrangeWithRouteOptimizationAsync(
+            google,
+            logger,
+            driverUserId,
+            placed,
+            pins,
+            startLatitude,
+            startLongitude,
+            keepSavedOrderOnFailure,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<(List<RouteStop> Ordered, bool FromGoogle)> ArrangeWithComputeRoutesAsync(
+        IGoogleRoutes google,
+        ILogger logger,
+        Guid driverUserId,
+        List<RouteStop> placed,
+        List<RoutePin> pins,
+        double startLatitude,
+        double startLongitude,
+        double farmLatitude,
+        double farmLongitude,
+        bool keepSavedOrderOnFailure,
+        CancellationToken cancellationToken)
+    {
+        var destination = pins.MaxBy(pin => Meters(farmLatitude, farmLongitude, pin.Latitude, pin.Longitude))!;
+        var waypoints = pins.Where(pin => !ReferenceEquals(pin, destination)).ToList();
+        DrivePath? path = null;
+        try
+        {
+            path = await google.DriveAsync(
+                new GeoPoint(startLatitude, startLongitude),
+                new GeoPoint(destination.Latitude, destination.Longitude),
+                waypoints.Select(pin => new GeoPoint(pin.Latitude, pin.Longitude)).ToList(),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (GoogleRoutesException ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Google could not order stops for driver {DriverId}: {GoogleStatus}",
+                driverUserId,
+                ex.GoogleStatus ?? "none");
+        }
+
+        if (path is not null && WaypointOrderFits(path, waypoints.Count))
+        {
+            return (ExpandVisit(path.WaypointOrder.Select(index => waypoints[index]).Append(destination).ToList(), path.Legs), true);
+        }
+
+        if (path is not null)
+        {
+            logger.LogWarning(
+                "Compute Routes returned a waypoint list that does not cover {Stops} stops for driver {DriverId}.",
+                pins.Sum(pin => pin.Stops.Count),
+                driverUserId);
+        }
+
+        if (keepSavedOrderOnFailure && placed.Any(stop => stop.Sequence is not null))
+        {
+            return ([], false);
+        }
+
+        var fallback = NearestFrom(startLatitude, startLongitude, placed);
+        MarkApproximate(fallback);
+        return (fallback, false);
+    }
+
+    private static async Task<(List<RouteStop> Ordered, bool FromGoogle)> ArrangeWithRouteOptimizationAsync(
+        IGoogleRoutes google,
+        ILogger logger,
+        Guid driverUserId,
+        List<RouteStop> placed,
+        List<RoutePin> pins,
+        double startLatitude,
+        double startLongitude,
+        bool keepSavedOrderOnFailure,
+        CancellationToken cancellationToken)
+    {
+        TourPath? tour = null;
+        try
+        {
+            tour = await google.OptimizeTourAsync(
+                new GeoPoint(startLatitude, startLongitude),
+                pins.Select(pin => new GeoPoint(pin.Latitude, pin.Longitude)).ToList(),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (GoogleRoutesException ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Route Optimization could not order stops for driver {DriverId}: {GoogleStatus}",
+                driverUserId,
+                ex.GoogleStatus ?? "none");
+        }
+
+        if (tour is not null
+            && tour.VisitOrder.Count == pins.Count
+            && tour.VisitOrder.Distinct().Count() == pins.Count
+            && tour.VisitOrder.All(index => index >= 0 && index < pins.Count)
+            && tour.Legs.Count == pins.Count)
+        {
+            var visit = tour.VisitOrder.Select(index => pins[index]).ToList();
+            return (ExpandVisit(visit, tour.Legs), true);
+        }
+
+        if (tour is not null)
+        {
+            logger.LogWarning(
+                "Route Optimization returned a visit list that does not cover {Stops} stops for driver {DriverId}.",
+                pins.Sum(pin => pin.Stops.Count),
+                driverUserId);
+        }
+
+        if (keepSavedOrderOnFailure && placed.Any(stop => stop.Sequence is not null))
+        {
+            return ([], false);
+        }
+
+        var fallback = NearestFrom(startLatitude, startLongitude, placed);
+        MarkApproximate(fallback);
+        return (fallback, false);
+    }
+
+    private static List<RouteStop> ExpandVisit(IReadOnlyList<RoutePin> visit, IReadOnlyList<DriveLeg> legs)
+    {
         var ordered = new List<RouteStop>();
-        var cursorLat = startLatitude;
-        var cursorLng = startLongitude;
-        var fromGoogle = true;
-        for (var sliceIndex = 0; sliceIndex < slices.Count; sliceIndex++)
+        for (var i = 0; i < visit.Count; i++)
         {
-            var slice = slices[sliceIndex];
-            var destination = sliceIndex < slices.Count - 1
-                ? slice.MinBy(pin => slices[sliceIndex + 1].Min(next => Meters(pin.Latitude, pin.Longitude, next.Latitude, next.Longitude)))!
-                : slice.MaxBy(pin => Meters(farmLatitude, farmLongitude, pin.Latitude, pin.Longitude))!;
-            var waypoints = slice.Where(pin => !ReferenceEquals(pin, destination)).ToList();
-            DrivePath? path = null;
-            try
+            var leg = legs[i];
+            var first = true;
+            foreach (var stop in visit[i].Stops)
             {
-                path = await google.DriveAsync(
-                    new GeoPoint(cursorLat, cursorLng),
-                    new GeoPoint(destination.Latitude, destination.Longitude),
-                    waypoints.Select(pin => new GeoPoint(pin.Latitude, pin.Longitude)).ToList(),
-                    cancellationToken).ConfigureAwait(false);
-            }
-            catch (GoogleRoutesException ex)
-            {
-                logger.LogWarning(
-                    ex,
-                    "Google could not order stops for driver {DriverId}: {GoogleStatus}",
-                    driverUserId,
-                    ex.GoogleStatus ?? "none");
-            }
-
-            if (path is not null && WaypointOrderFits(path, waypoints.Count))
-            {
-                var visit = path.WaypointOrder.Select(index => waypoints[index]).Append(destination).ToList();
-                for (var i = 0; i < visit.Count; i++)
+                if (first)
                 {
-                    var leg = path.Legs[i];
-                    var first = true;
-                    foreach (var stop in visit[i].Stops)
-                    {
-                        if (first)
-                        {
-                            stop.LegSeconds = leg.Seconds;
-                            stop.LegMeters = leg.Meters;
-                            first = false;
-                        }
-                        else
-                        {
-                            stop.LegSeconds = null;
-                            stop.LegMeters = null;
-                        }
-
-                        ordered.Add(stop);
-                    }
+                    stop.LegSeconds = leg.Seconds;
+                    stop.LegMeters = leg.Meters;
+                    first = false;
+                }
+                else
+                {
+                    stop.LegSeconds = null;
+                    stop.LegMeters = null;
                 }
 
-                cursorLat = destination.Latitude;
-                cursorLng = destination.Longitude;
-                continue;
+                ordered.Add(stop);
             }
-
-            if (path is not null)
-            {
-                logger.LogWarning(
-                    "Compute Routes returned a waypoint list that does not cover {Stops} stops for driver {DriverId}.",
-                    slice.Sum(pin => pin.Stops.Count),
-                    driverUserId);
-            }
-
-            fromGoogle = false;
-            if (keepSavedOrderOnFailure && placed.Any(stop => stop.Sequence is not null))
-            {
-                return (ordered, false);
-            }
-
-            var fallback = NearestFrom(cursorLat, cursorLng, slice.SelectMany(pin => pin.Stops).ToList());
-            MarkApproximate(fallback);
-            ordered.AddRange(fallback);
-            var last = fallback[^1];
-            cursorLat = last.Latitude!.Value;
-            cursorLng = last.Longitude!.Value;
         }
 
-        return (ordered, fromGoogle);
+        return ordered;
     }
 
     private static bool WaypointOrderFits(DrivePath path, int waypointCount)
@@ -1077,6 +1206,39 @@ public static class DeliveryRouting
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
 
+    private static async Task<List<(Guid Id, Guid FacilityId)>> LoadAssignedDriversAsync(
+        NpgsqlDataSource dataSource,
+        Guid orgId,
+        DateOnly day,
+        FacilityAccessScope scope,
+        CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("""
+            select distinct assigned_driver_user_id, facility_id
+            from public.sales_orders
+            where organization_id = @org_id
+              and target_delivery_date = @day
+              and assigned_driver_user_id is not null
+              and status::text in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery')
+              and (@all_facilities or facility_id = any (@facility_ids))
+            """);
+        command.Parameters.AddWithValue("org_id", orgId);
+        command.Parameters.AddWithValue("day", day);
+        command.Parameters.AddWithValue("all_facilities", scope.AllFacilities);
+        command.Parameters.Add(new NpgsqlParameter("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid)
+        {
+            Value = scope.FacilityIds.Length == 0 ? Array.Empty<Guid>() : scope.FacilityIds,
+        });
+        var drivers = new List<(Guid Id, Guid FacilityId)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            drivers.Add((reader.GetGuid(0), reader.GetGuid(1)));
+        }
+
+        return drivers;
+    }
+
     private sealed class RoutePin(double latitude, double longitude)
     {
         public double Latitude { get; } = latitude;
@@ -1124,7 +1286,11 @@ internal readonly record struct RouteOrderOutcome(bool FromGoogle, string Driver
 
 internal readonly record struct RouteSave(bool FromGoogle, OptimizeRouteResponse Response);
 
-public sealed record OptimizeRouteRequest(DateOnly? Date, Guid? DriverUserId, RouteOrigin? Origin);
+public sealed record OptimizeRouteRequest(
+    DateOnly? Date,
+    Guid? DriverUserId,
+    RouteOrigin? Origin,
+    bool? AllDrivers = null);
 
 public sealed record RouteOrigin(double Latitude, double Longitude);
 
@@ -1134,7 +1300,14 @@ public sealed record OptimizeRouteResponse(
     int Ordered,
     int LeftAfter,
     IReadOnlyList<string> Unplaced,
-    IReadOnlyList<OptimizedStopResponse> Stops);
+    IReadOnlyList<OptimizedStopResponse> Stops,
+    bool FromGoogle = true,
+    string? OverviewPolyline = null);
+
+public sealed record OptimizeDayResponse(
+    bool RoutesOrdered,
+    IReadOnlyList<string> UnorderedDrivers,
+    int DriversOrdered);
 
 public sealed record OptimizedStopResponse(Guid Id, int Sequence, int? LegSeconds, int? LegMeters, bool CheckAddress, string? GeocodedPlace);
 
