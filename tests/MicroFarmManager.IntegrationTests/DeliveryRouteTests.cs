@@ -40,11 +40,12 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.Equal(toursBefore, factory.GoogleRoutes.Tours.Count);
 
         var drive = factory.GoogleRoutes.Drives.First(call => call.Origin.Longitude == 77.5 && call.Origin.Latitude == 0);
-        Assert.Equal(23, drive.Waypoints.Count);
-        Assert.Equal(24, drive.Destination.Latitude, 3);
+        Assert.Equal(24, drive.Waypoints.Count);
+        // Destination is always the farm pickup, not a customer pin.
+        Assert.Equal(0, drive.Destination.Latitude, 3);
+        Assert.Equal(77.5, drive.Destination.Longitude, 3);
 
         var sequences = ordered.GetProperty("stops").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetGuid(), s => s.GetProperty("sequence").GetInt32());
-        // Farthest pin is the Compute Routes destination and is numbered last.
         Assert.Equal(24, sequences[ids[23]]);
         Assert.Equal(480, ordered.GetProperty("stops").EnumerateArray().First().GetProperty("legSeconds").GetInt32());
 
@@ -89,7 +90,10 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.True(ordered.GetProperty("fromGoogle").GetBoolean());
         Assert.Equal(drivesBefore, factory.GoogleRoutes.Drives.Count);
         Assert.Equal(toursBefore + 1, factory.GoogleRoutes.Tours.Count);
-        Assert.Equal(25, factory.GoogleRoutes.Tours.Last().Deliveries.Count);
+        var tour = factory.GoogleRoutes.Tours.Last();
+        Assert.Equal(25, tour.Deliveries.Count);
+        Assert.Equal(0, tour.End.Latitude, 3);
+        Assert.Equal(77.5, tour.End.Longitude, 3);
     }
 
     [IntegrationFact]
@@ -313,6 +317,8 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         var drive = factory.GoogleRoutes.Drives.Last();
         Assert.Equal(17.44, drive.Origin.Latitude, 3);
         Assert.Equal(78.35, drive.Origin.Longitude, 3);
+        Assert.Equal(17.44, drive.Destination.Latitude, 3);
+        Assert.Equal(78.35, drive.Destination.Longitude, 3);
 
         var marked = await driver.PostExpectingAsync("/api/v1/deliveries/pickup", new { date = day }, HttpStatusCode.OK);
         Assert.True(marked.GetProperty("pickedUp").GetBoolean());
