@@ -98,11 +98,10 @@ public static class MessagingCustomerEndpoints
                              and t.invalidated_at is null and t.permission = 'granted'
                        ) then 'account_deleted'
                        when not exists (
-                           select 1 from public.app_accounts a
-                           where a.user_id = l.user_id and a.app_id = @scope
-                             and a.marketing_consent_at is not null
-                             and a.marketing_opted_out_at is null
-                       ) then 'no_consent'
+                           select 1 from public.app_device_tokens t
+                           where t.user_id = l.user_id and t.app_scope = @scope
+                             and t.invalidated_at is null
+                       ) then 'no_token'
                        when exists (
                            select 1 from public.app_device_tokens t
                            where t.user_id = l.user_id and t.app_scope = @scope
@@ -118,6 +117,12 @@ public static class MessagingCustomerEndpoints
                              and t.invalidated_at is null and t.permission = 'granted'
                              and t.last_seen_at < now() - make_interval(days => @stale_days)
                        ) then 'stale'
+                       when not exists (
+                           select 1 from public.app_accounts a
+                           where a.user_id = l.user_id and a.app_id = @scope
+                             and a.marketing_consent_at is not null
+                             and a.marketing_opted_out_at is null
+                       ) then 'no_consent'
                        else 'push_off'
                    end as push_reason
             from public.app_customer_farm_links l

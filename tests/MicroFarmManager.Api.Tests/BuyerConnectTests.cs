@@ -203,6 +203,18 @@ public sealed class BuyerConnectTests
     }
 
     [Theory]
+    [InlineData("POST", "/api/v1/me/devices")]
+    [InlineData("DELETE", "/api/v1/me/devices/some-token")]
+    [InlineData("PATCH", "/api/v1/me/devices/some-token")]
+    public void DeviceRegisterRunsWithoutAFarm(string method, string path)
+    {
+        var request = new DefaultHttpContext { Request = { Method = method, Path = path } }.Request;
+
+        Assert.True(TenantResolutionMiddleware.IsSelfContextRequest(request));
+        Assert.True(TenantResolutionMiddleware.IsPreTenantRequest(request));
+    }
+
+    [Theory]
     [InlineData("Restaurant", "restaurant")]
     [InlineData("Café", "restaurant")]
     [InlineData("Cloud kitchen", "restaurant")]
