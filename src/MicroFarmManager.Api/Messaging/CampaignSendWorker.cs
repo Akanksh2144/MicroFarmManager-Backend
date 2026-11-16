@@ -157,31 +157,57 @@ public sealed class CampaignSendWorker(
         var scope = BrandedMessaging.AppScope(row.OrganizationId);
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
 
-        // Re-validate ownership immediately before send.
-        await using (var check = new NpgsqlCommand("""
-            select user_id, invalidated_at is null, permission
-            from public.app_device_tokens
-            where token = @token and app_scope = @scope
+        await using (var active = new NpgsqlCommand("""
+            select exists (
+                select 1
+                from public.app_customer_farm_links l
+                join public.customers cu on cu.id = l.customer_id and cu.organization_id = l.organization_id
+                where l.organization_id = @org and l.user_id = @user and cu.is_active
+            )
             """, connection))
         {
-            check.Parameters.AddWithValue("token", row.Address!);
-            check.Parameters.AddWithValue("scope", scope);
-            await using var reader = await check.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-                || reader.GetGuid(0) != row.UserId
-                || !reader.GetBoolean(1)
-                || reader.GetString(2) != "granted")
+            active.Parameters.AddWithValue("org", row.OrganizationId);
+            active.Parameters.AddWithValue("user", row.UserId);
+            if (await active.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
             {
-                await MarkSkippedAsync(row.Id, "token_rebound", cancellationToken).ConfigureAwait(false);
+                await MarkSkippedAsync(row.Id, "inactive", cancellationToken).ConfigureAwait(false);
                 return;
             }
         }
 
-        // Consent at send time (push: branded app only).
         if (!await HasMarketingConsentAsync(connection, row.OrganizationId, row.UserId, "push", cancellationToken)
             .ConfigureAwait(false))
         {
             await MarkSkippedAsync(row.Id, "no_consent", cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var tokens = new List<string>();
+        await using (var list = new NpgsqlCommand("""
+            select token
+            from public.app_device_tokens
+            where user_id = @user
+              and app_scope = @scope
+              and platform = any(@platforms)
+              and invalidated_at is null
+              and permission = 'granted'
+              and last_seen_at >= now() - make_interval(days => @stale_days)
+            """, connection))
+        {
+            list.Parameters.AddWithValue("user", row.UserId);
+            list.Parameters.AddWithValue("scope", scope);
+            list.Parameters.AddWithValue("platforms", BrandedMessaging.PushPlatforms);
+            list.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
+            await using var reader = await list.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                tokens.Add(reader.GetString(0));
+            }
+        }
+
+        if (tokens.Count == 0)
+        {
+            await MarkSkippedAsync(row.Id, "token_rebound", cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -216,46 +242,64 @@ public sealed class CampaignSendWorker(
             data["route"] = deeplink;
         }
 
-        PushResult result;
-        if (push is FcmSender fcm)
+        var sent = 0;
+        var invalid = 0;
+        var failed = 0;
+        foreach (var token in tokens)
         {
-            result = await fcm.SendAsync(
-                row.Address!,
-                title!,
-                body!,
-                data,
-                collapseKey: $"campaign_{row.CampaignId:N}",
-                cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            result = await push.SendAsync(row.Address!, title!, body!, data, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        switch (result)
-        {
-            case PushResult.Sent:
-                await MarkSentAsync(row, null, cancellationToken).ConfigureAwait(false);
-                break;
-            case PushResult.InvalidToken:
-                await InvalidateTokenAsync(row.Address!, cancellationToken).ConfigureAwait(false);
-                await MarkFailedAsync(row.Id, "token_invalid", "FCM unregistered token", cancellationToken)
+            PushResult result;
+            if (push is FcmSender fcm)
+            {
+                result = await fcm.SendAsync(
+                    token,
+                    title!,
+                    body!,
+                    data,
+                    collapseKey: $"campaign_{row.CampaignId:N}",
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                result = await push.SendAsync(token, title!, body!, data, cancellationToken)
                     .ConfigureAwait(false);
-                break;
-            default:
-                if (row.Attempts >= 3)
-                {
-                    await MarkFailedAsync(row.Id, "fcm_failed", "FCM send failed", cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                else
-                {
-                    await RequeueAsync(row.Id, cancellationToken).ConfigureAwait(false);
-                }
+            }
 
-                break;
+            switch (result)
+            {
+                case PushResult.Sent:
+                    sent++;
+                    break;
+                case PushResult.InvalidToken:
+                    invalid++;
+                    await InvalidateTokenAsync(token, cancellationToken).ConfigureAwait(false);
+                    break;
+                default:
+                    failed++;
+                    break;
+            }
         }
+
+        if (sent > 0)
+        {
+            await MarkSentAsync(row, null, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        if (invalid == tokens.Count)
+        {
+            await MarkFailedAsync(row.Id, "token_invalid", "FCM unregistered token", cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        if (row.Attempts >= 3 || failed == 0)
+        {
+            await MarkFailedAsync(row.Id, "fcm_failed", "FCM send failed", cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
+        await RequeueAsync(row.Id, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task SendWhatsAppAsync(ClaimedRow row, CancellationToken cancellationToken)

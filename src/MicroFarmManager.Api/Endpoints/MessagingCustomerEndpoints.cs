@@ -50,9 +50,8 @@ public static class MessagingCustomerEndpoints
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var messagingEnabled = await BrandedMessaging.IsActiveAsync(connection, orgId, cancellationToken)
             .ConfigureAwait(false);
-        var readiness = await BrandedMessaging.LoadPushReadinessAsync(connection, orgId, cancellationToken)
-            .ConfigureAwait(false);
         var scope = BrandedMessaging.AppScope(orgId);
+        var pushEligible = BrandedMessaging.PushTokenEligibleSql("l.user_id");
 
         await using var cmd = new NpgsqlCommand($"""
             select l.customer_id,
@@ -76,15 +75,7 @@ public static class MessagingCustomerEndpoints
                        l.created_at
                    ) as joined_at,
                    greatest(ba.last_seen_at, sa.last_seen_at) as last_seen_at,
-                   exists (
-                       select 1 from public.app_device_tokens t
-                       where t.user_id = l.user_id
-                         and t.app_scope = @scope
-                         and t.platform = any(@platforms)
-                         and t.invalidated_at is null
-                         and t.permission = 'granted'
-                         and t.last_seen_at >= now() - make_interval(days => @stale_days)
-                   ) as push_reachable,
+                   (cu.is_active and {pushEligible}) as push_reachable,
                    (
                        c.phone is not null
                        and {BrandedMessaging.WhatsAppConsentSql("l.user_id")}
@@ -93,7 +84,42 @@ public static class MessagingCustomerEndpoints
                            where s.organization_id = @org and s.phone_e164 = c.phone
                        )
                    ) as whatsapp_reachable,
-                   ({BrandedMessaging.WhatsAppConsentSql("l.user_id")}) as marketing_opted_in
+                   ({BrandedMessaging.WhatsAppConsentSql("l.user_id")}) as marketing_opted_in,
+                   case
+                       when not cu.is_active then 'inactive'
+                       when {pushEligible} then null
+                       when exists (
+                           select 1 from public.app_device_tokens t
+                           where t.user_id = l.user_id and t.app_scope = @scope
+                             and t.invalidated_at is not null and t.invalid_reason = 'account_deleted'
+                       ) and not exists (
+                           select 1 from public.app_device_tokens t
+                           where t.user_id = l.user_id and t.app_scope = @scope
+                             and t.invalidated_at is null and t.permission = 'granted'
+                       ) then 'account_deleted'
+                       when not exists (
+                           select 1 from public.app_accounts a
+                           where a.user_id = l.user_id and a.app_id = @scope
+                             and a.marketing_consent_at is not null
+                             and a.marketing_opted_out_at is null
+                       ) then 'no_consent'
+                       when exists (
+                           select 1 from public.app_device_tokens t
+                           where t.user_id = l.user_id and t.app_scope = @scope
+                             and t.invalidated_at is not null and t.invalid_reason = 'logged_out'
+                       ) and not exists (
+                           select 1 from public.app_device_tokens t
+                           where t.user_id = l.user_id and t.app_scope = @scope
+                             and t.invalidated_at is null and t.permission = 'granted'
+                       ) then 'logged_out'
+                       when exists (
+                           select 1 from public.app_device_tokens t
+                           where t.user_id = l.user_id and t.app_scope = @scope
+                             and t.invalidated_at is null and t.permission = 'granted'
+                             and t.last_seen_at < now() - make_interval(days => @stale_days)
+                       ) then 'stale'
+                       else 'push_off'
+                   end as push_reason
             from public.app_customer_farm_links l
             join public.customers cu on cu.id = l.customer_id and cu.organization_id = l.organization_id
             join public.shiso_customers c on c.user_id = l.user_id
@@ -103,7 +129,7 @@ public static class MessagingCustomerEndpoints
             """, connection);
         cmd.Parameters.AddWithValue("org", orgId);
         cmd.Parameters.AddWithValue("scope", scope);
-        cmd.Parameters.AddWithValue("platforms", readiness.Platforms);
+        cmd.Parameters.AddWithValue("platforms", BrandedMessaging.PushPlatforms);
         cmd.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
 
         var items = new List<object>();
@@ -121,6 +147,7 @@ public static class MessagingCustomerEndpoints
                 pushReachable = reader.GetBoolean(6),
                 whatsappReachable = reader.GetBoolean(7),
                 marketingOptedIn = reader.GetBoolean(8),
+                pushReason = reader.IsDBNull(9) ? null : reader.GetString(9),
             });
         }
 
@@ -166,14 +193,7 @@ public static class MessagingCustomerEndpoints
                        a.marketing_consent_at,
                        a.marketing_opted_out_at,
                        c.phone,
-                       exists (
-                           select 1 from public.app_device_tokens t
-                           where t.user_id = a.user_id
-                             and t.app_scope = @scope
-                             and t.invalidated_at is null
-                             and t.permission = 'granted'
-                             and t.last_seen_at >= now() - (@stale_days || ' days')::interval
-                       ) as push_ok,
+                       {BrandedMessaging.PushTokenEligibleSql("a.user_id")} as push_ok,
                        c.phone is not null
                          and a.marketing_opted_out_at is null
                          and not exists (
@@ -197,6 +217,7 @@ public static class MessagingCustomerEndpoints
         cmd.Parameters.AddWithValue("scope", scope);
         cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
         cmd.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
+        cmd.Parameters.AddWithValue("platforms", BrandedMessaging.PushPlatforms);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
         return Results.Ok(new
@@ -244,12 +265,7 @@ public static class MessagingCustomerEndpoints
         await using var cmd = new NpgsqlCommand($"""
             select a.user_id, c.name, c.phone, c.email, a.created_at, a.orders_count,
                    a.marketing_consent_at, a.marketing_opted_out_at, a.status, a.last_seen_at,
-                   exists (
-                       select 1 from public.app_device_tokens t
-                       where t.user_id = a.user_id and t.app_scope = @scope
-                         and t.invalidated_at is null and t.permission = 'granted'
-                         and t.last_seen_at >= now() - (@stale_days || ' days')::interval
-                   ) as push_reachable,
+                   {BrandedMessaging.PushTokenEligibleSql("a.user_id")} as push_reachable,
                    (c.phone is not null and a.marketing_opted_out_at is null
                      and not exists (
                          select 1 from public.messaging_suppressions s
@@ -267,6 +283,7 @@ public static class MessagingCustomerEndpoints
         cmd.Parameters.AddWithValue("scope", scope);
         cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
         cmd.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
+        cmd.Parameters.AddWithValue("platforms", BrandedMessaging.PushPlatforms);
         cmd.Parameters.AddWithValue("offset", offset);
         cmd.Parameters.AddWithValue("take", take);
         if (!string.IsNullOrWhiteSpace(search))
@@ -342,6 +359,7 @@ public static class MessagingCustomerEndpoints
         cmd.Parameters.AddWithValue("scope", scope);
         cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
         cmd.Parameters.AddWithValue("stale_days", BrandedMessaging.TokenStaleDays);
+        cmd.Parameters.AddWithValue("platforms", BrandedMessaging.PushPlatforms);
         if (!string.IsNullOrWhiteSpace(search))
         {
             cmd.Parameters.AddWithValue("q", "%" + search.Trim() + "%");
@@ -512,13 +530,8 @@ public static class MessagingCustomerEndpoints
     private static string SegmentFilterSql(string segment) => segment switch
     {
         "no_order" => " and a.orders_count = 0",
-        "unreachable" => """
-             and not exists (
-                 select 1 from public.app_device_tokens t
-                 where t.user_id = a.user_id and t.app_scope = @scope
-                   and t.invalidated_at is null and t.permission = 'granted'
-                   and t.last_seen_at >= now() - (@stale_days || ' days')::interval
-             )
+        "unreachable" => $"""
+             and not {BrandedMessaging.PushTokenEligibleSql("a.user_id")}
              and (
                  c.phone is null
                  or a.marketing_opted_out_at is not null
