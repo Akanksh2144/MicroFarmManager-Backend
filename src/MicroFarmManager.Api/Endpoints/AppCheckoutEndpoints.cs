@@ -1054,14 +1054,26 @@ public static class AppCheckoutEndpoints
             select c.id
             from public.customers c
             where c.organization_id = @org_id
-              and c.is_active
               and c.phone is not null
               and length(regexp_replace(c.phone, '\D', '', 'g')) >= 10
               and right(regexp_replace(c.phone, '\D', '', 'g'), 10) = right(@phone, 10)
               and not exists (
                   select 1 from public.app_customer_farm_links l
                   where l.organization_id = c.organization_id and l.customer_id = c.id)
-            order by c.created_at, c.id
+            order by
+                (
+                    exists (
+                        select 1 from public.sales_orders o
+                        where o.customer_id = c.id and o.organization_id = c.organization_id)
+                    or exists (
+                        select 1 from public.branded_subscription_purchases p
+                        where p.customer_id = c.id and p.organization_id = c.organization_id)
+                    or exists (
+                        select 1 from public.customer_subscription_purchases p
+                        where p.customer_id = c.id and p.organization_id = c.organization_id)
+                ) desc,
+                c.created_at,
+                c.id
             limit 1
             for update of c
             """))
@@ -1086,10 +1098,10 @@ public static class AppCheckoutEndpoints
                 insert into public.customers (
                     id, organization_id, name, customer_type, contact_name, email, phone, currency,
                     delivery_address_line1, delivery_address_line2, delivery_city, delivery_postal_code, delivery_country,
-                    delivery_instructions)
+                    delivery_instructions, created_from)
                 values (
                     @id, @org_id, @name, 'direct_consumer'::public.customer_type, @contact, @email, @phone, @currency,
-                    @line1, @line2, @city, @postal, 'IN', @instructions)
+                    @line1, @line2, @city, @postal, 'IN', @instructions, 'app_signup')
                 """);
             insert.Parameters.AddWithValue("id", customerId);
             insert.Parameters.AddWithValue("org_id", farm.Id);
@@ -1104,6 +1116,29 @@ public static class AppCheckoutEndpoints
             insert.Parameters.AddWithValue("postal", Clip(address.Pincode, 20));
             insert.Parameters.AddTyped("instructions", NpgsqlDbType.Text, address.Instructions);
             await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+        else
+        {
+            await using var refresh = EndpointHelpers.Sql(conn, tx, """
+                update public.customers
+                set is_active = true,
+                    name = @name,
+                    contact_name = @contact,
+                    phone = @phone,
+                    email = case
+                        when @email::text is null or btrim(@email::text) = '' then email
+                        when btrim(@email::text) ~* '^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$' then lower(btrim(@email::text))
+                        else email
+                    end
+                where id = @id and organization_id = @org_id
+                """);
+            refresh.Parameters.AddWithValue("id", customerId);
+            refresh.Parameters.AddWithValue("org_id", farm.Id);
+            refresh.Parameters.AddWithValue("name", Clip(person.Name, 150));
+            refresh.Parameters.AddWithValue("contact", Clip(person.Name, 100));
+            refresh.Parameters.AddTyped("email", NpgsqlDbType.Varchar, person.Email is null ? null : Clip(person.Email, 255));
+            refresh.Parameters.AddWithValue("phone", Clip(person.Phone, 50));
+            await refresh.ExecuteNonQueryAsync(cancellationToken);
         }
 
         await using var link = EndpointHelpers.Sql(conn, tx, """
