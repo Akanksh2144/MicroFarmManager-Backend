@@ -3,7 +3,6 @@ using System.Text.Json;
 using MicroFarmManager.Api.Messaging;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
-using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 
@@ -243,7 +242,6 @@ public static class MessagingCampaignEndpoints
         Guid id,
         [FromServices] ITenantContext tenant,
         [FromServices] NpgsqlDataSource dataSource,
-        [FromServices] MicroFarmDbContext db,
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -273,14 +271,7 @@ public static class MessagingCampaignEndpoints
         var wouldExceed = campaign.ChannelMode is "whatsapp" or "both"
             && counts.WhatsApp > remaining;
 
-        var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
-        var farmLocal = FarmClock.LocalTimeInZone(DateTimeOffset.UtcNow, zones.Organization);
-        // Quiet hours are a WhatsApp courtesy window only — push can go any time.
-        var quietApplies = campaign.ChannelMode is "whatsapp" or "both";
-        var quiet = quietApplies
-            && BrandedMessaging.InQuietHours(farmLocal)
-            && !campaign.QuietHoursOverride;
-
+        // quietHoursBlocked / farmLocalHour kept on the payload for older clients; no send window.
         return Results.Ok(new
         {
             total = counts.Total,
@@ -294,8 +285,8 @@ public static class MessagingCampaignEndpoints
             whatsappUsedLast24h = used,
             whatsappRemaining = remaining == int.MaxValue ? null : (int?)remaining,
             whatsappWouldExceedTier = wouldExceed,
-            quietHoursBlocked = quiet,
-            farmLocalHour = farmLocal.Hour,
+            quietHoursBlocked = false,
+            farmLocalHour = 0,
         });
     }
 
@@ -305,7 +296,6 @@ public static class MessagingCampaignEndpoints
         ClaimsPrincipal user,
         [FromServices] ITenantContext tenant,
         [FromServices] NpgsqlDataSource dataSource,
-        [FromServices] MicroFarmDbContext db,
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -325,34 +315,6 @@ public static class MessagingCampaignEndpoints
         if (campaign.Status is not "draft" and not "failed")
         {
             return Results.Conflict(new { error = "Only draft or failed campaigns can be sent." });
-        }
-
-        if (request?.QuietHoursOverride == true)
-        {
-            await using var ovr = new NpgsqlCommand("""
-                update public.messaging_campaigns set quiet_hours_override = true
-                where id = @id and organization_id = @org
-                """, connection, tx);
-            ovr.Parameters.AddWithValue("id", id);
-            ovr.Parameters.AddWithValue("org", tenant.FarmId.Value);
-            await ovr.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            campaign = campaign with { QuietHoursOverride = true };
-        }
-
-        var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
-        var farmLocal = FarmClock.LocalTimeInZone(DateTimeOffset.UtcNow, zones.Organization);
-        // Push is not gated; WhatsApp (and dual) still respect 08:00–21:00 unless overridden.
-        if (campaign.ChannelMode is "whatsapp" or "both"
-            && BrandedMessaging.InQuietHours(farmLocal)
-            && !campaign.QuietHoursOverride)
-        {
-            return Results.Json(
-                new
-                {
-                    error = "WhatsApp sends are blocked outside 08:00–21:00 farm time. Pass quietHoursOverride to send anyway.",
-                    farmLocalHour = farmLocal.Hour,
-                },
-                statusCode: StatusCodes.Status409Conflict);
         }
 
         var counts = await CountAudienceAsync(
