@@ -10,11 +10,15 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class DeliveryRouteTests(ApiFactory factory)
 {
     [IntegrationFact]
-    public async Task OptimizeUsesComputeRoutesUpToTwentyFourPins()
+    public async Task OptimizeUsesRouteOptimizationForMultiPinDays()
     {
-        var farm = await factory.CreateFarmAsync("route-cr");
+        var farm = await factory.CreateFarmAsync("route-ro-multi");
         var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(2);
         var (driver, driverId) = await InviteAsync(farm);
+        var facilityId = farm.RequireFacility();
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.facilities set pickup_latitude = 0, pickup_longitude = 77.5 where id = @id",
+            ("id", facilityId));
         var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
         var customerId = await farm.CreateCustomerAsync();
         var ids = new List<Guid>();
@@ -30,37 +34,68 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         }
 
         var before = factory.GoogleRoutes.GeocodeCalls;
+        var drivesBefore = factory.GoogleRoutes.Drives.Count;
         var toursBefore = factory.GoogleRoutes.Tours.Count;
-        var origin = new { latitude = 0d, longitude = 77.5d };
-        var ordered = await driver.PostExpectingAsync("/api/v1/deliveries/optimize", new { date = day, origin }, HttpStatusCode.OK);
+        var ordered = await driver.PostExpectingAsync("/api/v1/deliveries/optimize", new { date = day }, HttpStatusCode.OK);
         Assert.Equal(24, ordered.GetProperty("ordered").GetInt32());
         Assert.Equal(0, ordered.GetProperty("leftAfter").GetInt32());
         Assert.True(ordered.GetProperty("fromGoogle").GetBoolean());
         Assert.Equal(24, factory.GoogleRoutes.GeocodeCalls - before);
-        Assert.Equal(toursBefore, factory.GoogleRoutes.Tours.Count);
+        Assert.Equal(drivesBefore, factory.GoogleRoutes.Drives.Count);
+        Assert.Equal(toursBefore + 1, factory.GoogleRoutes.Tours.Count);
 
-        var drive = factory.GoogleRoutes.Drives.First(call => call.Origin.Longitude == 77.5 && call.Origin.Latitude == 0);
-        Assert.Equal(24, drive.Waypoints.Count);
-        // Destination is always the farm pickup, not a customer pin.
-        Assert.Equal(0, drive.Destination.Latitude, 3);
-        Assert.Equal(77.5, drive.Destination.Longitude, 3);
+        var tour = factory.GoogleRoutes.Tours.Last();
+        Assert.Equal(24, tour.Deliveries.Count);
+        // Origin and destination are both the farm pickup (return to hub).
+        Assert.Equal(0, tour.Start.Latitude, 3);
+        Assert.Equal(77.5, tour.Start.Longitude, 3);
+        Assert.Equal(0, tour.End.Latitude, 3);
+        Assert.Equal(77.5, tour.End.Longitude, 3);
 
         var sequences = ordered.GetProperty("stops").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetGuid(), s => s.GetProperty("sequence").GetInt32());
-        // Visit order follows pin grouping (by id), not spreadsheet row order — every stop is still numbered.
         Assert.Equal(ids.Count, sequences.Count);
         Assert.Equal(Enumerable.Range(1, 24).ToHashSet(), sequences.Values.ToHashSet());
         Assert.Equal(480, ordered.GetProperty("stops").EnumerateArray().First().GetProperty("legSeconds").GetInt32());
 
         var again = factory.GoogleRoutes.GeocodeCalls;
-        await driver.PostExpectingAsync("/api/v1/deliveries/optimize", new { date = day, origin }, HttpStatusCode.OK);
+        await driver.PostExpectingAsync("/api/v1/deliveries/optimize", new { date = day }, HttpStatusCode.OK);
         Assert.Equal(again, factory.GoogleRoutes.GeocodeCalls);
 
-        using var missingOrigin = await driver.PostAsJsonAsync("/api/v1/deliveries/optimize", new { date = day });
-        await missingOrigin.AssertStatusAsync(HttpStatusCode.BadRequest);
-
         var (_, otherId) = await InviteAsync(farm);
-        using var colleague = await driver.PostAsJsonAsync("/api/v1/deliveries/optimize", new { date = day, origin, driverUserId = otherId });
+        using var colleague = await driver.PostAsJsonAsync("/api/v1/deliveries/optimize", new { date = day, driverUserId = otherId });
         await colleague.AssertStatusAsync(HttpStatusCode.Forbidden);
+    }
+
+    [IntegrationFact]
+    public async Task OptimizeUsesComputeRoutesForASinglePin()
+    {
+        var farm = await factory.CreateFarmAsync("route-cr-one");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(10);
+        var (driver, driverId) = await InviteAsync(farm);
+        var facilityId = farm.RequireFacility();
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.facilities set pickup_latitude = 0, pickup_longitude = 77.5 where id = @id",
+            ("id", facilityId));
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var customerId = await farm.CreateCustomerAsync();
+        var id = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{id}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set delivery_address_line1 = @line where id = @id",
+            ("line", "pin:1,77.5"),
+            ("id", id));
+
+        var toursBefore = factory.GoogleRoutes.Tours.Count;
+        var drivesBefore = factory.GoogleRoutes.Drives.Count;
+        var ordered = await driver.PostExpectingAsync("/api/v1/deliveries/optimize", new { date = day }, HttpStatusCode.OK);
+        Assert.Equal(1, ordered.GetProperty("ordered").GetInt32());
+        Assert.True(ordered.GetProperty("fromGoogle").GetBoolean());
+        Assert.Equal(toursBefore, factory.GoogleRoutes.Tours.Count);
+        Assert.Equal(drivesBefore + 1, factory.GoogleRoutes.Drives.Count);
+        var drive = factory.GoogleRoutes.Drives.Last();
+        Assert.Single(drive.Waypoints);
+        Assert.Equal(0, drive.Destination.Latitude, 3);
+        Assert.Equal(77.5, drive.Destination.Longitude, 3);
     }
 
     [IntegrationFact]
@@ -310,17 +345,17 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
             ("line", "pin:17.55,78.45"),
             ("id", secondId));
 
-        var drivesBefore = factory.GoogleRoutes.Drives.Count;
+        var toursBefore = factory.GoogleRoutes.Tours.Count;
         await driver.PostExpectingAsync(
             "/api/v1/deliveries/optimize",
             new { date = day, origin = new { latitude = 0d, longitude = 0d } },
             HttpStatusCode.OK);
-        Assert.True(factory.GoogleRoutes.Drives.Count > drivesBefore);
-        var drive = factory.GoogleRoutes.Drives.Last();
-        Assert.Equal(17.44, drive.Origin.Latitude, 3);
-        Assert.Equal(78.35, drive.Origin.Longitude, 3);
-        Assert.Equal(17.44, drive.Destination.Latitude, 3);
-        Assert.Equal(78.35, drive.Destination.Longitude, 3);
+        Assert.Equal(toursBefore + 1, factory.GoogleRoutes.Tours.Count);
+        var tour = factory.GoogleRoutes.Tours.Last();
+        Assert.Equal(17.44, tour.Start.Latitude, 3);
+        Assert.Equal(78.35, tour.Start.Longitude, 3);
+        Assert.Equal(17.44, tour.End.Latitude, 3);
+        Assert.Equal(78.35, tour.End.Longitude, 3);
 
         var marked = await driver.PostExpectingAsync("/api/v1/deliveries/pickup", new { date = day }, HttpStatusCode.OK);
         Assert.True(marked.GetProperty("pickedUp").GetBoolean());

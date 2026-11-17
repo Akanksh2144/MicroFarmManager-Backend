@@ -16,8 +16,8 @@ namespace MicroFarmManager.Api.Endpoints;
 public static class DeliveryRouting
 {
     /// <summary>
-    /// Unique pins at or below this use Compute Routes. Above this uses Single Vehicle Route Optimization.
-    /// Google's hard ceiling is 26 deliveries in one Compute Routes call; 24 leaves headroom.
+    /// Kept for docs/tests. Deliberate Optimize uses Single Vehicle Route Optimization for every
+    /// multi-pin day (Spoke-quality). Compute Routes remains only for the one-pin drive-home case.
     /// </summary>
     public const int MaxRoutesApiPins = 24;
 
@@ -438,9 +438,9 @@ public static class DeliveryRouting
             return ([], true);
         }
 
-        // Always end at the farm pickup (return to hub). One pin still goes through Compute Routes
-        // so the drive home is planned; 25+ pins use Route Optimization with the same end.
-        if (pins.Count <= MaxRoutesApiPins)
+        // Origin and destination are both the farm pickup (return to hub). v2 may open the end.
+        // Multi-pin days use Route Optimization — Compute Routes waypoint order zigzags vs Spoke.
+        if (pins.Count == 1)
         {
             return await ArrangeWithComputeRoutesAsync(
                 google,
