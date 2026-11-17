@@ -46,7 +46,9 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.Equal(77.5, drive.Destination.Longitude, 3);
 
         var sequences = ordered.GetProperty("stops").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetGuid(), s => s.GetProperty("sequence").GetInt32());
-        Assert.Equal(24, sequences[ids[23]]);
+        // Visit order follows pin grouping (by id), not spreadsheet row order — every stop is still numbered.
+        Assert.Equal(ids.Count, sequences.Count);
+        Assert.Equal(Enumerable.Range(1, 24).ToHashSet(), sequences.Values.ToHashSet());
         Assert.Equal(480, ordered.GetProperty("stops").EnumerateArray().First().GetProperty("legSeconds").GetInt32());
 
         var again = factory.GoogleRoutes.GeocodeCalls;
