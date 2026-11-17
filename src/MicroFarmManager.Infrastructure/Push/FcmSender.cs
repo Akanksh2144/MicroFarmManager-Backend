@@ -154,9 +154,18 @@ public sealed class FcmSender : IPushSender, IDisposable
                 payload = new { aps = new { sound = "default", badge = 1, mutable_content = 1 } },
                 fcm_options = new { image },
             };
-        object notification = image is null
-            ? new { title, body }
-            : new { title, body, image };
+        // FCM allows omitting title; body is required for a visible notification.
+        var notification = new Dictionary<string, string> { ["body"] = body };
+        if (!string.IsNullOrWhiteSpace(title))
+        {
+            notification["title"] = title.Trim();
+        }
+
+        if (image is not null)
+        {
+            notification["image"] = image;
+        }
+
         using var request = new HttpRequestMessage(HttpMethod.Post, $"https://fcm.googleapis.com/v1/projects/{_account.ProjectId}/messages:send")
         {
             Content = JsonContent.Create(new

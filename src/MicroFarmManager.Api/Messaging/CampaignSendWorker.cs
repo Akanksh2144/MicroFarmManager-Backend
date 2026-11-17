@@ -229,10 +229,17 @@ public sealed class CampaignSendWorker(
                 return;
             }
 
-            title = reader.IsDBNull(0) ? "Update" : reader.GetString(0);
-            body = reader.IsDBNull(1) ? "" : reader.GetString(1);
+            title = reader.IsDBNull(0) ? null : reader.GetString(0);
+            body = reader.IsDBNull(1) ? null : reader.GetString(1);
             deeplink = reader.IsDBNull(2) ? null : reader.GetString(2);
             imageUrl = reader.IsDBNull(3) ? null : reader.GetString(3);
+        }
+
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            await MarkFailedAsync(row.Id, "missing_body", "Push body is required", cancellationToken)
+                .ConfigureAwait(false);
+            return;
         }
 
         var data = new Dictionary<string, string>
@@ -254,8 +261,8 @@ public sealed class CampaignSendWorker(
             {
                 result = await fcm.SendAsync(
                     token,
-                    title!,
-                    body!,
+                    title ?? "",
+                    body,
                     data,
                     collapseKey: $"campaign_{row.CampaignId:N}",
                     imageUrl,
@@ -263,7 +270,7 @@ public sealed class CampaignSendWorker(
             }
             else
             {
-                result = await push.SendAsync(token, title!, body!, data, cancellationToken)
+                result = await push.SendAsync(token, title ?? "", body, data, cancellationToken)
                     .ConfigureAwait(false);
             }
 
