@@ -275,7 +275,11 @@ public static class MessagingCampaignEndpoints
 
         var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
         var farmLocal = FarmClock.LocalTimeInZone(DateTimeOffset.UtcNow, zones.Organization);
-        var quiet = BrandedMessaging.InQuietHours(farmLocal) && !campaign.QuietHoursOverride;
+        // Quiet hours are a WhatsApp courtesy window only — push can go any time.
+        var quietApplies = campaign.ChannelMode is "whatsapp" or "both";
+        var quiet = quietApplies
+            && BrandedMessaging.InQuietHours(farmLocal)
+            && !campaign.QuietHoursOverride;
 
         return Results.Ok(new
         {
@@ -337,12 +341,15 @@ public static class MessagingCampaignEndpoints
 
         var zones = await FarmTimeZones.LoadAsync(db, cancellationToken).ConfigureAwait(false);
         var farmLocal = FarmClock.LocalTimeInZone(DateTimeOffset.UtcNow, zones.Organization);
-        if (BrandedMessaging.InQuietHours(farmLocal) && !campaign.QuietHoursOverride)
+        // Push is not gated; WhatsApp (and dual) still respect 08:00–21:00 unless overridden.
+        if (campaign.ChannelMode is "whatsapp" or "both"
+            && BrandedMessaging.InQuietHours(farmLocal)
+            && !campaign.QuietHoursOverride)
         {
             return Results.Json(
                 new
                 {
-                    error = "Marketing sends are blocked outside 08:00–21:00 farm time. Pass quietHoursOverride to send anyway.",
+                    error = "WhatsApp sends are blocked outside 08:00–21:00 farm time. Pass quietHoursOverride to send anyway.",
                     farmLocalHour = farmLocal.Hour,
                 },
                 statusCode: StatusCodes.Status409Conflict);
