@@ -118,6 +118,26 @@ public static class DeliveryRouting
             }
 
             var drivers = await LoadAssignedDriversAsync(dataSource, orgId, day, scope, cancellationToken).ConfigureAwait(false);
+            if (drivers.Count > 0)
+            {
+                var anyPickup = false;
+                foreach (var facilityId in drivers.Select(driver => driver.FacilityId).Distinct())
+                {
+                    if (await DeliveryPickup.SavedOriginAsync(dataSource, orgId, facilityId, cancellationToken).ConfigureAwait(false) is not null)
+                    {
+                        anyPickup = true;
+                        break;
+                    }
+                }
+
+                if (!anyPickup)
+                {
+                    return EndpointHelpers.Invalid(
+                        "pickup",
+                        "Upload a spreadsheet (first row is the pickup), or set the hub pickup pin.");
+                }
+            }
+
             var unordered = new List<string>();
             var ordered = 0;
             foreach (var driver in drivers)
@@ -176,7 +196,9 @@ public static class DeliveryRouting
             cancellationToken).ConfigureAwait(false);
         if (pickupOrigin is null && request.Origin is null)
         {
-            return EndpointHelpers.Invalid(nameof(request.Origin), "Set the farm pickup pin, or say where the driver is starting from.");
+            return EndpointHelpers.Invalid(
+                nameof(request.Origin),
+                "Upload a spreadsheet (first row is the pickup), or set the hub pickup pin.");
         }
 
         var originLatitude = pickupOrigin?.Latitude ?? request.Origin!.Latitude;
