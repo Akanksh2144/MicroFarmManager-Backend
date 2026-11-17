@@ -184,6 +184,33 @@ public sealed class FcmSenderTests
         Assert.Equal(1, message.GetProperty("apns").GetProperty("payload").GetProperty("aps").GetProperty("mutable_content").GetInt32());
     }
 
+    [Fact]
+    public async Task BlankTitleIsOmittedFromTheNotificationPayload()
+    {
+        using var rsa = RSA.Create(2048);
+        var account = new FirebaseServiceAccount(
+            "test-project",
+            "push@test-project.iam.gserviceaccount.com",
+            rsa.ExportPkcs8PrivateKeyPem(),
+            "https://oauth2.example.test/token");
+        var handler = new CapturingFcmHandler();
+        using var sender = new FcmSender(account, NullLogger<FcmSender>.Instance, handler, TimeProvider.System);
+
+        Assert.Equal(
+            PushResult.Sent,
+            await sender.SendAsync(
+                "ok-1",
+                "  ",
+                "Body only",
+                new Dictionary<string, string>(),
+                CancellationToken.None));
+
+        using var document = System.Text.Json.JsonDocument.Parse(Assert.Single(handler.SendBodies));
+        var notification = document.RootElement.GetProperty("message").GetProperty("notification");
+        Assert.False(notification.TryGetProperty("title", out _));
+        Assert.Equal("Body only", notification.GetProperty("body").GetString());
+    }
+
     private sealed class FakeFcmHandler : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
