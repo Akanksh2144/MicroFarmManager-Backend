@@ -144,12 +144,11 @@ public static class MessagingCampaignEndpoints
             }
         }
 
-        if (channel is "push" or "both"
-            && (string.IsNullOrWhiteSpace(request.PushTitle) || string.IsNullOrWhiteSpace(request.PushBody)))
+        if (channel is "push" or "both" && string.IsNullOrWhiteSpace(request.PushBody))
         {
             return Results.ValidationProblem(new Dictionary<string, string[]>
             {
-                ["push"] = ["Push title and body are required for push campaigns."],
+                ["pushBody"] = ["Push body is required."],
             });
         }
 
