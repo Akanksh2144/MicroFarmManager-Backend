@@ -431,6 +431,21 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task PathDrawsARoadThroughMoreThanTwentySevenPlaces()
+    {
+        var farm = await factory.CreateFarmAsync("path-long");
+        var (driver, _) = await InviteAsync(farm);
+        var points = Enumerable.Range(0, 35)
+            .Select(i => new { latitude = 17.40 + (i * 0.01), longitude = 78.35 + (i * 0.005) })
+            .ToArray();
+        var traced = await driver.PostExpectingAsync(
+            "/api/v1/deliveries/path",
+            new { points },
+            HttpStatusCode.OK);
+        Assert.False(string.IsNullOrWhiteSpace(traced.GetProperty("overview").GetString()));
+    }
+
+    [IntegrationFact]
     public async Task PathAcceptsATokenIssuedAtTheCustomAuthHost()
     {
         var email = $"path-iss-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
