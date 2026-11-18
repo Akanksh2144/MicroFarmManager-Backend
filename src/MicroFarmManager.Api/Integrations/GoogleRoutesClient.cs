@@ -215,7 +215,9 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
         }
 
         var (projectId, accessToken) = await RouteOptimizationAuthAsync(cancellationToken).ConfigureAwait(false);
+        // Google rejects timestamps with fractional seconds (`nanos` must be unset).
         var startTime = DateTime.UtcNow;
+        startTime = new DateTime(startTime.Year, startTime.Month, startTime.Day, startTime.Hour, startTime.Minute, startTime.Second, DateTimeKind.Utc);
         var endTime = startTime.AddHours(16);
         var shipments = deliveries.Select((pin, index) => new
         {
@@ -241,8 +243,8 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
                         costPerKilometer = 1d,
                     },
                 },
-                globalStartTime = startTime.ToString("O"),
-                globalEndTime = endTime.ToString("O"),
+                globalStartTime = startTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+                globalEndTime = endTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
             },
             populateTransitionPolylines = true,
             searchMode = "CONSUME_ALL_AVAILABLE_TIME",
