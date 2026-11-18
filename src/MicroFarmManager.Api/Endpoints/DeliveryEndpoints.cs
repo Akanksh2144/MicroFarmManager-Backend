@@ -183,6 +183,186 @@ public static class DeliveryEndpoints
         .WithName("ListDeliveries")
         .RequirePermission("deliveries:view");
 
+        group.MapGet("/day-summary", async (
+            HttpContext http,
+            [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] ICallerContext caller,
+            [FromServices] IPermissionChecker permissions,
+            DateOnly? date,
+            Guid? driverUserId,
+            Guid? facilityId,
+            CancellationToken cancellationToken) =>
+        {
+            if (caller.UserId is not { } userId)
+            {
+                return Results.Unauthorized();
+            }
+
+            var isDispatcher = await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken).ConfigureAwait(false);
+            var driverId = driverUserId ?? userId;
+            if (driverId != userId && !isDispatcher)
+            {
+                return Results.Problem(
+                    title: "Forbidden",
+                    detail: "You can only view your own trip summary.",
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);
+            if (facilityId is { } requestedFacility && !scope.Allows(requestedFacility))
+            {
+                return FacilityAccess.Denied();
+            }
+
+            var day = date ?? await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
+            var orgId = tenant.FarmId.Value;
+
+            await using var command = dataSource.CreateCommand("""
+                select o.id, o.status::text, o.assigned_driver_user_id,
+                       o.delivery_started_at, o.delivered_at, o.delivery_leg_meters,
+                       attempt.outcome
+                from public.sales_orders o
+                left join lateral (
+                    select a.outcome
+                    from public.delivery_attempts a
+                    where a.sales_order_id = o.id and a.organization_id = o.organization_id
+                    order by a.created_at desc
+                    limit 1
+                ) attempt on true
+                where o.organization_id = @org_id
+                  and o.target_delivery_date = @day
+                  and (@all_facilities or o.facility_id = any(@facility_ids))
+                  and (@facility_id is null or o.facility_id = @facility_id)
+                  and (
+                        o.assigned_driver_user_id = @driver_id
+                     or exists (
+                            select 1 from public.delivery_attempts a
+                            where a.sales_order_id = o.id
+                              and a.organization_id = o.organization_id
+                              and a.driver_user_id = @driver_id)
+                  )
+                """);
+            command.Parameters.AddWithValue("org_id", orgId);
+            command.Parameters.AddWithValue("day", day);
+            command.Parameters.AddWithValue("all_facilities", scope.AllFacilities);
+            command.Parameters.Add(new NpgsqlParameter("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = scope.FacilityIds });
+            command.Parameters.AddTyped("facility_id", NpgsqlDbType.Uuid, facilityId);
+            command.Parameters.AddWithValue("driver_id", driverId);
+
+            var successful = 0;
+            var failed = 0;
+            var skipped = 0;
+            var openAssigned = 0;
+            long? plannedMeters = null;
+            DateTimeOffset? startedAt = null;
+            DateTimeOffset? endedAt = null;
+            var deliveredAt = new List<DateTimeOffset>();
+
+            await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    var status = reader.GetString(1);
+                    var assigned = reader.IsDBNull(2) ? (Guid?)null : reader.GetGuid(2);
+                    var started = reader.IsDBNull(3) ? (DateTimeOffset?)null : reader.GetFieldValue<DateTimeOffset>(3);
+                    var delivered = reader.IsDBNull(4) ? (DateTimeOffset?)null : reader.GetFieldValue<DateTimeOffset>(4);
+                    var meters = reader.IsDBNull(5) ? (int?)null : reader.GetInt32(5);
+                    var outcome = reader.IsDBNull(6) ? null : reader.GetString(6);
+
+                    if (assigned == driverId && meters is not null)
+                    {
+                        plannedMeters = (plannedMeters ?? 0) + meters.Value;
+                    }
+
+                    if (assigned == driverId && status is not ("delivered" or "cancelled"))
+                    {
+                        openAssigned++;
+                    }
+
+                    if (status == "delivered" && assigned == driverId)
+                    {
+                        successful++;
+                        if (delivered is { } at)
+                        {
+                            deliveredAt.Add(at);
+                            endedAt = endedAt is null || at > endedAt ? at : endedAt;
+                        }
+                    }
+
+                    if (outcome == "failed")
+                    {
+                        failed++;
+                    }
+                    else if (outcome == "skip" && status != "delivered" && assigned == driverId)
+                    {
+                        skipped++;
+                    }
+
+                    if (assigned == driverId && started is { } start)
+                    {
+                        startedAt = startedAt is null || start < startedAt ? start : startedAt;
+                    }
+                }
+            }
+
+            await using (var pickup = dataSource.CreateCommand("""
+                select min(picked_up_at)
+                from public.delivery_pickups
+                where organization_id = @org_id
+                  and driver_user_id = @driver_id
+                  and route_date = @day
+                  and (@all_facilities or facility_id = any(@facility_ids))
+                  and (@facility_id is null or facility_id = @facility_id)
+                """))
+            {
+                pickup.Parameters.AddWithValue("org_id", orgId);
+                pickup.Parameters.AddWithValue("driver_id", driverId);
+                pickup.Parameters.AddWithValue("day", day);
+                pickup.Parameters.AddWithValue("all_facilities", scope.AllFacilities);
+                pickup.Parameters.Add(new NpgsqlParameter("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = scope.FacilityIds });
+                pickup.Parameters.AddTyped("facility_id", NpgsqlDbType.Uuid, facilityId);
+                var picked = await pickup.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+                if (picked is DateTimeOffset pickupAt)
+                {
+                    startedAt = startedAt is null || pickupAt < startedAt ? pickupAt : startedAt;
+                }
+                else if (picked is DateTime pickupUtc)
+                {
+                    var pickupAtOffset = new DateTimeOffset(DateTime.SpecifyKind(pickupUtc, DateTimeKind.Utc));
+                    startedAt = startedAt is null || pickupAtOffset < startedAt ? pickupAtOffset : startedAt;
+                }
+            }
+
+            int? avgSeconds = null;
+            if (deliveredAt.Count >= 2)
+            {
+                deliveredAt.Sort();
+                long total = 0;
+                for (var i = 1; i < deliveredAt.Count; i++)
+                {
+                    total += (long)(deliveredAt[i] - deliveredAt[i - 1]).TotalSeconds;
+                }
+
+                avgSeconds = (int)Math.Round(total / (double)(deliveredAt.Count - 1));
+            }
+
+            return Results.Ok(new DeliveryDaySummaryResponse(
+                day,
+                driverId,
+                plannedMeters is null ? null : (int)Math.Min(plannedMeters.Value, int.MaxValue),
+                successful,
+                failed,
+                skipped,
+                avgSeconds,
+                startedAt,
+                endedAt,
+                Complete: openAssigned == 0 && (successful > 0 || failed > 0 || skipped > 0)));
+        })
+        .WithName("GetDeliveryDaySummary")
+        .RequirePermission("deliveries:view");
+
         group.MapGet("/drivers", async (
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
@@ -783,6 +963,19 @@ public sealed record DeliveryStopResponse(
     string? AttemptOutcome = null,
     string? AttemptReason = null,
     Guid? AttemptByUserId = null);
+
+/// <summary>Post-run rollup for one driver on one calendar day. Distance is planned RO legs.</summary>
+public sealed record DeliveryDaySummaryResponse(
+    DateOnly Date,
+    Guid DriverUserId,
+    int? PlannedMeters,
+    int Successful,
+    int Failed,
+    int Skipped,
+    int? AvgSecondsBetweenStops,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset? EndedAt,
+    bool Complete);
 
 public sealed record DriverResponse(Guid UserId, string Name);
 
