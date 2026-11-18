@@ -49,10 +49,10 @@ public interface IGoogleRoutes
 
     /// <summary>
     /// Single-vehicle Route Optimization for the full set of delivery pins.
-    /// The vehicle starts at <paramref name="start"/> and must end at <paramref name="end"/> (farm pickup).
-    /// <paramref name="deliveries"/> indexes become <see cref="TourPath.VisitOrder"/>.
+    /// The vehicle starts at <paramref name="start"/> (farm pickup) and ends at the last delivery
+    /// (open tour — no return to hub). <paramref name="deliveries"/> indexes become <see cref="TourPath.VisitOrder"/>.
     /// </summary>
-    Task<TourPath> OptimizeTourAsync(GeoPoint start, GeoPoint end, IReadOnlyList<GeoPoint> deliveries, CancellationToken cancellationToken);
+    Task<TourPath> OptimizeTourAsync(GeoPoint start, IReadOnlyList<GeoPoint> deliveries, CancellationToken cancellationToken);
 
     /// <summary>The driving road through these places, in the order given. An encoded overview polyline.</summary>
     Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken);
@@ -206,7 +206,6 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
 
     public async Task<TourPath> OptimizeTourAsync(
         GeoPoint start,
-        GeoPoint end,
         IReadOnlyList<GeoPoint> deliveries,
         CancellationToken cancellationToken)
     {
@@ -227,6 +226,7 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             },
             penaltyCost = 1_000_000d,
         }).ToArray();
+        // Omit endLocation so the solver ends at the last delivery (open tour).
         var payload = new
         {
             model = new
@@ -238,7 +238,6 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
                     {
                         label = "driver",
                         startLocation = new { latitude = start.Latitude, longitude = start.Longitude },
-                        endLocation = new { latitude = end.Latitude, longitude = end.Longitude },
                         costPerKilometer = 1d,
                     },
                 },
@@ -337,8 +336,7 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             }
         }
 
-        // transitions are start→first … last→end (pickup). Keep one leg per visit for stop timing;
-        // the final return-to-pickup leg stays in the overview polyline only.
+        // Open tour: transitions are start→first … previous→last (no return-to-hub). Trim any extra.
         while (legs.Count > visitOrder.Count)
         {
             legs.RemoveAt(legs.Count - 1);
@@ -373,7 +371,6 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             {
                 var ordered = new List<GeoPoint> { start };
                 ordered.AddRange(visitOrder.Select(index => deliveries[index]));
-                ordered.Add(end);
                 overview = await TraceAsync(ordered, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
