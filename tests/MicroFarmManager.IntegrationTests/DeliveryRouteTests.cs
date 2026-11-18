@@ -46,11 +46,9 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
 
         var tour = factory.GoogleRoutes.Tours.Last();
         Assert.Equal(24, tour.Deliveries.Count);
-        // Origin and destination are both the farm pickup (return to hub).
+        // Open tour: start at farm pickup; solver ends at the last delivery (no endLocation).
         Assert.Equal(0, tour.Start.Latitude, 3);
         Assert.Equal(77.5, tour.Start.Longitude, 3);
-        Assert.Equal(0, tour.End.Latitude, 3);
-        Assert.Equal(77.5, tour.End.Longitude, 3);
 
         var sequences = ordered.GetProperty("stops").EnumerateArray().ToDictionary(s => s.GetProperty("id").GetGuid(), s => s.GetProperty("sequence").GetInt32());
         Assert.Equal(ids.Count, sequences.Count);
@@ -93,8 +91,10 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.Equal(toursBefore, factory.GoogleRoutes.Tours.Count);
         Assert.Equal(drivesBefore + 1, factory.GoogleRoutes.Drives.Count);
         var drive = factory.GoogleRoutes.Drives.Last();
-        Assert.Single(drive.Waypoints);
-        Assert.Equal(0, drive.Destination.Latitude, 3);
+        Assert.Empty(drive.Waypoints);
+        Assert.Equal(0, drive.Origin.Latitude, 3);
+        Assert.Equal(77.5, drive.Origin.Longitude, 3);
+        Assert.Equal(1, drive.Destination.Latitude, 3);
         Assert.Equal(77.5, drive.Destination.Longitude, 3);
     }
 
@@ -129,8 +129,8 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.Equal(toursBefore + 1, factory.GoogleRoutes.Tours.Count);
         var tour = factory.GoogleRoutes.Tours.Last();
         Assert.Equal(25, tour.Deliveries.Count);
-        Assert.Equal(0, tour.End.Latitude, 3);
-        Assert.Equal(77.5, tour.End.Longitude, 3);
+        Assert.Equal(0, tour.Start.Latitude, 3);
+        Assert.Equal(77.5, tour.Start.Longitude, 3);
     }
 
     [IntegrationFact]
@@ -354,8 +354,7 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         var tour = factory.GoogleRoutes.Tours.Last();
         Assert.Equal(17.44, tour.Start.Latitude, 3);
         Assert.Equal(78.35, tour.Start.Longitude, 3);
-        Assert.Equal(17.44, tour.End.Latitude, 3);
-        Assert.Equal(78.35, tour.End.Longitude, 3);
+        Assert.Equal(2, tour.Deliveries.Count);
 
         var marked = await driver.PostExpectingAsync("/api/v1/deliveries/pickup", new { date = day }, HttpStatusCode.OK);
         Assert.True(marked.GetProperty("pickedUp").GetBoolean());
