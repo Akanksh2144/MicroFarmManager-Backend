@@ -68,8 +68,23 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
         return Task.FromResult(new TourPath(order, legs, overview));
     }
 
-    public Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken) =>
-        Task.FromResult(Encode(points));
+    public Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    {
+        // Dense enough that Ops paintedRoad accepts the overview (more vertices than pins).
+        var dense = new List<GeoPoint>();
+        for (var i = 0; i < points.Count; i++)
+        {
+            dense.Add(points[i]);
+            if (i < points.Count - 1)
+            {
+                dense.Add(new GeoPoint(
+                    (points[i].Latitude + points[i + 1].Latitude) / 2,
+                    (points[i].Longitude + points[i + 1].Longitude) / 2));
+            }
+        }
+
+        return Task.FromResult(Encode(dense));
+    }
 
     private static string Encode(IReadOnlyList<GeoPoint> points)
     {
