@@ -143,9 +143,10 @@ public sealed class RazorpayClient(HttpClient http) : IRazorpayClient
             ["receipt"] = receipt,
             ["notes"] = notes,
         };
+        // Razorpay Orders use payment_capture (0|1), not a "capture" string.
         if (capture is not null)
         {
-            body["capture"] = capture;
+            body["payment_capture"] = capture is "automatic" or "1" or "true" ? 1 : 0;
         }
 
         using var document = await SendAsync(credentials, HttpMethod.Post, "orders", body, cancellationToken);
