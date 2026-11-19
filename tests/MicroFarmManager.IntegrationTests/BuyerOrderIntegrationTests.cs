@@ -215,15 +215,11 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
             HttpMethod.Patch, $"/api/v1/customers/{shop.CustomerId}/locations/{shop.CustomerLocationId}", new { paymentTerms = "prepaid" }, HttpStatusCode.OK);
         var connected = await shop.Farm.Client.SendExpectingAsync(
             HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
-        var waiting = (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}")).GetProperty("payment");
-        Assert.False(waiting.GetProperty("onlinePayment").GetBoolean());
-        var held = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
-        await buyer.PostExpectingAsync($"{Orders}/{held.Id()}/payment", new { provider = "razorpay" }, HttpStatusCode.Conflict);
-
-        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+        // Connected keys unlock online pay; webhook proof is only a status signal.
         var payment = (await buyer.GetExpectingOkAsync($"/api/v1/buyer/farms/{shop.Farm.OrganizationId}/catalog?locationId={shop.LocationId}")).GetProperty("payment");
         Assert.Equal("prepay", payment.Text("mode"));
         Assert.True(payment.GetProperty("onlinePayment").GetBoolean());
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
 
         var order = await PlaceAsync(buyer, OrderBody(shop, quantity: 4), Guid.NewGuid(), HttpStatusCode.Created);
         Assert.Equal("prepay", order.Text("paymentMode"));

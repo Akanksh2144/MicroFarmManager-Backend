@@ -93,6 +93,14 @@ public static partial class RazorpayEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
+            if (GatewayMode.IsTestRazorpayKeyId(keyId)
+                && !await GatewayMode.PaymentsSandboxAsync(dataSource, orgId, cancellationToken))
+            {
+                return EndpointHelpers.Invalid(
+                    "keyId",
+                    "Use live keys on this farm. Test keys only work on a sandbox farm.");
+            }
+
             try
             {
                 await razorpay.VerifyKeysAsync(new RazorpayCredentials(keyId, keySecret), cancellationToken);
@@ -111,9 +119,10 @@ public static partial class RazorpayEndpoints
             // Reconnecting with the same key keeps the webhook secret already
             // pasted into the Razorpay dashboard working.
             var previous = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
+            var keyChanged = previous is not null && previous.KeyId != keyId;
             string webhookSecret;
             DateTimeOffset? verifiedAt = null;
-            if (previous is not null && previous.KeyId == keyId && TryOpen(secrets, previous.WebhookSecret, WebhookSecretContext(orgId)) is { } kept)
+            if (previous is not null && !keyChanged && TryOpen(secrets, previous.WebhookSecret, WebhookSecretContext(orgId)) is { } kept)
             {
                 webhookSecret = kept;
                 verifiedAt = previous.WebhookVerifiedAt;
@@ -126,8 +135,13 @@ public static partial class RazorpayEndpoints
             try
             {
                 await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-                await using var cmd = conn.CreateCommand();
-                cmd.CommandText = """
+                await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+                if (keyChanged)
+                {
+                    await GatewayMode.CancelOpenLinksAsync(conn, tx, orgId, GatewayPayments.Razorpay, cancellationToken);
+                }
+
+                await using var cmd = new NpgsqlCommand("""
                     insert into public.integration_connections
                         (organization_id, provider, shop_domain, shop_name, facility_id, credential_type, client_id,
                          access_token_ciphertext, api_secret_ciphertext, webhook_secret_ciphertext, auto_confirm,
@@ -148,10 +162,10 @@ public static partial class RazorpayEndpoints
                         granted_scopes = null,
                         webhook_verified_at = excluded.webhook_verified_at,
                         last_error = null
-                    """;
+                    """, conn, tx);
                 cmd.Parameters.AddWithValue("org_id", orgId);
                 cmd.Parameters.AddWithValue("key_id", keyId);
-                cmd.Parameters.AddWithValue("name", keyId.StartsWith("rzp_live_", StringComparison.Ordinal) ? "Razorpay (live)" : "Razorpay (test)");
+                cmd.Parameters.AddWithValue("name", GatewayMode.IsLiveKeyId(keyId) ? "Razorpay (live)" : "Razorpay (test)");
                 cmd.Parameters.AddWithValue("facility_id", facilityId.Value);
                 cmd.Parameters.AddWithValue("credential_type", CredentialType);
                 cmd.Parameters.AddWithValue("secret", secrets.Seal(keySecret, KeySecretContext(orgId)));
@@ -159,6 +173,7 @@ public static partial class RazorpayEndpoints
                 cmd.Parameters.AddTyped("verified_at", NpgsqlDbType.TimestampTz, verifiedAt);
                 cmd.Parameters.AddTyped("created_by", NpgsqlDbType.Uuid, OrganizationAuthorization.CallerId(user));
                 await cmd.ExecuteNonQueryAsync(cancellationToken);
+                await tx.CommitAsync(cancellationToken);
             }
             catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
             {
@@ -272,6 +287,7 @@ public static partial class RazorpayEndpoints
 
             GatewayPayments.Outcome? outcome = null;
             Guid? orderId = null;
+            var awaitLink = false;
             await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
             await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
             {
@@ -300,7 +316,20 @@ public static partial class RazorpayEndpoints
                 {
                     try
                     {
-                        (outcome, orderId) = await HandleEventAsync(conn, tx, connection.OrganizationId, eventType, payload, cancellationToken);
+                        var handled = await HandleEventAsync(conn, tx, connection.OrganizationId, eventType, payload, cancellationToken);
+                        outcome = handled.Outcome;
+                        orderId = handled.OrderId;
+                        awaitLink = handled.AwaitLink;
+                        if (awaitLink && eventId is not null)
+                        {
+                            // Let Razorpay retry until the local payment_links row exists.
+                            await using var forget = new NpgsqlCommand("""
+                                delete from public.payment_webhook_events
+                                where provider = 'razorpay' and event_id = @event_id
+                                """, conn, tx);
+                            forget.Parameters.AddWithValue("event_id", eventId.Length > 100 ? eventId[..100] : eventId);
+                            await forget.ExecuteNonQueryAsync(cancellationToken);
+                        }
                     }
                     catch (JsonException exception)
                     {
@@ -310,6 +339,11 @@ public static partial class RazorpayEndpoints
                 }
 
                 await tx.CommitAsync(cancellationToken);
+            }
+
+            if (awaitLink)
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             }
 
             if (outcome is not null && orderId is { } id)
@@ -349,7 +383,9 @@ public static partial class RazorpayEndpoints
     public static bool IsValidCheckoutSignature(string orderId, string paymentId, string? signature, string keySecret) =>
         IsValidSignature(Encoding.UTF8.GetBytes($"{orderId}|{paymentId}"), signature, keySecret);
 
-    private static async Task<(GatewayPayments.Outcome?, Guid?)> HandleEventAsync(
+    private sealed record HandleResult(GatewayPayments.Outcome? Outcome, Guid? OrderId, bool AwaitLink);
+
+    private static async Task<HandleResult> HandleEventAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         Guid organizationId,
@@ -359,7 +395,7 @@ public static partial class RazorpayEndpoints
     {
         if (!payload.TryGetProperty("payload", out var inner) || inner.ValueKind != JsonValueKind.Object)
         {
-            return (null, null);
+            return new(null, null, false);
         }
 
         var payment = Entity(inner, "payment") is { } p ? RazorpayJson.ParsePayment(p) : null;
@@ -371,11 +407,16 @@ public static partial class RazorpayEndpoints
         {
             if (Entity(inner, "payment_link") is not { } entity)
             {
-                return (null, null);
+                return new(null, null, false);
             }
 
             var parsed = RazorpayJson.ParseLink(entity);
             link = await GatewayPayments.FindByExternalIdAsync(conn, tx, organizationId, GatewayPayments.Razorpay, parsed.Id, cancellationToken);
+            if (link is null)
+            {
+                return new(null, null, true);
+            }
+
             status = parsed.Status;
             amountPaid = parsed.AmountPaid;
         }
@@ -385,27 +426,27 @@ public static partial class RazorpayEndpoints
             var razorpayOrderId = order?.Id ?? payment?.OrderId;
             if (razorpayOrderId is null)
             {
-                return (null, null);
+                return new(null, null, false);
             }
 
             link = await GatewayPayments.FindByExternalIdAsync(conn, tx, organizationId, GatewayPayments.Razorpay, razorpayOrderId, cancellationToken);
-            if (link is null || link.Kind != GatewayPayments.CheckoutKind)
+            if (link is null)
             {
-                return (null, null);
+                return new(null, null, true);
+            }
+
+            if (link.Kind != GatewayPayments.CheckoutKind)
+            {
+                return new(null, null, false);
             }
 
             amountPaid = order?.AmountPaid ?? 0;
             status = eventType == "order.paid" ? "paid" : link.Status;
         }
 
-        if (link is null)
-        {
-            return (null, null);
-        }
-
         var outcome = await GatewayPayments.ApplyAsync(
             conn, tx, link, status, amountPaid, GatewayPayments.Captured(payment is null ? [] : [payment]), cancellationToken);
-        return (outcome, link.SalesOrderId);
+        return new(outcome, link.SalesOrderId, false);
     }
 
     private static JsonElement? Entity(JsonElement payload, string name) =>

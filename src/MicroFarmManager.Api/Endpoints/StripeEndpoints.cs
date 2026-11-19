@@ -87,6 +87,14 @@ public static partial class StripeEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
+            if (GatewayMode.IsTestStripeSecret(secretKey)
+                && !await GatewayMode.PaymentsSandboxAsync(dataSource, orgId, cancellationToken))
+            {
+                return EndpointHelpers.Invalid(
+                    "secretKey",
+                    "Use live keys on this farm. Test keys only work on a sandbox farm.");
+            }
+
             StripeAccount account;
             try
             {
@@ -109,6 +117,7 @@ public static partial class StripeEndpoints
             }
 
             var previous = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
+            var accountChanged = previous is not null && previous.AccountId != account.Id;
             var connectionId = previous?.Id ?? Guid.NewGuid();
             StripeWebhookEndpoint endpoint;
             try
@@ -132,8 +141,13 @@ public static partial class StripeEndpoints
             try
             {
                 await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-                await using var cmd = conn.CreateCommand();
-                cmd.CommandText = """
+                await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+                if (accountChanged)
+                {
+                    await GatewayMode.CancelOpenLinksAsync(conn, tx, orgId, GatewayPayments.Stripe, cancellationToken);
+                }
+
+                await using var cmd = new NpgsqlCommand("""
                     insert into public.integration_connections
                         (id, organization_id, provider, shop_domain, shop_name, facility_id, credential_type, client_id,
                          access_token_ciphertext, api_secret_ciphertext, webhook_secret_ciphertext, webhook_endpoint_id,
@@ -155,7 +169,7 @@ public static partial class StripeEndpoints
                         granted_scopes = null,
                         webhook_verified_at = null,
                         last_error = null
-                    """;
+                    """, conn, tx);
                 cmd.Parameters.AddWithValue("id", connectionId);
                 cmd.Parameters.AddWithValue("org_id", orgId);
                 cmd.Parameters.AddWithValue("account_id", account.Id);
@@ -167,6 +181,7 @@ public static partial class StripeEndpoints
                 cmd.Parameters.AddWithValue("endpoint_id", endpoint.Id);
                 cmd.Parameters.AddTyped("created_by", NpgsqlDbType.Uuid, OrganizationAuthorization.CallerId(user));
                 await cmd.ExecuteNonQueryAsync(cancellationToken);
+                await tx.CommitAsync(cancellationToken);
             }
             catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
             {
@@ -267,6 +282,7 @@ public static partial class StripeEndpoints
 
             GatewayPayments.Outcome? outcome = null;
             Guid? orderId = null;
+            var awaitLink = false;
             await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
             await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
             {
@@ -295,7 +311,19 @@ public static partial class StripeEndpoints
                 {
                     try
                     {
-                        (outcome, orderId) = await HandleEventAsync(conn, tx, connection.OrganizationId, eventType, payload, cancellationToken);
+                        var handled = await HandleEventAsync(conn, tx, connection.OrganizationId, eventType, payload, cancellationToken);
+                        outcome = handled.Outcome;
+                        orderId = handled.OrderId;
+                        awaitLink = handled.AwaitLink;
+                        if (awaitLink && eventId is not null)
+                        {
+                            await using var forget = new NpgsqlCommand("""
+                                delete from public.payment_webhook_events
+                                where provider = 'stripe' and event_id = @event_id
+                                """, conn, tx);
+                            forget.Parameters.AddWithValue("event_id", eventId.Length > 100 ? eventId[..100] : eventId);
+                            await forget.ExecuteNonQueryAsync(cancellationToken);
+                        }
                     }
                     catch (JsonException exception)
                     {
@@ -305,6 +333,11 @@ public static partial class StripeEndpoints
                 }
 
                 await tx.CommitAsync(cancellationToken);
+            }
+
+            if (awaitLink)
+            {
+                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             }
 
             if (outcome is not null && orderId is { } id)
@@ -428,7 +461,9 @@ public static partial class StripeEndpoints
         return ($"{baseUrl}?result=paid{suffix}", $"{baseUrl}?result=cancelled{suffix}");
     }
 
-    private static async Task<(GatewayPayments.Outcome?, Guid?)> HandleEventAsync(
+    private sealed record HandleResult(GatewayPayments.Outcome? Outcome, Guid? OrderId, bool AwaitLink);
+
+    private static async Task<HandleResult> HandleEventAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         Guid organizationId,
@@ -441,19 +476,19 @@ public static partial class StripeEndpoints
             || !data.TryGetProperty("object", out var entity)
             || entity.ValueKind != JsonValueKind.Object)
         {
-            return (null, null);
+            return new(null, null, false);
         }
 
         var session = StripeJson.ParseSession(entity);
         var link = await GatewayPayments.FindByExternalIdAsync(conn, tx, organizationId, GatewayPayments.Stripe, session.Id, cancellationToken);
         if (link is null)
         {
-            return (null, null);
+            return new(null, null, true);
         }
 
         var status = eventType == "checkout.session.async_payment_failed" ? "expired" : session.LinkStatus;
         var outcome = await GatewayPayments.ApplyAsync(conn, tx, link, status, session.AmountPaid, session.Payments, cancellationToken);
-        return (outcome, link.SalesOrderId);
+        return new(outcome, link.SalesOrderId, false);
     }
 
     private static async Task<object> StatusAsync(

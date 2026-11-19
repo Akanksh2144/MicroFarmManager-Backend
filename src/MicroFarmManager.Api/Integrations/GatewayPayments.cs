@@ -45,7 +45,8 @@ public static class GatewayPayments
         string Status,
         DateTimeOffset? ExpiresAt,
         DateTimeOffset? PaidAt,
-        DateTimeOffset CreatedAt)
+        DateTimeOffset CreatedAt,
+        bool? GatewayLive)
     {
         public bool IsOpen => Status is "created" or "partially_paid" && (ExpiresAt is null || ExpiresAt > DateTimeOffset.UtcNow);
 
@@ -64,6 +65,7 @@ public static class GatewayPayments
             expiresAt = ExpiresAt,
             paidAt = PaidAt,
             createdAt = CreatedAt,
+            gatewayLive = GatewayLive,
         };
     }
 
@@ -71,7 +73,7 @@ public static class GatewayPayments
 
     public const string LinkColumns = """
         id, organization_id, sales_order_id, connection_id, provider, kind, external_id, short_url,
-        amount, amount_paid, currency, status, expires_at, paid_at, created_at
+        amount, amount_paid, currency, status, expires_at, paid_at, created_at, gateway_live
         """;
 
     public static LinkRow ReadLink(NpgsqlDataReader reader) => new(
@@ -89,7 +91,8 @@ public static class GatewayPayments
         reader.GetString(11),
         reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12),
         reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
-        reader.GetFieldValue<DateTimeOffset>(14));
+        reader.GetFieldValue<DateTimeOffset>(14),
+        reader.IsDBNull(15) ? null : reader.GetBoolean(15));
 
     public static async Task<LinkRow?> FindByExternalIdAsync(
         NpgsqlConnection conn,
@@ -172,6 +175,7 @@ public static class GatewayPayments
         var recorded = 0;
         var capturedTotal = 0m;
         var gateway = DisplayName(link.Provider);
+        var testPrefix = link.GatewayLive is false ? "Test payment via " : "";
         foreach (var payment in payments)
         {
             capturedTotal += payment.Amount;
@@ -179,16 +183,17 @@ public static class GatewayPayments
                 insert into public.payments
                     (organization_id, customer_id, sales_order_id, payment_number, payment_method, status, currency, amount,
                      amount_allocated, payment_date, gateway_provider, gateway_transaction_id, gateway_fee,
-                     reference_number, notes)
+                     reference_number, notes, gateway_live)
                 select so.organization_id, so.customer_id, so.id, @number, @method::public.payment_method_type, 'succeeded',
                        @currency, @amount, 0, (now() at time zone coalesce(nullif(org.timezone, ''), 'UTC'))::date, @provider, @transaction_id, @fee,
                        so.order_number,
                        case
-                           when so.app_scope = 'shiso' then 'Paid in Shiso with ' || @gateway
-                           when so.app_scope = 'branded' then 'Paid in the farm app with ' || @gateway
-                           when @checkout then 'Paid in Tatsoi with ' || @gateway
-                           else 'Paid by ' || @gateway || ' payment link'
-                       end
+                           when so.app_scope = 'shiso' then @test_prefix || 'Paid in Shiso with ' || @gateway
+                           when so.app_scope = 'branded' then @test_prefix || 'Paid in the farm app with ' || @gateway
+                           when @checkout then @test_prefix || 'Paid in Tatsoi with ' || @gateway
+                           else @test_prefix || 'Paid by ' || @gateway || ' payment link'
+                       end,
+                       @gateway_live
                 from public.sales_orders so
                 join public.organizations org on org.id = so.organization_id
                 where so.id = @order_id and so.organization_id = @org_id
@@ -207,7 +212,9 @@ public static class GatewayPayments
             insert.Parameters.AddWithValue("transaction_id", payment.Id);
             insert.Parameters.AddWithValue("fee", payment.Fee);
             insert.Parameters.AddWithValue("gateway", gateway);
+            insert.Parameters.AddWithValue("test_prefix", testPrefix);
             insert.Parameters.AddWithValue("checkout", link.Kind == CheckoutKind);
+            insert.Parameters.AddTyped("gateway_live", NpgsqlDbType.Boolean, link.GatewayLive);
             insert.Parameters.AddWithValue("order_id", link.SalesOrderId);
             insert.Parameters.AddWithValue("org_id", link.OrganizationId);
             recorded += await insert.ExecuteNonQueryAsync(cancellationToken);
@@ -291,14 +298,15 @@ public static class GatewayPayments
         string currency,
         DateTimeOffset? expiresAt,
         Guid? createdBy,
+        bool gatewayLive,
         CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand($"""
             insert into public.payment_links
                 (organization_id, sales_order_id, connection_id, provider, kind, external_id, short_url,
-                 amount, amount_paid, currency, status, expires_at, created_by)
+                 amount, amount_paid, currency, status, expires_at, created_by, gateway_live)
             values (@org_id, @order_id, @connection_id, @provider, @kind, @external_id, @short_url,
-                    @amount, 0, @currency, 'created', @expires_at, @created_by)
+                    @amount, 0, @currency, 'created', @expires_at, @created_by, @gateway_live)
             returning {LinkColumns}
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", organizationId);
@@ -312,6 +320,7 @@ public static class GatewayPayments
         cmd.Parameters.AddWithValue("currency", currency);
         cmd.Parameters.AddTyped("expires_at", NpgsqlDbType.TimestampTz, expiresAt);
         cmd.Parameters.AddTyped("created_by", NpgsqlDbType.Uuid, createdBy);
+        cmd.Parameters.AddWithValue("gateway_live", gatewayLive);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         return ReadLink(reader);
