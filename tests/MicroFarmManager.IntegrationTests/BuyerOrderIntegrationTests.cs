@@ -428,6 +428,7 @@ public sealed class BuyerOrderIntegrationTests(ApiFactory factory)
     private async Task<Shop> ShopAsync(string label)
     {
         var farm = await factory.CreateFarmAsync(label);
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         await farm.Client.PostExpectingAsync("/api/v1/delivery-zones", new
         {
             name = "West Hyderabad",

@@ -17,6 +17,7 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     public async Task ConnectingChecksKeysAndKeepsTheSecretEncrypted()
     {
         var farm = await factory.CreateFarmAsync("rzp-connect");
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         var keyId = FakeRazorpayClient.NewKeyId();
 
         await farm.Client.SendExpectingAsync(HttpMethod.Put, Path, new { keyId = "key_123", keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.BadRequest);
@@ -44,6 +45,7 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
         Assert.NotEqual(webhookSecret, rotated.Text("webhookSecret"));
 
         var other = await factory.CreateFarmAsync("rzp-other");
+        await ApiFactory.EnablePaymentsSandboxAsync(other.OrganizationId);
         await other.Client.SendExpectingAsync(HttpMethod.Put, Path, new { keyId, keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.Conflict);
 
         await farm.Client.SendExpectingAsync(HttpMethod.Delete, Path, null, HttpStatusCode.NoContent);
@@ -203,14 +205,15 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
 
         // Simulate a webhook for a link id that is not local yet.
         var ghostId = "plink_ghost_" + Guid.NewGuid().ToString("N")[..8];
-        var payment = factory.Razorpay.PayLink(externalId);
-        var body = LinkPaidEvent(ghostId, payment);
+        var ghostPay = new RazorpayPayment("pay_ghost", 450m, "INR", "captured", "upi", 0m, null);
+        var body = LinkPaidEvent(ghostId, ghostPay);
         using var anonymous = factory.CreateClient();
         Assert.Equal(HttpStatusCode.ServiceUnavailable, await PostWebhookAsync(anonymous, connectionId, body, $"evt_{Guid.NewGuid():N}", secret));
         Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
             "select count(*) from public.payment_webhook_events where organization_id = @id", farm.OrganizationId));
 
-        var realBody = LinkPaidEvent(externalId, payment);
+        var paid = factory.Razorpay.PayLink(externalId);
+        var realBody = LinkPaidEvent(externalId, paid);
         Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, realBody, $"evt_{Guid.NewGuid():N}", secret));
         Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>(
             "select payment_status::text from public.sales_orders where id = @id", orderId));
@@ -226,6 +229,7 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
 
     private static async Task<(string Secret, Guid ConnectionId)> ConnectAsync(TestFarm farm)
     {
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         var status = await farm.Client.SendExpectingAsync(
             HttpMethod.Put, Path, new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
         return (status.Text("webhookSecret"), await ConnectionIdAsync(farm));

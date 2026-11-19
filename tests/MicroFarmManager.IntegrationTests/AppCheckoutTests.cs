@@ -327,6 +327,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     private async Task<Shop> ShopAsync(string label, string scope)
     {
         var farm = await factory.CreateFarmAsync(label);
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         var cropId = await farm.CreateCropAsync();
         var productId = await farm.CreateProductAsync(cropId, "Amaranth", 100m);
         await IntegrationDatabase.ExecuteAsync("""
