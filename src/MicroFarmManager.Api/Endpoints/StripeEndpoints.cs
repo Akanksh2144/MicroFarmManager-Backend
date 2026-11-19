@@ -297,6 +297,13 @@ public static partial class StripeEndpoints
                 var fresh = true;
                 if (eventId is not null)
                 {
+                    // Savepoint so an early webhook can drop the event row without DELETE
+                    // (mfm_api has no delete on this append-only table).
+                    await using (var mark = new NpgsqlCommand("savepoint webhook_event", conn, tx))
+                    {
+                        await mark.ExecuteNonQueryAsync(cancellationToken);
+                    }
+
                     await using var seen = new NpgsqlCommand("""
                         insert into public.payment_webhook_events (provider, event_id, organization_id)
                         values ('stripe', @event_id, @org_id)
@@ -317,11 +324,7 @@ public static partial class StripeEndpoints
                         awaitLink = handled.AwaitLink;
                         if (awaitLink && eventId is not null)
                         {
-                            await using var forget = new NpgsqlCommand("""
-                                delete from public.payment_webhook_events
-                                where provider = 'stripe' and event_id = @event_id
-                                """, conn, tx);
-                            forget.Parameters.AddWithValue("event_id", eventId.Length > 100 ? eventId[..100] : eventId);
+                            await using var forget = new NpgsqlCommand("rollback to savepoint webhook_event", conn, tx);
                             await forget.ExecuteNonQueryAsync(cancellationToken);
                         }
                     }
