@@ -66,7 +66,8 @@ public interface IRazorpayClient
         string currency,
         string receipt,
         IReadOnlyDictionary<string, string> notes,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        string? capture = null);
 
     Task<RazorpayOrder> GetOrderAsync(RazorpayCredentials credentials, string orderId, CancellationToken cancellationToken);
 
@@ -132,15 +133,22 @@ public sealed class RazorpayClient(HttpClient http) : IRazorpayClient
         string currency,
         string receipt,
         IReadOnlyDictionary<string, string> notes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? capture = null)
     {
-        using var document = await SendAsync(credentials, HttpMethod.Post, "orders", new
+        var body = new Dictionary<string, object?>
         {
-            amount = RazorpayAmounts.ToMinor(amount),
-            currency,
-            receipt,
-            notes,
-        }, cancellationToken);
+            ["amount"] = RazorpayAmounts.ToMinor(amount),
+            ["currency"] = currency,
+            ["receipt"] = receipt,
+            ["notes"] = notes,
+        };
+        if (capture is not null)
+        {
+            body["capture"] = capture;
+        }
+
+        using var document = await SendAsync(credentials, HttpMethod.Post, "orders", body, cancellationToken);
         return RazorpayJson.ParseOrder(document.RootElement);
     }
 

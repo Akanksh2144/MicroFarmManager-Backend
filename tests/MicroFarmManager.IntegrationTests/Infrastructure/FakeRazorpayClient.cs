@@ -13,6 +13,8 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     private readonly ConcurrentDictionary<string, RazorpayOrder> _orders = new();
     private readonly ConcurrentDictionary<string, List<RazorpayPayment>> _orderPayments = new();
     private readonly ConcurrentDictionary<string, TimeSpan> _orderDelays = new();
+    private readonly ConcurrentDictionary<string, string> _receipts = new();
+    private int _failCreates;
 
     private static string NewId() => Guid.NewGuid().ToString("N")[..14];
 
@@ -42,6 +44,28 @@ public sealed class FakeRazorpayClient : IRazorpayClient
         _orderPayments.GetOrAdd(orderId, _ => []).Add(payment);
         return payment;
     }
+
+    /// <summary>The customer authenticated, and the payment is not captured yet.</summary>
+    public void AuthorizeOrder(string orderId)
+    {
+        var order = _orders[orderId];
+        _orders[orderId] = order with { Status = "attempted" };
+        _orderPayments.GetOrAdd(orderId, _ => []).Add(
+            new RazorpayPayment($"pay_{NewId()}", order.Amount, order.Currency, "authorized", "upi", 0m, orderId));
+    }
+
+    /// <summary>A capture for less than the order. The plan must not start.</summary>
+    public RazorpayPayment PayOrderShort(string orderId)
+    {
+        var order = _orders[orderId];
+        var paid = Math.Max(1m, order.Amount - 1m);
+        var payment = new RazorpayPayment($"pay_{NewId()}", paid, order.Currency, "captured", "upi", 0m, orderId);
+        _orders[orderId] = order with { Status = "paid", AmountPaid = paid };
+        _orderPayments.GetOrAdd(orderId, _ => []).Add(payment);
+        return payment;
+    }
+
+    public void FailNextOrder() => _failCreates++;
 
     public Task VerifyKeysAsync(RazorpayCredentials credentials, CancellationToken cancellationToken) =>
         credentials.KeySecret == ValidSecret
@@ -82,16 +106,30 @@ public sealed class FakeRazorpayClient : IRazorpayClient
         string currency,
         string receipt,
         IReadOnlyDictionary<string, string> notes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? capture = null)
     {
         Verify(credentials);
+        if (_failCreates > 0)
+        {
+            _failCreates--;
+            throw new RazorpayApiException("Razorpay could not create the order.");
+        }
+
         if (_orderDelays.TryGetValue(credentials.KeyId, out var delay))
         {
             await Task.Delay(delay, cancellationToken);
         }
 
+        var receiptKey = credentials.KeyId + ":" + receipt;
+        if (_receipts.TryGetValue(receiptKey, out var existing) && _orders.TryGetValue(existing, out var prior))
+        {
+            return prior;
+        }
+
         var order = new RazorpayOrder($"order_{NewId()}", amount, 0, currency, "created");
         _orders[order.Id] = order;
+        _receipts[receiptKey] = order.Id;
         return order;
     }
 

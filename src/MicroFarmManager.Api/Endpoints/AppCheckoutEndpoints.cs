@@ -1,5 +1,4 @@
 using System.Security.Claims;
-using System.Security.Cryptography;
 using System.Text.Json.Serialization;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Json;
@@ -61,6 +60,21 @@ public static class AppCheckoutEndpoints
             return;
         }
 
+        await using (var confirm = new NpgsqlCommand("""
+            update public.sales_orders
+            set status = 'confirmed'
+            where id = @order_id
+              and organization_id = @org_id
+              and app_scope in ('shiso', 'branded')
+              and status = 'draft'
+              and payment_status = 'paid'
+            """, conn, tx))
+        {
+            confirm.Parameters.AddWithValue("org_id", organizationId);
+            confirm.Parameters.AddWithValue("order_id", orderId);
+            await confirm.ExecuteNonQueryAsync(cancellationToken);
+        }
+
         await using var promote = new NpgsqlCommand("""
             update public.customer_subscription_purchases
             set status = 'awaiting_confirmation', updated_at = now()
@@ -71,11 +85,13 @@ public static class AppCheckoutEndpoints
                   select 1 from public.sales_orders so
                   where so.id = @order_id
                     and so.organization_id = @org_id
-                    and so.payment_status = 'paid')
+                    and so.payment_status = 'paid'
+                    and so.status <> 'cancelled')
             """, conn, tx);
         promote.Parameters.AddWithValue("org_id", organizationId);
         promote.Parameters.AddWithValue("order_id", orderId);
         await promote.ExecuteNonQueryAsync(cancellationToken);
+        await InsertBrandedPurchaseIfPaidAsync(conn, tx, organizationId, orderId, cancellationToken);
     }
 
     private static async Task<IResult> ShopAsync(
@@ -568,8 +584,18 @@ public static class AppCheckoutEndpoints
             try
             {
                 var remote = await razorpay.GetOrderAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                if (remote.Status != "paid")
+                {
+                    return Results.Accepted($"/api/v1/app/orders/{id}", ToResponse(placed, null));
+                }
+
+                if (remote.AmountPaid != link.Amount)
+                {
+                    return Conflict("The captured amount does not match this order.");
+                }
+
                 var captured = await razorpay.GetOrderPaymentsAsync(keys.Credentials, link.ExternalId, cancellationToken);
-                (status, amountPaid, payments) = (remote.Status == "paid" ? "paid" : link.Status, remote.AmountPaid, GatewayPayments.Captured(captured).ToList());
+                (status, amountPaid, payments) = ("paid", remote.AmountPaid, GatewayPayments.Captured(captured).ToList());
             }
             catch (RazorpayApiException)
             {
@@ -617,6 +643,12 @@ public static class AppCheckoutEndpoints
                         return Mismatch();
                     }
 
+                    if (intent.Purchase is not null && existing.AddressId != intent.AddressId
+                        && !await PaymentAttemptedAsync(conn, tx, existing, razorpay, dataSource, secrets, cancellationToken))
+                    {
+                        await UpdateAddressAsync(conn, tx, existing.Id, farm.Id, intent, address, cancellationToken);
+                    }
+
                     if (existing.Status == "cancelled")
                     {
                         return Conflict("This order is cancelled, so there is nothing to pay.");
@@ -638,6 +670,30 @@ public static class AppCheckoutEndpoints
                 }
                 else
                 {
+                    if (intent.Purchase is { } openCard)
+                    {
+                        await LockAsync(conn, tx, $"app_prepaid:{userId}:{farm.Id}:{openCard.VariantId}", cancellationToken);
+                        var openId = await ReusePrepaidAsync(
+                            conn, tx, userId, person, farm, address, intent, basket, openCard, razorpay, dataSource, secrets, cancellationToken);
+                        if (openId is { } reused)
+                        {
+                            orderId = reused;
+                            await LockAsync(conn, tx, $"app_pay:{reused}", cancellationToken);
+                            var reusedOrder = await LoadPlacedAsync(conn, tx, userId, reused, null, farm.Id, cancellationToken)
+                                ?? throw new InvalidOperationException("The open checkout could not be read back.");
+                            var opened = await EnsurePaymentAsync(
+                                conn, tx, reusedOrder, person, null, http, configuration, dataSource, secrets, razorpay, stripe, userId, cancellationToken);
+                            if (opened.Error is not null)
+                            {
+                                return opened.Error;
+                            }
+
+                            payment = opened.Payment;
+                            await tx.CommitAsync(cancellationToken);
+                            return Results.Ok(ToResponse(reusedOrder, payment));
+                        }
+                    }
+
                     await LockAsync(conn, tx, $"app_customer:{userId}:{farm.Id}", cancellationToken);
                     var customerId = await EnsureCustomerAsync(conn, tx, userId, person, farm, address, cancellationToken);
                     orderId = Guid.NewGuid();
@@ -786,7 +842,7 @@ public static class AppCheckoutEndpoints
         var provider = razorpayKeys is not null ? GatewayPayments.Razorpay : GatewayPayments.Stripe;
         var link = await FindOpenCheckoutAsync(conn, tx, order.OrganizationId, order.Id, provider, due, cancellationToken);
         var farmName = await FarmNameAsync(conn, tx, order.OrganizationId, cancellationToken);
-        var receipt = $"{Clip(order.Number, 33)}-{Convert.ToHexString(RandomNumberGenerator.GetBytes(3)).ToLowerInvariant()}";
+        var receipt = order.Id.ToString("N");
         var metadata = new Dictionary<string, string>
         {
             ["order_id"] = order.Id.ToString(),
@@ -801,7 +857,8 @@ public static class AppCheckoutEndpoints
                 RazorpayOrder created;
                 try
                 {
-                    created = await razorpay.CreateOrderAsync(keys.Credentials, due, order.Currency, receipt, metadata, cancellationToken);
+                    created = await razorpay.CreateOrderAsync(
+                        keys.Credentials, due, order.Currency, receipt, metadata, cancellationToken, capture: "automatic");
                 }
                 catch (RazorpayApiException exception)
                 {
@@ -920,7 +977,7 @@ public static class AppCheckoutEndpoints
                         delivery_instructions, delivery_latitude, delivery_longitude,
                         consumer_user_id, app_scope, client_request_id, internal_notes, updated_by_user_id)
                     values (
-                        @id, @org_id, @facility_id, @customer_id, @order_number, 'confirmed', 'pending',
+                        @id, @org_id, @facility_id, @customer_id, @order_number, @status::public.sales_order_status, 'pending',
                         @today, @delivery_date, @currency,
                         @subtotal, @discount, @tax, @total,
                         @recipient, @phone, @email,
@@ -929,6 +986,7 @@ public static class AppCheckoutEndpoints
                         @user_id, @scope, @request_id, @notes, @user_id)
                     """);
                 insert.Parameters.AddWithValue("id", orderId);
+                insert.Parameters.AddWithValue("status", intent.Method == "online" ? "draft" : "confirmed");
                 insert.Parameters.AddWithValue("org_id", farm.Id);
                 insert.Parameters.AddWithValue("facility_id", farm.FacilityId!.Value);
                 insert.Parameters.AddWithValue("customer_id", customerId);
@@ -975,10 +1033,10 @@ public static class AppCheckoutEndpoints
             await using var insert = EndpointHelpers.Sql(conn, tx, """
                 insert into public.sales_order_lines (
                     organization_id, sales_order_id, product_id, line_kind, line_number, product_name, product_sku,
-                    quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, discount_percent, updated_by_user_id)
+                    quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, discount_percent, notes, updated_by_user_id)
                 values (
                     @org_id, @order_id, @product_id, @kind, @line_number, @name, @sku,
-                    @quantity, @allocated, @price, @tax, @discount, @user_id)
+                    @quantity, @allocated, @price, @tax, @discount, @notes, @user_id)
                 """);
             insert.Parameters.AddWithValue("org_id", orgId);
             insert.Parameters.AddWithValue("order_id", orderId);
@@ -992,6 +1050,7 @@ public static class AppCheckoutEndpoints
             insert.Parameters.AddWithValue("price", line.Amounts.UnitPrice);
             insert.Parameters.AddWithValue("tax", line.Amounts.TaxRatePercent);
             insert.Parameters.AddWithValue("discount", line.Amounts.DiscountPercent);
+            insert.Parameters.AddTyped("notes", NpgsqlDbType.Text, line.Note);
             insert.Parameters.AddWithValue("user_id", userId);
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -1008,6 +1067,11 @@ public static class AppCheckoutEndpoints
         PurchaseDraft card,
         CancellationToken cancellationToken)
     {
+        if (card.Branded)
+        {
+            return;
+        }
+
         await using var insert = EndpointHelpers.Sql(conn, tx, """
             insert into public.customer_subscription_purchases (
                 organization_id, variant_id, customer_id, consumer_user_id, app_scope,
@@ -1215,6 +1279,27 @@ public static class AppCheckoutEndpoints
             }
         }
 
+        if (variantId is null)
+        {
+            await using var note = new NpgsqlCommand("""
+                select notes from public.sales_order_lines
+                where sales_order_id = @id and organization_id = @org_id and notes like 'branded-plan:%'
+                order by line_number
+                limit 1
+                """, conn, tx);
+            note.Parameters.AddWithValue("id", placed.Id);
+            note.Parameters.AddWithValue("org_id", placed.OrganizationId);
+            if (await note.ExecuteScalarAsync(cancellationToken) is string text
+                && TryParseBrandedNote(text, out var planId, out var boxes, out var grams, out var day, out var names))
+            {
+                variantId = planId;
+                weekday = day;
+                varieties = names;
+                _ = boxes;
+                _ = grams;
+            }
+        }
+
         return placed with
         {
             VariantId = variantId,
@@ -1276,10 +1361,358 @@ public static class AppCheckoutEndpoints
             var price = SellingPrice(product, farm.Today);
             var amounts = OrderAmounts.Line(line.Quantity, price, product.TaxRatePercent, 0m);
             var sku = string.IsNullOrWhiteSpace(product.Sku) ? "ITEM" : product.Sku.Trim();
-            priced.Add(new PricedLine(product.Id, SalesOrderLineKinds.Product, product.Name.Trim(), sku, line.Quantity, amounts));
+            priced.Add(new PricedLine(product.Id, SalesOrderLineKinds.Product, product.Name.Trim(), sku, line.Quantity, amounts, null));
         }
 
         return (null, WithFee(priced, BasketFee(farm, priced)));
+    }
+
+    private static async Task InsertBrandedPurchaseIfPaidAsync(
+        NpgsqlConnection conn, NpgsqlTransaction? tx, Guid organizationId, Guid orderId, CancellationToken cancellationToken)
+    {
+        string? note = null;
+        Guid? customerId = null;
+        Guid? userId = null;
+        var total = 0m;
+        var cancelled = false;
+        await using (var read = new NpgsqlCommand("""
+            select so.customer_id, so.consumer_user_id, so.total_amount, so.status = 'cancelled', l.notes
+            from public.sales_orders so
+            join public.sales_order_lines l
+              on l.sales_order_id = so.id and l.organization_id = so.organization_id and l.notes like 'branded-plan:%'
+            where so.id = @order_id and so.organization_id = @org_id and so.payment_status = 'paid'
+            order by l.line_number
+            limit 1
+            """, conn, tx))
+        {
+            read.Parameters.AddWithValue("order_id", orderId);
+            read.Parameters.AddWithValue("org_id", organizationId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return;
+            }
+
+            customerId = reader.GetGuid(0);
+            userId = reader.IsDBNull(1) ? null : reader.GetGuid(1);
+            total = reader.GetDecimal(2);
+            cancelled = reader.GetBoolean(3);
+            note = reader.GetString(4);
+        }
+
+        if (cancelled || customerId is null || !TryParseBrandedNote(note, out var planId, out var boxes, out var grams, out var day, out var varieties))
+        {
+            return;
+        }
+
+        await using var insert = new NpgsqlCommand("""
+            insert into public.branded_subscription_purchases (
+                organization_id, plan_id, customer_id, consumer_user_id, sales_order_id,
+                status, boxes_total, boxes_done, box_size_grams, delivery_weekday, varieties, paid_amount)
+            select @org_id, @plan_id, @customer_id, @user_id, @order_id,
+                   'awaiting_confirmation', @boxes, 0, @grams, @weekday, @varieties, @amount
+            where not exists (
+                select 1 from public.branded_subscription_purchases
+                where sales_order_id = @order_id)
+            """, conn, tx);
+        insert.Parameters.AddWithValue("org_id", organizationId);
+        insert.Parameters.AddWithValue("plan_id", planId);
+        insert.Parameters.AddWithValue("customer_id", customerId.Value);
+        insert.Parameters.AddTyped("user_id", NpgsqlDbType.Uuid, userId);
+        insert.Parameters.AddWithValue("order_id", orderId);
+        insert.Parameters.AddWithValue("boxes", boxes);
+        insert.Parameters.AddWithValue("grams", grams);
+        insert.Parameters.AddTyped("weekday", NpgsqlDbType.Smallint, day);
+        insert.Parameters.AddTyped("varieties", NpgsqlDbType.Array | NpgsqlDbType.Text, varieties);
+        insert.Parameters.AddWithValue("amount", total);
+        await insert.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task<Guid?> ReusePrepaidAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid userId,
+        Person person,
+        FarmContext farm,
+        SavedAddress address,
+        CheckoutIntent intent,
+        PricedBasket basket,
+        PurchaseDraft card,
+        IRazorpayClient razorpay,
+        NpgsqlDataSource dataSource,
+        SecretBox secrets,
+        CancellationToken cancellationToken)
+    {
+        Guid? openId = null;
+        decimal openTotal = 0m;
+        await using (var find = EndpointHelpers.Sql(conn, tx, """
+            select so.id, so.total_amount
+            from public.sales_orders so
+            where so.consumer_user_id = @user_id
+              and so.organization_id = @org_id
+              and so.app_scope = @scope
+              and so.status = 'draft'
+              and so.payment_status = 'pending'
+              and (
+                    exists (
+                        select 1 from public.customer_subscription_purchases p
+                        where p.sales_order_id = so.id and p.variant_id = @plan_id and p.status = 'awaiting_payment')
+                    or exists (
+                        select 1 from public.sales_order_lines l
+                        where l.sales_order_id = so.id and l.notes like @note || '%')
+                  )
+            order by so.created_at desc
+            limit 1
+            """))
+        {
+            find.Parameters.AddWithValue("user_id", userId);
+            find.Parameters.AddWithValue("org_id", farm.Id);
+            find.Parameters.AddWithValue("scope", intent.Scope);
+            find.Parameters.AddWithValue("plan_id", card.VariantId);
+            find.Parameters.AddWithValue("note", $"branded-plan:{card.VariantId:D}");
+            await using var reader = await find.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                openId = reader.GetGuid(0);
+                openTotal = reader.GetDecimal(1);
+            }
+        }
+
+        if (openId is not { } id)
+        {
+            return null;
+        }
+
+        var open = await LoadPlacedAsync(conn, tx, userId, id, null, farm.Id, cancellationToken);
+        if (open is null)
+        {
+            return null;
+        }
+
+        var same =
+            open.Total == basket.Header.Total
+            && open.Weekday == card.Weekday
+            && open.Varieties.SequenceEqual(card.Varieties);
+        var attempted = await PaymentAttemptedAsync(conn, tx, open, razorpay, dataSource, secrets, cancellationToken);
+        if (!same)
+        {
+            if (!attempted)
+            {
+                await CancelDraftAsync(conn, tx, farm.Id, id, cancellationToken);
+            }
+
+            return null;
+        }
+
+        if (open.AddressId != intent.AddressId && !attempted)
+        {
+            await UpdateAddressAsync(conn, tx, id, farm.Id, intent, address, cancellationToken);
+        }
+
+        _ = person;
+        return id;
+    }
+
+    private static async Task<bool> PaymentAttemptedAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        PlacedOrder order,
+        IRazorpayClient razorpay,
+        NpgsqlDataSource dataSource,
+        SecretBox secrets,
+        CancellationToken cancellationToken)
+    {
+        string? externalId = null;
+        await using (var cmd = EndpointHelpers.Sql(conn, tx, """
+            select external_id from public.payment_links
+            where sales_order_id = @id and organization_id = @org_id and provider = 'razorpay' and kind = 'checkout'
+            order by created_at desc
+            limit 1
+            """))
+        {
+            cmd.Parameters.AddWithValue("id", order.Id);
+            cmd.Parameters.AddWithValue("org_id", order.OrganizationId);
+            externalId = await cmd.ExecuteScalarAsync(cancellationToken) as string;
+        }
+
+        if (externalId is null)
+        {
+            return false;
+        }
+
+        if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.OrganizationId, cancellationToken) is not { } keys)
+        {
+            return true;
+        }
+
+        try
+        {
+            var remote = await razorpay.GetOrderAsync(keys.Credentials, externalId, cancellationToken);
+            return remote.Status != "created";
+        }
+        catch (RazorpayApiException)
+        {
+            return true;
+        }
+    }
+
+    private static async Task CancelDraftAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid orgId, Guid orderId, CancellationToken cancellationToken)
+    {
+        await using (var order = EndpointHelpers.Sql(conn, tx, """
+            update public.sales_orders set status = 'cancelled'
+            where id = @id and organization_id = @org_id and status = 'draft'
+            """))
+        {
+            order.Parameters.AddWithValue("id", orderId);
+            order.Parameters.AddWithValue("org_id", orgId);
+            await order.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var purchase = EndpointHelpers.Sql(conn, tx, """
+            update public.customer_subscription_purchases
+            set status = 'cancelled', updated_at = now()
+            where sales_order_id = @id and organization_id = @org_id and status = 'awaiting_payment'
+            """);
+        purchase.Parameters.AddWithValue("id", orderId);
+        purchase.Parameters.AddWithValue("org_id", orgId);
+        await purchase.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task UpdateAddressAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid orderId,
+        Guid orgId,
+        CheckoutIntent intent,
+        SavedAddress address,
+        CancellationToken cancellationToken)
+    {
+        await using (var order = EndpointHelpers.Sql(conn, tx, """
+            update public.sales_orders
+            set delivery_address_line1 = @line1,
+                delivery_address_line2 = @line2,
+                delivery_city = @city,
+                delivery_postal_code = @postal,
+                delivery_instructions = @instructions,
+                delivery_latitude = @lat,
+                delivery_longitude = @lng,
+                internal_notes = @notes
+            where id = @id and organization_id = @org_id and status = 'draft'
+            """))
+        {
+            order.Parameters.AddWithValue("id", orderId);
+            order.Parameters.AddWithValue("org_id", orgId);
+            order.Parameters.AddWithValue("line1", Clip(address.Line1, 255));
+            order.Parameters.AddTyped("line2", NpgsqlDbType.Varchar, address.Line2 is null ? null : Clip(address.Line2, 255));
+            order.Parameters.AddWithValue("city", Clip(address.City, 100));
+            order.Parameters.AddWithValue("postal", Clip(address.Pincode, 20));
+            order.Parameters.AddTyped("instructions", NpgsqlDbType.Text, address.Instructions);
+            order.Parameters.AddTyped("lat", NpgsqlDbType.Numeric, address.Latitude);
+            order.Parameters.AddTyped("lng", NpgsqlDbType.Numeric, address.Longitude);
+            order.Parameters.AddWithValue("notes", CheckoutNote(intent.Scope, intent.Method, intent.AddressId, intent.Kind));
+            await order.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var purchase = EndpointHelpers.Sql(conn, tx, """
+            update public.customer_subscription_purchases
+            set address_id = @address_id, updated_at = now()
+            where sales_order_id = @id and organization_id = @org_id and status = 'awaiting_payment'
+            """);
+        purchase.Parameters.AddWithValue("id", orderId);
+        purchase.Parameters.AddWithValue("org_id", orgId);
+        purchase.Parameters.AddWithValue("address_id", intent.AddressId);
+        await purchase.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static string BrandedNote(Guid planId, int boxes, int grams, short? weekday, string[] varieties) =>
+        $"branded-plan:{planId:D}|boxes:{boxes}|grams:{grams}|day:{(weekday?.ToString() ?? "x")}|vars:{string.Join('\u001f', varieties)}";
+
+    private static bool TryParseBrandedNote(
+        string? note, out Guid planId, out int boxes, out int grams, out short? weekday, out string[] varieties)
+    {
+        planId = Guid.Empty;
+        boxes = 0;
+        grams = 0;
+        weekday = null;
+        varieties = [];
+        if (note is null || !note.StartsWith("branded-plan:", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var parts = note.Split('|');
+        if (parts.Length < 5 || !Guid.TryParse(parts[0]["branded-plan:".Length..], out planId))
+        {
+            return false;
+        }
+
+        if (!int.TryParse(parts[1]["boxes:".Length..], out boxes) || !int.TryParse(parts[2]["grams:".Length..], out grams))
+        {
+            return false;
+        }
+
+        var day = parts[3]["day:".Length..];
+        if (day != "x")
+        {
+            if (!short.TryParse(day, out var parsed))
+            {
+                return false;
+            }
+
+            weekday = parsed;
+        }
+
+        var names = parts[4]["vars:".Length..];
+        varieties = names.Length == 0 ? [] : names.Split('\u001f');
+        return boxes is >= 1 and <= 520 && grams is >= 1 and <= 5000;
+    }
+
+    private static async Task<(IResult? Error, PricedBasket? Basket, PurchaseDraft? Purchase)> LoadBrandedPlanAsync(
+        NpgsqlConnection conn,
+        FarmContext farm,
+        Guid planId,
+        int? weekday,
+        string[] varieties,
+        CancellationToken cancellationToken)
+    {
+        string? name = null;
+        var grams = 0;
+        var boxes = 0;
+        var price = 0m;
+        var visible = false;
+        await using (var cmd = new NpgsqlCommand("""
+            select name, box_size_grams, delivery_count, price, is_visible
+            from public.branded_subscription_plans
+            where id = @id and organization_id = @org_id
+            """, conn))
+        {
+            cmd.Parameters.AddWithValue("id", planId);
+            cmd.Parameters.AddWithValue("org_id", farm.Id);
+            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return (Conflict("That card is not for sale."), null, null);
+            }
+
+            name = reader.GetString(0);
+            grams = reader.GetInt32(1);
+            boxes = reader.GetInt32(2);
+            price = reader.GetDecimal(3);
+            visible = reader.GetBoolean(4);
+        }
+
+        if (!visible || price < 1m)
+        {
+            return (Conflict("That card is not for sale."), null, null);
+        }
+
+        short? storedWeekday = weekday is >= 0 and <= 6 ? (short)weekday : null;
+        var line = new PricedLine(
+            null, SalesOrderLineKinds.Product, name.Trim(), "PLAN", 1, OrderAmounts.Line(1, price, 0m, 0m),
+            BrandedNote(planId, boxes, grams, storedWeekday, varieties));
+        var draft = new PurchaseDraft(planId, boxes, grams, storedWeekday, varieties, price, true);
+        return (null, WithFee([line], 0m), draft);
     }
 
     private static async Task<(IResult? Error, PricedBasket? Basket, PurchaseDraft? Purchase)> LoadCardAsync(
@@ -1295,6 +1728,7 @@ public static class AppCheckoutEndpoints
         var boxes = 0;
         var price = 0m;
         var active = false;
+        var foundVariant = false;
         await using (var cmd = new NpgsqlCommand("""
             select name, box_size_grams, deliveries_total, price_total, is_active
             from public.customer_subscription_variants
@@ -1304,16 +1738,20 @@ public static class AppCheckoutEndpoints
             cmd.Parameters.AddWithValue("id", variantId);
             cmd.Parameters.AddWithValue("org_id", farm.Id);
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken))
+            if (await reader.ReadAsync(cancellationToken))
             {
-                return (Conflict("That card is not for sale."), null, null);
+                foundVariant = true;
+                name = reader.GetString(0);
+                grams = reader.GetInt32(1);
+                boxes = reader.GetInt32(2);
+                price = reader.GetDecimal(3);
+                active = reader.GetBoolean(4);
             }
+        }
 
-            name = reader.GetString(0);
-            grams = reader.GetInt32(1);
-            boxes = reader.GetInt32(2);
-            price = reader.GetDecimal(3);
-            active = reader.GetBoolean(4);
+        if (!foundVariant)
+        {
+            return await LoadBrandedPlanAsync(conn, farm, variantId, weekday, varieties, cancellationToken);
         }
 
         if (!active)
@@ -1378,8 +1816,8 @@ public static class AppCheckoutEndpoints
             "zone_times_deliveries" => farm.DeliveryCharge * boxes,
             _ => 0m,
         };
-        var line = new PricedLine(null, SalesOrderLineKinds.Product, name!.Trim(), "CARD", 1, OrderAmounts.Line(1, price, 0m, 0m));
-        var draft = new PurchaseDraft(variantId, boxes, grams, storedWeekday, varieties, price);
+        var line = new PricedLine(null, SalesOrderLineKinds.Product, name!.Trim(), "CARD", 1, OrderAmounts.Line(1, price, 0m, 0m), null);
+        var draft = new PurchaseDraft(variantId, boxes, grams, storedWeekday, varieties, price, false);
         return (null, WithFee([line], fee), draft);
     }
 
@@ -1404,7 +1842,7 @@ public static class AppCheckoutEndpoints
         var all = lines.ToList();
         if (fee > 0)
         {
-            all.Add(new PricedLine(null, SalesOrderLineKinds.DeliveryFee, SalesOrderLineKinds.DeliveryFeeName, "", 1, OrderAmounts.DeliveryFee(fee)));
+            all.Add(new PricedLine(null, SalesOrderLineKinds.DeliveryFee, SalesOrderLineKinds.DeliveryFeeName, "", 1, OrderAmounts.DeliveryFee(fee), null));
         }
 
         var header = OrderAmounts.Header(all.Select(l => l.Amounts));
@@ -1657,7 +2095,8 @@ public static class AppCheckoutEndpoints
 
     private static bool Matches(PlacedOrder placed, CheckoutIntent intent)
     {
-        if (placed.Method != intent.Method || placed.AddressId != intent.AddressId || placed.Kind != intent.Kind || placed.NoteScope != intent.Scope)
+        if (placed.Method != intent.Method || placed.Kind != intent.Kind || placed.NoteScope != intent.Scope
+            || (intent.Kind == "basket" && placed.AddressId != intent.AddressId))
         {
             return false;
         }
@@ -1810,7 +2249,7 @@ public static class AppCheckoutEndpoints
         bool IsActive,
         bool Published);
 
-    private sealed record PricedLine(Guid? ProductId, string Kind, string Name, string Sku, int Quantity, OrderLineAmounts Amounts);
+    private sealed record PricedLine(Guid? ProductId, string Kind, string Name, string Sku, int Quantity, OrderLineAmounts Amounts, string? Note);
 
     private sealed record PricedBasket(
         decimal Subtotal,
@@ -1826,7 +2265,8 @@ public static class AppCheckoutEndpoints
         int BoxGrams,
         short? Weekday,
         string[] Varieties,
-        decimal CardAmount);
+        decimal CardAmount,
+        bool Branded);
 
     private sealed record CheckoutIntent(
         string Scope,
