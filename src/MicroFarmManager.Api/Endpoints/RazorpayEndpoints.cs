@@ -93,13 +93,7 @@ public static partial class RazorpayEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
-            if (GatewayMode.IsTestRazorpayKeyId(keyId)
-                && !await GatewayMode.PaymentsSandboxAsync(dataSource, orgId, cancellationToken))
-            {
-                return EndpointHelpers.Invalid(
-                    "keyId",
-                    "Use live keys on this farm. Test keys only work on a sandbox farm.");
-            }
+            var sandbox = GatewayMode.IsTestRazorpayKeyId(keyId);
 
             try
             {
@@ -136,6 +130,7 @@ public static partial class RazorpayEndpoints
             {
                 await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
                 await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+                await GatewayMode.SetPaymentsSandboxAsync(conn, tx, orgId, sandbox, cancellationToken);
                 if (keyChanged)
                 {
                     await GatewayMode.CancelOpenLinksAsync(conn, tx, orgId, GatewayPayments.Razorpay, cancellationToken);

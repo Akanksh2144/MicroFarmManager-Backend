@@ -44,6 +44,26 @@ public static class GatewayMode
     }
 
     /// <summary>
+    /// Test keys put the farm in payments sandbox so test money counts toward paid status;
+    /// live keys take it out. Call inside the connect transaction.
+    /// </summary>
+    public static async Task SetPaymentsSandboxAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid organizationId,
+        bool sandbox,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand(
+            "update public.organizations set payments_sandbox = @sandbox where id = @id",
+            conn,
+            tx);
+        cmd.Parameters.AddWithValue("id", organizationId);
+        cmd.Parameters.AddWithValue("sandbox", sandbox);
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
     /// Cancels open Ops payment links for this provider when the farm switches keys so a
     /// delayed webhook cannot be applied under the wrong connection's mode.
     /// </summary>
