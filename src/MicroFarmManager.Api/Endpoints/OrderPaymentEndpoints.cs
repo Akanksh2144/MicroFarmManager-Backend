@@ -29,12 +29,15 @@ public static class OrderPayments
     };
 
     /// <summary>
-    /// SQL for what has been paid on the order aliased <paramref name="order"/>: everything its
-    /// payment links collected plus succeeded payments recorded without a gateway. Gateway
-    /// payments are already counted through their links.
+    /// SQL for what has been paid on the order aliased <paramref name="order"/>: live (or sandbox
+    /// test) payment-link collections plus succeeded manual payments. Unknown gateway rows and
+    /// test money on live farms do not count toward paid status.
     /// </summary>
     public static string PaidSql(string order) =>
-        $"(coalesce((select sum(pl.amount_paid) from public.payment_links pl where pl.sales_order_id = {order}.id and pl.organization_id = {order}.organization_id), 0)" +
+        $"(coalesce((select sum(pl.amount_paid) from public.payment_links pl" +
+        $" join public.organizations org_pl on org_pl.id = pl.organization_id" +
+        $" where pl.sales_order_id = {order}.id and pl.organization_id = {order}.organization_id" +
+        " and (pl.gateway_live is true or (pl.gateway_live is false and org_pl.payments_sandbox))), 0)" +
         $" + coalesce((select sum(mp.amount) from public.payments mp where mp.sales_order_id = {order}.id and mp.organization_id = {order}.organization_id" +
         " and mp.status = 'succeeded' and mp.gateway_provider is null), 0))";
 

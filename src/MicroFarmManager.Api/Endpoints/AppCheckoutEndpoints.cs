@@ -825,10 +825,9 @@ public static class AppCheckoutEndpoints
             return (Conflict("This order is already paid."), null);
         }
 
-        var razorpayAccount = requested is null or GatewayPayments.Razorpay
+        var razorpayKeys = requested is null or GatewayPayments.Razorpay
             ? await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.OrganizationId, cancellationToken)
             : null;
-        var razorpayKeys = razorpayAccount is { Connection.WebhookVerifiedAt: not null } ? razorpayAccount : null;
         var stripeKeys = razorpayKeys is null && requested is null or GatewayPayments.Stripe
             ? await StripeEndpoints.CredentialsAsync(dataSource, secrets, order.OrganizationId, cancellationToken)
             : null;
@@ -867,7 +866,8 @@ public static class AppCheckoutEndpoints
 
                 link = await GatewayPayments.InsertAsync(
                     conn, tx, order.OrganizationId, order.Id, keys.Connection.Id, GatewayPayments.Razorpay, GatewayPayments.CheckoutKind,
-                    created.Id, null, due, order.Currency, null, userId, cancellationToken);
+                    created.Id, null, due, order.Currency, null, userId,
+                    GatewayMode.IsLiveKeyId(keys.Connection.KeyId), cancellationToken);
             }
 
             return (null, new BuyerCheckoutResponse(
@@ -909,7 +909,8 @@ public static class AppCheckoutEndpoints
 
             link = await GatewayPayments.InsertAsync(
                 conn, tx, order.OrganizationId, order.Id, stripeAccount.Connection.Id, GatewayPayments.Stripe, GatewayPayments.CheckoutKind,
-                created.Id, created.Url, due, order.Currency, created.ExpiresAt, userId, cancellationToken);
+                created.Id, created.Url, due, order.Currency, created.ExpiresAt, userId,
+                GatewayMode.IsLiveStripeSecret(stripeAccount.Credentials.SecretKey), cancellationToken);
         }
 
         return (null, new BuyerCheckoutResponse(
@@ -1985,8 +1986,7 @@ public static class AppCheckoutEndpoints
     private static async Task<bool> GatewayReadyAsync(
         NpgsqlDataSource dataSource, SecretBox secrets, Guid organizationId, CancellationToken cancellationToken)
     {
-        var razorpay = await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, organizationId, cancellationToken);
-        if (razorpay is { Connection.WebhookVerifiedAt: not null })
+        if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, organizationId, cancellationToken) is not null)
         {
             return true;
         }

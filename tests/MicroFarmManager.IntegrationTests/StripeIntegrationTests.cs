@@ -17,6 +17,7 @@ public sealed class StripeIntegrationTests(ApiFactory factory)
     public async Task ConnectingCreatesTheWebhookAndKeepsTheKeyEncrypted()
     {
         var farm = await factory.CreateFarmAsync("stripe-connect");
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         var secretKey = FakeStripeClient.NewSecretKey();
 
         await farm.Client.SendExpectingAsync(HttpMethod.Put, Path, new { secretKey = "pk_test_123456789012" }, HttpStatusCode.BadRequest);
@@ -45,6 +46,7 @@ public sealed class StripeIntegrationTests(ApiFactory factory)
         Assert.True(factory.Stripe.DeletedEndpoints.ContainsKey(endpointId));
 
         var other = await factory.CreateFarmAsync("stripe-other");
+        await ApiFactory.EnablePaymentsSandboxAsync(other.OrganizationId);
         await other.Client.SendExpectingAsync(HttpMethod.Put, Path, new { secretKey }, HttpStatusCode.Conflict);
 
         await farm.Client.SendExpectingAsync(HttpMethod.Delete, Path, null, HttpStatusCode.NoContent);
@@ -103,6 +105,7 @@ public sealed class StripeIntegrationTests(ApiFactory factory)
     public async Task FarmPicksTheGatewayPerOrderAndCanCancelOrCheckAStripeLink()
     {
         var farm = await factory.CreateFarmAsync("stripe-both");
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         var razorpay = await farm.Client.SendExpectingAsync(
             HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
         await RazorpayWebhook.ProveAsync(factory, farm.OrganizationId, razorpay);
@@ -132,6 +135,7 @@ public sealed class StripeIntegrationTests(ApiFactory factory)
     public async Task StripeLinksNeedStripeConnected()
     {
         var farm = await factory.CreateFarmAsync("stripe-none");
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         await farm.Client.SendExpectingAsync(
             HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
         var orderId = await CreateOrderAsync(farm);
@@ -141,6 +145,7 @@ public sealed class StripeIntegrationTests(ApiFactory factory)
 
     private async Task<(Guid ConnectionId, string WebhookSecret)> ConnectAsync(TestFarm farm)
     {
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         await farm.Client.SendExpectingAsync(HttpMethod.Put, Path, new { secretKey = FakeStripeClient.NewSecretKey() }, HttpStatusCode.OK);
         var (connectionId, endpointId) = await ConnectionAsync(farm);
         return (connectionId, factory.Stripe.EndpointSecret(endpointId));

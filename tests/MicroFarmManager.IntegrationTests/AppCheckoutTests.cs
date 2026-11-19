@@ -69,7 +69,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             "/api/v1/integrations/razorpay",
             new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
             HttpStatusCode.OK);
-        await client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, day, 4, "online", Guid.NewGuid()), HttpStatusCode.Conflict);
+        // Keys alone are enough to start checkout; the webhook confirms recording later.
         await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
 
         var key = Guid.NewGuid();
@@ -327,6 +327,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     private async Task<Shop> ShopAsync(string label, string scope)
     {
         var farm = await factory.CreateFarmAsync(label);
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         var cropId = await farm.CreateCropAsync();
         var productId = await farm.CreateProductAsync(cropId, "Amaranth", 100m);
         await IntegrationDatabase.ExecuteAsync("""

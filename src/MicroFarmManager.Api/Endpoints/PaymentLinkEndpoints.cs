@@ -110,21 +110,14 @@ public static class PaymentLinkEndpoints
                 return Conflict("This order is already settled.");
             }
 
-            var razorpayAccount = requested is null or GatewayPayments.Razorpay
+            var razorpayKeys = requested is null or GatewayPayments.Razorpay
                 ? await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken)
                 : null;
-            // Keys alone do not take money. The first signed webhook is what turns Razorpay on.
-            var razorpayKeys = razorpayAccount is { Connection.WebhookVerifiedAt: not null } ? razorpayAccount : null;
             var stripeKeys = razorpayKeys is null && requested is null or GatewayPayments.Stripe
                 ? await StripeEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken)
                 : null;
             if (razorpayKeys is null && stripeKeys is null)
             {
-                if (razorpayAccount is not null)
-                {
-                    return Conflict("Add the Razorpay webhook in Settings before sending a payment link.");
-                }
-
                 return requested switch
                 {
                     GatewayPayments.Razorpay => RazorpayEndpoints.NotConnected(),
@@ -134,6 +127,9 @@ public static class PaymentLinkEndpoints
             }
 
             var provider = razorpayKeys is not null ? GatewayPayments.Razorpay : GatewayPayments.Stripe;
+            var gatewayLive = razorpayKeys is { } rz
+                ? GatewayMode.IsLiveKeyId(rz.Connection.KeyId)
+                : GatewayMode.IsLiveStripeSecret(stripeKeys!.Value.Credentials.SecretKey);
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
             var open = await OpenLinkAsync(conn, orgId, orderId, cancellationToken);
             if (open is not null)
@@ -214,7 +210,7 @@ public static class PaymentLinkEndpoints
 
             var link = await GatewayPayments.InsertAsync(
                 conn, null, orgId, orderId, connectionId, provider, GatewayPayments.LinkKind, externalId, shortUrl,
-                amount, order.Currency, expiresAt, OrganizationAuthorization.CallerId(user), cancellationToken);
+                amount, order.Currency, expiresAt, OrganizationAuthorization.CallerId(user), gatewayLive, cancellationToken);
             return Results.Created($"/api/v1/orders/{orderId}/payment-links/{link.Id}", link.ToDto());
         }).RequirePermission("orders:edit");
 
