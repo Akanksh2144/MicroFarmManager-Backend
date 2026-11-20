@@ -59,10 +59,10 @@ public static class MessagingCampaignEndpoints
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var brandedActive = await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false);
         // Without a live branded app, only WhatsApp campaign history is available.
-        var channelFilter = brandedActive ? "" : " and c.channel_mode = 'whatsapp'";
+        var channelFilter = brandedActive ? "" : "and c.channel_mode = 'whatsapp'";
 
         await using var cmd = new NpgsqlCommand(
-            """
+            $$"""
             select c.id, c.name, c.channel_mode, c.status, c.total_recipients, c.sent_count, c.delivered_count,
                    c.failed_count, c.skipped_count, c.created_at, c.started_at, c.completed_at,
                    c.push_title, c.push_body,
@@ -79,9 +79,7 @@ public static class MessagingCampaignEndpoints
                    ), '{}'::jsonb)::text
             from public.messaging_campaigns c
             where c.organization_id = @org
-            """
-            + channelFilter
-            + """
+            {{channelFilter}}
             order by c.created_at desc
             limit 100
             """,
