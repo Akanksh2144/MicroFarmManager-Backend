@@ -87,6 +87,15 @@ public static class BrandedMessaging
             new { error = "Branded app messaging is only available when branded_app_status is active." },
             statusCode: StatusCodes.Status403Forbidden);
 
+    /// <summary>
+    /// Push (and push+WhatsApp) need an approved branded app. WhatsApp-only does not.
+    /// </summary>
+    public static bool ChannelRequiresBrandedApp(string? channelMode)
+    {
+        var channel = channelMode?.Trim().ToLowerInvariant() ?? "";
+        return channel is "push" or "both";
+    }
+
     public static bool InQuietHours(DateTimeOffset farmLocalNow) =>
         farmLocalNow.Hour < QuietHourStart || farmLocalNow.Hour >= QuietHourEnd;
 

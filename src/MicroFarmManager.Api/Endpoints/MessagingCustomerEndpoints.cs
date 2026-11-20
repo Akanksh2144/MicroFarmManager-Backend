@@ -31,8 +31,8 @@ public static class MessagingCustomerEndpoints
         group.MapPatch("/{userId:guid}", PatchCustomer).RequirePermission("customers:edit", "organization:manage");
 
         // App reach for the unified Customers table. Not gated on branded_app_status so Shiso
-        // customers still show their source and WhatsApp reach; messagingEnabled tells the UI
-        // whether campaigns can be sent.
+        // customers still show their source and WhatsApp reach; messagingEnabled means the
+        // branded app is active (push allowed). WhatsApp campaigns do not need that flag.
         var reach = app.MapGroup("/api/v1/customers/reach")
             .RequireAuthorization()
             .RequireActiveMember();
