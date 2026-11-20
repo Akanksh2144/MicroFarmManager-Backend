@@ -252,19 +252,9 @@ public static class CustomerSubscriptionCatalogEndpoints
             }
         }
 
-        decimal deliveryCharge = 0m;
-        await using (var chargeCmd = new NpgsqlCommand("""
-            select coalesce(delivery_charge, 0)
-            from public.branded_app_settings
-            where organization_id = @org_id
-            """, connection))
-        {
-            chargeCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-            if (await chargeCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is decimal charge)
-            {
-                deliveryCharge = charge;
-            }
-        }
+        var subscriptionProfile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
+            connection, orgId, HouseholdDeliveryPricing.ChannelSubscription, cancellationToken).ConfigureAwait(false);
+        var deliveryCharge = HouseholdDeliveryPricing.DisplayCharge(subscriptionProfile);
 
         return new CustomerSubscriptionCatalogDto(withChildren, terms, feeMode, customFee, deliveryCharge);
     }
