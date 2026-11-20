@@ -155,6 +155,7 @@ builder.Services.AddHostedService<StandingOrderWorker>();
 builder.Services.AddHttpClient<ITatsoiWhatsApp, TatsoiWhatsApp>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddHttpClient<IEmailSender, ResendEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHttpClient<IInteraktWhatsApp, InteraktWhatsApp>(client => client.Timeout = TimeSpan.FromSeconds(15));
+builder.Services.AddHttpClient<IHanuOtpClient, HanuOtpClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHostedService<BuyerWhatsAppWorker>();
 builder.Services.AddHostedService<BuyerStatementWorker>();
 if (!builder.Services.Any(d => d.ServiceType == typeof(MicroFarmManager.Infrastructure.Push.IPushSender)))
@@ -303,6 +304,7 @@ app.MapGet("/health", async (
 .WithName("Health")
 .AllowAnonymous();
 
+app.MapSupabaseSendSmsHookEndpoints();
 app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
