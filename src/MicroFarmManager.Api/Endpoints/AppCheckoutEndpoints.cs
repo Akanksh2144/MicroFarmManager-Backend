@@ -186,6 +186,8 @@ public static class AppCheckoutEndpoints
             products));
     }
 
+    // Shop still returns the display charge from the one_time profile (no address).
+
     private static async Task<IResult> QuoteAsync(
         AppQuoteRequest request,
         ClaimsPrincipal user,
@@ -220,7 +222,7 @@ public static class AppCheckoutEndpoints
             return NotInApp();
         }
 
-        if (await LoadAddressAsync(conn, userId, request.AddressId, cancellationToken) is null)
+        if (await LoadAddressAsync(conn, userId, request.AddressId, cancellationToken) is not { } quoteAddress)
         {
             return Conflict("Choose one of your saved places.");
         }
@@ -230,7 +232,7 @@ public static class AppCheckoutEndpoints
             return Conflict("Pick today or a later delivery day.");
         }
 
-        var priced = await PriceBasketAsync(conn, farm, scope, request.Lines!, cancellationToken);
+        var priced = await PriceBasketAsync(conn, farm, scope, request.Lines!, quoteAddress, cancellationToken);
         if (priced.Error is not null)
         {
             return priced.Error;
@@ -239,7 +241,7 @@ public static class AppCheckoutEndpoints
         // Quote still returns amounts when under the minimum so the cart can
         // show progress; checkout rejects below.
         var gateway = await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken);
-        return Results.Ok(Quote(priced.Basket!, farm, gateway));
+        return Results.Ok(Quote(priced.Basket!, farm, gateway, priced.Resolution));
     }
 
     private static async Task<IResult> CheckoutAsync(
@@ -297,7 +299,7 @@ public static class AppCheckoutEndpoints
             return Conflict("Pick today or a later delivery day.");
         }
 
-        var priced = await PriceBasketAsync(conn, farm, scope, request.Lines!, cancellationToken);
+        var priced = await PriceBasketAsync(conn, farm, scope, request.Lines!, address, cancellationToken);
         if (priced.Error is not null)
         {
             return priced.Error;
@@ -426,7 +428,7 @@ public static class AppCheckoutEndpoints
             return Conflict("This farm does not take payments in the app yet.");
         }
 
-        var card = await LoadCardAsync(conn, farm, request.VariantId, request.DeliveryWeekday, varieties, cancellationToken);
+        var card = await LoadCardAsync(conn, farm, request.VariantId, request.DeliveryWeekday, varieties, address, cancellationToken);
         if (card.Error is not null)
         {
             return card.Error;
@@ -1318,8 +1320,13 @@ public static class AppCheckoutEndpoints
         };
     }
 
-    private static async Task<(IResult? Error, PricedBasket? Basket)> PriceBasketAsync(
-        NpgsqlConnection conn, FarmContext farm, string scope, List<AppLineRequest> lines, CancellationToken cancellationToken)
+    private static async Task<(IResult? Error, PricedBasket? Basket, HouseholdDeliveryPricing.Resolution? Resolution)> PriceBasketAsync(
+        NpgsqlConnection conn,
+        FarmContext farm,
+        string scope,
+        List<AppLineRequest> lines,
+        SavedAddress address,
+        CancellationToken cancellationToken)
     {
         var rows = new Dictionary<Guid, CatalogProduct>();
         await using (var cmd = new NpgsqlCommand("""
@@ -1359,12 +1366,12 @@ public static class AppCheckoutEndpoints
         {
             if (!rows.TryGetValue(line.ProductId, out var product) || !product.IsActive || !product.Published)
             {
-                return (Conflict("That product is not for sale."), null);
+                return (Conflict("That product is not for sale."), null, null);
             }
 
             if (product.SoldOut)
             {
-                return (Conflict($"{product.Name.Trim()} is sold out."), null);
+                return (Conflict($"{product.Name.Trim()} is sold out."), null, null);
             }
 
             var price = SellingPrice(product, farm.Today);
@@ -1373,7 +1380,16 @@ public static class AppCheckoutEndpoints
             priced.Add(new PricedLine(product.Id, SalesOrderLineKinds.Product, product.Name.Trim(), sku, line.Quantity, amounts, null));
         }
 
-        return (null, WithFee(priced, BasketFee(farm, priced)));
+        var profile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
+            conn, farm.Id, HouseholdDeliveryPricing.ChannelOneTime, cancellationToken);
+        var subtotal = priced.Sum(l => l.Amounts.Subtotal);
+        var resolution = HouseholdDeliveryPricing.Resolve(
+            profile,
+            farm.Origin,
+            address.Latitude is { } la ? (double)la : null,
+            address.Longitude is { } lo ? (double)lo : null,
+            subtotal);
+        return (null, WithFee(priced, resolution.AppliedFee), resolution);
     }
 
     private static async Task InsertBrandedPurchaseIfPaidAsync(
@@ -1730,6 +1746,7 @@ public static class AppCheckoutEndpoints
         Guid variantId,
         int? weekday,
         string[] varieties,
+        SavedAddress address,
         CancellationToken cancellationToken)
     {
         string? name = null;
@@ -1819,31 +1836,31 @@ public static class AppCheckoutEndpoints
             storedWeekday = (short)day;
         }
 
-        var fee = feeMode switch
+        decimal fee;
+        if (feeMode is "custom")
         {
-            "custom" => customFee ?? 0m,
-            "per_delivery" or "zone_times_deliveries" => farm.DeliveryCharge * boxes,
-            _ => 0m,
-        };
+            fee = customFee ?? 0m;
+        }
+        else if (feeMode is "per_delivery" or "zone_times_deliveries")
+        {
+            var profile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
+                conn, farm.Id, HouseholdDeliveryPricing.ChannelSubscription, cancellationToken);
+            var resolution = HouseholdDeliveryPricing.Resolve(
+                profile,
+                farm.Origin,
+                address.Latitude is { } la ? (double)la : null,
+                address.Longitude is { } lo ? (double)lo : null,
+                productSubtotal: 0m);
+            fee = resolution.AppliedFee * boxes;
+        }
+        else
+        {
+            fee = 0m;
+        }
+
         var line = new PricedLine(null, SalesOrderLineKinds.Product, name!.Trim(), "CARD", 1, OrderAmounts.Line(1, price, 0m, 0m), null);
         var draft = new PurchaseDraft(variantId, boxes, grams, storedWeekday, varieties, price, false);
         return (null, WithFee([line], fee), draft);
-    }
-
-    private static decimal BasketFee(FarmContext farm, IReadOnlyList<PricedLine> lines)
-    {
-        var subtotal = lines.Sum(l => l.Amounts.Subtotal);
-        if (farm.DeliveryCharge <= 0)
-        {
-            return 0m;
-        }
-
-        if (farm.FreeDeliveryLimit is { } limit && subtotal >= limit)
-        {
-            return 0m;
-        }
-
-        return farm.DeliveryCharge;
     }
 
     /// <summary>
@@ -1950,14 +1967,14 @@ public static class AppCheckoutEndpoints
             select o.name, btrim(o.currency), o.branded_app_status,
                    (now() at time zone coalesce(nullif(o.timezone, ''), 'UTC'))::date,
                    f.id,
-                   coalesce(s.delivery_charge, 0),
-                   s.free_delivery_limit,
-                   s.minimum_order_amount,
+                   f.pickup_latitude,
+                   f.pickup_longitude,
                    coalesce(s.online_payments_enabled, true),
                    coalesce(s.cod_enabled, true)
             from public.organizations o
             left join lateral (
-                select id from public.facilities
+                select id, pickup_latitude, pickup_longitude
+                from public.facilities
                 where organization_id = o.id
                 order by created_at
                 limit 1
@@ -1972,18 +1989,36 @@ public static class AppCheckoutEndpoints
             return null;
         }
 
+        var name = reader.GetString(0);
+        var currency = reader.GetString(1);
+        var branded = reader.GetString(2);
+        var today = reader.GetFieldValue<DateOnly>(3);
+        var facilityId = reader.IsDBNull(4) ? (Guid?)null : reader.GetGuid(4);
+        double? originLat = reader.IsDBNull(5) ? null : reader.GetDouble(5);
+        double? originLng = reader.IsDBNull(6) ? null : reader.GetDouble(6);
+        var online = reader.GetBoolean(7);
+        var cod = reader.GetBoolean(8);
+        await reader.DisposeAsync();
+
+        var profile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
+            conn, organizationId, HouseholdDeliveryPricing.ChannelOneTime, cancellationToken);
+        var origin = originLat is { } la && originLng is { } lo
+            ? new HouseholdDeliveryPricing.Origin(la, lo)
+            : null;
+
         return new FarmContext(
             organizationId,
-            reader.GetString(0),
-            reader.GetString(1),
-            reader.GetString(2),
-            reader.GetFieldValue<DateOnly>(3),
-            reader.IsDBNull(4) ? null : reader.GetGuid(4),
-            reader.GetDecimal(5),
-            reader.IsDBNull(6) ? null : reader.GetDecimal(6),
-            reader.IsDBNull(7) ? null : reader.GetDecimal(7),
-            reader.GetBoolean(8),
-            reader.GetBoolean(9));
+            name,
+            currency,
+            branded,
+            today,
+            facilityId,
+            HouseholdDeliveryPricing.DisplayCharge(profile),
+            profile?.FreeDeliveryLimit,
+            profile?.MinimumOrderAmount,
+            online,
+            cod,
+            origin);
     }
 
     private static async Task<SavedAddress?> LoadAddressAsync(
@@ -2209,7 +2244,11 @@ public static class AppCheckoutEndpoints
         _ => null,
     };
 
-    private static AppQuoteResponse Quote(PricedBasket basket, FarmContext farm, bool gateway) => new(
+    private static AppQuoteResponse Quote(
+        PricedBasket basket,
+        FarmContext farm,
+        bool gateway,
+        HouseholdDeliveryPricing.Resolution? resolution) => new(
         basket.Subtotal,
         basket.Tax,
         basket.DeliveryFee,
@@ -2217,9 +2256,11 @@ public static class AppCheckoutEndpoints
         farm.Currency,
         farm.OnlineFlag && gateway,
         farm.CodFlag,
-        farm.DeliveryCharge,
+        resolution?.DisplayCharge ?? farm.DeliveryCharge,
         farm.FreeDeliveryLimit,
-        farm.MinimumOrderAmount);
+        farm.MinimumOrderAmount,
+        resolution?.RateName,
+        resolution?.DistanceKm);
 
     private static AppOrderResponse ToResponse(PlacedOrder order, BuyerCheckoutResponse? payment) => new(
         order.Id,
@@ -2264,7 +2305,8 @@ public static class AppCheckoutEndpoints
         decimal? FreeDeliveryLimit,
         decimal? MinimumOrderAmount,
         bool OnlineFlag,
-        bool CodFlag);
+        bool CodFlag,
+        HouseholdDeliveryPricing.Origin? Origin);
 
     private sealed record SavedAddress(
         string Line1,
@@ -2378,7 +2420,9 @@ public sealed record AppQuoteResponse(
     bool Cod,
     decimal DeliveryCharge,
     decimal? FreeDeliveryLimit,
-    decimal? MinimumOrderAmount);
+    decimal? MinimumOrderAmount,
+    string? DeliveryRateName = null,
+    decimal? DeliveryDistanceKm = null);
 
 public sealed record AppShopProduct(
     Guid Id,
