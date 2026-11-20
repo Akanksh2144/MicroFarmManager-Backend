@@ -193,6 +193,12 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         var client = CreateClient(TestTokens.Issue(userId, email, created.OrganizationId, created.MembershipId));
         return new TestFarm(userId, email, created.OrganizationId, created.MembershipId, created.FacilityId, client);
     }
+
+    /// <summary>Marks a throwaway farm so Razorpay/Stripe test keys are allowed.</summary>
+    public static Task EnablePaymentsSandboxAsync(Guid organizationId) =>
+        IntegrationDatabase.ExecuteAsync(
+            "update public.organizations set payments_sandbox = true where id = @id",
+            ("id", organizationId));
 }
 
 public sealed record TestFarm(

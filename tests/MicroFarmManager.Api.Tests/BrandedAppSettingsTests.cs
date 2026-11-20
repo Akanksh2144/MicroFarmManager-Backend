@@ -9,7 +9,7 @@ public sealed class BrandedAppSettingsTests
     public void BlankSettingsAreValid()
     {
         var errors = BrandedAppSettingsEndpoints.Validate(new BrandedAppSettingsEndpoints.BrandedAppSettingsRequest(
-            null, null,
+            null, null, null,
             null, null,
             null, null,
             "  ", null, null, "  ",
@@ -33,6 +33,7 @@ public sealed class BrandedAppSettingsTests
         {
             DeliveryCharge = -1,
             FreeDeliveryLimit = 1.234m,
+            MinimumOrderAmount = -5,
             ReferrerRewardKind = "points",
             RefereeRewardKind = "percent",
             RefereeRewardValue = 150,
@@ -46,6 +47,7 @@ public sealed class BrandedAppSettingsTests
 
         Assert.Contains("deliveryCharge", errors.Keys);
         Assert.Contains("freeDeliveryLimit", errors.Keys);
+        Assert.Contains("minimumOrderAmount", errors.Keys);
         Assert.Contains("referrerRewardKind", errors.Keys);
         Assert.Contains("refereeRewardValue", errors.Keys);
         Assert.Contains("supportPhone", errors.Keys);
@@ -71,6 +73,7 @@ public sealed class BrandedAppSettingsTests
     private static BrandedAppSettingsEndpoints.BrandedAppSettingsRequest Sample() => new(
         40,
         499,
+        200,
         "fixed",
         50,
         "percent",

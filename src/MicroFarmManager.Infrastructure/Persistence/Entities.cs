@@ -353,6 +353,8 @@ public sealed class SalesOrderRecord
 
     public string? InternalNotes { get; set; }
 
+    public string? AppScope { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }

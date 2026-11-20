@@ -66,9 +66,10 @@ public static partial class OrderEndpoints
             if (viewKey == "open")
             {
                 query = query.Where(o =>
-                    (o.Status != SalesOrderStatus.Delivered && o.Status != SalesOrderStatus.Cancelled)
-                    || (o.Status == SalesOrderStatus.Delivered
-                        && (o.PaymentStatus == OrderPaymentStatus.Pending || o.PaymentStatus == OrderPaymentStatus.PartiallyPaid)));
+                    !((o.AppScope == "branded" || o.AppScope == "shiso") && o.Status == SalesOrderStatus.Draft)
+                    && ((o.Status != SalesOrderStatus.Delivered && o.Status != SalesOrderStatus.Cancelled)
+                        || (o.Status == SalesOrderStatus.Delivered
+                            && (o.PaymentStatus == OrderPaymentStatus.Pending || o.PaymentStatus == OrderPaymentStatus.PartiallyPaid))));
             }
 
             var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken).ConfigureAwait(false);

@@ -54,9 +54,9 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
         return Task.FromResult(new DrivePath(Enumerable.Range(0, waypoints.Count).ToList(), legs));
     }
 
-    public Task<TourPath> OptimizeTourAsync(GeoPoint start, GeoPoint end, IReadOnlyList<GeoPoint> deliveries, CancellationToken cancellationToken)
+    public Task<TourPath> OptimizeTourAsync(GeoPoint start, IReadOnlyList<GeoPoint> deliveries, CancellationToken cancellationToken)
     {
-        Tours.Enqueue(new TourCall(start, end, deliveries.ToList()));
+        Tours.Enqueue(new TourCall(start, deliveries.ToList()));
         if (deliveries.Any(point => point.Latitude == 64.04))
         {
             throw new GoogleRoutesException("Google could not order these stops.", googleStatus: "INVALID_ARGUMENT");
@@ -64,12 +64,27 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
 
         var order = Enumerable.Range(0, deliveries.Count).ToList();
         var legs = order.Select(_ => new DriveLeg(480, 1200)).ToList();
-        var overview = Encode(new[] { start }.Concat(deliveries).Append(end).ToList());
+        var overview = Encode(new[] { start }.Concat(deliveries).ToList());
         return Task.FromResult(new TourPath(order, legs, overview));
     }
 
-    public Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken) =>
-        Task.FromResult(Encode(points));
+    public Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    {
+        // Dense enough that Ops paintedRoad accepts the overview (more vertices than pins).
+        var dense = new List<GeoPoint>();
+        for (var i = 0; i < points.Count; i++)
+        {
+            dense.Add(points[i]);
+            if (i < points.Count - 1)
+            {
+                dense.Add(new GeoPoint(
+                    (points[i].Latitude + points[i + 1].Latitude) / 2,
+                    (points[i].Longitude + points[i + 1].Longitude) / 2));
+            }
+        }
+
+        return Task.FromResult(Encode(dense));
+    }
 
     private static string Encode(IReadOnlyList<GeoPoint> points)
     {
@@ -103,5 +118,5 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
 
     public sealed record DriveCall(GeoPoint Origin, GeoPoint Destination, IReadOnlyList<GeoPoint> Waypoints);
 
-    public sealed record TourCall(GeoPoint Start, GeoPoint End, IReadOnlyList<GeoPoint> Deliveries);
+    public sealed record TourCall(GeoPoint Start, IReadOnlyList<GeoPoint> Deliveries);
 }

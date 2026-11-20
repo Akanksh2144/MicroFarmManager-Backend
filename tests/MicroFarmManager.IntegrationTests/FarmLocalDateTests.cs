@@ -55,7 +55,7 @@ public sealed class FarmLocalDateTests(ApiFactory factory)
             var paymentId = $"pay_{Guid.NewGuid():N}"[..18];
             var link = new GatewayPayments.LinkRow(
                 Guid.NewGuid(), farm.OrganizationId, order.Id(), null, "razorpay", "link", $"plink_{Guid.NewGuid():N}",
-                null, 100m, 0m, "INR", "created", null, null, DateTimeOffset.UtcNow);
+                null, 100m, 0m, "INR", "created", null, null, DateTimeOffset.UtcNow, true);
             await using (var conn = new NpgsqlConnection(IntegrationDatabase.ApiConnectionString))
             {
                 await conn.OpenAsync();

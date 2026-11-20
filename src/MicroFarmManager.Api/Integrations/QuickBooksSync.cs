@@ -391,22 +391,30 @@ public sealed class QuickBooksSync(
             where p.organization_id = @org
               and p.status = 'succeeded'
               and p.amount > 0
+              and (p.gateway_live is true or p.gateway_provider is null)
               and (r.id is null or (r.status = 'failed' and r.attempts < @max))
             union all
             select o.id, 'order_payment', upper(o.order_number), o.total_amount, coalesce(o.actual_delivery_date, o.target_delivery_date),
                    'Order ' || upper(o.order_number) || ' marked paid in MicroFarm Manager',
                    inv.remote_id, o.customer_id
             from public.sales_orders o
+            join public.organizations org on org.id = o.organization_id
             join public.quickbooks_sync_records inv
                  on inv.connection_id = @conn and inv.entity_type = 'invoice' and inv.local_id = o.id and inv.status = 'synced'
             left join public.quickbooks_sync_records r
                  on r.connection_id = @conn and r.entity_type = 'order_payment' and r.local_id = o.id
             where o.organization_id = @org
+              and org.payments_sandbox = false
               and o.payment_status = 'paid'
               and o.total_amount > 0
               and not exists (
                   select 1 from public.payments p
-                  where p.organization_id = o.organization_id and p.reference_number = o.order_number and p.status = 'succeeded')
+                  where p.organization_id = o.organization_id and p.reference_number = o.order_number and p.status = 'succeeded'
+                    and (p.gateway_live is true or p.gateway_provider is null))
+              and not exists (
+                  select 1 from public.payments p
+                  where p.organization_id = o.organization_id and p.reference_number = o.order_number
+                    and p.status = 'succeeded' and p.gateway_live is false)
               and (r.id is null or (r.status = 'failed' and r.attempts < @max))
             limit @take
             """;

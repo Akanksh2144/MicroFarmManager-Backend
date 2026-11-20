@@ -78,8 +78,8 @@ public static partial class CustomerSubscriptionSettingsEndpoints
         OneOf(errors, "failedDeliveryMode", request.FailedDeliveryMode,
             ["counts", "move_to_end", "staff_decide"],
             "Choose what happens when a delivery fails.");
-        OneOf(errors, "deliveryFeeMode", request.DeliveryFeeMode,
-            ["included", "zone_times_deliveries", "custom"],
+        OneOf(errors, "deliveryFeeMode", NormalizeFeeMode(request.DeliveryFeeMode),
+            ["included", "per_delivery", "custom"],
             "Choose how the delivery fee is charged.");
         OneOf(errors, "blackoutMode", request.BlackoutMode, ["move_to_end", "next_open_day"],
             "Choose how blackout dates move a delivery.");
@@ -116,7 +116,7 @@ public static partial class CustomerSubscriptionSettingsEndpoints
             }
         }
 
-        var feeMode = Norm(request.DeliveryFeeMode) ?? "included";
+        var feeMode = NormalizeFeeMode(request.DeliveryFeeMode) ?? "included";
         if (feeMode == "custom")
         {
             if (request.DeliveryFeeCustomAmount is null
@@ -266,7 +266,7 @@ public static partial class CustomerSubscriptionSettingsEndpoints
         reader.GetInt32(6),
         reader.IsDBNull(7) ? null : reader.GetInt32(7),
         reader.GetString(8),
-        reader.GetString(9),
+        NormalizeFeeMode(reader.GetString(9)) ?? "included",
         reader.IsDBNull(10) ? null : reader.GetDecimal(10),
         reader.GetString(11),
         reader.IsDBNull(12) ? null : reader.GetInt32(12),
@@ -278,7 +278,7 @@ public static partial class CustomerSubscriptionSettingsEndpoints
     private static SettingsRequest Normalize(SettingsRequest request)
     {
         var leadMode = Norm(request.LeadTimeMode) ?? "grow_plus_buffer";
-        var feeMode = Norm(request.DeliveryFeeMode) ?? "included";
+        var feeMode = NormalizeFeeMode(request.DeliveryFeeMode) ?? "included";
         var weekdays = (request.DeliveryWeekdays ?? [1, 2, 3, 4, 5])
             .Distinct()
             .Where(d => d is >= 0 and <= 6)
@@ -305,6 +305,17 @@ public static partial class CustomerSubscriptionSettingsEndpoints
             WhatsappNumber = EndpointHelpers.TrimOrNull(request.WhatsappNumber),
         };
     }
+
+    /// <summary>
+    /// Canonical value is <c>per_delivery</c>. Accept the old
+    /// <c>zone_times_deliveries</c> key from clients that have not updated yet.
+    /// </summary>
+    private static string? NormalizeFeeMode(string? mode) => Norm(mode) switch
+    {
+        null => null,
+        "zone_times_deliveries" => "per_delivery",
+        var value => value,
+    };
 
     private static void Bind(NpgsqlParameterCollection parameters, Guid orgId, SettingsRequest request)
     {

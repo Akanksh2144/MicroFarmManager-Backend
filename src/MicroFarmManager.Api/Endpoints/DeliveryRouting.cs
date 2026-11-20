@@ -17,7 +17,7 @@ public static class DeliveryRouting
 {
     /// <summary>
     /// Kept for docs/tests. Deliberate Optimize uses Single Vehicle Route Optimization for every
-    /// multi-pin day (Spoke-quality). Compute Routes remains only for the one-pin drive-home case.
+    /// multi-pin day (Spoke-quality). Compute Routes remains only for the one-pin pickup→stop drive.
     /// </summary>
     public const int MaxRoutesApiPins = 24;
 
@@ -352,8 +352,6 @@ public static class DeliveryRouting
             placed,
             startLat,
             startLng,
-            originLatitude,
-            originLongitude,
             keepSavedOrderOnFailure,
             cancellationToken).ConfigureAwait(false);
 
@@ -427,8 +425,6 @@ public static class DeliveryRouting
         List<RouteStop> placed,
         double startLatitude,
         double startLongitude,
-        double farmLatitude,
-        double farmLongitude,
         bool keepSavedOrderOnFailure,
         CancellationToken cancellationToken)
     {
@@ -438,8 +434,8 @@ public static class DeliveryRouting
             return ([], true);
         }
 
-        // Origin and destination are both the farm pickup (return to hub). v2 may open the end.
-        // Multi-pin days use Route Optimization — Compute Routes waypoint order zigzags vs Spoke.
+        // Start at farm pickup; end at the last delivery (open tour). Multi-pin days use Route
+        // Optimization — Compute Routes only for the one-pin drive to that stop.
         if (pins.Count == 1)
         {
             return await ArrangeWithComputeRoutesAsync(
@@ -450,8 +446,6 @@ public static class DeliveryRouting
                 pins,
                 startLatitude,
                 startLongitude,
-                farmLatitude,
-                farmLongitude,
                 keepSavedOrderOnFailure,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -464,8 +458,6 @@ public static class DeliveryRouting
             pins,
             startLatitude,
             startLongitude,
-            farmLatitude,
-            farmLongitude,
             keepSavedOrderOnFailure,
             cancellationToken).ConfigureAwait(false);
     }
@@ -478,18 +470,18 @@ public static class DeliveryRouting
         List<RoutePin> pins,
         double startLatitude,
         double startLongitude,
-        double farmLatitude,
-        double farmLongitude,
         bool keepSavedOrderOnFailure,
         CancellationToken cancellationToken)
     {
+        // One pin: drive pickup → that stop (no return to hub).
+        var only = pins[0];
         DrivePath? path = null;
         try
         {
             path = await google.DriveAsync(
                 new GeoPoint(startLatitude, startLongitude),
-                new GeoPoint(farmLatitude, farmLongitude),
-                pins.Select(pin => new GeoPoint(pin.Latitude, pin.Longitude)).ToList(),
+                new GeoPoint(only.Latitude, only.Longitude),
+                [],
                 cancellationToken).ConfigureAwait(false);
         }
         catch (GoogleRoutesException ex)
@@ -501,17 +493,15 @@ public static class DeliveryRouting
                 ex.GoogleStatus ?? "none");
         }
 
-        if (path is not null && WaypointOrderFits(path, pins.Count))
+        if (path is not null && path.Legs.Count >= 1)
         {
-            // Legs are start→stop1 … lastStop→pickup. ExpandVisit uses one leg per customer pin.
-            return (ExpandVisit(path.WaypointOrder.Select(index => pins[index]).ToList(), path.Legs), true);
+            return (ExpandVisit([only], [path.Legs[0]]), true);
         }
 
         if (path is not null)
         {
             logger.LogWarning(
-                "Compute Routes returned a waypoint list that does not cover {Stops} stops for driver {DriverId}.",
-                pins.Sum(pin => pin.Stops.Count),
+                "Compute Routes returned no leg for the single stop for driver {DriverId}.",
                 driverUserId);
         }
 
@@ -533,8 +523,6 @@ public static class DeliveryRouting
         List<RoutePin> pins,
         double startLatitude,
         double startLongitude,
-        double farmLatitude,
-        double farmLongitude,
         bool keepSavedOrderOnFailure,
         CancellationToken cancellationToken)
     {
@@ -543,7 +531,6 @@ public static class DeliveryRouting
         {
             tour = await google.OptimizeTourAsync(
                 new GeoPoint(startLatitude, startLongitude),
-                new GeoPoint(farmLatitude, farmLongitude),
                 pins.Select(pin => new GeoPoint(pin.Latitude, pin.Longitude)).ToList(),
                 cancellationToken).ConfigureAwait(false);
         }
@@ -610,23 +597,6 @@ public static class DeliveryRouting
         }
 
         return ordered;
-    }
-
-    private static bool WaypointOrderFits(DrivePath path, int waypointCount)
-    {
-        if (path.Legs.Count != waypointCount + 1)
-        {
-            return false;
-        }
-
-        if (waypointCount == 0)
-        {
-            return path.WaypointOrder.Count == 0;
-        }
-
-        return path.WaypointOrder.Count == waypointCount
-            && path.WaypointOrder.Distinct().Count() == waypointCount
-            && path.WaypointOrder.All(index => index >= 0 && index < waypointCount);
     }
 
     private static List<RoutePin> GroupPins(List<RouteStop> placed)

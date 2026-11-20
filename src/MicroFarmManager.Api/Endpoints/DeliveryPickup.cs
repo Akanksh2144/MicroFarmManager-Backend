@@ -227,7 +227,8 @@ public static class DeliveryPickup
             return EndpointHelpers.Invalid(nameof(request.Points), "A road needs two places.");
         }
 
-        if (points.Count > 27)
+        // Pickup + up to 300 delivery stops (same ceiling as a delivery day).
+        if (points.Count > 301)
         {
             return EndpointHelpers.Invalid(nameof(request.Points), "That is more places than one road can hold.");
         }

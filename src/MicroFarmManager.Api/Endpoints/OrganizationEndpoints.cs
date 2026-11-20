@@ -697,7 +697,7 @@ public static partial class OrganizationEndpoints
         "manager" => "Manager",
         "harvester" => "Harvest & pack",
         "viewer" => "Viewer",
-        "driver" => "Driver",
+        "driver" => "Delivery Partner",
         _ => role.Name,
     };
 

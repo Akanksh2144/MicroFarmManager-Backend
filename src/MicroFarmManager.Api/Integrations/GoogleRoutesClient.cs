@@ -49,10 +49,10 @@ public interface IGoogleRoutes
 
     /// <summary>
     /// Single-vehicle Route Optimization for the full set of delivery pins.
-    /// The vehicle starts at <paramref name="start"/> and must end at <paramref name="end"/> (farm pickup).
-    /// <paramref name="deliveries"/> indexes become <see cref="TourPath.VisitOrder"/>.
+    /// The vehicle starts at <paramref name="start"/> (farm pickup) and ends at the last delivery
+    /// (open tour — no return to hub). <paramref name="deliveries"/> indexes become <see cref="TourPath.VisitOrder"/>.
     /// </summary>
-    Task<TourPath> OptimizeTourAsync(GeoPoint start, GeoPoint end, IReadOnlyList<GeoPoint> deliveries, CancellationToken cancellationToken);
+    Task<TourPath> OptimizeTourAsync(GeoPoint start, IReadOnlyList<GeoPoint> deliveries, CancellationToken cancellationToken);
 
     /// <summary>The driving road through these places, in the order given. An encoded overview polyline.</summary>
     Task<string> TraceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken);
@@ -67,6 +67,8 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
     private static readonly Uri OptimizeToursUri = new("https://routeoptimization.googleapis.com/v1/");
     private static readonly string[] RouteOptimizationScopes = ["https://www.googleapis.com/auth/cloud-platform"];
     private const double PlaceBiasMeters = 30_000;
+    /// <summary>Compute Routes origin + destination + ≤25 intermediates.</summary>
+    private const int MaxComputeRoutesPoints = 27;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
@@ -206,7 +208,6 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
 
     public async Task<TourPath> OptimizeTourAsync(
         GeoPoint start,
-        GeoPoint end,
         IReadOnlyList<GeoPoint> deliveries,
         CancellationToken cancellationToken)
     {
@@ -216,7 +217,9 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
         }
 
         var (projectId, accessToken) = await RouteOptimizationAuthAsync(cancellationToken).ConfigureAwait(false);
+        // Google rejects timestamps with fractional seconds (`nanos` must be unset).
         var startTime = DateTime.UtcNow;
+        startTime = new DateTime(startTime.Year, startTime.Month, startTime.Day, startTime.Hour, startTime.Minute, startTime.Second, DateTimeKind.Utc);
         var endTime = startTime.AddHours(16);
         var shipments = deliveries.Select((pin, index) => new
         {
@@ -227,6 +230,7 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             },
             penaltyCost = 1_000_000d,
         }).ToArray();
+        // Omit endLocation so the solver ends at the last delivery (open tour).
         var payload = new
         {
             model = new
@@ -238,13 +242,13 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
                     {
                         label = "driver",
                         startLocation = new { latitude = start.Latitude, longitude = start.Longitude },
-                        endLocation = new { latitude = end.Latitude, longitude = end.Longitude },
                         costPerKilometer = 1d,
                     },
                 },
-                globalStartTime = startTime.ToString("O"),
-                globalEndTime = endTime.ToString("O"),
+                globalStartTime = startTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+                globalEndTime = endTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
             },
+            populatePolylines = true,
             populateTransitionPolylines = true,
             searchMode = "CONSUME_ALL_AVAILABLE_TIME",
         };
@@ -318,7 +322,6 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
         }
 
         var legs = new List<DriveLeg>();
-        var polylineParts = new List<string>();
         if (route.TryGetProperty("transitions", out var transitions) && transitions.ValueKind == JsonValueKind.Array)
         {
             foreach (var transition in transitions.EnumerateArray())
@@ -328,17 +331,10 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
                     ? (int)Math.Round(distance.GetDouble())
                     : 0;
                 legs.Add(new DriveLeg(seconds, meters));
-                if (transition.TryGetProperty("routePolyline", out var poly)
-                    && poly.TryGetProperty("points", out var points)
-                    && points.GetString() is { Length: > 0 } encoded)
-                {
-                    polylineParts.Add(encoded);
-                }
             }
         }
 
-        // transitions are start→first … last→end (pickup). Keep one leg per visit for stop timing;
-        // the final return-to-pickup leg stays in the overview polyline only.
+        // Open tour: transitions are start→first … previous→last (no return-to-hub). Trim any extra.
         while (legs.Count > visitOrder.Count)
         {
             legs.RemoveAt(legs.Count - 1);
@@ -353,28 +349,14 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             throw new GoogleRoutesException("Google could not order these stops. Try again in a moment.", response.StatusCode, "BAD_LEGS");
         }
 
-        string? overview = null;
-        if (polylineParts.Count > 0)
-        {
-            try
-            {
-                var points = polylineParts.SelectMany(DecodePolyline).ToList();
-                overview = points.Count >= 2 ? EncodePolyline(points) : null;
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(ex, "Could not join Route Optimization transition polylines.");
-            }
-        }
-
+        var overview = OverviewFromRoute(route);
         if (overview is null)
         {
             try
             {
                 var ordered = new List<GeoPoint> { start };
                 ordered.AddRange(visitOrder.Select(index => deliveries[index]));
-                ordered.Add(end);
-                overview = await TraceAsync(ordered, cancellationToken).ConfigureAwait(false);
+                overview = await TraceWithMapsAsync(ordered, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -484,6 +466,195 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
             throw new GoogleRoutesException("A road needs two places.");
         }
 
+        // Prefer Route Optimization polylines (no Compute Routes 27-point ceiling).
+        try
+        {
+            return await TraceWithRouteOptimizationAsync(points, cancellationToken).ConfigureAwait(false);
+        }
+        catch (GoogleRoutesException ex)
+        {
+            logger.LogWarning(ex, "Route Optimization could not draw {Places} places; trying Maps routes.", points.Count);
+        }
+
+        return await TraceWithMapsAsync(points, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Draws the road for an already-ordered list of places using RO
+    /// <c>refreshDetailsRoutes</c> (polylines only; visit order unchanged).
+    /// </summary>
+    private async Task<string> TraceWithRouteOptimizationAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    {
+        var start = points[0];
+        var deliveries = points.Skip(1).ToList();
+        if (deliveries.Count == 0)
+        {
+            throw new GoogleRoutesException("A road needs two places.");
+        }
+
+        var (projectId, accessToken) = await RouteOptimizationAuthAsync(cancellationToken).ConfigureAwait(false);
+        var startTime = DateTime.UtcNow;
+        startTime = new DateTime(startTime.Year, startTime.Month, startTime.Day, startTime.Hour, startTime.Minute, startTime.Second, DateTimeKind.Utc);
+        var endTime = startTime.AddHours(16);
+        var shipments = deliveries.Select((pin, index) => new
+        {
+            label = index.ToString(CultureInfo.InvariantCulture),
+            deliveries = new[]
+            {
+                new { arrivalLocation = new { latitude = pin.Latitude, longitude = pin.Longitude } },
+            },
+            penaltyCost = 1_000_000d,
+        }).ToArray();
+        var visits = deliveries.Select((_, index) => new { shipmentIndex = index }).ToArray();
+        var payload = new
+        {
+            model = new
+            {
+                shipments,
+                vehicles = new[]
+                {
+                    new
+                    {
+                        label = "driver",
+                        startLocation = new { latitude = start.Latitude, longitude = start.Longitude },
+                        costPerKilometer = 1d,
+                    },
+                },
+                globalStartTime = startTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+                globalEndTime = endTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+            },
+            refreshDetailsRoutes = new[]
+            {
+                new
+                {
+                    vehicleIndex = 0,
+                    visits,
+                },
+            },
+            populatePolylines = true,
+            populateTransitionPolylines = true,
+        };
+
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            new Uri(OptimizeToursUri, $"projects/{Uri.EscapeDataString(projectId)}:optimizeTours"))
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload, Json), Encoding.UTF8, "application/json"),
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+
+        using var response = await http.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode || string.IsNullOrWhiteSpace(body))
+        {
+            throw RoadNotDrawn(body, response.StatusCode);
+        }
+
+        using var json = JsonDocument.Parse(body);
+        if (!json.RootElement.TryGetProperty("routes", out var routes)
+            || routes.ValueKind != JsonValueKind.Array
+            || routes.GetArrayLength() == 0)
+        {
+            throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.", response.StatusCode, "NO_ROUTE");
+        }
+
+        var overview = OverviewFromRoute(routes[0]);
+        if (string.IsNullOrWhiteSpace(overview))
+        {
+            throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.", response.StatusCode, "NO_POLYLINE");
+        }
+
+        return overview;
+    }
+
+    /// <summary>Whole-route polyline, else joined transition polylines.</summary>
+    private string? OverviewFromRoute(JsonElement route)
+    {
+        if (route.TryGetProperty("routePolyline", out var routePoly)
+            && routePoly.TryGetProperty("points", out var routePoints)
+            && routePoints.GetString() is { Length: > 0 } routeEncoded)
+        {
+            return routeEncoded;
+        }
+
+        var polylineParts = new List<string>();
+        if (route.TryGetProperty("transitions", out var transitions) && transitions.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var transition in transitions.EnumerateArray())
+            {
+                if (transition.TryGetProperty("routePolyline", out var poly)
+                    && poly.TryGetProperty("points", out var points)
+                    && points.GetString() is { Length: > 0 } encoded)
+                {
+                    polylineParts.Add(encoded);
+                }
+            }
+        }
+
+        if (polylineParts.Count == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            var decoded = polylineParts.SelectMany(DecodePolyline).ToList();
+            return decoded.Count >= 2 ? EncodePolyline(decoded) : null;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Could not join Route Optimization transition polylines.");
+            return null;
+        }
+    }
+
+    private async Task<string> TraceWithMapsAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    {
+        if (points.Count > MaxComputeRoutesPoints)
+        {
+            return await TraceWithMapsChunkedAsync(points, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await TraceWithMapsOnceAsync(points, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<string> TraceWithMapsChunkedAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    {
+        var dense = new List<GeoPoint>();
+        var start = 0;
+        while (start < points.Count - 1)
+        {
+            var end = Math.Min(start + MaxComputeRoutesPoints - 1, points.Count - 1);
+            var chunk = points.Skip(start).Take(end - start + 1).ToList();
+            var encoded = await TraceWithMapsOnceAsync(chunk, cancellationToken).ConfigureAwait(false);
+            var decoded = DecodePolyline(encoded);
+            if (decoded.Count == 0)
+            {
+                throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
+            }
+
+            if (dense.Count > 0 && NearlySame(dense[^1], decoded[0]))
+            {
+                dense.AddRange(decoded.Skip(1));
+            }
+            else
+            {
+                dense.AddRange(decoded);
+            }
+
+            start = end;
+        }
+
+        if (dense.Count < 2)
+        {
+            throw new GoogleRoutesException("Google could not draw that road. Try again in a moment.");
+        }
+
+        return EncodePolyline(dense);
+    }
+
+    private async Task<string> TraceWithMapsOnceAsync(IReadOnlyList<GeoPoint> points, CancellationToken cancellationToken)
+    {
         // A two-wheeler uses the short lanes a car route goes around. Routes is
         // often blocked on the platform key, so a miss falls back to Directions
         // step geometry, then a car route. Directions overview alone looks like

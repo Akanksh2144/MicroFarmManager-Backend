@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -68,7 +69,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             "/api/v1/integrations/razorpay",
             new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
             HttpStatusCode.OK);
-        await client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, day, 4, "online", Guid.NewGuid()), HttpStatusCode.Conflict);
+        // Keys alone are enough to start checkout; the webhook confirms recording later.
         await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
 
         var key = Guid.NewGuid();
@@ -83,9 +84,14 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         var replay = await client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, day, 4, "online", key), HttpStatusCode.OK);
         Assert.Equal(razorpayOrderId, replay.GetProperty("payment").Text("razorpayOrderId"));
 
+        Assert.Equal("draft", placed.Text("status"));
+        var hidden = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders?view=open");
+        Assert.DoesNotContain(hidden.EnumerateArray(), row => row.GetProperty("id").GetGuid() == orderId);
+
         var farmView = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/orders/{orderId}");
         Assert.Equal("app", farmView.Text("channel"));
         Assert.Equal("pending", farmView.Text("paymentStatus"));
+        Assert.Equal("draft", farmView.Text("status"));
 
         var paid = factory.Razorpay.PayOrder(razorpayOrderId, method: "upi");
         var verify = new
@@ -102,6 +108,9 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         }, HttpStatusCode.BadRequest);
         var settled = await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", verify, HttpStatusCode.OK);
         Assert.Equal("paid", settled.Text("paymentStatus"));
+        Assert.Equal("confirmed", settled.Text("status"));
+        var open = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders?view=open");
+        Assert.Contains(open.EnumerateArray(), row => row.GetProperty("id").GetGuid() == orderId);
         await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", verify, HttpStatusCode.OK);
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
             "select count(*) from public.payments where sales_order_id = @id and status = 'succeeded'", orderId));
@@ -198,9 +207,127 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         Assert.Equal(monday.ToString("yyyy-MM-dd"), confirmed.GetProperty("firstDeliveryDate").GetString());
     }
 
+    [IntegrationFact]
+    public async Task ASecondPayReusesTheUnpaidOrderAndANewPriceCancelsIt()
+    {
+        var shop = await ShopAsync("app-retry", "branded");
+        using var client = shop.Client;
+        var planId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Single month', 100, 4, 999, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        var connected = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/integrations/razorpay",
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+
+        var first = await client.PostExpectingAsync("/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.Created);
+        var orderId = first.GetProperty("orderId").GetGuid();
+        Assert.Equal("draft", first.Text("status"));
+        Assert.Equal(99900L, first.GetProperty("payment").GetProperty("amountMinor").GetInt64());
+        var again = await client.PostExpectingAsync("/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.OK);
+        Assert.Equal(orderId, again.GetProperty("orderId").GetGuid());
+        Assert.Equal(first.GetProperty("payment").Text("razorpayOrderId"), again.GetProperty("payment").Text("razorpayOrderId"));
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.branded_subscription_plans set price = 1099 where id = @id", ("id", planId));
+        var repriced = await client.PostExpectingAsync("/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.Created);
+        Assert.NotEqual(orderId, repriced.GetProperty("orderId").GetGuid());
+        Assert.Equal(109900L, repriced.GetProperty("payment").GetProperty("amountMinor").GetInt64());
+        Assert.Equal("cancelled", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.sales_orders where id = @id", orderId));
+    }
+
+    [IntegrationFact]
+    public async Task AnAuthorizedPaymentWaitsAndAShortCaptureDoesNotStartThePlan()
+    {
+        var shop = await ShopAsync("app-edge", "branded");
+        using var client = shop.Client;
+        var planId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Couple month', 200, 4, 1500, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        var connected = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/integrations/razorpay",
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+        var placed = await client.PostExpectingAsync("/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.Created);
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        var razorpayOrderId = placed.GetProperty("payment").Text("razorpayOrderId");
+
+        factory.Razorpay.AuthorizeOrder(razorpayOrderId);
+        await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = "pay_authorized",
+            razorpaySignature = Sign(razorpayOrderId, "pay_authorized", FakeRazorpayClient.ValidSecret),
+        }, HttpStatusCode.Accepted);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.branded_subscription_purchases where sales_order_id = @id", orderId));
+
+        var shortPay = factory.Razorpay.PayOrderShort(razorpayOrderId);
+        await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = shortPay.Id,
+            razorpaySignature = Sign(razorpayOrderId, shortPay.Id, FakeRazorpayClient.ValidSecret),
+        }, HttpStatusCode.Conflict);
+        Assert.Equal("draft", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.sales_orders where id = @id", orderId));
+    }
+
+    [IntegrationFact]
+    public async Task TheWebhookStartsThePlanAndACancelledOrderDoesNot()
+    {
+        var shop = await ShopAsync("app-webhook", "branded");
+        using var client = shop.Client;
+        var planId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Family month', 300, 4, 2000, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        var connected = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/integrations/razorpay",
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+        var placed = await client.PostExpectingAsync("/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.Created);
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        var razorpayOrderId = placed.GetProperty("payment").Text("razorpayOrderId");
+        var paid = factory.Razorpay.PayOrder(razorpayOrderId, "upi");
+        await PostCapturedAsync(shop.Farm.OrganizationId, connected, razorpayOrderId, paid);
+        Assert.Equal("awaiting_confirmation", await IntegrationDatabase.ScalarAsync<string>(
+            "select status from public.branded_subscription_purchases where sales_order_id = @id", orderId));
+        Assert.Equal("confirmed", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.sales_orders where id = @id", orderId));
+
+        var second = await client.PostExpectingAsync("/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.Created);
+        var cancelledId = second.GetProperty("orderId").GetGuid();
+        var cancelledRazorpay = second.GetProperty("payment").Text("razorpayOrderId");
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set status = 'cancelled' where id = @id", ("id", cancelledId));
+        var late = factory.Razorpay.PayOrder(cancelledRazorpay, "upi");
+        await PostCapturedAsync(shop.Farm.OrganizationId, connected, cancelledRazorpay, late);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.branded_subscription_purchases where sales_order_id = @id", cancelledId));
+        Assert.Equal("cancelled", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.sales_orders where id = @id", cancelledId));
+    }
+
     private async Task<Shop> ShopAsync(string label, string scope)
     {
         var farm = await factory.CreateFarmAsync(label);
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         var cropId = await farm.CreateCropAsync();
         var productId = await farm.CreateProductAsync(cropId, "Amaranth", 100m);
         await IntegrationDatabase.ExecuteAsync("""
@@ -261,16 +388,41 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         clientRequestId = key,
     };
 
-    private static object Prepaid(Shop shop, Guid variantId, int weekday, Guid key) => new
+    private static object Prepaid(Shop shop, Guid variantId, int? weekday, Guid key) => new
     {
-        scope = "shiso",
+        scope = shop.Scope,
         organizationId = shop.Farm.OrganizationId,
         variantId,
         addressId = shop.AddressId,
         deliveryWeekday = weekday,
-        varieties = new[] { "Basil", "Mint" },
+        varieties = shop.Scope == "shiso" ? new[] { "Basil", "Mint" } : Array.Empty<string>(),
         clientRequestId = key,
     };
+
+    private async Task PostCapturedAsync(Guid organizationId, JsonElement connected, string razorpayOrderId, RazorpayPayment payment)
+    {
+        var connectionId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.integration_connections where organization_id = @id and provider = 'razorpay'",
+            organizationId);
+        var paise = (long)Math.Round(payment.Amount * 100m, MidpointRounding.AwayFromZero);
+        var body = Encoding.UTF8.GetBytes(
+            "{\"entity\":\"event\",\"event\":\"payment.captured\",\"payload\":{\"payment\":{\"entity\":{"
+            + $"\"id\":\"{payment.Id}\",\"amount\":{paise},\"currency\":\"INR\",\"status\":\"captured\",\"method\":\"upi\",\"fee\":0,\"order_id\":\"{razorpayOrderId}\""
+            + "}}}}");
+        var secret = connected.Text("webhookSecret");
+        using var client = factory.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/integrations/razorpay/webhooks/{connectionId}")
+        {
+            Content = new ByteArrayContent(body),
+        };
+        request.Content.Headers.ContentType = new("application/json");
+        request.Headers.Add("X-Razorpay-Event-Id", $"evt_{Guid.NewGuid():N}");
+        request.Headers.Add(
+            "X-Razorpay-Signature",
+            Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), body)).ToLowerInvariant());
+        using var response = await client.SendAsync(request);
+        await response.AssertStatusAsync(HttpStatusCode.OK);
+    }
 
     private static string Sign(string orderId, string paymentId, string secret) =>
         Convert.ToHexString(HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes($"{orderId}|{paymentId}"))).ToLowerInvariant();

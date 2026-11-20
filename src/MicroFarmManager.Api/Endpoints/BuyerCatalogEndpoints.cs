@@ -209,12 +209,12 @@ public static class BuyerCatalogEndpoints
 
     /// <summary>
     /// A select expression: the farm's payment gateways the app can charge, as a sorted text[].
-    /// Razorpay counts only after a signed webhook has arrived. Stripe counts once its keys are stored.
+    /// Connected Razorpay or Stripe keys are enough; webhook delivery is confirmed separately in Settings.
     /// </summary>
     public static string PaymentProvidersSql(string organizationIdColumn) => $"""
         array(select ic.provider::text from public.integration_connections ic
               where ic.organization_id = {organizationIdColumn}
-                and ((ic.provider = 'razorpay' and ic.credential_type = 'razorpay_keys' and ic.webhook_verified_at is not null)
+                and ((ic.provider = 'razorpay' and ic.credential_type = 'razorpay_keys')
                      or (ic.provider = 'stripe' and ic.credential_type = 'stripe_keys'))
               order by ic.provider)
         """;

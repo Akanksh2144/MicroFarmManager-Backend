@@ -17,6 +17,7 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     public async Task ConnectingChecksKeysAndKeepsTheSecretEncrypted()
     {
         var farm = await factory.CreateFarmAsync("rzp-connect");
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         var keyId = FakeRazorpayClient.NewKeyId();
 
         await farm.Client.SendExpectingAsync(HttpMethod.Put, Path, new { keyId = "key_123", keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.BadRequest);
@@ -44,6 +45,7 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
         Assert.NotEqual(webhookSecret, rotated.Text("webhookSecret"));
 
         var other = await factory.CreateFarmAsync("rzp-other");
+        await ApiFactory.EnablePaymentsSandboxAsync(other.OrganizationId);
         await other.Client.SendExpectingAsync(HttpMethod.Put, Path, new { keyId, keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.Conflict);
 
         await farm.Client.SendExpectingAsync(HttpMethod.Delete, Path, null, HttpStatusCode.NoContent);
@@ -84,7 +86,7 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
             select count(*) from public.payments
             where organization_id = @id and gateway_provider = 'razorpay' and payment_method = 'digital_wallet'
-              and amount = 450 and status = 'succeeded'
+              and amount = 450 and status = 'succeeded' and gateway_live = false
             """, farm.OrganizationId));
         Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>(
             "select payment_status::text from public.sales_orders where organization_id = @id", farm.OrganizationId));
@@ -161,20 +163,60 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task PaymentLinksWaitUntilTheWebhookIsLive()
+    public async Task PaymentLinksWorkBeforeTheFirstSignedWebhook()
     {
         var farm = await factory.CreateFarmAsync("rzp-webhook");
-        var (secret, connectionId) = await ConnectAsync(farm);
+        await ConnectAsync(farm);
         var orderId = await CreateOrderAsync(farm);
         var linksPath = $"/api/v1/orders/{orderId}/payment-links";
 
-        var refused = await farm.Client.PostExpectingAsync(linksPath, new { provider = "razorpay" }, HttpStatusCode.Conflict);
-        Assert.Contains("webhook", refused.Text("detail"), StringComparison.OrdinalIgnoreCase);
-        await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Conflict);
-
-        await RazorpayWebhook.ProveAsync(factory, connectionId, secret);
-        var link = await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Created);
+        var link = await farm.Client.PostExpectingAsync(linksPath, new { provider = "razorpay" }, HttpStatusCode.Created);
         Assert.Equal("razorpay", link.Text("provider"));
+        Assert.False(link.GetProperty("gatewayLive").GetBoolean());
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.integration_connections
+            where organization_id = @id and provider = 'razorpay' and webhook_verified_at is not null
+            """, farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task LiveFarmsRejectTestKeys()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-live-only");
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.organizations set payments_sandbox = false where id = @id",
+            ("id", farm.OrganizationId));
+        var refused = await farm.Client.SendExpectingAsync(
+            HttpMethod.Put, Path,
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.BadRequest);
+        Assert.Contains("sandbox", refused.GetRawText(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [IntegrationFact]
+    public async Task EarlyWebhookRetriesUntilTheLocalLinkExists()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-early");
+        var (secret, connectionId) = await ConnectAsync(farm);
+        var orderId = await CreateOrderAsync(farm);
+        var linksPath = $"/api/v1/orders/{orderId}/payment-links";
+        var link = await farm.Client.PostExpectingAsync(linksPath, new { }, HttpStatusCode.Created);
+        var externalId = link.Text("externalId");
+
+        // Simulate a webhook for a link id that is not local yet.
+        var ghostId = "plink_ghost_" + Guid.NewGuid().ToString("N")[..8];
+        var ghostPay = new RazorpayPayment("pay_ghost", 450m, "INR", "captured", "upi", 0m, null);
+        var body = LinkPaidEvent(ghostId, ghostPay);
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, await PostWebhookAsync(anonymous, connectionId, body, $"evt_{Guid.NewGuid():N}", secret));
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.payment_webhook_events where organization_id = @id", farm.OrganizationId));
+
+        var paid = factory.Razorpay.PayLink(externalId);
+        var realBody = LinkPaidEvent(externalId, paid);
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, realBody, $"evt_{Guid.NewGuid():N}", secret));
+        Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>(
+            "select payment_status::text from public.sales_orders where id = @id", orderId));
     }
 
     [IntegrationFact]
@@ -187,6 +229,7 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
 
     private static async Task<(string Secret, Guid ConnectionId)> ConnectAsync(TestFarm farm)
     {
+        await ApiFactory.EnablePaymentsSandboxAsync(farm.OrganizationId);
         var status = await farm.Client.SendExpectingAsync(
             HttpMethod.Put, Path, new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
         return (status.Text("webhookSecret"), await ConnectionIdAsync(farm));

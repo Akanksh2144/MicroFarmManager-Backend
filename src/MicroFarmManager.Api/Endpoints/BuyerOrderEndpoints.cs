@@ -464,11 +464,9 @@ public static partial class BuyerOrderEndpoints
             return PaymentConflict("This order is already paid.");
         }
 
-        var razorpayAccount = requested is null or GatewayPayments.Razorpay
+        var razorpayKeys = requested is null or GatewayPayments.Razorpay
             ? await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken)
             : null;
-        // Keys alone do not take money. The first signed webhook is what turns Razorpay on.
-        var razorpayKeys = razorpayAccount is { Connection.WebhookVerifiedAt: not null } ? razorpayAccount : null;
         var stripeKeys = razorpayKeys is null && requested is null or GatewayPayments.Stripe
             ? await StripeEndpoints.CredentialsAsync(dataSource, secrets, order.FarmId, cancellationToken)
             : null;
@@ -515,7 +513,8 @@ public static partial class BuyerOrderEndpoints
 
                 link = await GatewayPayments.InsertAsync(
                     conn, tx, order.FarmId, id, keys.Connection.Id, GatewayPayments.Razorpay, GatewayPayments.CheckoutKind, created.Id, null,
-                    due, order.Currency, null, OrganizationAuthorization.CallerId(user), cancellationToken);
+                    due, order.Currency, null, OrganizationAuthorization.CallerId(user),
+                    GatewayMode.IsLiveKeyId(keys.Connection.KeyId), cancellationToken);
             }
 
             await tx.CommitAsync(cancellationToken);
@@ -558,7 +557,8 @@ public static partial class BuyerOrderEndpoints
 
             link = await GatewayPayments.InsertAsync(
                 conn, tx, order.FarmId, id, stripeAccount.Connection.Id, GatewayPayments.Stripe, GatewayPayments.CheckoutKind, created.Id, created.Url,
-                due, order.Currency, created.ExpiresAt, OrganizationAuthorization.CallerId(user), cancellationToken);
+                due, order.Currency, created.ExpiresAt, OrganizationAuthorization.CallerId(user),
+                GatewayMode.IsLiveStripeSecret(stripeAccount.Credentials.SecretKey), cancellationToken);
         }
 
         await tx.CommitAsync(cancellationToken);
