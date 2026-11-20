@@ -50,6 +50,26 @@ public sealed class CustomerSubscriptionSettingsTests
     }
 
     [Fact]
+    public void LegacyZoneFeeModeIsAcceptedAsPerDelivery()
+    {
+        var errors = CustomerSubscriptionSettingsEndpoints.Validate(Valid() with
+        {
+            DeliveryFeeMode = "zone_times_deliveries",
+        });
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void PerDeliveryFeeModeIsValid()
+    {
+        var errors = CustomerSubscriptionSettingsEndpoints.Validate(Valid() with
+        {
+            DeliveryFeeMode = "per_delivery",
+        });
+        Assert.Empty(errors);
+    }
+
+    [Fact]
     public void FixedLeadTimeRequiresDays()
     {
         var errors = CustomerSubscriptionSettingsEndpoints.Validate(Valid() with
