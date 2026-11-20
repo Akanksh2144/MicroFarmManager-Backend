@@ -751,6 +751,23 @@ public static class BrandedSubscriptionEndpoints
                     "Pick a date on one of your delivery weekdays.");
             }
 
+            var (leadTimeMode, leadTimeFixedDays) = await LoadLeadTimeSettingsAsync(
+                connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
+            if (IsFixedLeadTooEarly(
+                    firstDate,
+                    createdAt,
+                    leadTimeMode,
+                    leadTimeFixedDays,
+                    daysMode,
+                    purchaseWeekday,
+                    deliveryWeekdays,
+                    out var earliestStaff))
+            {
+                return EndpointHelpers.Invalid(
+                    nameof(request.FirstDeliveryDate),
+                    $"First delivery cannot be before {earliestStaff:dd MMM yyyy}.");
+            }
+
             await using var update = EndpointHelpers.Sql(connection, transaction, """
                 update public.branded_subscription_purchases
                 set status = 'active',
@@ -991,7 +1008,7 @@ public static class BrandedSubscriptionEndpoints
         }
 
         await using var settingsCmd = EndpointHelpers.Sql(connection, transaction, """
-            select delivery_days_mode, delivery_weekdays
+            select delivery_days_mode, delivery_weekdays, lead_time_mode, lead_time_fixed_days
             from public.customer_subscription_settings
             where organization_id = @org_id
             """);
@@ -999,10 +1016,14 @@ public static class BrandedSubscriptionEndpoints
         await using var settingsReader = await settingsCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         var daysMode = "farm_assigns";
         short[] deliveryWeekdays = [1, 2, 3, 4, 5];
+        var leadTimeMode = "grow_plus_buffer";
+        int? leadTimeFixedDays = null;
         if (await settingsReader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             daysMode = settingsReader.GetString(0);
             deliveryWeekdays = settingsReader.IsDBNull(1) ? [] : settingsReader.GetFieldValue<short[]>(1);
+            leadTimeMode = settingsReader.IsDBNull(2) ? "grow_plus_buffer" : settingsReader.GetString(2);
+            leadTimeFixedDays = settingsReader.IsDBNull(3) ? null : settingsReader.GetInt32(3);
         }
 
         await settingsReader.CloseAsync().ConfigureAwait(false);
@@ -1033,6 +1054,21 @@ public static class BrandedSubscriptionEndpoints
             return EndpointHelpers.Invalid(
                 nameof(request.FirstDeliveryDate),
                 "Pick a date on one of your delivery weekdays.");
+        }
+
+        if (IsFixedLeadTooEarly(
+                firstDate,
+                createdAt,
+                leadTimeMode,
+                leadTimeFixedDays,
+                daysMode,
+                purchaseWeekday,
+                deliveryWeekdays,
+                out var earliestCard))
+        {
+            return EndpointHelpers.Invalid(
+                nameof(request.FirstDeliveryDate),
+                $"First delivery cannot be before {earliestCard:dd MMM yyyy}.");
         }
 
         await using var update = EndpointHelpers.Sql(connection, transaction, """
@@ -1081,6 +1117,64 @@ public static class BrandedSubscriptionEndpoints
             "select branded_app_status from public.organizations where id = @org_id");
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is "active";
+    }
+
+    private static async Task<(string LeadTimeMode, int? LeadTimeFixedDays)> LoadLeadTimeSettingsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction, """
+            select lead_time_mode, lead_time_fixed_days
+            from public.customer_subscription_settings
+            where organization_id = @org_id
+            """);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return ("grow_plus_buffer", null);
+        }
+
+        var mode = reader.IsDBNull(0) ? "grow_plus_buffer" : reader.GetString(0);
+        int? fixedDays = reader.IsDBNull(1) ? null : reader.GetInt32(1);
+        return (mode, fixedDays);
+    }
+
+    /// <summary>
+    /// When lead time is fixed days, rejects a first delivery before the earliest allowed date.
+    /// </summary>
+    private static bool IsFixedLeadTooEarly(
+        DateOnly firstDate,
+        DateTimeOffset createdAt,
+        string leadTimeMode,
+        int? leadTimeFixedDays,
+        string daysMode,
+        short? purchaseWeekday,
+        short[] deliveryWeekdays,
+        out DateOnly earliest)
+    {
+        earliest = default;
+        if (!string.Equals(leadTimeMode, "fixed_days", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var leadDays = leadTimeFixedDays ?? 0;
+        short[] weekdaysForLead =
+            daysMode == "customer_picks" && purchaseWeekday is not null
+                ? [purchaseWeekday.Value]
+                : deliveryWeekdays;
+
+        if (weekdaysForLead.Length == 0)
+        {
+            return false;
+        }
+
+        var orderDate = DateOnly.FromDateTime(createdAt.UtcDateTime);
+        earliest = CustomerSubscriptionLeadTime.ResolveFirstDeliveryDate(orderDate, leadDays, weekdaysForLead);
+        return firstDate < earliest;
     }
 }
 
