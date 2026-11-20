@@ -16,6 +16,7 @@ public static partial class BrandedAppSettingsEndpoints
     public sealed record BrandedAppSettingsRequest(
         decimal? DeliveryCharge,
         decimal? FreeDeliveryLimit,
+        decimal? MinimumOrderAmount,
         string? ReferrerRewardKind,
         decimal? ReferrerRewardValue,
         string? RefereeRewardKind,
@@ -30,6 +31,7 @@ public static partial class BrandedAppSettingsEndpoints
     public sealed record BrandedAppSettingsResponse(
         decimal? DeliveryCharge,
         decimal? FreeDeliveryLimit,
+        decimal? MinimumOrderAmount,
         string ReferrerRewardKind,
         decimal? ReferrerRewardValue,
         string RefereeRewardKind,
@@ -54,6 +56,7 @@ public static partial class BrandedAppSettingsEndpoints
         var errors = new Dictionary<string, string[]>();
         Money(errors, "deliveryCharge", request.DeliveryCharge, "Enter a delivery charge of zero or more, with at most two decimal places.");
         Money(errors, "freeDeliveryLimit", request.FreeDeliveryLimit, "Enter a free delivery limit of zero or more, with at most two decimal places.");
+        Money(errors, "minimumOrderAmount", request.MinimumOrderAmount, "Enter a minimum order of zero or more, with at most two decimal places.");
         Reward(errors, "referrerRewardKind", "referrerRewardValue", request.ReferrerRewardKind, request.ReferrerRewardValue, "the customer who shares");
         Reward(errors, "refereeRewardKind", "refereeRewardValue", request.RefereeRewardKind, request.RefereeRewardValue, "the new customer");
         Phone(errors, "supportPhone", request.SupportPhone);
@@ -111,20 +114,20 @@ public static partial class BrandedAppSettingsEndpoints
                 }
             }
 
+            // Delivery rate / free-over / minimum are owned by household-delivery.
+            // This PUT only writes payments, referrals and support.
             await using var command = EndpointHelpers.Sql(connection, transaction, """
                 insert into public.branded_app_settings (
-                    organization_id, delivery_charge, free_delivery_limit,
+                    organization_id,
                     referrer_reward_kind, referrer_reward_value, referee_reward_kind, referee_reward_value,
                     support_phone, support_email, support_whatsapp, support_hours,
                     online_payments_enabled, cod_enabled)
                 values (
-                    @org_id, @delivery_charge, @free_delivery_limit,
+                    @org_id,
                     @referrer_reward_kind, @referrer_reward_value, @referee_reward_kind, @referee_reward_value,
                     @support_phone, @support_email, @support_whatsapp, @support_hours,
                     @online_payments_enabled, @cod_enabled)
                 on conflict (organization_id) do update set
-                    delivery_charge = excluded.delivery_charge,
-                    free_delivery_limit = excluded.free_delivery_limit,
                     referrer_reward_kind = excluded.referrer_reward_kind,
                     referrer_reward_value = excluded.referrer_reward_value,
                     referee_reward_kind = excluded.referee_reward_kind,
@@ -137,7 +140,7 @@ public static partial class BrandedAppSettingsEndpoints
                     cod_enabled = excluded.cod_enabled,
                     updated_at = now()
                 returning
-                    delivery_charge, free_delivery_limit,
+                    delivery_charge, free_delivery_limit, minimum_order_amount,
                     referrer_reward_kind, referrer_reward_value, referee_reward_kind, referee_reward_value,
                     support_phone, support_email, support_whatsapp, support_hours,
                     online_payments_enabled, cod_enabled
@@ -150,7 +153,7 @@ public static partial class BrandedAppSettingsEndpoints
     }
 
     private static BrandedAppSettingsResponse Empty() => new(
-        null, null,
+        null, null, null,
         "fixed", null,
         "fixed", null,
         null, null, null, null,
@@ -158,7 +161,7 @@ public static partial class BrandedAppSettingsEndpoints
         true);
 
     private const string SelectSql = """
-        select delivery_charge, free_delivery_limit,
+        select delivery_charge, free_delivery_limit, minimum_order_amount,
                referrer_reward_kind, referrer_reward_value, referee_reward_kind, referee_reward_value,
                support_phone, support_email, support_whatsapp, support_hours,
                online_payments_enabled, cod_enabled
@@ -168,16 +171,17 @@ public static partial class BrandedAppSettingsEndpoints
     private static BrandedAppSettingsResponse Read(NpgsqlDataReader reader) => new(
         Money(reader, 0),
         Money(reader, 1),
-        reader.GetString(2),
-        Money(reader, 3),
-        reader.GetString(4),
-        Money(reader, 5),
-        Text(reader, 6),
+        Money(reader, 2),
+        reader.GetString(3),
+        Money(reader, 4),
+        reader.GetString(5),
+        Money(reader, 6),
         Text(reader, 7),
         Text(reader, 8),
         Text(reader, 9),
-        reader.GetBoolean(10),
-        reader.GetBoolean(11));
+        Text(reader, 10),
+        reader.GetBoolean(11),
+        reader.GetBoolean(12));
 
     private static string? Text(NpgsqlDataReader reader, int ordinal) =>
         reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
@@ -201,8 +205,6 @@ public static partial class BrandedAppSettingsEndpoints
     {
         parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-            .AddTyped("delivery_charge", NpgsqlDbType.Numeric, request.DeliveryCharge)
-            .AddTyped("free_delivery_limit", NpgsqlDbType.Numeric, request.FreeDeliveryLimit)
             .AddTyped("referrer_reward_kind", NpgsqlDbType.Text, Kind(request.ReferrerRewardKind))
             .AddTyped("referrer_reward_value", NpgsqlDbType.Numeric, request.ReferrerRewardValue)
             .AddTyped("referee_reward_kind", NpgsqlDbType.Text, Kind(request.RefereeRewardKind))

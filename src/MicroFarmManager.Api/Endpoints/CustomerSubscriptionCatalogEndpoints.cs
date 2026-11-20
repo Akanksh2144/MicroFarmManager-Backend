@@ -231,7 +231,42 @@ public static class CustomerSubscriptionCatalogEndpoints
             Cards = cardsByPlan.TryGetValue(plan.Id, out var cards) ? cards : Array.Empty<CustomerSubscriptionCardDto>()
         }).ToList();
 
-        return new CustomerSubscriptionCatalogDto(withChildren, terms);
+        var feeMode = "included";
+        decimal? customFee = null;
+        await using (var feeCmd = new NpgsqlCommand("""
+            select delivery_fee_mode, delivery_fee_custom_amount
+            from public.customer_subscription_settings
+            where organization_id = @org_id
+            """, connection))
+        {
+            feeCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var feeReader = await feeCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (await feeReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                feeMode = feeReader.GetString(0) switch
+                {
+                    "zone_times_deliveries" => "per_delivery",
+                    var value => value,
+                };
+                customFee = feeReader.IsDBNull(1) ? null : feeReader.GetDecimal(1);
+            }
+        }
+
+        decimal deliveryCharge = 0m;
+        await using (var chargeCmd = new NpgsqlCommand("""
+            select coalesce(delivery_charge, 0)
+            from public.branded_app_settings
+            where organization_id = @org_id
+            """, connection))
+        {
+            chargeCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            if (await chargeCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is decimal charge)
+            {
+                deliveryCharge = charge;
+            }
+        }
+
+        return new CustomerSubscriptionCatalogDto(withChildren, terms, feeMode, customFee, deliveryCharge);
     }
 
     private static async Task<IResult> CreateSizeAsync(
@@ -712,7 +747,10 @@ public static class CustomerSubscriptionCatalogEndpoints
 
 public sealed record CustomerSubscriptionCatalogDto(
     IReadOnlyList<CustomerSubscriptionPlanDto> Plans,
-    IReadOnlyList<CustomerSubscriptionTermDto> Terms);
+    IReadOnlyList<CustomerSubscriptionTermDto> Terms,
+    string DeliveryFeeMode = "included",
+    decimal? DeliveryFeeCustomAmount = null,
+    decimal DeliveryCharge = 0m);
 
 public sealed record CustomerSubscriptionPlanDto(
     Guid Id,

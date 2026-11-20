@@ -180,6 +180,7 @@ public static class AppCheckoutEndpoints
             farm.Currency,
             farm.DeliveryCharge,
             farm.FreeDeliveryLimit,
+            farm.MinimumOrderAmount,
             farm.OnlineFlag && gateway,
             farm.CodFlag,
             products));
@@ -235,6 +236,8 @@ public static class AppCheckoutEndpoints
             return priced.Error;
         }
 
+        // Quote still returns amounts when under the minimum so the cart can
+        // show progress; checkout rejects below.
         var gateway = await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken);
         return Results.Ok(Quote(priced.Basket!, farm, gateway));
     }
@@ -298,6 +301,11 @@ public static class AppCheckoutEndpoints
         if (priced.Error is not null)
         {
             return priced.Error;
+        }
+
+        if (BelowMinimum(farm, priced.Basket!) is { } underMinimum)
+        {
+            return underMinimum;
         }
 
         var gateway = await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken);
@@ -1814,7 +1822,7 @@ public static class AppCheckoutEndpoints
         var fee = feeMode switch
         {
             "custom" => customFee ?? 0m,
-            "zone_times_deliveries" => farm.DeliveryCharge * boxes,
+            "per_delivery" or "zone_times_deliveries" => farm.DeliveryCharge * boxes,
             _ => 0m,
         };
         var line = new PricedLine(null, SalesOrderLineKinds.Product, name!.Trim(), "CARD", 1, OrderAmounts.Line(1, price, 0m, 0m), null);
@@ -1836,6 +1844,25 @@ public static class AppCheckoutEndpoints
         }
 
         return farm.DeliveryCharge;
+    }
+
+    /// <summary>
+    /// One-time baskets only. Prepaid plan purchases ignore the household minimum.
+    /// </summary>
+    private static IResult? BelowMinimum(FarmContext farm, PricedBasket basket)
+    {
+        if (farm.MinimumOrderAmount is not { } minimum || minimum <= 0)
+        {
+            return null;
+        }
+
+        if (basket.Subtotal >= minimum)
+        {
+            return null;
+        }
+
+        var shortBy = minimum - basket.Subtotal;
+        return Conflict($"Add {shortBy:0.##} more to reach the minimum order of {minimum:0.##}.");
     }
 
     private static PricedBasket WithFee(IReadOnlyList<PricedLine> lines, decimal fee)
@@ -1925,6 +1952,7 @@ public static class AppCheckoutEndpoints
                    f.id,
                    coalesce(s.delivery_charge, 0),
                    s.free_delivery_limit,
+                   s.minimum_order_amount,
                    coalesce(s.online_payments_enabled, true),
                    coalesce(s.cod_enabled, true)
             from public.organizations o
@@ -1953,8 +1981,9 @@ public static class AppCheckoutEndpoints
             reader.IsDBNull(4) ? null : reader.GetGuid(4),
             reader.GetDecimal(5),
             reader.IsDBNull(6) ? null : reader.GetDecimal(6),
-            reader.GetBoolean(7),
-            reader.GetBoolean(8));
+            reader.IsDBNull(7) ? null : reader.GetDecimal(7),
+            reader.GetBoolean(8),
+            reader.GetBoolean(9));
     }
 
     private static async Task<SavedAddress?> LoadAddressAsync(
@@ -2181,7 +2210,16 @@ public static class AppCheckoutEndpoints
     };
 
     private static AppQuoteResponse Quote(PricedBasket basket, FarmContext farm, bool gateway) => new(
-        basket.Subtotal, basket.Tax, basket.DeliveryFee, basket.Total, farm.Currency, farm.OnlineFlag && gateway, farm.CodFlag);
+        basket.Subtotal,
+        basket.Tax,
+        basket.DeliveryFee,
+        basket.Total,
+        farm.Currency,
+        farm.OnlineFlag && gateway,
+        farm.CodFlag,
+        farm.DeliveryCharge,
+        farm.FreeDeliveryLimit,
+        farm.MinimumOrderAmount);
 
     private static AppOrderResponse ToResponse(PlacedOrder order, BuyerCheckoutResponse? payment) => new(
         order.Id,
@@ -2224,6 +2262,7 @@ public static class AppCheckoutEndpoints
         Guid? FacilityId,
         decimal DeliveryCharge,
         decimal? FreeDeliveryLimit,
+        decimal? MinimumOrderAmount,
         bool OnlineFlag,
         bool CodFlag);
 
@@ -2336,7 +2375,10 @@ public sealed record AppQuoteResponse(
     decimal Total,
     string Currency,
     bool Online,
-    bool Cod);
+    bool Cod,
+    decimal DeliveryCharge,
+    decimal? FreeDeliveryLimit,
+    decimal? MinimumOrderAmount);
 
 public sealed record AppShopProduct(
     Guid Id,
@@ -2353,6 +2395,7 @@ public sealed record AppShopResponse(
     string Currency,
     decimal DeliveryCharge,
     decimal? FreeDeliveryLimit,
+    decimal? MinimumOrderAmount,
     bool Online,
     bool Cod,
     IReadOnlyList<AppShopProduct> Products);
