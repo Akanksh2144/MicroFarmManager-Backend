@@ -1,5 +1,4 @@
 using MicroFarmManager.Api.Integrations;
-using MicroFarmManager.Api.Messaging;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
@@ -7,7 +6,7 @@ using Npgsql;
 
 namespace MicroFarmManager.Api.Endpoints;
 
-/// <summary>Approved WhatsApp template cache for branded-app campaigns.</summary>
+/// <summary>Approved WhatsApp template cache for farm messaging campaigns.</summary>
 public static class MessagingWhatsAppTemplateEndpoints
 {
     public static IEndpointRouteBuilder MapMessagingWhatsAppTemplateEndpoints(this IEndpointRouteBuilder app)
@@ -29,10 +28,6 @@ public static class MessagingWhatsAppTemplateEndpoints
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if (!await BrandedMessaging.IsActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
-        {
-            return BrandedMessaging.NotActive();
-        }
 
         var statusFilter = string.IsNullOrWhiteSpace(status) ? "" : " and status = @status";
         await using var cmd = new NpgsqlCommand($"""
@@ -75,10 +70,6 @@ public static class MessagingWhatsAppTemplateEndpoints
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if (!await BrandedMessaging.IsActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
-        {
-            return BrandedMessaging.NotActive();
-        }
 
         string? wabaId;
         byte[]? tokenCipher;

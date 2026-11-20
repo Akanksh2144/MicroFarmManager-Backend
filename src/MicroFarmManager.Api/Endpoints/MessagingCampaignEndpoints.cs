@@ -34,18 +34,35 @@ public static class MessagingCampaignEndpoints
     private static async Task<bool> ActiveAsync(NpgsqlConnection connection, Guid orgId, CancellationToken ct) =>
         await BrandedMessaging.IsActiveAsync(connection, orgId, ct).ConfigureAwait(false);
 
+    /// <summary>403 when the channel needs an approved branded app and the farm does not have one.</summary>
+    private static async Task<IResult?> RequireBrandedForChannelAsync(
+        NpgsqlConnection connection,
+        Guid orgId,
+        string? channelMode,
+        CancellationToken ct)
+    {
+        if (!BrandedMessaging.ChannelRequiresBrandedApp(channelMode))
+        {
+            return null;
+        }
+
+        return await ActiveAsync(connection, orgId, ct).ConfigureAwait(false)
+            ? null
+            : BrandedMessaging.NotActive();
+    }
+
     private static async Task<IResult> List(
         [FromServices] ITenantContext tenant,
         [FromServices] NpgsqlDataSource dataSource,
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
-        {
-            return BrandedMessaging.NotActive();
-        }
+        var brandedActive = await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false);
+        // Without a live branded app, only WhatsApp campaign history is available.
+        var channelFilter = brandedActive ? "" : " and c.channel_mode = 'whatsapp'";
 
-        await using var cmd = new NpgsqlCommand("""
+        await using var cmd = new NpgsqlCommand(
+            """
             select c.id, c.name, c.channel_mode, c.status, c.total_recipients, c.sent_count, c.delivered_count,
                    c.failed_count, c.skipped_count, c.created_at, c.started_at, c.completed_at,
                    c.push_title, c.push_body,
@@ -62,9 +79,13 @@ public static class MessagingCampaignEndpoints
                    ), '{}'::jsonb)::text
             from public.messaging_campaigns c
             where c.organization_id = @org
+            """
+            + channelFilter
+            + """
             order by c.created_at desc
             limit 100
-            """, connection);
+            """,
+            connection);
         cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
         var rows = new List<object>();
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -104,10 +125,6 @@ public static class MessagingCampaignEndpoints
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
-        {
-            return BrandedMessaging.NotActive();
-        }
 
         var channel = request.ChannelMode?.Trim().ToLowerInvariant() ?? "";
         if (channel is not ("push" or "whatsapp" or "both"))
@@ -116,6 +133,12 @@ public static class MessagingCampaignEndpoints
             {
                 ["channelMode"] = ["Must be push, whatsapp, or both."],
             });
+        }
+
+        if (await RequireBrandedForChannelAsync(connection, tenant.FarmId.Value, channel, cancellationToken)
+                .ConfigureAwait(false) is { } blocked)
+        {
+            return blocked;
         }
 
         var name = string.IsNullOrWhiteSpace(request.Name)
@@ -194,10 +217,6 @@ public static class MessagingCampaignEndpoints
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
-        {
-            return BrandedMessaging.NotActive();
-        }
 
         await using var cmd = new NpgsqlCommand("""
             select id, name, channel_mode, status, audience_filter_json::text,
@@ -209,32 +228,77 @@ public static class MessagingCampaignEndpoints
             """, connection);
         cmd.Parameters.AddWithValue("id", id);
         cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        Guid campaignId;
+        string name;
+        string channelMode;
+        string status;
+        string audienceFilterJson;
+        string? pushTitle;
+        string? pushBody;
+        string? pushDeeplink;
+        Guid? templateId;
+        int totalRecipients;
+        int sentCount;
+        int deliveredCount;
+        int failedCount;
+        int skippedCount;
+        DateTime createdAt;
+        DateTime? startedAt;
+        DateTime? completedAt;
+        bool quietHoursOverride;
+        await using (var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
-            return Results.NotFound();
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return Results.NotFound();
+            }
+
+            campaignId = reader.GetGuid(0);
+            name = reader.GetString(1);
+            channelMode = reader.GetString(2);
+            status = reader.GetString(3);
+            audienceFilterJson = reader.GetString(4);
+            pushTitle = reader.IsDBNull(5) ? null : reader.GetString(5);
+            pushBody = reader.IsDBNull(6) ? null : reader.GetString(6);
+            pushDeeplink = reader.IsDBNull(7) ? null : reader.GetString(7);
+            templateId = reader.IsDBNull(8) ? null : reader.GetGuid(8);
+            totalRecipients = reader.GetInt32(9);
+            sentCount = reader.GetInt32(10);
+            deliveredCount = reader.GetInt32(11);
+            failedCount = reader.GetInt32(12);
+            skippedCount = reader.GetInt32(13);
+            createdAt = reader.GetDateTime(14);
+            startedAt = reader.IsDBNull(15) ? null : reader.GetDateTime(15);
+            completedAt = reader.IsDBNull(16) ? null : reader.GetDateTime(16);
+            quietHoursOverride = reader.GetBoolean(17);
+        }
+
+        if (await RequireBrandedForChannelAsync(connection, tenant.FarmId.Value, channelMode, cancellationToken)
+                .ConfigureAwait(false) is { } blocked)
+        {
+            return blocked;
         }
 
         return Results.Ok(new
         {
-            id = reader.GetGuid(0),
-            name = reader.GetString(1),
-            channelMode = reader.GetString(2),
-            status = reader.GetString(3),
-            audienceFilterJson = reader.GetString(4),
-            pushTitle = reader.IsDBNull(5) ? null : reader.GetString(5),
-            pushBody = reader.IsDBNull(6) ? null : reader.GetString(6),
-            pushDeeplink = reader.IsDBNull(7) ? null : reader.GetString(7),
-            templateId = reader.IsDBNull(8) ? (Guid?)null : reader.GetGuid(8),
-            totalRecipients = reader.GetInt32(9),
-            sentCount = reader.GetInt32(10),
-            deliveredCount = reader.GetInt32(11),
-            failedCount = reader.GetInt32(12),
-            skippedCount = reader.GetInt32(13),
-            createdAt = reader.GetDateTime(14),
-            startedAt = reader.IsDBNull(15) ? (DateTime?)null : reader.GetDateTime(15),
-            completedAt = reader.IsDBNull(16) ? (DateTime?)null : reader.GetDateTime(16),
-            quietHoursOverride = reader.GetBoolean(17),
+            id = campaignId,
+            name,
+            channelMode,
+            status,
+            audienceFilterJson,
+            pushTitle,
+            pushBody,
+            pushDeeplink,
+            templateId,
+            totalRecipients,
+            sentCount,
+            deliveredCount,
+            failedCount,
+            skippedCount,
+            createdAt,
+            startedAt,
+            completedAt,
+            quietHoursOverride,
         });
     }
 
@@ -245,15 +309,17 @@ public static class MessagingCampaignEndpoints
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
-        {
-            return BrandedMessaging.NotActive();
-        }
 
         var campaign = await LoadCampaignAsync(connection, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false);
         if (campaign is null)
         {
             return Results.NotFound();
+        }
+
+        if (await RequireBrandedForChannelAsync(connection, tenant.FarmId.Value, campaign.ChannelMode, cancellationToken)
+                .ConfigureAwait(false) is { } blocked)
+        {
+            return blocked;
         }
 
         var counts = await CountAudienceAsync(
@@ -299,10 +365,6 @@ public static class MessagingCampaignEndpoints
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
-        {
-            return BrandedMessaging.NotActive();
-        }
 
         await using var tx = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         var campaign = await LoadCampaignAsync(connection, tenant.FarmId.Value, id, cancellationToken, tx)
@@ -310,6 +372,12 @@ public static class MessagingCampaignEndpoints
         if (campaign is null)
         {
             return Results.NotFound();
+        }
+
+        if (await RequireBrandedForChannelAsync(connection, tenant.FarmId.Value, campaign.ChannelMode, cancellationToken)
+                .ConfigureAwait(false) is { } blocked)
+        {
+            return blocked;
         }
 
         if (campaign.Status is not "draft" and not "failed")
@@ -411,9 +479,18 @@ public static class MessagingCampaignEndpoints
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
+
+        var campaign = await LoadCampaignAsync(connection, tenant.FarmId.Value, id, cancellationToken)
+            .ConfigureAwait(false);
+        if (campaign is null)
         {
-            return BrandedMessaging.NotActive();
+            return Results.NotFound();
+        }
+
+        if (await RequireBrandedForChannelAsync(connection, tenant.FarmId.Value, campaign.ChannelMode, cancellationToken)
+                .ConfigureAwait(false) is { } blocked)
+        {
+            return blocked;
         }
 
         var stateFilter = string.IsNullOrWhiteSpace(state) ? "" : " and r.state = @state";
@@ -464,9 +541,18 @@ public static class MessagingCampaignEndpoints
         CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        if (!await ActiveAsync(connection, tenant.FarmId.Value, cancellationToken).ConfigureAwait(false))
+
+        var campaign = await LoadCampaignAsync(connection, tenant.FarmId.Value, id, cancellationToken)
+            .ConfigureAwait(false);
+        if (campaign is null)
         {
-            return BrandedMessaging.NotActive();
+            return Results.NotFound();
+        }
+
+        if (await RequireBrandedForChannelAsync(connection, tenant.FarmId.Value, campaign.ChannelMode, cancellationToken)
+                .ConfigureAwait(false) is { } blocked)
+        {
+            return blocked;
         }
 
         await using var cmd = new NpgsqlCommand("""
