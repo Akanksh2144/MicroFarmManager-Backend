@@ -126,7 +126,8 @@ public static class HouseholdDeliveryEndpoints
     }
 
     /// <summary>
-    /// Active rates only, for checkout fee resolution.
+    /// Active rates only, for checkout fee resolution. Falls back to branded_app_settings
+    /// when profiles have not been created yet.
     /// </summary>
     public static async Task<HouseholdDeliveryPricing.Profile?> LoadPricingProfileAsync(
         NpgsqlConnection connection,
@@ -135,24 +136,39 @@ public static class HouseholdDeliveryEndpoints
         CancellationToken cancellationToken)
     {
         var loaded = await LoadAsync(connection, organizationId, channel, cancellationToken).ConfigureAwait(false);
-        if (loaded.Profile is null)
+        if (loaded.Profile is not null)
+        {
+            var active = loaded.Profile.Rates
+                .Where(r => r.Active)
+                .Select(r => new HouseholdDeliveryPricing.Rate(
+                    r.Name,
+                    r.PricingMode,
+                    r.FlatFee,
+                    (r.Bands ?? []).Select(b => new HouseholdDeliveryPricing.Band(b.FromKm, b.ToKm, b.Fee)).ToList()))
+                .ToList();
+
+            return new HouseholdDeliveryPricing.Profile(
+                loaded.Profile.FreeDeliveryLimit,
+                loaded.Profile.MinimumOrderAmount,
+                active);
+        }
+
+        await using var legacy = new NpgsqlCommand("""
+            select coalesce(delivery_charge, 0), free_delivery_limit, minimum_order_amount
+            from public.branded_app_settings
+            where organization_id = @org_id
+            """, connection);
+        legacy.Parameters.Add(new NpgsqlParameter("org_id", NpgsqlDbType.Uuid) { Value = organizationId });
+        await using var reader = await legacy.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             return null;
         }
 
-        var active = loaded.Profile.Rates
-            .Where(r => r.Active)
-            .Select(r => new HouseholdDeliveryPricing.Rate(
-                r.Name,
-                r.PricingMode,
-                r.FlatFee,
-                (r.Bands ?? []).Select(b => new HouseholdDeliveryPricing.Band(b.FromKm, b.ToKm, b.Fee)).ToList()))
-            .ToList();
-
         return new HouseholdDeliveryPricing.Profile(
-            loaded.Profile.FreeDeliveryLimit,
-            loaded.Profile.MinimumOrderAmount,
-            active);
+            reader.IsDBNull(1) ? null : reader.GetDecimal(1),
+            reader.IsDBNull(2) ? null : reader.GetDecimal(2),
+            [new HouseholdDeliveryPricing.Rate("Local delivery", "flat", reader.GetDecimal(0), [])]);
     }
 
     private static async Task<IResult> GetAsync(
