@@ -42,6 +42,16 @@ public static partial class AppCheckoutEndpoints
             return EndpointHelpers.Invalid("organizationId", "organizationId is required for branded.");
         }
 
+        if (before is not null && beforeId is null)
+        {
+            return EndpointHelpers.Invalid("beforeId", "Send beforeId with before (the last row's orderId).");
+        }
+
+        if (before is null && beforeId is not null)
+        {
+            return EndpointHelpers.Invalid("before", "Send before with beforeId (the last row's placedAt).");
+        }
+
         var pageSize = limit is null or < 1
             ? DefaultOrderPageSize
             : Math.Min(limit.Value, MaxOrderPageSize);
@@ -85,7 +95,7 @@ public static partial class AppCheckoutEndpoints
               and (
                     @before::timestamptz is null
                     or so.created_at < @before
-                    or (so.created_at = @before and @before_id::uuid is not null and so.id < @before_id)
+                    or (so.created_at = @before and so.id < @before_id)
                   )
             order by so.created_at desc, so.id desc
             limit @limit
@@ -361,9 +371,9 @@ public static partial class AppCheckoutEndpoints
             return result;
         }
 
+        var orderIds = prepaid.Select(h => h.OrderId).ToArray();
         if (await PurchaseTableExistsAsync(conn, null, cancellationToken))
         {
-            var orderIds = prepaid.Select(h => h.OrderId).ToArray();
             await using (var cmd = new NpgsqlCommand("""
                 select sales_order_id, variant_id, delivery_weekday, varieties
                 from public.customer_subscription_purchases
@@ -379,6 +389,25 @@ public static partial class AppCheckoutEndpoints
                         reader.IsDBNull(2) ? null : reader.GetFieldValue<short>(2),
                         reader.IsDBNull(3) ? [] : reader.GetFieldValue<string[]>(3));
                 }
+            }
+        }
+
+        var missing = prepaid.Where(h => !result.ContainsKey(h.OrderId)).Select(h => h.OrderId).ToArray();
+        if (missing.Length > 0)
+        {
+            await using var branded = new NpgsqlCommand("""
+                select sales_order_id, plan_id, delivery_weekday, varieties
+                from public.branded_subscription_purchases
+                where sales_order_id = any(@ids)
+                """, conn);
+            branded.Parameters.AddWithValue("ids", missing);
+            await using var reader = await branded.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                result[reader.GetGuid(0)] = new PrepaidExtras(
+                    reader.GetGuid(1),
+                    reader.IsDBNull(2) ? null : reader.GetFieldValue<short>(2),
+                    reader.IsDBNull(3) ? [] : reader.GetFieldValue<string[]>(3));
             }
         }
 
