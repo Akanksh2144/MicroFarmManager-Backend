@@ -510,30 +510,23 @@ public static class BrandedSubscriptionEndpoints
                 return EndpointHelpers.NotFound("Customer not found.");
             }
 
-            await using var settingsCmd = EndpointHelpers.Sql(connection, transaction, """
-                select subscription_days_mode, subscription_delivery_weekdays, subscription_box_mode
+            await using var boxCmd = EndpointHelpers.Sql(connection, transaction, """
+                select subscription_box_mode
                 from public.branded_app_settings
                 where organization_id = @org_id
                 """);
-            settingsCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-            await using var settingsReader = await settingsCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            string daysMode = "farm_fixed";
-            short[] deliveryWeekdays = [];
-            string boxMode = "farm_mix";
-            if (await settingsReader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                daysMode = settingsReader.GetString(0);
-                deliveryWeekdays = settingsReader.IsDBNull(1)
-                    ? []
-                    : settingsReader.GetFieldValue<short[]>(1);
-                boxMode = settingsReader.GetString(2);
-            }
+            boxCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            var boxMode = await boxCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string
+                ?? "farm_mix";
 
-            await settingsReader.CloseAsync().ConfigureAwait(false);
+            var (daysMode, deliveryWeekdays) = await LoadSubscriptionDeliveryDaysAsync(
+                connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
 
             if (deliveryWeekdays.Length == 0)
             {
-                return EndpointHelpers.Invalid("deliveryWeekdays", "Set delivery days on Plans before recording a purchase.");
+                return EndpointHelpers.Invalid(
+                    "deliveryWeekdays",
+                    "Set delivery days on Storefront → Subscriptions before recording a purchase.");
             }
 
             if (daysMode == "customer_picks")
@@ -704,28 +697,14 @@ public static class BrandedSubscriptionEndpoints
                 return EndpointHelpers.Invalid("status", "This purchase is already confirmed.");
             }
 
-            await using var settingsCmd = EndpointHelpers.Sql(connection, transaction, """
-                select subscription_days_mode, subscription_delivery_weekdays
-                from public.branded_app_settings
-                where organization_id = @org_id
-                """);
-            settingsCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-            await using var settingsReader = await settingsCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            string daysMode = "farm_fixed";
-            short[] deliveryWeekdays = [];
-            if (await settingsReader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                daysMode = settingsReader.GetString(0);
-                deliveryWeekdays = settingsReader.IsDBNull(1)
-                    ? []
-                    : settingsReader.GetFieldValue<short[]>(1);
-            }
-
-            await settingsReader.CloseAsync().ConfigureAwait(false);
+            var (daysMode, deliveryWeekdays) = await LoadSubscriptionDeliveryDaysAsync(
+                connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
 
             if (deliveryWeekdays.Length == 0)
             {
-                return EndpointHelpers.Invalid("deliveryWeekdays", "Set delivery days on Plans before confirming.");
+                return EndpointHelpers.Invalid(
+                    "deliveryWeekdays",
+                    "Set delivery days on Storefront → Subscriptions before confirming.");
             }
 
             var firstDate = request.FirstDeliveryDate;
@@ -1007,30 +986,16 @@ public static class BrandedSubscriptionEndpoints
             return EndpointHelpers.Invalid("status", "This purchase is already confirmed.");
         }
 
-        await using var settingsCmd = EndpointHelpers.Sql(connection, transaction, """
-            select delivery_days_mode, delivery_weekdays, lead_time_mode, lead_time_fixed_days
-            from public.customer_subscription_settings
-            where organization_id = @org_id
-            """);
-        settingsCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-        await using var settingsReader = await settingsCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        var daysMode = "farm_assigns";
-        short[] deliveryWeekdays = [1, 2, 3, 4, 5];
-        var leadTimeMode = "grow_plus_buffer";
-        int? leadTimeFixedDays = null;
-        if (await settingsReader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            daysMode = settingsReader.GetString(0);
-            deliveryWeekdays = settingsReader.IsDBNull(1) ? [] : settingsReader.GetFieldValue<short[]>(1);
-            leadTimeMode = settingsReader.IsDBNull(2) ? "grow_plus_buffer" : settingsReader.GetString(2);
-            leadTimeFixedDays = settingsReader.IsDBNull(3) ? null : settingsReader.GetInt32(3);
-        }
-
-        await settingsReader.CloseAsync().ConfigureAwait(false);
+        var (daysMode, deliveryWeekdays) = await LoadSubscriptionDeliveryDaysAsync(
+            connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
+        var (leadTimeMode, leadTimeFixedDays) = await LoadLeadTimeSettingsAsync(
+            connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
 
         if (deliveryWeekdays.Length == 0)
         {
-            return EndpointHelpers.Invalid("deliveryWeekdays", "Set delivery days on Plans before confirming.");
+            return EndpointHelpers.Invalid(
+                "deliveryWeekdays",
+                "Set delivery days on Storefront → Subscriptions before confirming.");
         }
 
         var firstDate = request.FirstDeliveryDate;
@@ -1117,6 +1082,56 @@ public static class BrandedSubscriptionEndpoints
             "select branded_app_status from public.organizations where id = @org_id");
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is "active";
+    }
+
+    /// <summary>
+    /// Delivery days from Storefront → Subscriptions defaults, with legacy branded_app_settings as fallback.
+    /// </summary>
+    private static async Task<(string DaysMode, short[] Weekdays)> LoadSubscriptionDeliveryDaysAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        await using var customerCmd = EndpointHelpers.Sql(connection, transaction, """
+            select delivery_days_mode, delivery_weekdays
+            from public.customer_subscription_settings
+            where organization_id = @org_id
+            """);
+        customerCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var customerReader = await customerCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (await customerReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var mode = customerReader.IsDBNull(0) ? "farm_assigns" : customerReader.GetString(0);
+            var weekdays = customerReader.IsDBNull(1)
+                ? Array.Empty<short>()
+                : customerReader.GetFieldValue<short[]>(1);
+            if (weekdays.Length > 0)
+            {
+                await customerReader.CloseAsync().ConfigureAwait(false);
+                return (mode, weekdays);
+            }
+        }
+
+        await customerReader.CloseAsync().ConfigureAwait(false);
+
+        await using var brandedCmd = EndpointHelpers.Sql(connection, transaction, """
+            select subscription_days_mode, subscription_delivery_weekdays
+            from public.branded_app_settings
+            where organization_id = @org_id
+            """);
+        brandedCmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var brandedReader = await brandedCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (await brandedReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var mode = brandedReader.IsDBNull(0) ? "farm_fixed" : brandedReader.GetString(0);
+            var weekdays = brandedReader.IsDBNull(1)
+                ? Array.Empty<short>()
+                : brandedReader.GetFieldValue<short[]>(1);
+            return (mode, weekdays);
+        }
+
+        return ("farm_assigns", Array.Empty<short>());
     }
 
     private static async Task<(string LeadTimeMode, int? LeadTimeFixedDays)> LoadLeadTimeSettingsAsync(
