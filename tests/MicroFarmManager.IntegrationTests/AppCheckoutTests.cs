@@ -285,6 +285,50 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task PrepaidActivatesOnPaymentWhenApprovalIsOff()
+    {
+        var shop = await ShopAsync("app-auto", "branded");
+        using var client = shop.Client;
+        var planId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Auto month', 100, 4, 999, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.customer_subscription_settings (
+                organization_id, approval_required, delivery_days_mode, delivery_weekdays)
+            values (@id, false, 'farm_assigns', array[1]::smallint[])
+            """, ("id", shop.Farm.OrganizationId));
+        var connected = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/integrations/razorpay",
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.Created);
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        var razorpayOrderId = placed.GetProperty("payment").Text("razorpayOrderId");
+        var paid = factory.Razorpay.PayOrder(razorpayOrderId);
+        await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = paid.Id,
+            razorpaySignature = Sign(razorpayOrderId, paid.Id, FakeRazorpayClient.ValidSecret),
+        }, HttpStatusCode.OK);
+
+        Assert.Equal("active", await IntegrationDatabase.ScalarAsync<string>(
+            "select status from public.branded_subscription_purchases where sales_order_id = @id", orderId));
+        var firstDate = await IntegrationDatabase.ScalarAsync<DateTime>(
+            "select first_delivery_date from public.branded_subscription_purchases where sales_order_id = @id", orderId);
+        Assert.Equal(DayOfWeek.Monday, DateOnly.FromDateTime(firstDate).DayOfWeek);
+        Assert.NotNull(await IntegrationDatabase.ScalarAsync<DateTimeOffset?>(
+            "select confirmed_at from public.branded_subscription_purchases where sales_order_id = @id", orderId));
+    }
+
+    [IntegrationFact]
     public async Task TheWebhookStartsThePlanAndACancelledOrderDoesNot()
     {
         var shop = await ShopAsync("app-webhook", "branded");
