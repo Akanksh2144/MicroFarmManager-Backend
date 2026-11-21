@@ -77,9 +77,41 @@ public static partial class AppCheckoutEndpoints
             await confirm.ExecuteNonQueryAsync(cancellationToken);
         }
 
+        short? purchaseWeekday = null;
+        DateOnly orderDate = DateOnly.FromDateTime(DateTime.UtcNow);
+        await using (var peek = new NpgsqlCommand("""
+            select delivery_weekday, created_at
+            from public.customer_subscription_purchases
+            where organization_id = @org_id
+              and sales_order_id = @order_id
+              and status = 'awaiting_payment'
+            """, conn, tx))
+        {
+            peek.Parameters.AddWithValue("org_id", organizationId);
+            peek.Parameters.AddWithValue("order_id", orderId);
+            await using var reader = await peek.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                purchaseWeekday = reader.IsDBNull(0) ? null : reader.GetFieldValue<short>(0);
+                if (!reader.IsDBNull(1))
+                {
+                    orderDate = DateOnly.FromDateTime(reader.GetFieldValue<DateTimeOffset>(1).UtcDateTime);
+                }
+            }
+        }
+
+        var settings = await PrepaidPurchaseActivation.LoadAsync(
+            conn, tx, organizationId, cancellationToken);
+        var firstDelivery = PrepaidPurchaseActivation.TryResolveAutoFirstDelivery(
+            settings, purchaseWeekday, orderDate);
+
         await using var promote = new NpgsqlCommand("""
             update public.customer_subscription_purchases
-            set status = 'awaiting_confirmation', updated_at = now()
+            set status = @status,
+                first_delivery_date = @first_date,
+                next_delivery_date = @first_date,
+                confirmed_at = case when @status = 'active' then now() else null end,
+                updated_at = now()
             where organization_id = @org_id
               and sales_order_id = @order_id
               and status = 'awaiting_payment'
@@ -92,6 +124,9 @@ public static partial class AppCheckoutEndpoints
             """, conn, tx);
         promote.Parameters.AddWithValue("org_id", organizationId);
         promote.Parameters.AddWithValue("order_id", orderId);
+        promote.Parameters.AddWithValue(
+            "status", firstDelivery is null ? "awaiting_confirmation" : "active");
+        promote.Parameters.AddTyped("first_date", NpgsqlDbType.Date, firstDelivery);
         await promote.ExecuteNonQueryAsync(cancellationToken);
         await InsertBrandedPurchaseIfPaidAsync(conn, tx, organizationId, orderId, cancellationToken);
     }
@@ -1432,12 +1467,21 @@ public static partial class AppCheckoutEndpoints
             return;
         }
 
+        var settings = await PrepaidPurchaseActivation.LoadAsync(
+            conn, tx, organizationId, cancellationToken);
+        var firstDelivery = PrepaidPurchaseActivation.TryResolveAutoFirstDelivery(
+            settings, day, DateOnly.FromDateTime(DateTime.UtcNow));
+        var status = firstDelivery is null ? "awaiting_confirmation" : "active";
+
         await using var insert = new NpgsqlCommand("""
             insert into public.branded_subscription_purchases (
                 organization_id, plan_id, customer_id, consumer_user_id, sales_order_id,
-                status, boxes_total, boxes_done, box_size_grams, delivery_weekday, varieties, paid_amount)
+                status, boxes_total, boxes_done, box_size_grams, delivery_weekday, varieties, paid_amount,
+                first_delivery_date, next_delivery_date, confirmed_at)
             select @org_id, @plan_id, @customer_id, @user_id, @order_id,
-                   'awaiting_confirmation', @boxes, 0, @grams, @weekday, @varieties, @amount
+                   @status, @boxes, 0, @grams, @weekday, @varieties, @amount,
+                   @first_date, @first_date,
+                   case when @status = 'active' then now() else null end
             where not exists (
                 select 1 from public.branded_subscription_purchases
                 where sales_order_id = @order_id)
@@ -1447,11 +1491,13 @@ public static partial class AppCheckoutEndpoints
         insert.Parameters.AddWithValue("customer_id", customerId.Value);
         insert.Parameters.AddTyped("user_id", NpgsqlDbType.Uuid, userId);
         insert.Parameters.AddWithValue("order_id", orderId);
+        insert.Parameters.AddWithValue("status", status);
         insert.Parameters.AddWithValue("boxes", boxes);
         insert.Parameters.AddWithValue("grams", grams);
         insert.Parameters.AddTyped("weekday", NpgsqlDbType.Smallint, day);
         insert.Parameters.AddTyped("varieties", NpgsqlDbType.Array | NpgsqlDbType.Text, varieties);
         insert.Parameters.AddWithValue("amount", total);
+        insert.Parameters.AddTyped("first_date", NpgsqlDbType.Date, firstDelivery);
         await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 
