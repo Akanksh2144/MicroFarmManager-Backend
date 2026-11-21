@@ -180,17 +180,18 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task LiveFarmsRejectTestKeys()
+    public async Task ConnectingTestKeysEnablesPaymentsSandbox()
     {
-        var farm = await factory.CreateFarmAsync("rzp-live-only");
+        var farm = await factory.CreateFarmAsync("rzp-auto-sandbox");
         await IntegrationDatabase.ExecuteAsync(
             "update public.organizations set payments_sandbox = false where id = @id",
             ("id", farm.OrganizationId));
-        var refused = await farm.Client.SendExpectingAsync(
+        await farm.Client.SendExpectingAsync(
             HttpMethod.Put, Path,
             new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
-            HttpStatusCode.BadRequest);
-        Assert.Contains("sandbox", refused.GetRawText(), StringComparison.OrdinalIgnoreCase);
+            HttpStatusCode.OK);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select payments_sandbox from public.organizations where id = @id", farm.OrganizationId));
     }
 
     [IntegrationFact]
