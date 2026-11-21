@@ -17,7 +17,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// sales order. Online pay opens the farm's Razorpay or Stripe checkout on that same
 /// screen. A prepaid card skips the cart and pays from its own review.
 /// </summary>
-public static class AppCheckoutEndpoints
+public static partial class AppCheckoutEndpoints
 {
     private const int MaxLines = 40;
     private const int MaxQuantity = 999;
@@ -31,6 +31,8 @@ public static class AppCheckoutEndpoints
         group.MapPost("/quote", QuoteAsync).WithName("AppQuote");
         group.MapPost("/checkout", CheckoutAsync).WithName("AppCheckout");
         group.MapPost("/prepaid-checkout", PrepaidCheckoutAsync).WithName("AppPrepaidCheckout");
+        group.MapGet("/orders", ListOrdersAsync).WithName("AppListOrders");
+        group.MapGet("/orders/{id:guid}", GetOrderAsync).WithName("AppGetOrder");
         group.MapPost("/orders/{id:guid}/payment", StartPaymentAsync).WithName("AppOrderPayment");
         group.MapPost("/orders/{id:guid}/payment/verify", VerifyPaymentAsync).WithName("AppOrderPaymentVerify");
         return app;
