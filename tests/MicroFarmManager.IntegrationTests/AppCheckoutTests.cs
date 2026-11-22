@@ -244,6 +244,83 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task TwoPlansPayOnceAndEachGetsAPurchase()
+    {
+        var shop = await ShopAsync("app-multi", "branded");
+        using var client = shop.Client;
+        var firstId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Single month', 100, 4, 999, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        var secondId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Couple month', 200, 4, 1500, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        var connected = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/integrations/razorpay",
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+
+        var quote = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-quote",
+            PrepaidPlans(shop, [(firstId, 1), (secondId, 1)]),
+            HttpStatusCode.OK);
+        Assert.Equal(2499m, quote.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(2499m, quote.GetProperty("total").GetDecimal());
+
+        var key = Guid.NewGuid();
+        var first = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout",
+            PrepaidPlans(shop, [(firstId, 1), (secondId, 1)], key),
+            HttpStatusCode.Created);
+        var orderId = first.GetProperty("orderId").GetGuid();
+        Assert.Equal(249900L, first.GetProperty("payment").GetProperty("amountMinor").GetInt64());
+
+        var again = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout",
+            PrepaidPlans(shop, [(firstId, 1), (secondId, 1)], Guid.NewGuid()),
+            HttpStatusCode.OK);
+        Assert.Equal(orderId, again.GetProperty("orderId").GetGuid());
+
+        var razorpayOrderId = first.GetProperty("payment").Text("razorpayOrderId");
+        var paid = factory.Razorpay.PayOrder(razorpayOrderId);
+        await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = paid.Id,
+            razorpaySignature = Sign(razorpayOrderId, paid.Id, FakeRazorpayClient.ValidSecret),
+        }, HttpStatusCode.OK);
+
+        Assert.Equal(2L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.branded_subscription_purchases where sales_order_id = @id
+            """, orderId));
+        Assert.Equal(999m, await IntegrationDatabase.ScalarAsync<decimal>("""
+            select paid_amount from public.branded_subscription_purchases
+            where sales_order_id = @id and plan_id = @plan
+            """, ("id", orderId), ("plan", firstId)));
+        Assert.Equal(1500m, await IntegrationDatabase.ScalarAsync<decimal>("""
+            select paid_amount from public.branded_subscription_purchases
+            where sales_order_id = @id and plan_id = @plan
+            """, ("id", orderId), ("plan", secondId)));
+        Assert.Equal(2L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.branded_subscription_purchases
+            where sales_order_id = @id and sales_order_line_id is not null
+            """, orderId));
+
+        var single = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout",
+            Prepaid(shop, firstId, null, Guid.NewGuid()),
+            HttpStatusCode.Created);
+        Assert.Equal(99900L, single.GetProperty("payment").GetProperty("amountMinor").GetInt64());
+    }
+
+    [IntegrationFact]
     public async Task AnAuthorizedPaymentWaitsAndAShortCaptureDoesNotStartThePlan()
     {
         var shop = await ShopAsync("app-edge", "branded");
@@ -322,11 +399,11 @@ public sealed class AppCheckoutTests(ApiFactory factory)
 
         Assert.Equal("active", await IntegrationDatabase.ScalarAsync<string>(
             "select status from public.branded_subscription_purchases where sales_order_id = @id", orderId));
-        var firstDate = await IntegrationDatabase.ScalarAsync<DateTime>(
+        var firstDate = await IntegrationDatabase.ScalarAsync<DateOnly>(
             "select first_delivery_date from public.branded_subscription_purchases where sales_order_id = @id", orderId);
-        Assert.Equal(DayOfWeek.Monday, DateOnly.FromDateTime(firstDate).DayOfWeek);
-        Assert.NotNull(await IntegrationDatabase.ScalarAsync<DateTimeOffset?>(
-            "select confirmed_at from public.branded_subscription_purchases where sales_order_id = @id", orderId));
+        Assert.Equal(DayOfWeek.Monday, firstDate.DayOfWeek);
+        Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
+            "select confirmed_at is null from public.branded_subscription_purchases where sales_order_id = @id", orderId));
     }
 
     [IntegrationFact]
@@ -442,6 +519,19 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         deliveryWeekday = weekday,
         varieties = shop.Scope == "shiso" ? new[] { "Basil", "Mint" } : Array.Empty<string>(),
         clientRequestId = key,
+    };
+
+    private static object PrepaidPlans(
+        Shop shop,
+        (Guid VariantId, int Quantity)[] plans,
+        Guid? key = null) => new
+    {
+        scope = shop.Scope,
+        organizationId = shop.Farm.OrganizationId,
+        addressId = shop.AddressId,
+        plans = plans.Select(plan => new { variantId = plan.VariantId, quantity = plan.Quantity }).ToArray(),
+        clientRequestId = key,
+        method = key is null ? null : "online",
     };
 
     private async Task PostCapturedAsync(Guid organizationId, JsonElement connected, string razorpayOrderId, RazorpayPayment payment)

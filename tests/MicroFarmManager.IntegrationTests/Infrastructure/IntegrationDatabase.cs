@@ -47,12 +47,12 @@ public static class IntegrationDatabase
     }
 
     /// <summary>Seeds rows the API has no endpoint for.</summary>
-    public static async Task ExecuteAsync(string sql, params (string Name, object Value)[] parameters)
+    public static async Task ExecuteAsync(string sql, params (string Name, object? Value)[] parameters)
     {
         await using var command = AdminDataSource.Value.CreateCommand(sql);
         foreach (var (name, value) in parameters)
         {
-            command.Parameters.AddWithValue(name, value);
+            command.Parameters.AddWithValue(name, value ?? DBNull.Value);
         }
 
         await command.ExecuteNonQueryAsync();
@@ -66,6 +66,18 @@ public static class IntegrationDatabase
     {
         await using var command = AdminDataSource.Value.CreateCommand(sql);
         command.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
+        return (T)(await command.ExecuteScalarAsync())!;
+    }
+
+    /// <summary>Reads a single value with named parameters.</summary>
+    public static async Task<T> ScalarAsync<T>(string sql, params (string Name, object? Value)[] parameters)
+    {
+        await using var command = AdminDataSource.Value.CreateCommand(sql);
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value ?? DBNull.Value);
+        }
+
         return (T)(await command.ExecuteScalarAsync())!;
     }
 }
