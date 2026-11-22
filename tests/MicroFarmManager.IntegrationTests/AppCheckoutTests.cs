@@ -209,6 +209,92 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task PrepaidStopShowsOnlyAfterConfirmAndOnlyOnThatDate()
+    {
+        var shop = await ShopAsync("app-board", "shiso");
+        using var client = shop.Client;
+        var variantId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            with plan as (
+                insert into public.customer_subscription_plans (organization_id, name)
+                values (@id, 'Board weekly')
+                returning id
+            )
+            insert into public.customer_subscription_variants (
+                organization_id, plan_id, name, box_size_grams, deliveries_total, price_total)
+            select @id, plan.id, 'Board box', 250, 4, 800 from plan
+            returning id
+            """, shop.Farm.OrganizationId);
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.customer_subscription_settings (
+                organization_id, approval_required, delivery_days_mode, delivery_weekdays, delivery_fee_mode, delivery_fee_custom_amount)
+            values (@id, true, 'customer_picks', array[1]::smallint[], 'custom', 0)
+            """, ("id", shop.Farm.OrganizationId));
+
+        var connected = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/integrations/razorpay",
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout", Prepaid(shop, variantId, 1, Guid.NewGuid()), HttpStatusCode.Created);
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        var razorpayOrderId = placed.GetProperty("payment").Text("razorpayOrderId");
+        var paid = factory.Razorpay.PayOrder(razorpayOrderId);
+        await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = paid.Id,
+            razorpaySignature = Sign(razorpayOrderId, paid.Id, FakeRazorpayClient.ValidSecret),
+        }, HttpStatusCode.OK);
+
+        Assert.Equal("awaiting_confirmation", await IntegrationDatabase.ScalarAsync<string>(
+            "select status from public.customer_subscription_purchases where sales_order_id = @id", orderId));
+        Assert.Equal("confirmed", await IntegrationDatabase.ScalarAsync<string>(
+            "select status::text from public.sales_orders where id = @id", orderId));
+        var placeholderDay = await IntegrationDatabase.ScalarAsync<DateOnly>(
+            "select target_delivery_date from public.sales_orders where id = @id", orderId);
+
+        var awaitingBoard = await shop.Farm.Client.GetExpectingOkAsync(
+            $"/api/v1/deliveries?date={placeholderDay:yyyy-MM-dd}");
+        Assert.DoesNotContain(
+            awaitingBoard.EnumerateArray(),
+            row => row.GetProperty("id").GetGuid() == orderId);
+
+        var monday = placeholderDay;
+        while (monday.DayOfWeek != DayOfWeek.Monday)
+        {
+            monday = monday.AddDays(1);
+        }
+
+        var purchaseId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.customer_subscription_purchases where sales_order_id = @id", orderId);
+        await shop.Farm.Client.PostExpectingAsync(
+            $"/api/v1/storefront/subscription-purchases/{purchaseId}/confirm",
+            new { firstDeliveryDate = monday },
+            HttpStatusCode.OK);
+
+        Assert.Equal(monday, await IntegrationDatabase.ScalarAsync<DateOnly>(
+            "select target_delivery_date from public.sales_orders where id = @id", orderId));
+
+        var stillOffToday = await shop.Farm.Client.GetExpectingOkAsync(
+            $"/api/v1/deliveries?date={placeholderDay:yyyy-MM-dd}");
+        if (placeholderDay != monday)
+        {
+            Assert.DoesNotContain(
+                stillOffToday.EnumerateArray(),
+                row => row.GetProperty("id").GetGuid() == orderId);
+        }
+
+        var onDeliveryDay = await shop.Farm.Client.GetExpectingOkAsync(
+            $"/api/v1/deliveries?date={monday:yyyy-MM-dd}");
+        Assert.Contains(
+            onDeliveryDay.EnumerateArray(),
+            row => row.GetProperty("id").GetGuid() == orderId);
+    }
+
+    [IntegrationFact]
     public async Task ASecondPayReusesTheUnpaidOrderAndANewPriceCancelsIt()
     {
         var shop = await ShopAsync("app-retry", "branded");
@@ -404,6 +490,24 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         Assert.Equal(DayOfWeek.Monday, firstDate.DayOfWeek);
         Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
             "select confirmed_at is null from public.branded_subscription_purchases where sales_order_id = @id", orderId));
+        Assert.Equal(firstDate, await IntegrationDatabase.ScalarAsync<DateOnly>(
+            "select target_delivery_date from public.sales_orders where id = @id", orderId));
+
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        if (firstDate != today)
+        {
+            var boardToday = await shop.Farm.Client.GetExpectingOkAsync(
+                $"/api/v1/deliveries?date={today:yyyy-MM-dd}");
+            Assert.DoesNotContain(
+                boardToday.EnumerateArray(),
+                row => row.GetProperty("id").GetGuid() == orderId);
+        }
+
+        var boardFirst = await shop.Farm.Client.GetExpectingOkAsync(
+            $"/api/v1/deliveries?date={firstDate:yyyy-MM-dd}");
+        Assert.Contains(
+            boardFirst.EnumerateArray(),
+            row => row.GetProperty("id").GetGuid() == orderId);
     }
 
     [IntegrationFact]

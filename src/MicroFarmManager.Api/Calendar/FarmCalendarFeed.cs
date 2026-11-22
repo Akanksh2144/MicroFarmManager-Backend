@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Mcp;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Planning;
@@ -285,6 +286,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
               and o.status in {LiveOrders}
               and (o.internal_notes is null or o.internal_notes not like 'spreadsheet:%')
               and o.target_delivery_date between @from and @to
+              {DeliveryStopFilters.NotAwaitingPrepaid}
             order by o.target_delivery_date, o.delivery_stop_sequence nulls last, o.created_at, o.id
             limit {MaxRows}
             """,
@@ -345,6 +347,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
               and o.status in {LiveOrders}
               and (o.internal_notes is null or o.internal_notes not like 'spreadsheet:%')
               and o.target_delivery_date between @from and @to
+              {DeliveryStopFilters.NotAwaitingPrepaid}
             order by o.target_delivery_date, o.delivery_route_code nulls last, o.delivery_stop_sequence nulls last, o.created_at, o.id
             limit {MaxRows}
             """,
