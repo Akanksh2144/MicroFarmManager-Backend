@@ -218,6 +218,90 @@ public sealed class AppCouponTests(ApiFactory factory)
             client, "/api/v1/app/prepaid-quote", PrepaidQuote(shop, variantId, 1, "ONCECARD"), "max_uses");
     }
 
+    [IntegrationFact]
+    public async Task HundredPercentProduceCouponPlacesPaidWithNoPayment()
+    {
+        if (!await RedemptionsReadyAsync())
+        {
+            return;
+        }
+
+        // Qty 5 hits free-delivery (≥500 pre-coupon); 100% off merchandise → ₹0 total.
+        var shop = await ShopAsync("coupon-free-produce", "shiso");
+        await InsertCouponAsync(shop, "FREE100", percent: 100, amount: null, publishShiso: true, publishBranded: false);
+        using var client = shop.Client;
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+
+        var quote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 5, "FREE100"), HttpStatusCode.OK);
+        Assert.Equal(500m, quote.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(500m, quote.GetProperty("discount").GetDecimal());
+        Assert.Equal(0m, quote.GetProperty("deliveryFee").GetDecimal());
+        Assert.Equal(0m, quote.GetProperty("total").GetDecimal());
+        Assert.Equal("FREE100", quote.Text("appliedCouponCode"));
+
+        var key = Guid.NewGuid();
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, 5, "online", key, "FREE100"), HttpStatusCode.Created);
+        Assert.Equal(0m, placed.GetProperty("total").GetDecimal());
+        Assert.Equal(500m, placed.GetProperty("discount").GetDecimal());
+        Assert.Equal("FREE100", placed.Text("appliedCouponCode"));
+        Assert.Equal("confirmed", placed.Text("status"));
+        Assert.Equal("paid", placed.Text("paymentStatus"));
+        Assert.Equal(JsonValueKind.Null, placed.GetProperty("payment").ValueKind);
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.storefront_coupon_redemptions
+            where sales_order_id = @id
+            """, placed.GetProperty("orderId").GetGuid()));
+
+        var again = await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, 5, "online", key, "FREE100"), HttpStatusCode.OK);
+        Assert.Equal(placed.GetProperty("orderId").GetGuid(), again.GetProperty("orderId").GetGuid());
+        Assert.Equal("paid", again.Text("paymentStatus"));
+        Assert.Equal(JsonValueKind.Null, again.GetProperty("payment").ValueKind);
+    }
+
+    [IntegrationFact]
+    public async Task HundredPercentPrepaidCouponPlacesPaidAndAdvancesPurchase()
+    {
+        if (!await RedemptionsReadyAsync())
+        {
+            return;
+        }
+
+        var shop = await ShopAsync("coupon-free-prepaid", "shiso");
+        var variantId = await CreatePrepaidCardAsync(shop, price: 800m, deliveryFee: 0m);
+        await InsertCouponAsync(shop, "CARDFREE", percent: 100, amount: null, publishShiso: true, publishBranded: false);
+        using var client = shop.Client;
+
+        var quote = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-quote", PrepaidQuote(shop, variantId, 1, "CARDFREE"), HttpStatusCode.OK);
+        Assert.Equal(800m, quote.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(800m, quote.GetProperty("discount").GetDecimal());
+        Assert.Equal(0m, quote.GetProperty("deliveryFee").GetDecimal());
+        Assert.Equal(0m, quote.GetProperty("total").GetDecimal());
+
+        var key = Guid.NewGuid();
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout", PrepaidCheckout(shop, variantId, 1, key, "CARDFREE"), HttpStatusCode.Created);
+        Assert.Equal(0m, placed.GetProperty("total").GetDecimal());
+        Assert.Equal("confirmed", placed.Text("status"));
+        Assert.Equal("paid", placed.Text("paymentStatus"));
+        Assert.Equal(JsonValueKind.Null, placed.GetProperty("payment").ValueKind);
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.storefront_coupon_redemptions
+            where sales_order_id = @id
+            """, placed.GetProperty("orderId").GetGuid()));
+
+        var purchaseStatus = await IntegrationDatabase.ScalarAsync<string>("""
+            select status from public.customer_subscription_purchases
+            where sales_order_id = @id
+            """, placed.GetProperty("orderId").GetGuid());
+        Assert.NotEqual("awaiting_payment", purchaseStatus);
+        Assert.True(
+            purchaseStatus is "awaiting_confirmation" or "active",
+            $"Expected awaiting_confirmation or active, got {purchaseStatus}");
+    }
+
     private static async Task AssertCouponError(HttpClient client, string path, object body, string code)
     {
         var problem = await client.PostExpectingAsync(path, body, HttpStatusCode.BadRequest);
