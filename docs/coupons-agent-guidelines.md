@@ -7,11 +7,13 @@ Paste this into farm-dashboard or consumer-app agents. Do not invent a second co
 | Layer | Status |
 | --- | --- |
 | Farm admin CRUD | Live: `GET/POST/PATCH/DELETE /api/v1/storefront/coupons` |
-| Consumer redeem | Live on produce quote/checkout via optional `couponCode` |
-| Prepaid cards | No coupons |
+| Produce redeem | `POST /api/v1/app/quote` + `/checkout` with optional `couponCode` |
+| Prepaid redeem | `POST /api/v1/app/prepaid-quote` + `/prepaid-checkout` with optional `couponCode` |
 | SaaS billing coupon | Unrelated: `POST /api/v1/billing/coupon` (farm pays MFM) |
 
 Base API: `https://api.microfarmmanager.com` (local: farm env `API_URL`).
+
+The same farm code applies to **either** checkout path. Discount is on the merchandise amount (produce lines or prepaid card `price_total`). Delivery fee is never discounted.
 
 ---
 
@@ -41,13 +43,13 @@ UI already lives under Storefront → Coupons. Prefer adapting that screen over 
 
 ## Consumer agents (Shiso / branded app)
 
-Cart stays **on the device**. There is no server cart session and no `POST /coupons/apply` resource. Redeem by sending the code on quote and checkout.
+Cart stays **on the device**. There is no server cart session and no `POST /coupons/apply` resource. Redeem by sending the code on quote and checkout for that path.
 
 ### Auth
 
 Same as checkout today: consumer bearer access token after OTP; branded app id `branded:<organization uuid>`; publishable `apikey` on Auth/PostgREST calls. Quote and checkout hit the **API host**, not PostgREST.
 
-### Preview
+### Produce preview
 
 `POST /api/v1/app/quote`
 
@@ -64,22 +66,44 @@ Same as checkout today: consumer bearer access token after OTP; branded app id `
 
 Omit `couponCode`, send `null`, or `""` for no discount (Mobbin “remove”).
 
-### Place
+### Produce place
 
 `POST /api/v1/app/checkout` — same basket fields plus `method` (`online` \| `cod`) and `clientRequestId`. Send the **same** `couponCode` that quote accepted. Changing the code with the same idempotency key is `422`.
+
+### Prepaid preview
+
+`POST /api/v1/app/prepaid-quote`
+
+```json
+{
+  "scope": "branded",
+  "organizationId": "<farm uuid>",
+  "variantId": "<card uuid>",
+  "addressId": "<saved address uuid>",
+  "deliveryWeekday": 1,
+  "varieties": ["Amaranth"],
+  "couponCode": "GREENS10"
+}
+```
+
+Same money fields as produce quote. Clear `couponCode` and quote again to remove.
+
+### Prepaid place
+
+`POST /api/v1/app/prepaid-checkout` — same card fields plus `clientRequestId` (and optional `method: online`). Send the **same** `couponCode`. Prepaid is always online; a coupon with `paymentMethod: cod` returns `payment_method`.
 
 ### Response money fields
 
 | Field | Meaning |
 | --- | --- |
-| `subtotal` | Product amount before tax **and before** the coupon |
-| `discount` | Rupees off product lines (`0` when none) |
+| `subtotal` | Merchandise before tax **and before** the coupon (produce lines or card price) |
+| `discount` | Rupees off merchandise (`0` when none) |
 | `appliedCouponCode` | Applied code, or `null` |
 | `tax` | After coupon |
 | `deliveryFee` | Never discounted by a coupon |
 | `total` | Pay amount |
 
-Free-delivery and minimum-order rules use the **pre-coupon** product subtotal.
+Free-delivery and minimum-order rules (produce only) use the **pre-coupon** product subtotal.
 
 ### Coupon errors (`400` validation problem)
 
@@ -91,7 +115,7 @@ Read `errors.couponCode[0]`:
 | `expired` | This promo has ended |
 | `min_amount` | Order does not meet the minimum for this code |
 | `eligibility` | This promo is not for your account |
-| `payment_method` | This promo needs a different payment method (checkout only) |
+| `payment_method` | This promo needs a different payment method |
 | `max_uses` | This promo is no longer available |
 
 Do **not** invent client-side discount math. Always re-quote after apply/remove.
@@ -104,13 +128,13 @@ Do **not** invent client-side discount math. Always re-quote after apply/remove.
 4. Success: chip with code + remove (clear code, re-quote)
 5. Totals refresh: show `discount` line and new `total`
 6. One coupon per order — no stacking
+7. Same pattern on produce checkout and prepaid card review
 
 ### Out of scope for client agents
 
 - Gift cards, free-shipping coupon type, product-scoped coupons, offer wallets, auto-applied deals
-- Wiring prepaid checkout to coupons
 - Treating Shiso demo `Promotion` models as the source of truth — use this API only
 
 ### OpenAPI
 
-Consumer contract: `MicroFarmManager-DB` → `docs/branded-app-consumer-api.openapi.yaml` (quote/checkout `couponCode`, money `discount` / `appliedCouponCode`).
+Consumer contract: `MicroFarmManager-DB` → `docs/branded-app-consumer-api.openapi.yaml` (produce and prepaid quote/checkout `couponCode`, money `discount` / `appliedCouponCode`).
