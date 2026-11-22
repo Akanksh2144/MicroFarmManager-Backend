@@ -1,0 +1,116 @@
+# Coupons — guidelines for developer agents
+
+Paste this into farm-dashboard or consumer-app agents. Do not invent a second coupon system. Do not edit Shiso or branded apps unless the user names that app in the request.
+
+## What exists
+
+| Layer | Status |
+| --- | --- |
+| Farm admin CRUD | Live: `GET/POST/PATCH/DELETE /api/v1/storefront/coupons` |
+| Consumer redeem | Live on produce quote/checkout via optional `couponCode` |
+| Prepaid cards | No coupons |
+| SaaS billing coupon | Unrelated: `POST /api/v1/billing/coupon` (farm pays MFM) |
+
+Base API: `https://api.microfarmmanager.com` (local: farm env `API_URL`).
+
+---
+
+## Farm agents (web dashboard)
+
+**Do not** create new admin endpoints. Use the storefront panel API.
+
+| Method | Path | Permission | Success |
+| --- | --- | --- | --- |
+| GET | `/api/v1/storefront/coupons` | `crops:view` or `crops:manage` | 200 list |
+| POST | `/api/v1/storefront/coupons` | `crops:manage` | 204 |
+| PATCH | `/api/v1/storefront/coupons/{id}` | `crops:manage` | 204 |
+| DELETE | `/api/v1/storefront/coupons/{id}` | `crops:manage` | 204 |
+
+Auth: farm JWT with `farm_id`. Writes return **204 No Content**, not the created body. Re-list after save.
+
+### Write body (`StorefrontCouponWrite`)
+
+- `code` — alphanumeric, max 20; unique per farm (case-insensitive)
+- Exactly one of `percent` (1–100) or `amount` (> 0)
+- `publishShiso` / `publishBranded` — at least one true (branded needs active branded add-on)
+- Optional: `endsOn`, `description` (≤80), `customerEligibility` (`all` \| `new` \| `existing`), `minAmount`, `paymentMethod` (`any` \| `online` \| `cod`), `maxDiscount` (percent coupons only), `maxUses`
+
+UI already lives under Storefront → Coupons. Prefer adapting that screen over a parallel page.
+
+---
+
+## Consumer agents (Shiso / branded app)
+
+Cart stays **on the device**. There is no server cart session and no `POST /coupons/apply` resource. Redeem by sending the code on quote and checkout.
+
+### Auth
+
+Same as checkout today: consumer bearer access token after OTP; branded app id `branded:<organization uuid>`; publishable `apikey` on Auth/PostgREST calls. Quote and checkout hit the **API host**, not PostgREST.
+
+### Preview
+
+`POST /api/v1/app/quote`
+
+```json
+{
+  "scope": "branded",
+  "organizationId": "<farm uuid>",
+  "addressId": "<saved address uuid>",
+  "deliveryDate": "2026-11-23",
+  "couponCode": "GREENS10",
+  "lines": [{ "productId": "<uuid>", "quantity": 2 }]
+}
+```
+
+Omit `couponCode`, send `null`, or `""` for no discount (Mobbin “remove”).
+
+### Place
+
+`POST /api/v1/app/checkout` — same basket fields plus `method` (`online` \| `cod`) and `clientRequestId`. Send the **same** `couponCode` that quote accepted. Changing the code with the same idempotency key is `422`.
+
+### Response money fields
+
+| Field | Meaning |
+| --- | --- |
+| `subtotal` | Product amount before tax **and before** the coupon |
+| `discount` | Rupees off product lines (`0` when none) |
+| `appliedCouponCode` | Applied code, or `null` |
+| `tax` | After coupon |
+| `deliveryFee` | Never discounted by a coupon |
+| `total` | Pay amount |
+
+Free-delivery and minimum-order rules use the **pre-coupon** product subtotal.
+
+### Coupon errors (`400` validation problem)
+
+Read `errors.couponCode[0]`:
+
+| Code | UI copy (example) |
+| --- | --- |
+| `not_found` | Promo code not found |
+| `expired` | This promo has ended |
+| `min_amount` | Order does not meet the minimum for this code |
+| `eligibility` | This promo is not for your account |
+| `payment_method` | This promo needs a different payment method (checkout only) |
+| `max_uses` | This promo is no longer available |
+
+Do **not** invent client-side discount math. Always re-quote after apply/remove.
+
+### UI checklist (Mobbin)
+
+1. Entry: “Have a promo code?” / “Add promo code”
+2. Apply CTA + loading
+3. Inline error from `errors.couponCode`
+4. Success: chip with code + remove (clear code, re-quote)
+5. Totals refresh: show `discount` line and new `total`
+6. One coupon per order — no stacking
+
+### Out of scope for client agents
+
+- Gift cards, free-shipping coupon type, product-scoped coupons, offer wallets, auto-applied deals
+- Wiring prepaid checkout to coupons
+- Treating Shiso demo `Promotion` models as the source of truth — use this API only
+
+### OpenAPI
+
+Consumer contract: `MicroFarmManager-DB` → `docs/branded-app-consumer-api.openapi.yaml` (quote/checkout `couponCode`, money `discount` / `appliedCouponCode`).

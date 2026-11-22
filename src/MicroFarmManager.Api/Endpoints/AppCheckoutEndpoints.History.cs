@@ -111,7 +111,7 @@ public static partial class AppCheckoutEndpoints
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
-                TryParseNote(reader.IsDBNull(10) ? null : reader.GetString(10), out var method, out _, out var kind, out _);
+                TryParseNote(reader.IsDBNull(10) ? null : reader.GetString(10), out var method, out _, out var kind, out _, out _);
                 headers.Add(new HistoryHeader(
                     reader.GetGuid(0),
                     reader.GetGuid(1),
@@ -194,7 +194,7 @@ public static partial class AppCheckoutEndpoints
                 return MissingOrder();
             }
 
-            TryParseNote(reader.IsDBNull(10) ? null : reader.GetString(10), out var method, out _, out var kind, out _);
+            TryParseNote(reader.IsDBNull(10) ? null : reader.GetString(10), out var method, out _, out var kind, out _, out _);
             header = new HistoryHeader(
                 reader.GetGuid(0),
                 reader.GetGuid(1),

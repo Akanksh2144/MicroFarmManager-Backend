@@ -1,0 +1,276 @@
+using Npgsql;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// Resolve and apply a farm <c>storefront_coupons</c> code to a produce basket.
+/// Discount is on product lines only; delivery fee is never discounted.
+/// </summary>
+internal static class StorefrontCouponPricing
+{
+    internal sealed record CouponRow(
+        Guid Id,
+        string Code,
+        int? Percent,
+        decimal? Amount,
+        DateOnly? EndsOn,
+        string Eligibility,
+        decimal? MinAmount,
+        string PaymentMethod,
+        decimal? MaxDiscount,
+        int? MaxUses);
+
+    internal sealed record AppliedCoupon(Guid CouponId, string Code, decimal DiscountAmount);
+
+    internal static string? NormalizeCode(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var code = raw.Trim();
+        return code.Length is < 1 or > 20 ? null : code;
+    }
+
+    internal static async Task<(IResult? Error, AppliedCoupon? Applied, decimal DiscountPercent)> TryApplyAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        Guid organizationId,
+        string scope,
+        DateOnly today,
+        Guid userId,
+        string? couponCode,
+        decimal productGross,
+        string? paymentMethod,
+        CancellationToken cancellationToken)
+    {
+        var normalized = NormalizeCode(couponCode);
+        if (normalized is null)
+        {
+            if (!string.IsNullOrWhiteSpace(couponCode))
+            {
+                return (EndpointHelpers.Invalid("couponCode", "not_found"), null, 0m);
+            }
+
+            return (null, null, 0m);
+        }
+
+        var coupon = await LoadAsync(conn, tx, organizationId, scope, normalized, cancellationToken);
+        if (coupon is null)
+        {
+            return (EndpointHelpers.Invalid("couponCode", "not_found"), null, 0m);
+        }
+
+        if (coupon.EndsOn is { } ends && ends < today)
+        {
+            return (EndpointHelpers.Invalid("couponCode", "expired"), null, 0m);
+        }
+
+        if (coupon.MinAmount is { } min && productGross < min)
+        {
+            return (EndpointHelpers.Invalid("couponCode", "min_amount"), null, 0m);
+        }
+
+        if (await EligibilityErrorAsync(conn, tx, organizationId, userId, coupon.Eligibility, cancellationToken) is { } eligibility)
+        {
+            return (eligibility, null, 0m);
+        }
+
+        if (paymentMethod is not null
+            && coupon.PaymentMethod != "any"
+            && !string.Equals(coupon.PaymentMethod, paymentMethod, StringComparison.Ordinal))
+        {
+            return (EndpointHelpers.Invalid("couponCode", "payment_method"), null, 0m);
+        }
+
+        if (coupon.MaxUses is { } maxUses && await TableExistsAsync(conn, tx, cancellationToken))
+        {
+            var used = await CountUsesAsync(conn, tx, organizationId, coupon.Id, cancellationToken);
+            if (used >= maxUses)
+            {
+                return (EndpointHelpers.Invalid("couponCode", "max_uses"), null, 0m);
+            }
+        }
+
+        if (productGross <= 0m)
+        {
+            return (EndpointHelpers.Invalid("couponCode", "min_amount"), null, 0m);
+        }
+
+        var discount = coupon.Percent is { } percent
+            ? OrderAmounts.Money(productGross * percent / 100m)
+            : OrderAmounts.Money(coupon.Amount!.Value);
+        if (coupon.MaxDiscount is { } cap && discount > cap)
+        {
+            discount = OrderAmounts.Money(cap);
+        }
+
+        if (discount > productGross)
+        {
+            discount = productGross;
+        }
+
+        if (discount <= 0m)
+        {
+            return (EndpointHelpers.Invalid("couponCode", "not_found"), null, 0m);
+        }
+
+        var percentOff = OrderAmounts.Money(discount / productGross * 100m);
+        return (null, new AppliedCoupon(coupon.Id, coupon.Code, discount), percentOff);
+    }
+
+    internal static async Task InsertRedemptionAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid organizationId,
+        Guid salesOrderId,
+        Guid userId,
+        AppliedCoupon applied,
+        CancellationToken cancellationToken)
+    {
+        if (!await TableExistsAsync(conn, tx, cancellationToken))
+        {
+            throw new InvalidOperationException("storefront_coupon_redemptions is missing.");
+        }
+
+        await using var insert = EndpointHelpers.Sql(conn, tx, """
+            insert into public.storefront_coupon_redemptions (
+                organization_id, coupon_id, sales_order_id, consumer_user_id, code, discount_amount)
+            values (
+                @org_id, @coupon_id, @order_id, @user_id, @code, @discount)
+            """);
+        insert.Parameters.AddWithValue("org_id", organizationId);
+        insert.Parameters.AddWithValue("coupon_id", applied.CouponId);
+        insert.Parameters.AddWithValue("order_id", salesOrderId);
+        insert.Parameters.AddWithValue("user_id", userId);
+        insert.Parameters.AddWithValue("code", applied.Code);
+        insert.Parameters.AddWithValue("discount", applied.DiscountAmount);
+        await insert.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal static async Task<string?> LoadCodeForOrderAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        Guid organizationId,
+        Guid salesOrderId,
+        CancellationToken cancellationToken)
+    {
+        if (!await TableExistsAsync(conn, tx, cancellationToken))
+        {
+            return null;
+        }
+
+        await using var cmd = new NpgsqlCommand("""
+            select code
+            from public.storefront_coupon_redemptions
+            where organization_id = @org_id and sales_order_id = @order_id
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.Parameters.AddWithValue("order_id", salesOrderId);
+        var value = await cmd.ExecuteScalarAsync(cancellationToken);
+        return value is string code ? code : null;
+    }
+
+    private static async Task<bool> TableExistsAsync(
+        NpgsqlConnection conn, NpgsqlTransaction? tx, CancellationToken cancellationToken)
+    {
+        await using var probe = new NpgsqlCommand(
+            "select to_regclass('public.storefront_coupon_redemptions') is not null", conn, tx);
+        return await probe.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    private static async Task<CouponRow?> LoadAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        Guid organizationId,
+        string scope,
+        string code,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select id, code, percent, amount, ends_on, customer_eligibility, min_amount,
+                   payment_method, max_discount, max_uses
+            from public.storefront_coupons
+            where organization_id = @org_id
+              and lower(code) = lower(@code)
+              and case when @scope = 'shiso' then publish_shiso else publish_branded end
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.Parameters.AddWithValue("code", code);
+        cmd.Parameters.AddWithValue("scope", scope);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        return new CouponRow(
+            reader.GetGuid(0),
+            reader.GetString(1),
+            reader.IsDBNull(2) ? null : reader.GetInt16(2),
+            reader.IsDBNull(3) ? null : reader.GetDecimal(3),
+            reader.IsDBNull(4) ? null : reader.GetFieldValue<DateOnly>(4),
+            reader.GetString(5),
+            reader.IsDBNull(6) ? null : reader.GetDecimal(6),
+            reader.GetString(7),
+            reader.IsDBNull(8) ? null : reader.GetDecimal(8),
+            reader.IsDBNull(9) ? null : reader.GetInt32(9));
+    }
+
+    private static async Task<long> CountUsesAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        Guid organizationId,
+        Guid couponId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select count(*)::bigint
+            from public.storefront_coupon_redemptions
+            where organization_id = @org_id and coupon_id = @coupon_id
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.Parameters.AddWithValue("coupon_id", couponId);
+        return await cmd.ExecuteScalarAsync(cancellationToken) is long count ? count : 0L;
+    }
+
+    private static async Task<IResult?> EligibilityErrorAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        Guid organizationId,
+        Guid userId,
+        string eligibility,
+        CancellationToken cancellationToken)
+    {
+        if (eligibility is "all")
+        {
+            return null;
+        }
+
+        await using var cmd = new NpgsqlCommand("""
+            select exists (
+                select 1
+                from public.sales_orders so
+                where so.organization_id = @org_id
+                  and so.consumer_user_id = @user_id
+                  and so.payment_status = 'paid'
+                  and so.status::text not in ('cancelled', 'draft')
+            )
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.Parameters.AddWithValue("user_id", userId);
+        var hasPaid = await cmd.ExecuteScalarAsync(cancellationToken) is true;
+        if (eligibility == "new" && hasPaid)
+        {
+            return EndpointHelpers.Invalid("couponCode", "eligibility");
+        }
+
+        if (eligibility == "existing" && !hasPaid)
+        {
+            return EndpointHelpers.Invalid("couponCode", "eligibility");
+        }
+
+        return null;
+    }
+}
