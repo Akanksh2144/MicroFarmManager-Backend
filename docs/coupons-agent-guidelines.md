@@ -103,7 +103,20 @@ Same money fields as produce quote. Clear `couponCode` and quote again to remove
 | `deliveryFee` | Never discounted by a coupon |
 | `total` | Pay amount |
 
+When merchandise + delivery after the coupon is **under ₹1**, quote still returns `total: 0` and `discount` / `appliedCouponCode` as usual. Place succeeds as a free order (see below). Show **Place order**, not **Pay**.
+
 Free-delivery and minimum-order rules (produce only) use the **pre-coupon** product subtotal.
+
+### Free (100%) coupon place
+
+When `total` from quote is under ₹1 (typical 100% off merchandise with free or zero delivery):
+
+- `POST /checkout` and `POST /prepaid-checkout` return **201** with `status: confirmed`, `paymentStatus: paid`, `total: 0`, and `payment: null`
+- Do **not** open a payment sheet. Treat this as complete success, not “Payment Incomplete”
+- Coupon redemption is recorded; replay with the same `clientRequestId` returns the same order with `payment: null`
+- Prepaid: the purchase leaves `awaiting_payment` (moves to `awaiting_confirmation`, or `active` when the farm auto-activates)
+
+A 100% coupon still leaves delivery unpaid if a delivery fee applies — only a **₹0 total** is free checkout.
 
 ### Coupon errors (`400` validation problem)
 

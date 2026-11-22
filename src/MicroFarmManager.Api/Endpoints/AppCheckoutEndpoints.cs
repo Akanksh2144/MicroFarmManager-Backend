@@ -350,20 +350,19 @@ public static partial class AppCheckoutEndpoints
             return underMinimum;
         }
 
-        var gateway = await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken);
-        if (method == "online" && !(farm.OnlineFlag && gateway))
+        // ₹0 after a coupon (or free basket) places as paid with no gateway.
+        if (priced.Basket!.Total >= 1m)
         {
-            return Conflict("This farm does not take payments in the app yet.");
-        }
+            var gateway = await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken);
+            if (method == "online" && !(farm.OnlineFlag && gateway))
+            {
+                return Conflict("This farm does not take payments in the app yet.");
+            }
 
-        if (method == "cod" && !farm.CodFlag)
-        {
-            return Conflict("This farm does not take cash on delivery.");
-        }
-
-        if (priced.Basket!.Total < 1m)
-        {
-            return Conflict("This order has nothing to pay.");
+            if (method == "cod" && !farm.CodFlag)
+            {
+                return Conflict("This farm does not take cash on delivery.");
+            }
         }
 
         var intent = new CheckoutIntent(
@@ -460,7 +459,7 @@ public static partial class AppCheckoutEndpoints
             request.Varieties,
             request.CouponCode,
             userId,
-            requireGateway: true,
+            requireGateway: false,
             dataSource,
             secrets,
             cancellationToken);
@@ -469,9 +468,10 @@ public static partial class AppCheckoutEndpoints
             return loaded.Error;
         }
 
-        if (loaded.Basket!.Total < 1m)
+        if (loaded.Basket!.Total >= 1m
+            && (!await GatewayReadyAsync(dataSource, secrets, loaded.Farm!.Id, cancellationToken) || !loaded.Farm.OnlineFlag))
         {
-            return Conflict("This order has nothing to pay.");
+            return Conflict("This farm does not take payments in the app yet.");
         }
 
         var intent = new CheckoutIntent(
@@ -869,7 +869,9 @@ public static partial class AppCheckoutEndpoints
                     }
 
                     orderId = existing.Id;
-                    if (intent.Method == "online" && existing.PaymentStatus is "pending" or "partially_paid")
+                    if (IsPayable(basket)
+                        && intent.Method == "online"
+                        && existing.PaymentStatus is "pending" or "partially_paid")
                     {
                         await LockAsync(conn, tx, $"app_pay:{existing.Id}", cancellationToken);
                         var opened = await EnsurePaymentAsync(
@@ -892,17 +894,21 @@ public static partial class AppCheckoutEndpoints
                         if (openId is { } reused)
                         {
                             orderId = reused;
-                            await LockAsync(conn, tx, $"app_pay:{reused}", cancellationToken);
                             var reusedOrder = await LoadPlacedAsync(conn, tx, userId, reused, null, farm.Id, cancellationToken)
                                 ?? throw new InvalidOperationException("The open checkout could not be read back.");
-                            var opened = await EnsurePaymentAsync(
-                                conn, tx, reusedOrder, person, null, http, configuration, dataSource, secrets, razorpay, stripe, userId, cancellationToken);
-                            if (opened.Error is not null)
+                            if (IsPayable(basket) && intent.Method == "online")
                             {
-                                return opened.Error;
+                                await LockAsync(conn, tx, $"app_pay:{reused}", cancellationToken);
+                                var opened = await EnsurePaymentAsync(
+                                    conn, tx, reusedOrder, person, null, http, configuration, dataSource, secrets, razorpay, stripe, userId, cancellationToken);
+                                if (opened.Error is not null)
+                                {
+                                    return opened.Error;
+                                }
+
+                                payment = opened.Payment;
                             }
 
-                            payment = opened.Payment;
                             await tx.CommitAsync(cancellationToken);
                             return Results.Ok(ToResponse(reusedOrder, payment));
                         }
@@ -924,7 +930,11 @@ public static partial class AppCheckoutEndpoints
                         await InsertPurchaseAsync(conn, tx, orderId, customerId, userId, farm.Id, intent, card, cancellationToken);
                     }
 
-                    if (intent.Method == "online")
+                    if (!IsPayable(basket))
+                    {
+                        await PromotePaidPurchaseAsync(conn, tx, farm.Id, orderId, cancellationToken);
+                    }
+                    else if (intent.Method == "online")
                     {
                         await LockAsync(conn, tx, $"app_pay:{orderId}", cancellationToken);
                         var fresh = await LoadPlacedAsync(conn, tx, userId, orderId, null, farm.Id, cancellationToken)
@@ -996,7 +1006,9 @@ public static partial class AppCheckoutEndpoints
         }
 
         BuyerCheckoutResponse? payment = null;
-        if (intent.Method == "online" && placed.PaymentStatus is "pending" or "partially_paid")
+        if (placed.Total >= 1m
+            && intent.Method == "online"
+            && placed.PaymentStatus is "pending" or "partially_paid")
         {
             await LockAsync(conn, tx, $"app_pay:{placed.Id}", cancellationToken);
             var opened = await EnsurePaymentAsync(
@@ -1012,6 +1024,8 @@ public static partial class AppCheckoutEndpoints
         await tx.CommitAsync(cancellationToken);
         return Results.Ok(ToResponse(placed, payment));
     }
+
+    private static bool IsPayable(PricedBasket basket) => basket.Total >= 1m;
 
     private static async Task<(IResult? Error, BuyerCheckoutResponse? Payment)> EnsurePaymentAsync(
         NpgsqlConnection conn,
@@ -1188,6 +1202,7 @@ public static partial class AppCheckoutEndpoints
             await tx.SaveAsync("order_number", cancellationToken);
             try
             {
+                var free = !IsPayable(basket);
                 await using var insert = EndpointHelpers.Sql(conn, tx, """
                     insert into public.sales_orders (
                         id, organization_id, facility_id, customer_id, order_number, status, payment_status,
@@ -1198,7 +1213,8 @@ public static partial class AppCheckoutEndpoints
                         delivery_instructions, delivery_latitude, delivery_longitude,
                         consumer_user_id, app_scope, client_request_id, internal_notes, updated_by_user_id)
                     values (
-                        @id, @org_id, @facility_id, @customer_id, @order_number, @status::public.sales_order_status, 'pending',
+                        @id, @org_id, @facility_id, @customer_id, @order_number,
+                        @status::public.sales_order_status, @payment_status::public.order_payment_status,
                         @today, @delivery_date, @currency,
                         @subtotal, @discount, @tax, @total,
                         @recipient, @phone, @email,
@@ -1207,7 +1223,10 @@ public static partial class AppCheckoutEndpoints
                         @user_id, @scope, @request_id, @notes, @user_id)
                     """);
                 insert.Parameters.AddWithValue("id", orderId);
-                insert.Parameters.AddWithValue("status", intent.Method == "online" ? "draft" : "confirmed");
+                insert.Parameters.AddWithValue(
+                    "status",
+                    free || intent.Method != "online" ? "confirmed" : "draft");
+                insert.Parameters.AddWithValue("payment_status", free ? "paid" : "pending");
                 insert.Parameters.AddWithValue("org_id", farm.Id);
                 insert.Parameters.AddWithValue("facility_id", farm.FacilityId!.Value);
                 insert.Parameters.AddWithValue("customer_id", customerId);
