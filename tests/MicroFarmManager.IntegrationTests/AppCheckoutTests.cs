@@ -295,6 +295,91 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task MultiPlanStopShowsOnceAnyPlanIsConfirmed()
+    {
+        var shop = await ShopAsync("app-board-multi", "branded");
+        using var client = shop.Client;
+        var firstId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Single month', 100, 4, 999, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        var secondId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Couple month', 200, 4, 1500, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.customer_subscription_settings (
+                organization_id, approval_required, delivery_days_mode, delivery_weekdays)
+            values (@id, true, 'farm_assigns', array[1]::smallint[])
+            """, ("id", shop.Farm.OrganizationId));
+
+        var connected = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/integrations/razorpay",
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout",
+            PrepaidPlans(shop, [(firstId, 1), (secondId, 1)], Guid.NewGuid()),
+            HttpStatusCode.Created);
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        var razorpayOrderId = placed.GetProperty("payment").Text("razorpayOrderId");
+        var paid = factory.Razorpay.PayOrder(razorpayOrderId);
+        await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = paid.Id,
+            razorpaySignature = Sign(razorpayOrderId, paid.Id, FakeRazorpayClient.ValidSecret),
+        }, HttpStatusCode.OK);
+
+        Assert.Equal(2L, await IntegrationDatabase.ScalarAsync<long>("""
+            select count(*) from public.branded_subscription_purchases
+            where sales_order_id = @id and status = 'awaiting_confirmation'
+            """, orderId));
+        var placeholderDay = await IntegrationDatabase.ScalarAsync<DateOnly>(
+            "select target_delivery_date from public.sales_orders where id = @id", orderId);
+        var awaitingBoard = await shop.Farm.Client.GetExpectingOkAsync(
+            $"/api/v1/deliveries?date={placeholderDay:yyyy-MM-dd}");
+        Assert.DoesNotContain(
+            awaitingBoard.EnumerateArray(),
+            row => row.GetProperty("id").GetGuid() == orderId);
+
+        var monday = placeholderDay;
+        while (monday.DayOfWeek != DayOfWeek.Monday)
+        {
+            monday = monday.AddDays(1);
+        }
+
+        var firstPurchaseId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            select id from public.branded_subscription_purchases
+            where sales_order_id = @id and plan_id = @plan
+            """, ("id", orderId), ("plan", firstId));
+        await shop.Farm.Client.PostExpectingAsync(
+            $"/api/v1/storefront/subscription-purchases/{firstPurchaseId}/confirm",
+            new { firstDeliveryDate = monday },
+            HttpStatusCode.OK);
+
+        Assert.Equal("awaiting_confirmation", await IntegrationDatabase.ScalarAsync<string>("""
+            select status from public.branded_subscription_purchases
+            where sales_order_id = @id and plan_id = @plan
+            """, ("id", orderId), ("plan", secondId)));
+        Assert.Equal(monday, await IntegrationDatabase.ScalarAsync<DateOnly>(
+            "select target_delivery_date from public.sales_orders where id = @id", orderId));
+
+        var onDeliveryDay = await shop.Farm.Client.GetExpectingOkAsync(
+            $"/api/v1/deliveries?date={monday:yyyy-MM-dd}");
+        Assert.Contains(
+            onDeliveryDay.EnumerateArray(),
+            row => row.GetProperty("id").GetGuid() == orderId);
+    }
+
+    [IntegrationFact]
     public async Task ASecondPayReusesTheUnpaidOrderAndANewPriceCancelsIt()
     {
         var shop = await ShopAsync("app-retry", "branded");

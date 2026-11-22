@@ -7,19 +7,34 @@ namespace MicroFarmManager.Api.Endpoints;
 internal static class DeliveryStopFilters
 {
     /// <summary>
-    /// Append after a <c>sales_orders o</c> filter. Excludes purchases still
-    /// awaiting payment or farm confirmation.
+    /// Append after a <c>sales_orders o</c> filter. Hides a prepaid checkout
+    /// only while none of its linked purchases are active, paused, or completed.
+    /// One confirmed plan on a multi-plan order is enough to show the stop.
     /// </summary>
     public const string NotAwaitingPrepaid = """
-        and not exists (
-            select 1 from public.customer_subscription_purchases csp
-            where csp.sales_order_id = o.id
-              and csp.organization_id = o.organization_id
-              and csp.status in ('awaiting_payment', 'awaiting_confirmation'))
-        and not exists (
-            select 1 from public.branded_subscription_purchases bsp
-            where bsp.sales_order_id = o.id
-              and bsp.organization_id = o.organization_id
-              and bsp.status = 'awaiting_confirmation')
+        and not (
+            (
+                exists (
+                    select 1 from public.customer_subscription_purchases csp
+                    where csp.sales_order_id = o.id
+                      and csp.organization_id = o.organization_id)
+                and not exists (
+                    select 1 from public.customer_subscription_purchases csp
+                    where csp.sales_order_id = o.id
+                      and csp.organization_id = o.organization_id
+                      and csp.status in ('active', 'paused', 'completed'))
+            )
+            or (
+                exists (
+                    select 1 from public.branded_subscription_purchases bsp
+                    where bsp.sales_order_id = o.id
+                      and bsp.organization_id = o.organization_id)
+                and not exists (
+                    select 1 from public.branded_subscription_purchases bsp
+                    where bsp.sales_order_id = o.id
+                      and bsp.organization_id = o.organization_id
+                      and bsp.status in ('active', 'paused', 'completed'))
+            )
+        )
         """;
 }
