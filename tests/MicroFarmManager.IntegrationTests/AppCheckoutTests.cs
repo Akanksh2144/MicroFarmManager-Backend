@@ -399,11 +399,11 @@ public sealed class AppCheckoutTests(ApiFactory factory)
 
         Assert.Equal("active", await IntegrationDatabase.ScalarAsync<string>(
             "select status from public.branded_subscription_purchases where sales_order_id = @id", orderId));
-        var firstDate = await IntegrationDatabase.ScalarAsync<DateTime>(
+        var firstDate = await IntegrationDatabase.ScalarAsync<DateOnly>(
             "select first_delivery_date from public.branded_subscription_purchases where sales_order_id = @id", orderId);
-        Assert.Equal(DayOfWeek.Monday, DateOnly.FromDateTime(firstDate).DayOfWeek);
-        Assert.NotNull(await IntegrationDatabase.ScalarAsync<DateTimeOffset?>(
-            "select confirmed_at from public.branded_subscription_purchases where sales_order_id = @id", orderId));
+        Assert.Equal(DayOfWeek.Monday, firstDate.DayOfWeek);
+        Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
+            "select confirmed_at is null from public.branded_subscription_purchases where sales_order_id = @id", orderId));
     }
 
     [IntegrationFact]
