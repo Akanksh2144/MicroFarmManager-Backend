@@ -116,6 +116,7 @@ public static class DeliveryEndpoints
                          and o.status in ('packed', 'out_for_delivery')
                          and coalesce(o.internal_notes, '') not like '{DeliveryImport.NotesPrefix}%')
                   )
+                  {DeliveryStopFilters.NotAwaitingPrepaid}
                   and (@see_all or o.assigned_driver_user_id = @user_id or o.assigned_driver_user_id is null)
                 order by o.delivery_stop_sequence nulls last, o.delivery_postal_code, o.created_at, o.id
                 limit @limit
@@ -219,7 +220,7 @@ public static class DeliveryEndpoints
             var day = date ?? await FarmCalendar.TodayAsync(db, facilityId, cancellationToken).ConfigureAwait(false);
             var orgId = tenant.FarmId.Value;
 
-            await using var command = dataSource.CreateCommand("""
+            await using var command = dataSource.CreateCommand($"""
                 select o.id, o.status::text, o.assigned_driver_user_id,
                        o.delivery_started_at, o.delivered_at, o.delivery_leg_meters,
                        attempt.outcome
@@ -235,6 +236,7 @@ public static class DeliveryEndpoints
                   and o.target_delivery_date = @day
                   and (@all_facilities or o.facility_id = any(@facility_ids))
                   and (@facility_id is null or o.facility_id = @facility_id)
+                  {DeliveryStopFilters.NotAwaitingPrepaid}
                   and (
                         o.assigned_driver_user_id = @driver_id
                      or exists (

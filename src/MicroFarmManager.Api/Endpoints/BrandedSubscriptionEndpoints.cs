@@ -661,7 +661,8 @@ public static class BrandedSubscriptionEndpoints
                     p.boxes_total,
                     p.box_size_grams,
                     p.paid_amount,
-                    p.created_at
+                    p.created_at,
+                    p.sales_order_id
                 from public.branded_subscription_purchases p
                 join public.customers c
                     on c.id = p.customer_id and c.organization_id = p.organization_id
@@ -690,6 +691,7 @@ public static class BrandedSubscriptionEndpoints
             var boxSizeGrams = loaded.GetInt32(8);
             var paidAmount = loaded.GetDecimal(9);
             var createdAt = loaded.GetFieldValue<DateTimeOffset>(10);
+            Guid? salesOrderId = loaded.IsDBNull(11) ? null : loaded.GetGuid(11);
             await loaded.CloseAsync().ConfigureAwait(false);
 
             if (status != "awaiting_confirmation")
@@ -766,6 +768,12 @@ public static class BrandedSubscriptionEndpoints
             if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
             {
                 return EndpointHelpers.NotFound("Purchase not found.");
+            }
+
+            if (salesOrderId is { } orderId)
+            {
+                await AppCheckoutEndpoints.SetPrepaidOrderDeliveryDateAsync(
+                    connection, transaction, orgId, orderId, firstDate, cancellationToken).ConfigureAwait(false);
             }
 
             return Results.Ok(new BrandedSubscriptionPurchaseDto(
@@ -945,7 +953,8 @@ public static class BrandedSubscriptionEndpoints
                 p.boxes_total,
                 p.box_size_grams,
                 p.paid_amount,
-                p.created_at
+                p.created_at,
+                p.sales_order_id
             from public.customer_subscription_purchases p
             join public.customers c
                 on c.id = p.customer_id and c.organization_id = p.organization_id
@@ -974,6 +983,7 @@ public static class BrandedSubscriptionEndpoints
         var boxSizeGrams = loaded.GetInt32(8);
         var paidAmount = loaded.GetDecimal(9);
         var createdAt = loaded.GetFieldValue<DateTimeOffset>(10);
+        var salesOrderId = loaded.GetGuid(11);
         await loaded.CloseAsync().ConfigureAwait(false);
 
         if (status == "awaiting_payment")
@@ -1055,6 +1065,9 @@ public static class BrandedSubscriptionEndpoints
         {
             return EndpointHelpers.NotFound("Purchase not found.");
         }
+
+        await AppCheckoutEndpoints.SetPrepaidOrderDeliveryDateAsync(
+            connection, transaction, orgId, salesOrderId, firstDate, cancellationToken).ConfigureAwait(false);
 
         return Results.Ok(new BrandedSubscriptionPurchaseDto(
             id,

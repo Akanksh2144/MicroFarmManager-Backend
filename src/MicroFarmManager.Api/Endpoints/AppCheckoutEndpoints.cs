@@ -129,7 +129,39 @@ public static partial class AppCheckoutEndpoints
             "status", firstDelivery is null ? "awaiting_confirmation" : "active");
         promote.Parameters.AddTyped("first_date", NpgsqlDbType.Date, firstDelivery);
         await promote.ExecuteNonQueryAsync(cancellationToken);
+        if (firstDelivery is { } cardFirstDay)
+        {
+            await SetPrepaidOrderDeliveryDateAsync(
+                conn, tx, organizationId, orderId, cardFirstDay, cancellationToken);
+        }
+
         await InsertBrandedPurchaseIfPaidAsync(conn, tx, organizationId, orderId, cancellationToken);
+    }
+
+    /// <summary>
+    /// Moves the paid prepaid order onto the first delivery day so Deliveries
+    /// lists it only then (placeholder checkout date was farm today).
+    /// </summary>
+    internal static async Task SetPrepaidOrderDeliveryDateAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        Guid organizationId,
+        Guid orderId,
+        DateOnly deliveryDate,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            update public.sales_orders
+            set target_delivery_date = @day,
+                updated_at = now()
+            where id = @order_id
+              and organization_id = @org_id
+              and status <> 'cancelled'
+            """, conn, tx);
+        command.Parameters.AddWithValue("order_id", orderId);
+        command.Parameters.AddWithValue("org_id", organizationId);
+        command.Parameters.AddWithValue("day", deliveryDate);
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static async Task<IResult> ShopAsync(
@@ -1875,6 +1907,11 @@ public static partial class AppCheckoutEndpoints
             insert.Parameters.AddWithValue("amount", lineTotal);
             insert.Parameters.AddTyped("first_date", NpgsqlDbType.Date, firstDelivery);
             await insert.ExecuteNonQueryAsync(cancellationToken);
+            if (firstDelivery is { } brandedFirstDay)
+            {
+                await SetPrepaidOrderDeliveryDateAsync(
+                    conn, tx, organizationId, orderId, brandedFirstDay, cancellationToken);
+            }
         }
     }
 

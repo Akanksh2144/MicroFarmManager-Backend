@@ -1045,6 +1045,7 @@ public static class DeliveryRouting
                      and o.status in ('packed', 'out_for_delivery')
                      and coalesce(o.internal_notes, '') not like '{DeliveryImport.NotesPrefix}%')
               )
+              {DeliveryStopFilters.NotAwaitingPrepaid}
             """);
         command.Parameters.AddWithValue("org_id", orgId);
         command.Parameters.AddWithValue("driver", driverId);
@@ -1199,14 +1200,15 @@ public static class DeliveryRouting
         FacilityAccessScope scope,
         CancellationToken cancellationToken)
     {
-        await using var command = dataSource.CreateCommand("""
-            select distinct assigned_driver_user_id, facility_id
-            from public.sales_orders
-            where organization_id = @org_id
-              and target_delivery_date = @day
-              and assigned_driver_user_id is not null
-              and status::text in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery')
-              and (@all_facilities or facility_id = any (@facility_ids))
+        await using var command = dataSource.CreateCommand($"""
+            select distinct o.assigned_driver_user_id, o.facility_id
+            from public.sales_orders o
+            where o.organization_id = @org_id
+              and o.target_delivery_date = @day
+              and o.assigned_driver_user_id is not null
+              and o.status::text in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery')
+              and (@all_facilities or o.facility_id = any (@facility_ids))
+              {DeliveryStopFilters.NotAwaitingPrepaid}
             """);
         command.Parameters.AddWithValue("org_id", orgId);
         command.Parameters.AddWithValue("day", day);
