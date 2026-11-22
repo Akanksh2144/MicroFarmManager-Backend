@@ -68,6 +68,18 @@ public static class IntegrationDatabase
         command.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, id);
         return (T)(await command.ExecuteScalarAsync())!;
     }
+
+    /// <summary>Reads a single value with named parameters.</summary>
+    public static async Task<T> ScalarAsync<T>(string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var command = AdminDataSource.Value.CreateCommand(sql);
+        foreach (var (name, value) in parameters)
+        {
+            command.Parameters.AddWithValue(name, value);
+        }
+
+        return (T)(await command.ExecuteScalarAsync())!;
+    }
 }
 
 /// <summary>A fact that is skipped when no integration database is configured.</summary>
