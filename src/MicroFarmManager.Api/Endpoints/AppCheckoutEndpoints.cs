@@ -30,6 +30,7 @@ public static partial class AppCheckoutEndpoints
         group.MapGet("/{organizationId:guid}/shop", ShopAsync).WithName("AppShop");
         group.MapPost("/quote", QuoteAsync).WithName("AppQuote");
         group.MapPost("/checkout", CheckoutAsync).WithName("AppCheckout");
+        group.MapPost("/prepaid-quote", PrepaidQuoteAsync).WithName("AppPrepaidQuote");
         group.MapPost("/prepaid-checkout", PrepaidCheckoutAsync).WithName("AppPrepaidCheckout");
         group.MapGet("/orders", ListOrdersAsync).WithName("AppListOrders");
         group.MapGet("/orders/{id:guid}", GetOrderAsync).WithName("AppGetOrder");
@@ -269,7 +270,8 @@ public static partial class AppCheckoutEndpoints
             return Conflict("Pick today or a later delivery day.");
         }
 
-        var priced = await PriceBasketAsync(conn, farm, scope, request.Lines!, quoteAddress, cancellationToken);
+        var priced = await PriceBasketAsync(
+            conn, farm, scope, userId, request.Lines!, quoteAddress, request.CouponCode, paymentMethod: null, cancellationToken);
         if (priced.Error is not null)
         {
             return priced.Error;
@@ -336,7 +338,8 @@ public static partial class AppCheckoutEndpoints
             return Conflict("Pick today or a later delivery day.");
         }
 
-        var priced = await PriceBasketAsync(conn, farm, scope, request.Lines!, address, cancellationToken);
+        var priced = await PriceBasketAsync(
+            conn, farm, scope, userId, request.Lines!, address, request.CouponCode, method, cancellationToken);
         if (priced.Error is not null)
         {
             return priced.Error;
@@ -370,10 +373,47 @@ public static partial class AppCheckoutEndpoints
             request.DeliveryDate,
             request.Lines!.Select(l => (l.ProductId, l.Quantity)).ToArray(),
             null,
-            "basket");
+            "basket",
+            StorefrontCouponPricing.NormalizeCode(request.CouponCode));
         return await PlaceAsync(
             conn, userId, person, farm, address, intent, priced.Basket, request.ClientRequestId!.Value,
             http, configuration, dataSource, secrets, razorpay, stripe, realtime, cancellationToken);
+    }
+
+    private static async Task<IResult> PrepaidQuoteAsync(
+        AppPrepaidQuoteRequest request,
+        ClaimsPrincipal user,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] SecretBox secrets,
+        CancellationToken cancellationToken)
+    {
+        if (OrganizationAuthorization.CallerId(user) is not { } userId)
+        {
+            return Results.Unauthorized();
+        }
+
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        var loaded = await LoadPrepaidContextAsync(
+            conn,
+            request.Scope,
+            request.OrganizationId,
+            request.VariantId,
+            request.AddressId,
+            request.DeliveryWeekday,
+            request.Varieties,
+            request.CouponCode,
+            userId,
+            requireGateway: false,
+            dataSource,
+            secrets,
+            cancellationToken);
+        if (loaded.Error is not null)
+        {
+            return loaded.Error;
+        }
+
+        var gateway = await GatewayReadyAsync(dataSource, secrets, loaded.Farm!.Id, cancellationToken);
+        return Results.Ok(Quote(loaded.Basket!, loaded.Farm, gateway, resolution: null));
     }
 
     private static async Task<IResult> PrepaidCheckoutAsync(
@@ -393,26 +433,6 @@ public static partial class AppCheckoutEndpoints
             return Results.Unauthorized();
         }
 
-        if (NormalizeScope(request.Scope) is not { } scope)
-        {
-            return EndpointHelpers.Invalid("scope", "Scope must be shiso or branded.");
-        }
-
-        if (request.OrganizationId == Guid.Empty)
-        {
-            return EndpointHelpers.Invalid("organizationId", "Pick the farm.");
-        }
-
-        if (request.VariantId == Guid.Empty)
-        {
-            return EndpointHelpers.Invalid("variantId", "Pick a card.");
-        }
-
-        if (request.AddressId == Guid.Empty)
-        {
-            return EndpointHelpers.Invalid("addressId", "Choose one of your saved places.");
-        }
-
         if (request.ClientRequestId is null || request.ClientRequestId == Guid.Empty)
         {
             return EndpointHelpers.Invalid("clientRequestId", "Send an idempotency key for this checkout.");
@@ -429,52 +449,199 @@ public static partial class AppCheckoutEndpoints
             return Conflict("A prepaid card is paid online.");
         }
 
-        if (NormalizeVarieties(request.Varieties) is not { } varieties)
-        {
-            return EndpointHelpers.Invalid("varieties", "Send at most 40 varieties, each 40 characters or fewer.");
-        }
-
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-        if (await LoadPersonAsync(conn, userId, scope, request.OrganizationId, cancellationToken) is not { } person)
+        var loaded = await LoadPrepaidContextAsync(
+            conn,
+            request.Scope,
+            request.OrganizationId,
+            request.VariantId,
+            request.AddressId,
+            request.DeliveryWeekday,
+            request.Varieties,
+            request.CouponCode,
+            userId,
+            requireGateway: true,
+            dataSource,
+            secrets,
+            cancellationToken);
+        if (loaded.Error is not null)
         {
-            return await PersonErrorAsync(conn, userId, cancellationToken);
+            return loaded.Error;
         }
 
-        if (await LoadFarmAsync(conn, request.OrganizationId, cancellationToken) is not { } farm)
+        if (loaded.Basket!.Total < 1m)
         {
-            return MissingFarm();
+            return Conflict("This order has nothing to pay.");
+        }
+
+        var intent = new CheckoutIntent(
+            loaded.Scope!,
+            "online",
+            request.AddressId,
+            loaded.Farm!.Today,
+            null,
+            loaded.Purchase,
+            "prepaid",
+            StorefrontCouponPricing.NormalizeCode(request.CouponCode));
+        return await PlaceAsync(
+            conn,
+            userId,
+            loaded.Person!,
+            loaded.Farm,
+            loaded.Address!,
+            intent,
+            loaded.Basket,
+            request.ClientRequestId.Value,
+            http,
+            configuration,
+            dataSource,
+            secrets,
+            razorpay,
+            stripe,
+            realtime,
+            cancellationToken);
+    }
+
+    private static async Task<(
+        IResult? Error,
+        string? Scope,
+        Person? Person,
+        FarmContext? Farm,
+        SavedAddress? Address,
+        PricedBasket? Basket,
+        PurchaseDraft? Purchase)> LoadPrepaidContextAsync(
+        NpgsqlConnection conn,
+        string? scopeRaw,
+        Guid organizationId,
+        Guid variantId,
+        Guid addressId,
+        int? deliveryWeekday,
+        List<string>? varietiesRaw,
+        string? couponCode,
+        Guid userId,
+        bool requireGateway,
+        NpgsqlDataSource dataSource,
+        SecretBox secrets,
+        CancellationToken cancellationToken)
+    {
+        if (NormalizeScope(scopeRaw) is not { } scope)
+        {
+            return (EndpointHelpers.Invalid("scope", "Scope must be shiso or branded."), null, null, null, null, null, null);
+        }
+
+        if (organizationId == Guid.Empty)
+        {
+            return (EndpointHelpers.Invalid("organizationId", "Pick the farm."), null, null, null, null, null, null);
+        }
+
+        if (variantId == Guid.Empty)
+        {
+            return (EndpointHelpers.Invalid("variantId", "Pick a card."), null, null, null, null, null, null);
+        }
+
+        if (addressId == Guid.Empty)
+        {
+            return (EndpointHelpers.Invalid("addressId", "Choose one of your saved places."), null, null, null, null, null, null);
+        }
+
+        if (NormalizeVarieties(varietiesRaw) is not { } varieties)
+        {
+            return (EndpointHelpers.Invalid("varieties", "Send at most 40 varieties, each 40 characters or fewer."), null, null, null, null, null, null);
+        }
+
+        if (await LoadPersonAsync(conn, userId, scope, organizationId, cancellationToken) is not { } person)
+        {
+            return (await PersonErrorAsync(conn, userId, cancellationToken), null, null, null, null, null, null);
+        }
+
+        if (await LoadFarmAsync(conn, organizationId, cancellationToken) is not { } farm)
+        {
+            return (MissingFarm(), null, null, null, null, null, null);
         }
 
         if (scope == "branded" && farm.BrandedStatus != "active")
         {
-            return NotInApp();
+            return (NotInApp(), null, null, null, null, null, null);
         }
 
         if (farm.FacilityId is null)
         {
-            return Conflict("This farm is not ready for orders.");
+            return (Conflict("This farm is not ready for orders."), null, null, null, null, null, null);
         }
 
-        if (await LoadAddressAsync(conn, userId, request.AddressId, cancellationToken) is not { } address)
+        if (await LoadAddressAsync(conn, userId, addressId, cancellationToken) is not { } address)
         {
-            return Conflict("Choose one of your saved places.");
+            return (Conflict("Choose one of your saved places."), null, null, null, null, null, null);
         }
 
-        if (!await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken) || !farm.OnlineFlag)
+        if (requireGateway && (!await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken) || !farm.OnlineFlag))
         {
-            return Conflict("This farm does not take payments in the app yet.");
+            return (Conflict("This farm does not take payments in the app yet."), null, null, null, null, null, null);
         }
 
-        var card = await LoadCardAsync(conn, farm, request.VariantId, request.DeliveryWeekday, varieties, address, cancellationToken);
+        var card = await LoadCardAsync(conn, farm, variantId, deliveryWeekday, varieties, address, cancellationToken);
         if (card.Error is not null)
         {
-            return card.Error;
+            return (card.Error, null, null, null, null, null, null);
         }
 
-        var intent = new CheckoutIntent(scope, "online", request.AddressId, farm.Today, null, card.Purchase, "prepaid");
-        return await PlaceAsync(
-            conn, userId, person, farm, address, intent, card.Basket!, request.ClientRequestId.Value,
-            http, configuration, dataSource, secrets, razorpay, stripe, realtime, cancellationToken);
+        var priced = await ApplyMerchandiseCouponAsync(
+            conn, farm, scope, userId, couponCode, paymentMethod: "online", card.Basket!, cancellationToken);
+        if (priced.Error is not null)
+        {
+            return (priced.Error, null, null, null, null, null, null);
+        }
+
+        return (null, scope, person, farm, address, priced.Basket, card.Purchase);
+    }
+
+    /// <summary>
+    /// Applies a storefront coupon to merchandise lines only. Delivery fee is unchanged.
+    /// </summary>
+    private static async Task<(IResult? Error, PricedBasket? Basket)> ApplyMerchandiseCouponAsync(
+        NpgsqlConnection conn,
+        FarmContext farm,
+        string scope,
+        Guid userId,
+        string? couponCode,
+        string? paymentMethod,
+        PricedBasket basket,
+        CancellationToken cancellationToken)
+    {
+        var productLines = basket.Lines
+            .Where(line => line.Kind == SalesOrderLineKinds.Product)
+            .ToList();
+        var fee = basket.DeliveryFee;
+        var productGross = productLines.Sum(line => line.Amounts.Gross);
+        var preCouponSubtotal = productLines.Sum(line => line.Amounts.Subtotal);
+
+        var coupon = await StorefrontCouponPricing.TryApplyAsync(
+            conn,
+            tx: null,
+            farm.Id,
+            scope,
+            farm.Today,
+            userId,
+            couponCode,
+            productGross,
+            paymentMethod,
+            cancellationToken);
+        if (coupon.Error is not null)
+        {
+            return (coupon.Error, null);
+        }
+
+        if (coupon.Applied is not null && coupon.DiscountPercent > 0m)
+        {
+            productLines = productLines.Select(line =>
+            {
+                var amounts = OrderAmounts.Line(
+                    line.Quantity, line.Amounts.UnitPrice, line.Amounts.TaxRatePercent, coupon.DiscountPercent);
+                return line with { Amounts = amounts };
+            }).ToList();
+        }
+
+        return (null, WithFee(productLines, fee, preCouponSubtotal, coupon.Applied));
     }
 
     private static async Task<IResult> StartPaymentAsync(
@@ -746,6 +913,12 @@ public static partial class AppCheckoutEndpoints
                     orderId = Guid.NewGuid();
                     await InsertOrderAsync(conn, tx, orderId, customerId, userId, person, farm, address, intent, basket, clientRequestId, cancellationToken);
                     await InsertLinesAsync(conn, tx, orderId, farm.Id, userId, basket, cancellationToken);
+                    if (basket.Coupon is { } applied)
+                    {
+                        await StorefrontCouponPricing.InsertRedemptionAsync(
+                            conn, tx, farm.Id, orderId, userId, applied, cancellationToken);
+                    }
+
                     if (intent.Purchase is { } card)
                     {
                         await InsertPurchaseAsync(conn, tx, orderId, customerId, userId, farm.Id, intent, card, cancellationToken);
@@ -1009,7 +1182,7 @@ public static partial class AppCheckoutEndpoints
         CancellationToken cancellationToken)
     {
         var prefix = intent.Scope == "shiso" ? OrderNumbers.Shiso : OrderNumbers.Branded;
-        var notes = CheckoutNote(intent.Scope, intent.Method, intent.AddressId, intent.Kind);
+        var notes = CheckoutNote(intent.Scope, intent.Method, intent.AddressId, intent.Kind, intent.CouponCode);
         for (var attempt = 1; ; attempt++)
         {
             await tx.SaveAsync("order_number", cancellationToken);
@@ -1265,7 +1438,13 @@ public static partial class AppCheckoutEndpoints
                 return null;
             }
 
-            TryParseNote(reader.IsDBNull(8) ? null : reader.GetString(8), out var method, out var addressId, out var kind, out var scope);
+            TryParseNote(
+                reader.IsDBNull(8) ? null : reader.GetString(8),
+                out var method,
+                out var addressId,
+                out var kind,
+                out var scope,
+                out var couponCode);
             placed = new PlacedOrder(
                 reader.GetGuid(0),
                 reader.GetGuid(1),
@@ -1286,7 +1465,9 @@ public static partial class AppCheckoutEndpoints
                 null,
                 null,
                 [],
-                []);
+                [],
+                couponCode,
+                Discount: 0m);
         }
 
         var lines = new List<(Guid? ProductId, int Quantity)>();
@@ -1348,12 +1529,34 @@ public static partial class AppCheckoutEndpoints
             }
         }
 
+        var discount = 0m;
+        await using (var discountCmd = new NpgsqlCommand("""
+            select discount_amount
+            from public.sales_orders
+            where id = @id and organization_id = @org_id
+            """, conn, tx))
+        {
+            discountCmd.Parameters.AddWithValue("id", placed.Id);
+            discountCmd.Parameters.AddWithValue("org_id", placed.OrganizationId);
+            if (await discountCmd.ExecuteScalarAsync(cancellationToken) is decimal amount)
+            {
+                discount = amount;
+            }
+        }
+
+        var redemptionCode = await StorefrontCouponPricing.LoadCodeForOrderAsync(
+            conn, tx, placed.OrganizationId, placed.Id, cancellationToken);
+
         return placed with
         {
             VariantId = variantId,
             Weekday = weekday,
             Varieties = varieties,
             Lines = lines,
+            CouponCode = redemptionCode ?? placed.CouponCode,
+            Discount = discount,
+            // Quote/order subtotal is products before the coupon (gross of product lines after tax strip).
+            Subtotal = placed.Subtotal + discount,
         };
     }
 
@@ -1361,8 +1564,11 @@ public static partial class AppCheckoutEndpoints
         NpgsqlConnection conn,
         FarmContext farm,
         string scope,
+        Guid userId,
         List<AppLineRequest> lines,
         SavedAddress address,
+        string? couponCode,
+        string? paymentMethod,
         CancellationToken cancellationToken)
     {
         var rows = new Dictionary<Guid, CatalogProduct>();
@@ -1419,14 +1625,43 @@ public static partial class AppCheckoutEndpoints
 
         var profile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
             conn, farm.Id, HouseholdDeliveryPricing.ChannelOneTime, cancellationToken);
-        var subtotal = priced.Sum(l => l.Amounts.Subtotal);
+        // Free delivery and minimum order use the pre-coupon product subtotal.
+        var preCouponSubtotal = priced.Sum(l => l.Amounts.Subtotal);
+        var productGross = priced.Sum(l => l.Amounts.Gross);
         var resolution = HouseholdDeliveryPricing.Resolve(
             profile,
             farm.Origin,
             address.Latitude is { } la ? (double)la : null,
             address.Longitude is { } lo ? (double)lo : null,
-            subtotal);
-        return (null, WithFee(priced, resolution.AppliedFee), resolution);
+            preCouponSubtotal);
+
+        var coupon = await StorefrontCouponPricing.TryApplyAsync(
+            conn,
+            tx: null,
+            farm.Id,
+            scope,
+            farm.Today,
+            userId,
+            couponCode,
+            productGross,
+            paymentMethod,
+            cancellationToken);
+        if (coupon.Error is not null)
+        {
+            return (coupon.Error, null, null);
+        }
+
+        if (coupon.Applied is not null && coupon.DiscountPercent > 0m)
+        {
+            priced = priced.Select(line =>
+            {
+                var amounts = OrderAmounts.Line(
+                    line.Quantity, line.Amounts.UnitPrice, line.Amounts.TaxRatePercent, coupon.DiscountPercent);
+                return line with { Amounts = amounts };
+            }).ToList();
+        }
+
+        return (null, WithFee(priced, resolution.AppliedFee, preCouponSubtotal, coupon.Applied), resolution);
     }
 
     private static async Task InsertBrandedPurchaseIfPaidAsync(
@@ -1683,7 +1918,7 @@ public static partial class AppCheckoutEndpoints
             order.Parameters.AddTyped("instructions", NpgsqlDbType.Text, address.Instructions);
             order.Parameters.AddTyped("lat", NpgsqlDbType.Numeric, address.Latitude);
             order.Parameters.AddTyped("lng", NpgsqlDbType.Numeric, address.Longitude);
-            order.Parameters.AddWithValue("notes", CheckoutNote(intent.Scope, intent.Method, intent.AddressId, intent.Kind));
+            order.Parameters.AddWithValue("notes", CheckoutNote(intent.Scope, intent.Method, intent.AddressId, intent.Kind, intent.CouponCode));
             await order.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -1921,16 +2156,20 @@ public static partial class AppCheckoutEndpoints
             return null;
         }
 
-        if (basket.Subtotal >= minimum)
+        if (basket.ProductSubtotalBeforeCoupon >= minimum)
         {
             return null;
         }
 
-        var shortBy = minimum - basket.Subtotal;
+        var shortBy = minimum - basket.ProductSubtotalBeforeCoupon;
         return Conflict($"Add {shortBy:0.##} more to reach the minimum order of {minimum:0.##}.");
     }
 
-    private static PricedBasket WithFee(IReadOnlyList<PricedLine> lines, decimal fee)
+    private static PricedBasket WithFee(
+        IReadOnlyList<PricedLine> lines,
+        decimal fee,
+        decimal? productSubtotalBeforeCoupon = null,
+        StorefrontCouponPricing.AppliedCoupon? coupon = null)
     {
         var all = lines.ToList();
         if (fee > 0)
@@ -1942,7 +2181,14 @@ public static partial class AppCheckoutEndpoints
         var productSubtotal = lines.Sum(l => l.Amounts.Subtotal);
         var tax = all.Sum(l => l.Amounts.Tax);
         var feeTotal = fee > 0 ? all[^1].Amounts.Total : 0m;
-        return new PricedBasket(productSubtotal, tax, feeTotal, header.Total, header, all);
+        return new PricedBasket(
+            productSubtotalBeforeCoupon ?? productSubtotal,
+            tax,
+            feeTotal,
+            header.Total,
+            header,
+            all,
+            coupon);
     }
 
     private static decimal SellingPrice(CatalogProduct product, DateOnly today)
@@ -2208,7 +2454,8 @@ public static partial class AppCheckoutEndpoints
     private static bool Matches(PlacedOrder placed, CheckoutIntent intent)
     {
         if (placed.Method != intent.Method || placed.Kind != intent.Kind || placed.NoteScope != intent.Scope
-            || (intent.Kind == "basket" && placed.AddressId != intent.AddressId))
+            || (intent.Kind == "basket" && placed.AddressId != intent.AddressId)
+            || !string.Equals(placed.CouponCode, intent.CouponCode, StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -2237,15 +2484,20 @@ public static partial class AppCheckoutEndpoints
             && placed.Varieties.SequenceEqual(card.Varieties);
     }
 
-    private static string CheckoutNote(string scope, string method, Guid addressId, string kind) =>
-        $"app-checkout method={method} address={addressId:D} kind={kind} scope={scope}\nPlaced in {(scope == "shiso" ? "Shiso" : "the farm app")}.";
+    private static string CheckoutNote(string scope, string method, Guid addressId, string kind, string? couponCode)
+    {
+        var coupon = string.IsNullOrWhiteSpace(couponCode) ? "" : $" coupon={couponCode.Trim()}";
+        return $"app-checkout method={method} address={addressId:D} kind={kind} scope={scope}{coupon}\nPlaced in {(scope == "shiso" ? "Shiso" : "the farm app")}.";
+    }
 
-    private static void TryParseNote(string? notes, out string? method, out Guid? addressId, out string? kind, out string? scope)
+    private static void TryParseNote(
+        string? notes, out string? method, out Guid? addressId, out string? kind, out string? scope, out string? couponCode)
     {
         method = null;
         addressId = null;
         kind = null;
         scope = null;
+        couponCode = null;
         var line = notes?.Split('\n', 2)[0];
         if (line is null || !line.StartsWith("app-checkout ", StringComparison.Ordinal))
         {
@@ -2274,6 +2526,9 @@ public static partial class AppCheckoutEndpoints
                 case "scope" when split[1] is "shiso" or "branded":
                     scope = split[1];
                     break;
+                case "coupon" when split[1].Length is >= 1 and <= 20:
+                    couponCode = split[1];
+                    break;
             }
         }
     }
@@ -2297,9 +2552,10 @@ public static partial class AppCheckoutEndpoints
         FarmContext farm,
         bool gateway,
         HouseholdDeliveryPricing.Resolution? resolution) => new(
-        basket.Subtotal,
+        basket.ProductSubtotalBeforeCoupon,
         basket.Tax,
         basket.DeliveryFee,
+        basket.Coupon?.DiscountAmount ?? basket.Header.Discount,
         basket.Total,
         farm.Currency,
         farm.OnlineFlag && gateway,
@@ -2308,7 +2564,8 @@ public static partial class AppCheckoutEndpoints
         farm.FreeDeliveryLimit,
         farm.MinimumOrderAmount,
         resolution?.RateName,
-        resolution?.DistanceKm);
+        resolution?.DistanceKm,
+        basket.Coupon?.Code);
 
     private static AppOrderResponse ToResponse(PlacedOrder order, BuyerCheckoutResponse? payment) => new(
         order.Id,
@@ -2318,10 +2575,12 @@ public static partial class AppCheckoutEndpoints
         order.Subtotal,
         order.Tax,
         order.DeliveryFee,
+        order.Discount,
         order.Total,
         order.Currency,
         order.Method ?? "online",
-        payment);
+        payment,
+        order.CouponCode);
 
     private static IResult Conflict(string detail) =>
         Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Cannot check out");
@@ -2381,12 +2640,13 @@ public static partial class AppCheckoutEndpoints
     private sealed record PricedLine(Guid? ProductId, string Kind, string Name, string Sku, int Quantity, OrderLineAmounts Amounts, string? Note);
 
     private sealed record PricedBasket(
-        decimal Subtotal,
+        decimal ProductSubtotalBeforeCoupon,
         decimal Tax,
         decimal DeliveryFee,
         decimal Total,
         OrderHeaderAmounts Header,
-        IReadOnlyList<PricedLine> Lines);
+        IReadOnlyList<PricedLine> Lines,
+        StorefrontCouponPricing.AppliedCoupon? Coupon);
 
     private sealed record PurchaseDraft(
         Guid VariantId,
@@ -2404,7 +2664,8 @@ public static partial class AppCheckoutEndpoints
         DateOnly DeliveryDate,
         IReadOnlyList<(Guid ProductId, int Quantity)>? Lines,
         PurchaseDraft? Purchase,
-        string Kind);
+        string Kind,
+        string? CouponCode);
 
     private sealed record PlacedOrder(
         Guid Id,
@@ -2426,7 +2687,9 @@ public static partial class AppCheckoutEndpoints
         Guid? VariantId,
         short? Weekday,
         string[] Varieties,
-        IReadOnlyList<(Guid? ProductId, int Quantity)> Lines);
+        IReadOnlyList<(Guid? ProductId, int Quantity)> Lines,
+        string? CouponCode,
+        decimal Discount);
 }
 
 public sealed record AppLineRequest(Guid ProductId, int Quantity);
@@ -2436,7 +2699,8 @@ public sealed record AppQuoteRequest(
     Guid OrganizationId,
     Guid AddressId,
     DateOnly DeliveryDate,
-    List<AppLineRequest>? Lines);
+    List<AppLineRequest>? Lines,
+    string? CouponCode = null);
 
 public sealed record AppCheckoutRequest(
     string? Scope,
@@ -2445,7 +2709,17 @@ public sealed record AppCheckoutRequest(
     DateOnly DeliveryDate,
     List<AppLineRequest>? Lines,
     string? Method,
-    Guid? ClientRequestId);
+    Guid? ClientRequestId,
+    string? CouponCode = null);
+
+public sealed record AppPrepaidQuoteRequest(
+    string? Scope,
+    Guid OrganizationId,
+    Guid VariantId,
+    Guid AddressId,
+    int? DeliveryWeekday,
+    List<string>? Varieties,
+    string? CouponCode = null);
 
 public sealed record AppPrepaidRequest(
     string? Scope,
@@ -2455,13 +2729,16 @@ public sealed record AppPrepaidRequest(
     int? DeliveryWeekday,
     List<string>? Varieties,
     Guid? ClientRequestId,
-    string? Method);
+    string? Method,
+    string? CouponCode = null);
 
-/// <param name="Subtotal">Products before tax. The delivery fee is separate.</param>
+/// <param name="Subtotal">Products before tax and before the coupon. The delivery fee is separate.</param>
+/// <param name="Discount">Rupees taken off product lines by the coupon. Zero when none.</param>
 public sealed record AppQuoteResponse(
     decimal Subtotal,
     decimal Tax,
     decimal DeliveryFee,
+    decimal Discount,
     decimal Total,
     string Currency,
     bool Online,
@@ -2470,7 +2747,8 @@ public sealed record AppQuoteResponse(
     decimal? FreeDeliveryLimit,
     decimal? MinimumOrderAmount,
     string? DeliveryRateName = null,
-    decimal? DeliveryDistanceKm = null);
+    decimal? DeliveryDistanceKm = null,
+    string? AppliedCouponCode = null);
 
 public sealed record AppShopProduct(
     Guid Id,
@@ -2500,7 +2778,9 @@ public sealed record AppOrderResponse(
     decimal Subtotal,
     decimal Tax,
     decimal DeliveryFee,
+    decimal Discount,
     decimal Total,
     string Currency,
     string Method,
-    BuyerCheckoutResponse? Payment);
+    BuyerCheckoutResponse? Payment,
+    string? AppliedCouponCode = null);

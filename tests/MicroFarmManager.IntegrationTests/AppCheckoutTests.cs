@@ -21,6 +21,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
 
         var quote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4), HttpStatusCode.OK);
         Assert.Equal(400m, quote.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(0m, quote.GetProperty("discount").GetDecimal());
         Assert.Equal(20m, quote.GetProperty("tax").GetDecimal());
         Assert.Equal(40m, quote.GetProperty("deliveryFee").GetDecimal());
         Assert.Equal(460m, quote.GetProperty("total").GetDecimal());
