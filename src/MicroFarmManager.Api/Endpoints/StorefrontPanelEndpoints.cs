@@ -76,6 +76,11 @@ public static class StorefrontPanelEndpoints
             .WithName("ListStorefrontCoupons")
             .RequirePermission(ViewPermissions);
 
+        group.MapGet("/coupons/{id:guid}/redemptions", (Guid id, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            ListCouponRedemptionsAsync(id, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("ListStorefrontCouponRedemptions")
+            .RequirePermission(ViewPermissions);
+
         group.MapPost("/coupons", (StorefrontCouponWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
             SaveCouponAsync(null, request, user, dataSource, tenant.FarmId.Value, cancellationToken))
             .WithName("CreateStorefrontCoupon")
@@ -498,11 +503,14 @@ public static class StorefrontPanelEndpoints
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var command = new NpgsqlCommand("""
-            select id, code, percent, amount, publish_shiso, publish_branded, ends_on,
-                   description, customer_eligibility, min_amount, payment_method, max_discount, max_uses
-            from public.storefront_coupons
-            where organization_id = @org_id
-            order by code
+            select c.id, c.code, c.percent, c.amount, c.publish_shiso, c.publish_branded, c.ends_on,
+                   c.description, c.customer_eligibility, c.min_amount, c.payment_method, c.max_discount, c.max_uses,
+                   (select count(*)::int
+                    from public.storefront_coupon_redemptions r
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as used_count
+            from public.storefront_coupons c
+            where c.organization_id = @org_id
+            order by c.code
             """, connection);
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         var rows = new List<StorefrontCouponDto>();
@@ -522,7 +530,52 @@ public static class StorefrontPanelEndpoints
                 reader.IsDBNull(9) ? null : reader.GetDecimal(9),
                 reader.GetString(10),
                 reader.IsDBNull(11) ? null : reader.GetDecimal(11),
-                reader.IsDBNull(12) ? null : reader.GetInt32(12)));
+                reader.IsDBNull(12) ? null : reader.GetInt32(12),
+                reader.GetInt32(13)));
+        }
+
+        return Results.Ok(rows);
+    }
+
+    private static async Task<IResult> ListCouponRedemptionsAsync(
+        Guid couponId, NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+
+        await using (var exists = new NpgsqlCommand("""
+            select exists(
+                select 1 from public.storefront_coupons
+                where id = @id and organization_id = @org_id)
+            """, connection))
+        {
+            exists.Parameters.AddTyped("id", NpgsqlDbType.Uuid, couponId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            if (await exists.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not true)
+            {
+                return EndpointHelpers.NotFound("Coupon not found.");
+            }
+        }
+
+        await using var command = new NpgsqlCommand("""
+            select r.id, so.order_number, so.delivery_recipient_name, r.discount_amount, r.created_at
+            from public.storefront_coupon_redemptions r
+            join public.sales_orders so
+                on so.id = r.sales_order_id and so.organization_id = r.organization_id
+            where r.coupon_id = @id and r.organization_id = @org_id
+            order by r.created_at desc
+            limit 200
+            """, connection);
+        command.Parameters.AddTyped("id", NpgsqlDbType.Uuid, couponId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+
+        var rows = new List<StorefrontCouponRedemptionDto>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            rows.Add(new StorefrontCouponRedemptionDto(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetDecimal(3),
+                reader.GetFieldValue<DateTimeOffset>(4)));
         }
 
         return Results.Ok(rows);
@@ -745,7 +798,15 @@ public sealed record StorefrontCouponDto(
     decimal? MinAmount,
     string PaymentMethod,
     decimal? MaxDiscount,
-    int? MaxUses);
+    int? MaxUses,
+    int UsedCount);
+
+public sealed record StorefrontCouponRedemptionDto(
+    Guid Id,
+    string OrderNumber,
+    string CustomerName,
+    decimal DiscountAmount,
+    DateTimeOffset CreatedAt);
 
 public sealed record StorefrontCouponWrite(
     string Code,
