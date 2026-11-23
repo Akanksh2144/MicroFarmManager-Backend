@@ -13,9 +13,9 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Delivery routes for the MFM Ops driver screens. Drivers see stops assigned
-/// to them plus unassigned ones they can claim; members who manage orders see
-/// every stop. Proof photos and signatures are uploaded by the app straight to
+/// Delivery routes for the MFM Ops driver screens. Drivers see only stops
+/// assigned to them; members who manage orders see every stop (including
+/// unassigned). Proof photos and signatures are uploaded by the app straight to
 /// the private delivery-proofs bucket under &lt;org&gt;/&lt;order&gt;/ and recorded here.
 /// </summary>
 public static class DeliveryEndpoints
@@ -117,7 +117,7 @@ public static class DeliveryEndpoints
                          and coalesce(o.internal_notes, '') not like '{DeliveryImport.NotesPrefix}%')
                   )
                   {DeliveryStopFilters.NotAwaitingPrepaid}
-                  and (@see_all or o.assigned_driver_user_id = @user_id or o.assigned_driver_user_id is null)
+                  and (@see_all or o.assigned_driver_user_id = @user_id)
                 order by o.delivery_stop_sequence nulls last, o.delivery_postal_code, o.created_at, o.id
                 limit @limit
                 """);
@@ -431,12 +431,11 @@ public static class DeliveryEndpoints
                     statusCode: StatusCodes.Status403Forbidden);
             }
 
-            var takingFreeStop = request.DriverUserId == userId && (stop.DriverUserId is null || stop.DriverUserId == userId);
-            if (!takingFreeStop && !await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken))
+            if (!await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken).ConfigureAwait(false))
             {
                 return Results.Problem(
                     title: "Forbidden",
-                    detail: "Only a dispatcher can hand a stop to another driver.",
+                    detail: "Only a dispatcher can assign a stop to a driver.",
                     statusCode: StatusCodes.Status403Forbidden);
             }
 
@@ -859,7 +858,7 @@ public static class DeliveryEndpoints
         return app;
     }
 
-    /// <summary>Drivers act on their own or unassigned stops; dispatchers on any stop in their facilities.</summary>
+    /// <summary>Drivers act only on stops assigned to them; dispatchers on any stop in their facilities.</summary>
     private static async Task<(StopState? Stop, IResult? Denied)> AuthorizeDriverAsync(
         HttpContext http,
         NpgsqlDataSource dataSource,
@@ -875,11 +874,18 @@ public static class DeliveryEndpoints
             return (null, Results.NotFound());
         }
 
-        if (stop.DriverUserId is { } driver && driver != userId && !await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken))
+        if (await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken).ConfigureAwait(false))
+        {
+            return (stop, null);
+        }
+
+        if (stop.DriverUserId != userId)
         {
             return (null, Results.Problem(
                 title: "Forbidden",
-                detail: "This stop is assigned to another driver.",
+                detail: stop.DriverUserId is null
+                    ? "This stop is not assigned yet. A dispatcher must assign it first."
+                    : "This stop is assigned to another driver.",
                 statusCode: StatusCodes.Status403Forbidden));
         }
 

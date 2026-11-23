@@ -186,8 +186,11 @@ public sealed class DeliveryImportTests(ApiFactory factory)
         var (driverA, driverAId) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
         var (driverB, _) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
 
-        var before = await driverA.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
-        Assert.Contains(before.EnumerateArray(), s => s.Id() == stopId);
+        // Unassigned stops stay with the farm / dispatchers — drivers do not see the free pool.
+        var beforeA = await driverA.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+        Assert.DoesNotContain(beforeA.EnumerateArray(), s => s.Id() == stopId);
+        var beforeB = await driverB.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+        Assert.DoesNotContain(beforeB.EnumerateArray(), s => s.Id() == stopId);
 
         await farm.Client.SendExpectingAsync(
             HttpMethod.Post,
