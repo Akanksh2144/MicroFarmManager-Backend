@@ -96,7 +96,8 @@ public static class DeliveryEndpoints
                        {string.Format(CultureInfo.InvariantCulture, TrayMovements.LiveTraysSql, "o")}, tm.dropped, tm.collected,
                        o.delivery_latitude, o.delivery_longitude, o.delivery_geocode_partial, o.delivery_geocoded_place,
                        o.delivery_leg_seconds, o.delivery_leg_meters,
-                       attempt.outcome, attempt.reason, attempt.driver_user_id
+                       attempt.outcome, attempt.reason, attempt.driver_user_id,
+                       coalesce(o.internal_notes, '') like '{DeliveryImport.NotesPrefix}%'
                 from public.sales_orders o
                 join public.customers c on c.id = o.customer_id
                 left join public.customer_tray_movements tm on tm.sales_order_id = o.id
@@ -176,7 +177,8 @@ public static class DeliveryEndpoints
                     reader.IsDBNull(37) ? null : reader.GetInt32(37),
                     Text(38),
                     Text(39),
-                    reader.IsDBNull(40) ? null : reader.GetGuid(40)));
+                    reader.IsDBNull(40) ? null : reader.GetGuid(40),
+                    reader.GetBoolean(41)));
             }
 
             return Results.Ok(EndpointPaging.Truncate(http, stops, MaxStops));
@@ -970,7 +972,8 @@ public sealed record DeliveryStopResponse(
     int? LegMeters = null,
     string? AttemptOutcome = null,
     string? AttemptReason = null,
-    Guid? AttemptByUserId = null);
+    Guid? AttemptByUserId = null,
+    bool FromSpreadsheet = false);
 
 /// <summary>Post-run rollup for one driver on one calendar day. Distance is planned RO legs.</summary>
 public sealed record DeliveryDaySummaryResponse(
