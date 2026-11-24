@@ -505,9 +505,21 @@ public static class StorefrontPanelEndpoints
         await using var command = new NpgsqlCommand("""
             select c.id, c.code, c.percent, c.amount, c.publish_shiso, c.publish_branded, c.ends_on,
                    c.description, c.customer_eligibility, c.min_amount, c.payment_method, c.max_discount, c.max_uses,
+                   c.created_at,
                    (select count(*)::int
                     from public.storefront_coupon_redemptions r
-                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as used_count
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as used_count,
+                   (select coalesce(sum(r.discount_amount), 0)
+                    from public.storefront_coupon_redemptions r
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as total_discount,
+                   (select coalesce(sum(so.total_amount), 0)
+                    from public.storefront_coupon_redemptions r
+                    join public.sales_orders so
+                        on so.id = r.sales_order_id and so.organization_id = r.organization_id
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as total_sales,
+                   (select count(distinct r.consumer_user_id)::int
+                    from public.storefront_coupon_redemptions r
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as client_count
             from public.storefront_coupons c
             where c.organization_id = @org_id
             order by c.code
@@ -531,7 +543,11 @@ public static class StorefrontPanelEndpoints
                 reader.GetString(10),
                 reader.IsDBNull(11) ? null : reader.GetDecimal(11),
                 reader.IsDBNull(12) ? null : reader.GetInt32(12),
-                reader.GetInt32(13)));
+                reader.GetFieldValue<DateTimeOffset>(13),
+                reader.GetInt32(14),
+                reader.GetDecimal(15),
+                reader.GetDecimal(16),
+                reader.GetInt32(17)));
         }
 
         return Results.Ok(rows);
@@ -799,7 +815,11 @@ public sealed record StorefrontCouponDto(
     string PaymentMethod,
     decimal? MaxDiscount,
     int? MaxUses,
-    int UsedCount);
+    DateTimeOffset CreatedAt,
+    int UsedCount,
+    decimal TotalDiscount,
+    decimal TotalSales,
+    int ClientCount);
 
 public sealed record StorefrontCouponRedemptionDto(
     Guid Id,
