@@ -507,7 +507,10 @@ public static class StorefrontPanelEndpoints
                    c.description, c.customer_eligibility, c.min_amount, c.payment_method, c.max_discount, c.max_uses,
                    (select count(*)::int
                     from public.storefront_coupon_redemptions r
-                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as used_count
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as used_count,
+                   (select coalesce(sum(r.discount_amount), 0)
+                    from public.storefront_coupon_redemptions r
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as total_discount
             from public.storefront_coupons c
             where c.organization_id = @org_id
             order by c.code
@@ -531,7 +534,8 @@ public static class StorefrontPanelEndpoints
                 reader.GetString(10),
                 reader.IsDBNull(11) ? null : reader.GetDecimal(11),
                 reader.IsDBNull(12) ? null : reader.GetInt32(12),
-                reader.GetInt32(13)));
+                reader.GetInt32(13),
+                reader.GetDecimal(14)));
         }
 
         return Results.Ok(rows);
@@ -799,7 +803,8 @@ public sealed record StorefrontCouponDto(
     string PaymentMethod,
     decimal? MaxDiscount,
     int? MaxUses,
-    int UsedCount);
+    int UsedCount,
+    decimal TotalDiscount);
 
 public sealed record StorefrontCouponRedemptionDto(
     Guid Id,
