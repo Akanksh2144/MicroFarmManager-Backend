@@ -383,6 +383,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["coupons"] = couponId,
             ["subscription-plans"] = subscriptionPlanId,
             ["subscription-purchases"] = subscriptionPurchaseId,
+            ["subscriptions"] = subscriptionPurchaseId,
             ["sizes"] = catalogSizeId,
             ["cards"] = catalogCardId,
             ["plans"] = catalogPlanId,
