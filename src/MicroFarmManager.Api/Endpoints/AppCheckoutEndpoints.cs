@@ -36,6 +36,7 @@ public static partial class AppCheckoutEndpoints
         group.MapGet("/orders/{id:guid}", GetOrderAsync).WithName("AppGetOrder");
         group.MapPost("/orders/{id:guid}/payment", StartPaymentAsync).WithName("AppOrderPayment");
         group.MapPost("/orders/{id:guid}/payment/verify", VerifyPaymentAsync).WithName("AppOrderPaymentVerify");
+        MapSubscriptionEndpoints(group);
         return app;
     }
 
