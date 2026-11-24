@@ -351,46 +351,74 @@ public static partial class AppCheckoutEndpoints
 
     private static IReadOnlyList<AppSubscriptionDelivery> BuildDeliveries(PurchaseRow purchase)
     {
-        var skipped = purchase.SkippedDates.ToHashSet();
+        var skippedSet = purchase.SkippedDates.ToHashSet();
         var contents = purchase.Varieties
             .Where(v => !string.IsNullOrWhiteSpace(v))
             .Select(v => new AppSubscriptionContent(v.Trim()))
             .ToList();
 
-        // Walk the calendar from first delivery (or next) so skipped days stay visible.
+        var remaining = Math.Max(0, purchase.BoxesTotal - purchase.BoxesDone);
+        var upcomingDates = BuildUpcomingDates(purchase.NextDeliveryDate, remaining, purchase.SkippedDates);
+        var deliveredDates = BuildDeliveredDates(purchase, skippedSet);
+
+        var rows = new List<AppSubscriptionDelivery>(
+            deliveredDates.Count + purchase.SkippedDates.Count + upcomingDates.Count);
+        foreach (var day in deliveredDates
+                     .Select(d => (Date: d, State: "delivered"))
+                     .Concat(purchase.SkippedDates.Select(d => (Date: d, State: "skipped")))
+                     .Concat(upcomingDates.Select(d => (Date: d, State: "upcoming")))
+                     .OrderBy(x => x.Date)
+                     .ThenBy(x => x.State))
+        {
+            rows.Add(new AppSubscriptionDelivery(
+                day.Date,
+                day.State,
+                day.State == "delivered" ? day.Date : null,
+                contents));
+        }
+
+        return rows;
+    }
+
+    /// <summary>
+    /// The first <see cref="PurchaseRow.BoxesDone"/> weekday slots from the first
+    /// delivery that are not in the skip list.
+    /// </summary>
+    private static IReadOnlyList<DateOnly> BuildDeliveredDates(
+        PurchaseRow purchase,
+        HashSet<DateOnly> skipped)
+    {
+        if (purchase.BoxesDone <= 0)
+        {
+            return [];
+        }
+
         var start = purchase.FirstDeliveryDate
             ?? purchase.NextDeliveryDate
             ?? DateOnly.FromDateTime(DateTime.UtcNow.Date);
         var weekday = purchase.DeliveryWeekday ?? (int)start.DayOfWeek;
         if (purchase.FirstDeliveryDate is null && purchase.NextDeliveryDate is { } nextOnly)
         {
-            start = NextWeekdayOnOrBefore(nextOnly, weekday, purchase.BoxesDone + purchase.SkippedDates.Count);
+            start = NextWeekdayOnOrBefore(
+                nextOnly,
+                weekday,
+                purchase.BoxesDone + purchase.SkippedDates.Count);
         }
 
-        var totalSlots = purchase.BoxesTotal + purchase.SkippedDates.Count;
-        var deliveredLeft = purchase.BoxesDone;
-        var rows = new List<AppSubscriptionDelivery>(totalSlots);
+        var delivered = new List<DateOnly>(purchase.BoxesDone);
         var cursor = AlignToWeekday(start, weekday);
-        for (var i = 0; i < totalSlots; i++)
+        // Cap the walk so a corrupt skip list cannot loop forever.
+        for (var guard = 0; delivered.Count < purchase.BoxesDone && guard < purchase.BoxesDone + skipped.Count + 52; guard++)
         {
-            if (skipped.Contains(cursor))
+            if (!skipped.Contains(cursor))
             {
-                rows.Add(new AppSubscriptionDelivery(cursor, "skipped", null, contents));
-            }
-            else if (deliveredLeft > 0)
-            {
-                rows.Add(new AppSubscriptionDelivery(cursor, "delivered", cursor, contents));
-                deliveredLeft--;
-            }
-            else
-            {
-                rows.Add(new AppSubscriptionDelivery(cursor, "upcoming", null, contents));
+                delivered.Add(cursor);
             }
 
             cursor = cursor.AddDays(7);
         }
 
-        return rows;
+        return delivered;
     }
 
     private static DateOnly AlignToWeekday(DateOnly day, int weekday)
