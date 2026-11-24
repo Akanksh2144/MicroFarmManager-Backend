@@ -534,6 +534,7 @@ public static class InventoryEndpoints
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
             Guid? cropId,
+            Guid? supplierId,
             string? status,
             string? search,
             CancellationToken cancellationToken) =>
@@ -543,6 +544,11 @@ public static class InventoryEndpoints
             if (cropId.HasValue)
             {
                 query = query.Where(s => s.CropId == cropId.Value);
+            }
+
+            if (supplierId.HasValue)
+            {
+                query = query.Where(s => s.SupplierId == supplierId.Value);
             }
 
             if (!string.IsNullOrWhiteSpace(status) && PgEnum.TryParse<SeedLotStatus>(status, out var lotStatus))
@@ -749,6 +755,7 @@ public static class InventoryEndpoints
             [FromServices] IPermissionChecker permissions,
             Guid? consumableItemId,
             Guid? seedLotId,
+            Guid? supplierId,
             string? transactionType,
             CancellationToken cancellationToken) =>
         {
@@ -765,6 +772,11 @@ public static class InventoryEndpoints
             if (seedLotId.HasValue)
             {
                 query = query.Where(t => t.SeedLotId == seedLotId.Value);
+            }
+
+            if (supplierId.HasValue)
+            {
+                query = query.Where(t => t.SupplierId == supplierId.Value);
             }
 
             if (!string.IsNullOrWhiteSpace(transactionType) && PgEnum.TryParse<InventoryTransactionType>(transactionType, out var txType))
@@ -938,6 +950,24 @@ public static class InventoryEndpoints
         return errors;
     }
 
+    private static async Task<(Guid SupplierId, IResult? Error)> ResolveActiveSupplierAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid supplierId,
+        CancellationToken cancellationToken)
+    {
+        await using var check = EndpointHelpers.Sql(connection, transaction,
+            "select is_active from public.suppliers where id = @id and organization_id = @org_id");
+        check.Parameters.AddTyped("id", NpgsqlDbType.Uuid, supplierId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) switch
+        {
+            true => (supplierId, null),
+            false => (Guid.Empty, EndpointHelpers.Invalid(nameof(AdjustStockRequest.SupplierId), "Supplier is inactive.")),
+            _ => (Guid.Empty, EndpointHelpers.Invalid(nameof(AdjustStockRequest.SupplierId), "Supplier not found.")),
+        };
+    }
+
     /// <summary>
     /// seed_lots.supplier_id is required, so a lot names its supplier by id,
     /// by name (matched case-insensitively, created as a seed supplier when
@@ -1079,8 +1109,17 @@ public static class InventoryEndpoints
                 if (error is not null) return error;
             }
 
+            Guid? receiptSupplierId = null;
+            if (request.SupplierId is { } supplierId && supplierId != Guid.Empty)
+            {
+                var (resolvedSupplierId, supplierError) = await ResolveActiveSupplierAsync(
+                    connection, transaction, orgId, supplierId, cancellationToken).ConfigureAwait(false);
+                if (supplierError is not null) return supplierError;
+                receiptSupplierId = resolvedSupplierId;
+            }
+
             await using var receive = EndpointHelpers.Sql(connection, transaction,
-                "select public.receive_consumable_inventory(@org_id, @facility_id, @location_id, @item_id, @quantity, @unit_cost, null, @reference, @notes, null)");
+                "select public.receive_consumable_inventory(@org_id, @facility_id, @location_id, @item_id, @quantity, @unit_cost, @supplier_id, @reference, @notes, null)");
             receive.Parameters
                 .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                 .AddTyped("facility_id", NpgsqlDbType.Uuid, facilityId)
@@ -1088,6 +1127,7 @@ public static class InventoryEndpoints
                 .AddTyped("item_id", NpgsqlDbType.Uuid, consumableId!.Value)
                 .AddTyped("quantity", NpgsqlDbType.Numeric, magnitude)
                 .AddTyped("unit_cost", NpgsqlDbType.Numeric, request.UnitCost)
+                .AddTyped("supplier_id", NpgsqlDbType.Uuid, receiptSupplierId)
                 .AddTyped("reference", NpgsqlDbType.Varchar, EndpointHelpers.TrimOrNull(request.ReferenceCode))
                 .AddTyped("notes", NpgsqlDbType.Text, NotesWithReason(request));
             transactionId = await receive.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as Guid?;
@@ -1482,6 +1522,8 @@ public sealed record AdjustStockRequest
     public Guid? FacilityId { get; init; }
     public Guid? LocationId { get; init; }
     public Guid? BatchId { get; init; }
+    /// <summary>Optional for purchase_receipt. Must be an active supplier on this farm.</summary>
+    public Guid? SupplierId { get; init; }
     public decimal QuantityDelta { get; init; }
     public decimal? CountedQuantity { get; init; }
     public decimal? UnitCost { get; init; }
@@ -1503,6 +1545,7 @@ public sealed record InventoryTransactionResponse(
     Guid Id,
     Guid? ConsumableItemId,
     Guid? SeedLotId,
+    Guid? SupplierId,
     string TransactionType,
     decimal QuantityDelta,
     decimal UnitCost,
@@ -1515,6 +1558,7 @@ public sealed record InventoryTransactionResponse(
         t.Id,
         t.ConsumableItemId,
         t.SeedLotId,
+        t.SupplierId,
         PgEnum.Label(t.TransactionType),
         t.QuantityDelta,
         t.UnitCost,
