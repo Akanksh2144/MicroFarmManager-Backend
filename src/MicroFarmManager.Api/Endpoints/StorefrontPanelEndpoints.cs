@@ -505,6 +505,7 @@ public static class StorefrontPanelEndpoints
         await using var command = new NpgsqlCommand("""
             select c.id, c.code, c.percent, c.amount, c.publish_shiso, c.publish_branded, c.ends_on,
                    c.description, c.customer_eligibility, c.min_amount, c.payment_method, c.max_discount, c.max_uses,
+                   c.max_uses_per_user,
                    c.created_at,
                    (select count(*)::int
                     from public.storefront_coupon_redemptions r
@@ -543,11 +544,12 @@ public static class StorefrontPanelEndpoints
                 reader.GetString(10),
                 reader.IsDBNull(11) ? null : reader.GetDecimal(11),
                 reader.IsDBNull(12) ? null : reader.GetInt32(12),
-                reader.GetFieldValue<DateTimeOffset>(13),
-                reader.GetInt32(14),
-                reader.GetDecimal(15),
+                reader.IsDBNull(13) ? null : reader.GetInt32(13),
+                reader.GetFieldValue<DateTimeOffset>(14),
+                reader.GetInt32(15),
                 reader.GetDecimal(16),
-                reader.GetInt32(17)));
+                reader.GetDecimal(17),
+                reader.GetInt32(18)));
         }
 
         return Results.Ok(rows);
@@ -651,6 +653,11 @@ public static class StorefrontPanelEndpoints
             return EndpointHelpers.Invalid(nameof(request.MaxUses), "Enter a use limit greater than zero.");
         }
 
+        if (request.MaxUsesPerUser is <= 0)
+        {
+            return EndpointHelpers.Invalid(nameof(request.MaxUsesPerUser), "Enter a per-customer use limit greater than zero.");
+        }
+
         var apps = AppsError(request.PublishShiso, request.PublishBranded);
         if (apps is not null) return apps;
 
@@ -675,9 +682,11 @@ public static class StorefrontPanelEndpoints
                 await using var insert = EndpointHelpers.Sql(connection, transaction, """
                     insert into public.storefront_coupons
                         (organization_id, code, percent, amount, publish_shiso, publish_branded, ends_on,
-                         description, customer_eligibility, min_amount, payment_method, max_discount, max_uses)
+                         description, customer_eligibility, min_amount, payment_method, max_discount, max_uses,
+                         max_uses_per_user)
                     values (@org_id, @code, @percent, @amount, @shiso, @branded, @ends_on,
-                            @description, @eligibility, @min_amount, @payment, @max_discount, @max_uses)
+                            @description, @eligibility, @min_amount, @payment, @max_discount, @max_uses,
+                            @max_uses_per_user)
                     """);
                 insert.Parameters
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
@@ -692,7 +701,8 @@ public static class StorefrontPanelEndpoints
                     .AddTyped("min_amount", NpgsqlDbType.Numeric, request.MinAmount)
                     .AddTyped("payment", NpgsqlDbType.Text, payment)
                     .AddTyped("max_discount", NpgsqlDbType.Numeric, request.MaxDiscount)
-                    .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses);
+                    .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses)
+                    .AddTyped("max_uses_per_user", NpgsqlDbType.Integer, request.MaxUsesPerUser);
                 await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
             else
@@ -703,7 +713,8 @@ public static class StorefrontPanelEndpoints
                         publish_shiso = @shiso, publish_branded = @branded, ends_on = @ends_on,
                         description = @description, customer_eligibility = @eligibility,
                         min_amount = @min_amount, payment_method = @payment,
-                        max_discount = @max_discount, max_uses = @max_uses, updated_at = now()
+                        max_discount = @max_discount, max_uses = @max_uses,
+                        max_uses_per_user = @max_uses_per_user, updated_at = now()
                     where id = @id and organization_id = @org_id
                     """);
                 update.Parameters
@@ -720,7 +731,8 @@ public static class StorefrontPanelEndpoints
                     .AddTyped("min_amount", NpgsqlDbType.Numeric, request.MinAmount)
                     .AddTyped("payment", NpgsqlDbType.Text, payment)
                     .AddTyped("max_discount", NpgsqlDbType.Numeric, request.MaxDiscount)
-                    .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses);
+                    .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses)
+                    .AddTyped("max_uses_per_user", NpgsqlDbType.Integer, request.MaxUsesPerUser);
                 if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
                 {
                     return EndpointHelpers.NotFound("Coupon not found.");
@@ -815,6 +827,7 @@ public sealed record StorefrontCouponDto(
     string PaymentMethod,
     decimal? MaxDiscount,
     int? MaxUses,
+    int? MaxUsesPerUser,
     DateTimeOffset CreatedAt,
     int UsedCount,
     decimal TotalDiscount,
@@ -840,4 +853,5 @@ public sealed record StorefrontCouponWrite(
     decimal? MinAmount,
     string? PaymentMethod,
     decimal? MaxDiscount,
-    int? MaxUses);
+    int? MaxUses,
+    int? MaxUsesPerUser);

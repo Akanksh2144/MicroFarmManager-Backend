@@ -18,7 +18,8 @@ internal static class StorefrontCouponPricing
         decimal? MinAmount,
         string PaymentMethod,
         decimal? MaxDiscount,
-        int? MaxUses);
+        int? MaxUses,
+        int? MaxUsesPerUser);
 
     internal sealed record AppliedCoupon(Guid CouponId, string Code, decimal DiscountAmount);
 
@@ -90,6 +91,16 @@ internal static class StorefrontCouponPricing
             if (used >= maxUses)
             {
                 return (EndpointHelpers.Invalid("couponCode", "max_uses"), null, 0m);
+            }
+        }
+
+        if (coupon.MaxUsesPerUser is { } maxUsesPerUser && await TableExistsAsync(conn, tx, cancellationToken))
+        {
+            var usedByUser = await CountUsesByUserAsync(
+                conn, tx, organizationId, coupon.Id, userId, cancellationToken);
+            if (usedByUser >= maxUsesPerUser)
+            {
+                return (EndpointHelpers.Invalid("couponCode", "max_uses_per_user"), null, 0m);
             }
         }
 
@@ -190,7 +201,7 @@ internal static class StorefrontCouponPricing
     {
         await using var cmd = new NpgsqlCommand("""
             select id, code, percent, amount, ends_on, customer_eligibility, min_amount,
-                   payment_method, max_discount, max_uses
+                   payment_method, max_discount, max_uses, max_uses_per_user
             from public.storefront_coupons
             where organization_id = @org_id
               and lower(code) = lower(@code)
@@ -215,7 +226,8 @@ internal static class StorefrontCouponPricing
             reader.IsDBNull(6) ? null : reader.GetDecimal(6),
             reader.GetString(7),
             reader.IsDBNull(8) ? null : reader.GetDecimal(8),
-            reader.IsDBNull(9) ? null : reader.GetInt32(9));
+            reader.IsDBNull(9) ? null : reader.GetInt32(9),
+            reader.IsDBNull(10) ? null : reader.GetInt32(10));
     }
 
     private static async Task<long> CountUsesAsync(
@@ -232,6 +244,27 @@ internal static class StorefrontCouponPricing
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("coupon_id", couponId);
+        return await cmd.ExecuteScalarAsync(cancellationToken) is long count ? count : 0L;
+    }
+
+    private static async Task<long> CountUsesByUserAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        Guid organizationId,
+        Guid couponId,
+        Guid userId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select count(*)::bigint
+            from public.storefront_coupon_redemptions
+            where organization_id = @org_id
+              and coupon_id = @coupon_id
+              and consumer_user_id = @user_id
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.Parameters.AddWithValue("coupon_id", couponId);
+        cmd.Parameters.AddWithValue("user_id", userId);
         return await cmd.ExecuteScalarAsync(cancellationToken) is long count ? count : 0L;
     }
 

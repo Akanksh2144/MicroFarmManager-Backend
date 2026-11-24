@@ -114,6 +114,31 @@ public sealed class AppCouponTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task MaxUsesPerUserIsEnforced()
+    {
+        if (!await RedemptionsReadyAsync() || !await MaxUsesPerUserReadyAsync())
+        {
+            return;
+        }
+
+        var shop = await ShopAsync("coupon-per-user", "shiso");
+        await InsertCouponAsync(
+            shop, "ONCEEACH", percent: 10, amount: null, publishShiso: true, publishBranded: false, maxUsesPerUser: 1);
+        using var client = shop.Client;
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+
+        await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, 4, "cod", Guid.NewGuid(), "ONCEEACH"), HttpStatusCode.Created);
+        await AssertCouponError(client, "/api/v1/app/quote", Basket(shop, day, 4, "ONCEEACH"), "max_uses_per_user");
+
+        var other = await SecondCustomerAsync(shop);
+        using var otherClient = other.Client;
+        var otherQuote = await otherClient.PostExpectingAsync(
+            "/api/v1/app/quote", Basket(other, day, 4, "ONCEEACH"), HttpStatusCode.OK);
+        Assert.Equal("ONCEEACH", otherQuote.Text("appliedCouponCode"));
+    }
+
+    [IntegrationFact]
     public async Task WrongFarmCodeDoesNotApply()
     {
         if (!await RedemptionsReadyAsync())
@@ -327,15 +352,16 @@ public sealed class AppCouponTests(ApiFactory factory)
         decimal? minAmount = null,
         string paymentMethod = "any",
         int? maxUses = null,
+        int? maxUsesPerUser = null,
         DateOnly? endsOn = null)
     {
         await IntegrationDatabase.ExecuteAsync("""
             insert into public.storefront_coupons (
                 organization_id, code, percent, amount, publish_shiso, publish_branded,
-                customer_eligibility, min_amount, payment_method, max_uses, ends_on)
+                customer_eligibility, min_amount, payment_method, max_uses, max_uses_per_user, ends_on)
             values (
                 @org, @code, @percent, @amount, @shiso, @branded,
-                @eligibility, @min_amount, @payment, @max_uses, @ends_on)
+                @eligibility, @min_amount, @payment, @max_uses, @max_uses_per_user, @ends_on)
             """,
             ("org", shop.Farm.OrganizationId),
             ("code", code),
@@ -347,7 +373,50 @@ public sealed class AppCouponTests(ApiFactory factory)
             ("min_amount", minAmount),
             ("payment", paymentMethod),
             ("max_uses", maxUses),
+            ("max_uses_per_user", maxUsesPerUser),
             ("ends_on", endsOn));
+    }
+
+    private static async Task<bool> MaxUsesPerUserReadyAsync()
+    {
+        await using var conn = await IntegrationDatabase.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            select exists (
+                select 1 from information_schema.columns
+                where table_schema = 'public'
+                  and table_name = 'storefront_coupons'
+                  and column_name = 'max_uses_per_user')
+            """;
+        return await cmd.ExecuteScalarAsync() is true;
+    }
+
+    private async Task<Shop> SecondCustomerAsync(Shop shop)
+    {
+        var email = $"coupon-b-{Guid.NewGuid():N}@example.com";
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        var phone = $"+919{Random.Shared.NextInt64(0, 1_000_000_000):000000000}";
+        var appId = shop.Scope == "shiso" ? "shiso" : $"branded:{shop.Farm.OrganizationId:D}";
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.shiso_customers (user_id, name, phone, email)
+            values (@id, 'Ravi Kumar', @phone, @email);
+            insert into public.app_accounts (user_id, app_id)
+            values (@id, @app);
+            insert into public.app_customer_addresses (user_id, label, line1, city, pincode)
+            values (@id, 'Home', '34 Lake Road', 'Bengaluru', '560001');
+            """,
+            ("id", userId),
+            ("phone", phone),
+            ("email", email),
+            ("app", appId));
+        var addressId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.app_customer_addresses where user_id = @id", userId);
+        return new Shop(
+            shop.Farm,
+            factory.CreateClient(TestTokens.Issue(userId, email)),
+            shop.ProductId,
+            addressId,
+            shop.Scope);
     }
 
     private async Task<Shop> ShopAsync(string label, string scope)
