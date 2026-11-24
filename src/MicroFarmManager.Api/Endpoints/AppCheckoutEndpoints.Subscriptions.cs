@@ -8,8 +8,8 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Active prepaid plans for the signed-in household: counts, address, upcoming
-/// dates, skip cutoff, each box, and pause / resume / skip.
+/// Prepaid plan cards for the signed-in household: status, box counts, next
+/// date, skip cutoff, each delivery with contents, and pause / resume / skip.
 /// </summary>
 public static partial class AppCheckoutEndpoints
 {
@@ -250,7 +250,6 @@ public static partial class AppCheckoutEndpoints
         }
 
         await tx.CommitAsync(cancellationToken);
-        var farmName = await LoadFarmNameAsync(conn, organizationId, cancellationToken);
         return Results.Ok(ToSubscriptionDto(purchase with
         {
             Status = action switch
@@ -259,7 +258,7 @@ public static partial class AppCheckoutEndpoints
                 "resume" => "active",
                 _ => purchase.Status,
             },
-        }, settings, timezone, farmName));
+        }, settings, timezone));
     }
 
     private static async Task<AppFarmSubscriptions> BuildFarmSubscriptionsAsync(
@@ -275,50 +274,36 @@ public static partial class AppCheckoutEndpoints
         var timezone = await LoadFarmTimezoneAsync(conn, organizationId, cancellationToken);
         if (customerId is null)
         {
-            return new AppFarmSubscriptions(
-                organizationId,
-                farmName,
-                null,
-                0,
-                0,
-                settings,
-                []);
+            return new AppFarmSubscriptions(organizationId, farmName, null, []);
         }
 
         var address = await LoadDefaultAddressAsync(conn, userId, organizationId, cancellationToken);
-        var (delivered, pending) = await CountOrdersAsync(conn, organizationId, customerId.Value, cancellationToken);
-        var purchases = await LoadActivePurchasesAsync(conn, organizationId, customerId.Value, appScope, cancellationToken);
+        var purchases = await LoadCurrentPurchasesAsync(
+            conn, organizationId, customerId.Value, appScope, cancellationToken);
         var subscriptions = purchases
-            .Select(p => ToSubscriptionDto(p, settings, timezone, farmName))
+            .Select(p => ToSubscriptionDto(p, settings, timezone))
             .ToList();
-        return new AppFarmSubscriptions(
-            organizationId,
-            farmName,
-            address,
-            delivered,
-            pending,
-            settings,
-            subscriptions);
+        return new AppFarmSubscriptions(organizationId, farmName, address, subscriptions);
     }
 
     private static AppSubscriptionDto ToSubscriptionDto(
         PurchaseRow purchase,
         AppSkipCutoff settings,
-        string timezone,
-        string farmName)
+        string timezone)
     {
         var remaining = Math.Max(0, purchase.BoxesTotal - purchase.BoxesDone);
-        var nextDates = BuildUpcomingDates(purchase.NextDeliveryDate, remaining, purchase.SkippedDates);
-        var deliveries = BuildDeliveries(purchase);
-        var cutoffAt = SkipCutoffAt(purchase.NextDeliveryDate, settings, timezone);
+        var upcoming = BuildUpcomingDates(purchase.NextDeliveryDate, remaining, purchase.SkippedDates);
+        DateOnly? nextDeliveryDate = upcoming.Count > 0 ? upcoming[0] : null;
+        var deliveries = BuildDeliveries(purchase, upcoming);
+        var cutoffAt = SkipCutoffAt(nextDeliveryDate, settings, timezone);
         return new AppSubscriptionDto(
             purchase.Id,
             purchase.PlanName,
             purchase.Status,
-            purchase.BoxesDone,
-            purchase.BoxesTotal,
             purchase.BoxSizeGrams,
-            nextDates,
+            purchase.BoxesDone,
+            remaining,
+            nextDeliveryDate,
             cutoffAt,
             deliveries);
     }
@@ -349,7 +334,9 @@ public static partial class AppCheckoutEndpoints
         return dates;
     }
 
-    private static IReadOnlyList<AppSubscriptionDelivery> BuildDeliveries(PurchaseRow purchase)
+    private static IReadOnlyList<AppSubscriptionDelivery> BuildDeliveries(
+        PurchaseRow purchase,
+        IReadOnlyList<DateOnly> upcomingDates)
     {
         var skippedSet = purchase.SkippedDates.ToHashSet();
         var contents = purchase.Varieties
@@ -357,10 +344,7 @@ public static partial class AppCheckoutEndpoints
             .Select(v => new AppSubscriptionContent(v.Trim()))
             .ToList();
 
-        var remaining = Math.Max(0, purchase.BoxesTotal - purchase.BoxesDone);
-        var upcomingDates = BuildUpcomingDates(purchase.NextDeliveryDate, remaining, purchase.SkippedDates);
         var deliveredDates = BuildDeliveredDates(purchase, skippedSet);
-
         var rows = new List<AppSubscriptionDelivery>(
             deliveredDates.Count + purchase.SkippedDates.Count + upcomingDates.Count);
         foreach (var day in deliveredDates
@@ -370,11 +354,7 @@ public static partial class AppCheckoutEndpoints
                      .OrderBy(x => x.Date)
                      .ThenBy(x => x.State))
         {
-            rows.Add(new AppSubscriptionDelivery(
-                day.Date,
-                day.State,
-                day.State == "delivered" ? day.Date : null,
-                contents));
+            rows.Add(new AppSubscriptionDelivery(day.Date, day.State, contents));
         }
 
         return rows;
@@ -703,24 +683,7 @@ public static partial class AppCheckoutEndpoints
             reader.GetString(3));
     }
 
-    private static async Task<(int Delivered, int Pending)> CountOrdersAsync(
-        NpgsqlConnection conn, Guid organizationId, Guid customerId, CancellationToken cancellationToken)
-    {
-        await using var cmd = new NpgsqlCommand("""
-            select
-                count(*) filter (where status = 'delivered')::int,
-                count(*) filter (where status not in ('draft', 'delivered', 'cancelled'))::int
-            from public.sales_orders
-            where organization_id = @org_id and customer_id = @customer_id
-            """, conn);
-        cmd.Parameters.AddWithValue("org_id", organizationId);
-        cmd.Parameters.AddWithValue("customer_id", customerId);
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-        await reader.ReadAsync(cancellationToken);
-        return (reader.GetInt32(0), reader.GetInt32(1));
-    }
-
-    private static async Task<List<PurchaseRow>> LoadActivePurchasesAsync(
+    private static async Task<List<PurchaseRow>> LoadCurrentPurchasesAsync(
         NpgsqlConnection conn,
         Guid organizationId,
         Guid customerId,
@@ -749,7 +712,7 @@ public static partial class AppCheckoutEndpoints
                   on v.id = p.variant_id and v.organization_id = p.organization_id
               where p.organization_id = @org_id
                 and p.customer_id = @customer_id
-                and p.status = 'active'
+                and p.status in ('active', 'paused')
                 and p.app_scope = @scope
               """
             : "";
@@ -776,10 +739,13 @@ public static partial class AppCheckoutEndpoints
                 join public.branded_subscription_plans pl on pl.id = p.plan_id
                 where p.organization_id = @org_id
                   and p.customer_id = @customer_id
-                  and p.status = 'active'
+                  and p.status in ('active', 'paused')
                 {cardSql}
             ) purchases
-            order by next_delivery_date nulls last, id
+            order by
+                case status when 'active' then 0 when 'paused' then 1 else 2 end,
+                next_delivery_date nulls last,
+                id
             """, conn);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("customer_id", customerId);
@@ -1040,9 +1006,6 @@ public sealed record AppFarmSubscriptions(
     Guid OrganizationId,
     string FarmName,
     AppSubscriptionAddress? Address,
-    int OrdersDelivered,
-    int OrdersPending,
-    AppSkipCutoff SkipCutoff,
     IReadOnlyList<AppSubscriptionDto> Subscriptions);
 
 public sealed record AppSubscriptionAddress(
@@ -1057,17 +1020,16 @@ public sealed record AppSubscriptionDto(
     Guid Id,
     string PlanName,
     string Status,
-    int BoxesDone,
-    int BoxesTotal,
     int BoxSizeGrams,
-    IReadOnlyList<DateOnly> NextDeliveryDates,
+    int OrdersDelivered,
+    int OrdersPending,
+    DateOnly? NextDeliveryDate,
     DateTimeOffset? SkipCutoffAt,
     IReadOnlyList<AppSubscriptionDelivery> Deliveries);
 
 public sealed record AppSubscriptionDelivery(
     DateOnly Date,
     string State,
-    DateOnly? DeliveredOn,
     IReadOnlyList<AppSubscriptionContent> Contents);
 
 public sealed record AppSubscriptionContent(string Name);

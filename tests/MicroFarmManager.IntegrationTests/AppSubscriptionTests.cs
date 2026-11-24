@@ -1,6 +1,4 @@
 using System.Net;
-using System.Net.Http.Json;
-using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -10,7 +8,7 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class AppSubscriptionTests(ApiFactory factory)
 {
     [IntegrationFact]
-    public async Task OfflineFarmHistoryShowsOnSubscriptionReadAndPauseResumeSkipWork()
+    public async Task OfflineFarmPurchaseShowsOnSubscriptionCardAndPauseResumeSkipWork()
     {
         var farm = await factory.CreateFarmAsync("app-sub-claim");
         await IntegrationDatabase.ExecuteAsync(
@@ -54,7 +52,7 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
 
         var plan = await farm.Client.PostExpectingAsync("/api/v1/storefront/subscription-plans", new
         {
-            name = "Single · 1 month",
+            name = "Single 1 month",
             boxSizeGrams = 100,
             deliveryCount = 4,
             price = 999,
@@ -84,11 +82,6 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
              where id = @id
             """, ("id", purchaseId));
 
-        var facilityId = farm.RequireFacility();
-        await SeedOrderAsync(farm.OrganizationId, facilityId, customerId, "delivered", "2026-05-01");
-        await SeedOrderAsync(farm.OrganizationId, facilityId, customerId, "delivered", "2026-05-08");
-        await SeedOrderAsync(farm.OrganizationId, facilityId, customerId, "confirmed", "2026-06-20");
-
         var email = $"sub-{Guid.NewGuid():N}@example.com";
         var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
         await IntegrationDatabase.ExecuteAsync("""
@@ -106,10 +99,6 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
         var account = await client.GetExpectingOkAsync(
             $"/api/v1/app/subscriptions?scope=branded&organizationId={farm.OrganizationId:D}");
 
-        Assert.Equal(2, account.GetProperty("ordersDelivered").GetInt32());
-        Assert.Equal(1, account.GetProperty("ordersPending").GetInt32());
-        Assert.Equal(1, account.GetProperty("skipCutoff").GetProperty("value").GetInt32());
-        Assert.Equal("days", account.GetProperty("skipCutoff").GetProperty("unit").GetString());
         Assert.Equal("44 Farm Lane", account.GetProperty("address").GetProperty("line1").GetString());
         Assert.Equal("560002", account.GetProperty("address").GetProperty("postalCode").GetString());
 
@@ -121,11 +110,12 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
         Assert.Equal(1, subs.GetArrayLength());
         var sub = subs[0];
         Assert.Equal(purchaseId, sub.GetProperty("id").GetGuid());
-        Assert.Equal(2, sub.GetProperty("boxesDone").GetInt32());
-        Assert.Equal(4, sub.GetProperty("boxesTotal").GetInt32());
-        Assert.Equal(2, sub.GetProperty("nextDeliveryDates").GetArrayLength());
-        Assert.Equal("2026-06-15", sub.GetProperty("nextDeliveryDates")[0].GetString());
-        Assert.Equal("2026-06-22", sub.GetProperty("nextDeliveryDates")[1].GetString());
+        Assert.Equal("active", sub.GetProperty("status").GetString());
+        Assert.Equal(100, sub.GetProperty("boxSizeGrams").GetInt32());
+        Assert.Equal(2, sub.GetProperty("ordersDelivered").GetInt32());
+        Assert.Equal(2, sub.GetProperty("ordersPending").GetInt32());
+        Assert.Equal("2026-06-15", sub.GetProperty("nextDeliveryDate").GetString());
+        Assert.True(sub.TryGetProperty("skipCutoffAt", out _));
 
         var deliveries = sub.GetProperty("deliveries");
         Assert.Equal(4, deliveries.GetArrayLength());
@@ -135,6 +125,7 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
         Assert.Equal("upcoming", deliveries[3].GetProperty("state").GetString());
         Assert.Equal("Basil", deliveries[0].GetProperty("contents")[0].GetProperty("name").GetString());
         Assert.Equal("Mint", deliveries[0].GetProperty("contents")[1].GetProperty("name").GetString());
+        Assert.False(deliveries[0].TryGetProperty("deliveredOn", out _));
 
         // Move the next box far ahead so pause / skip stay before the cutoff.
         await IntegrationDatabase.ExecuteAsync("""
@@ -148,10 +139,12 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
             new { scope = "branded", organizationId = farm.OrganizationId, action = "pause" },
             HttpStatusCode.OK);
         Assert.Equal("paused", paused.Text("status"));
+        Assert.Equal(2, paused.GetProperty("ordersDelivered").GetInt32());
 
-        var activeList = await client.GetExpectingOkAsync(
+        var pausedList = await client.GetExpectingOkAsync(
             $"/api/v1/app/subscriptions?scope=branded&organizationId={farm.OrganizationId:D}");
-        Assert.Equal(0, activeList.GetProperty("subscriptions").GetArrayLength());
+        Assert.Equal(1, pausedList.GetProperty("subscriptions").GetArrayLength());
+        Assert.Equal("paused", pausedList.GetProperty("subscriptions")[0].GetProperty("status").GetString());
 
         var resumed = await client.PostExpectingAsync(
             $"/api/v1/app/subscriptions/{purchaseId}",
@@ -172,11 +165,13 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
             new { scope = "branded", organizationId = farm.OrganizationId, action = "skip" },
             HttpStatusCode.OK);
         Assert.Equal("active", skipped.Text("status"));
+        Assert.Equal(2, skipped.GetProperty("ordersPending").GetInt32());
         var nextAfterSkip = await IntegrationDatabase.ScalarAsync<DateOnly>(
             "select next_delivery_date from public.branded_subscription_purchases where id = @id", purchaseId);
         var skippedDay = await IntegrationDatabase.ScalarAsync<DateOnly>(
             "select skipped_dates[1] from public.branded_subscription_purchases where id = @id", purchaseId);
         Assert.Equal(skippedDay.AddDays(7), nextAfterSkip);
+        Assert.Equal(nextAfterSkip.ToString("yyyy-MM-dd"), skipped.GetProperty("nextDeliveryDate").GetString());
 
         var afterSkip = await client.GetExpectingOkAsync(
             $"/api/v1/app/subscriptions?scope=branded&organizationId={farm.OrganizationId:D}");
@@ -211,30 +206,7 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
         using var otherClient = factory.CreateClient(TestTokens.Issue(otherUser, otherEmail));
         var empty = await otherClient.GetExpectingOkAsync(
             $"/api/v1/app/subscriptions?scope=branded&organizationId={farm.OrganizationId:D}");
-        Assert.Equal(0, empty.GetProperty("ordersDelivered").GetInt32());
+        Assert.True(empty.GetProperty("address").ValueKind is System.Text.Json.JsonValueKind.Null);
         Assert.Equal(0, empty.GetProperty("subscriptions").GetArrayLength());
-    }
-
-    private static async Task SeedOrderAsync(
-        Guid organizationId, Guid facilityId, Guid customerId, string status, string day)
-    {
-        await IntegrationDatabase.ExecuteAsync("""
-            insert into public.sales_orders (
-                id, organization_id, facility_id, customer_id, order_number, status,
-                fulfillment_status, payment_status, order_date, target_delivery_date,
-                currency, subtotal_amount, discount_amount, tax_amount, total_amount,
-                delivery_recipient_name, delivery_address_line1, delivery_city,
-                delivery_postal_code, delivery_country)
-            values (
-                gen_random_uuid(), @org, @facility, @customer, lower(substr(gen_random_uuid()::text, 1, 12)),
-                @status::public.sales_order_status, 'unfulfilled', 'pending',
-                @day::date, @day::date, 'INR', 100, 0, 0, 100,
-                'Offline Buyer', '44 Farm Lane', 'Bengaluru', '560002', 'IN')
-            """,
-            ("org", organizationId),
-            ("facility", facilityId),
-            ("customer", customerId),
-            ("status", status),
-            ("day", DateOnly.Parse(day)));
     }
 }
