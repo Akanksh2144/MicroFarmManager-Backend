@@ -269,7 +269,10 @@ public static partial class OrganizationEndpoints
                 ) as facility_ids,
                 m.phone,
                 m.notes,
-                array(select code::text from private.membership_permission_codes(m.id) as code) as permission_codes
+                array(select code::text from private.membership_permission_codes(m.id) as code) as permission_codes,
+                m.delivery_pay_per_km_minor,
+                m.delivery_pay_per_stop_minor,
+                m.delivery_pay_combine
             from public.organization_memberships m
             left join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
             left join public.roles r on r.id = mr.role_id and r.is_active
@@ -302,7 +305,10 @@ public static partial class OrganizationEndpoints
                 reader.IsDBNull(11) ? null : reader.GetString(11),
                 reader.IsDBNull(12) ? null : reader.GetString(12),
                 isOwner,
-                isOwner ? MemberAccess.FullLevels() : MemberAccess.LevelsOf(permissionCodes)));
+                isOwner ? MemberAccess.FullLevels() : MemberAccess.LevelsOf(permissionCodes),
+                DeliveryPayPerKmMinor: reader.IsDBNull(14) ? null : reader.GetInt32(14),
+                DeliveryPayPerStopMinor: reader.IsDBNull(15) ? null : reader.GetInt32(15),
+                DeliveryPayCombine: reader.IsDBNull(16) ? DeliveryTripEarnings.CombineSum : reader.GetString(16)));
         }
 
         return fullView
@@ -329,6 +335,11 @@ public static partial class OrganizationEndpoints
             return Results.ValidationProblem(textErrors);
         }
 
+        if (DeliveryPayValidator.Validate(request.DeliveryPay) is { Count: > 0 } payErrors)
+        {
+            return Results.ValidationProblem(payErrors);
+        }
+
         if (OrganizationAuthorization.CallerId(user) is not { } callerId)
         {
             return Results.Unauthorized();
@@ -344,6 +355,7 @@ public static partial class OrganizationEndpoints
         var jobTitle = EndpointHelpers.TrimOrNull(request.JobTitle);
         var phone = EndpointHelpers.TrimOrNull(request.Phone);
         var notes = EndpointHelpers.TrimOrNull(request.Notes);
+        var deliveryPay = DeliveryPayValidator.Normalize(request.DeliveryPay);
         var makeOwner = request.Owner == true;
         var areas = request.Areas ?? new Dictionary<string, string>();
         if (MemberAccess.ValidateAreas(areas) is { } areaViolation)
@@ -407,10 +419,12 @@ public static partial class OrganizationEndpoints
                 cmd.CommandText = """
                     insert into public.organization_memberships (
                         id, organization_id, invited_email, status, display_name, job_title, phone, notes,
-                        all_facilities_access, invited_at, updated_by_user_id
+                        all_facilities_access, invited_at, updated_by_user_id,
+                        delivery_pay_per_km_minor, delivery_pay_per_stop_minor, delivery_pay_combine
                     ) values (
                         @id, @org_id, @email, 'pending_invite'::membership_status, @display_name, @job_title, @phone, @notes,
-                        @all_facilities, now(), @inviter_id
+                        @all_facilities, now(), @inviter_id,
+                        @pay_per_km, @pay_per_stop, @pay_combine
                     );
                     """;
                 cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, membershipId);
@@ -422,6 +436,9 @@ public static partial class OrganizationEndpoints
                 cmd.Parameters.AddWithValue("notes", NpgsqlDbType.Text, (object?)notes ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("all_facilities", NpgsqlDbType.Boolean, grant.AllFacilities);
                 cmd.Parameters.AddWithValue("inviter_id", NpgsqlDbType.Uuid, callerId);
+                cmd.Parameters.AddWithValue("pay_per_km", NpgsqlDbType.Integer, (object?)deliveryPay.PerKmMinor ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("pay_per_stop", NpgsqlDbType.Integer, (object?)deliveryPay.PerStopMinor ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("pay_combine", NpgsqlDbType.Text, deliveryPay.Combine);
                 await cmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
@@ -454,7 +471,10 @@ public static partial class OrganizationEndpoints
                 notes,
                 makeOwner,
                 makeOwner ? MemberAccess.FullLevels() : MemberAccess.LevelsOf(effective),
-                InviteEmailCode(emailResult)));
+                InviteEmailCode(emailResult),
+                DeliveryPayPerKmMinor: deliveryPay.PerKmMinor,
+                DeliveryPayPerStopMinor: deliveryPay.PerStopMinor,
+                DeliveryPayCombine: deliveryPay.Combine));
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
@@ -582,12 +602,18 @@ public static partial class OrganizationEndpoints
             return Results.ValidationProblem(textErrors);
         }
 
+        if (DeliveryPayValidator.Validate(request.DeliveryPay) is { Count: > 0 } payErrors)
+        {
+            return Results.ValidationProblem(payErrors);
+        }
+
         if (OrganizationAuthorization.CallerId(user) is not { } callerId)
         {
             return Results.Unauthorized();
         }
 
         var orgId = tenant.FarmId.Value;
+        var deliveryPay = request.DeliveryPay is null ? null : DeliveryPayValidator.Normalize(request.DeliveryPay);
         try
         {
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
@@ -633,6 +659,9 @@ public static partial class OrganizationEndpoints
                         phone = case when @phone_set then @phone else phone end,
                         notes = case when @notes_set then @notes else notes end,
                         all_facilities_access = coalesce(@all_facilities, all_facilities_access),
+                        delivery_pay_per_km_minor = case when @pay_set then @pay_per_km else delivery_pay_per_km_minor end,
+                        delivery_pay_per_stop_minor = case when @pay_set then @pay_per_stop else delivery_pay_per_stop_minor end,
+                        delivery_pay_combine = case when @pay_set then @pay_combine else delivery_pay_combine end,
                         updated_by_user_id = @caller_id
                     where id = @id and organization_id = @org_id;
                     """;
@@ -648,6 +677,10 @@ public static partial class OrganizationEndpoints
                 cmd.Parameters.AddWithValue("phone", NpgsqlDbType.Varchar, (object?)EndpointHelpers.TrimOrNull(request.Phone) ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("notes_set", NpgsqlDbType.Boolean, request.Notes is not null);
                 cmd.Parameters.AddWithValue("notes", NpgsqlDbType.Text, (object?)EndpointHelpers.TrimOrNull(request.Notes) ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("pay_set", NpgsqlDbType.Boolean, deliveryPay is not null);
+                cmd.Parameters.AddWithValue("pay_per_km", NpgsqlDbType.Integer, (object?)deliveryPay?.PerKmMinor ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("pay_per_stop", NpgsqlDbType.Integer, (object?)deliveryPay?.PerStopMinor ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("pay_combine", NpgsqlDbType.Text, (object?)deliveryPay?.Combine ?? DeliveryTripEarnings.CombineSum);
                 await cmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
@@ -1521,7 +1554,10 @@ public sealed record OrgMemberResponse(
     string? Notes,
     bool IsOwner,
     Dictionary<string, string> Areas,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? InviteEmail = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? InviteEmail = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? DeliveryPayPerKmMinor = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? DeliveryPayPerStopMinor = null,
+    string DeliveryPayCombine = DeliveryTripEarnings.CombineSum);
 
 /// <param name="InviteEmail">"sent", "not_configured" or "failed".</param>
 public sealed record InviteEmailResponse(string InviteEmail);
@@ -1550,6 +1586,7 @@ public sealed record OrgMemberSummaryResponse(
 /// <param name="FacilityIds">Required, non-empty, when <paramref name="AllFacilities"/> is false.</param>
 /// <param name="Areas">Area code to off, view or edit; areas left out are off. Ignored for owners.</param>
 /// <param name="Owner">Invite as a co-owner with full access; owners only.</param>
+/// <param name="DeliveryPay">Trip pay gates for a delivery partner. Null rates turn a gate off.</param>
 public sealed record InviteMemberRequest(
     string Email,
     string? DisplayName,
@@ -1559,10 +1596,12 @@ public sealed record InviteMemberRequest(
     Dictionary<string, string>? Areas = null,
     string? Phone = null,
     string? Notes = null,
-    bool? Owner = null);
+    bool? Owner = null,
+    DeliveryPayRatesRequest? DeliveryPay = null);
 
 /// <param name="AllFacilities">Facility access is unchanged when this and <paramref name="FacilityIds"/> are both omitted.</param>
 /// <param name="Phone">Omit to keep; an empty string clears. Same for <paramref name="Notes"/> and <paramref name="JobTitle"/>.</param>
+/// <param name="DeliveryPay">When present, replaces both pay gates and the combine mode. Null rates turn a gate off.</param>
 public sealed record UpdateMemberRequest(
     string? Status,
     string? DisplayName,
@@ -1570,7 +1609,59 @@ public sealed record UpdateMemberRequest(
     bool? AllFacilities = null,
     Guid[]? FacilityIds = null,
     string? Phone = null,
-    string? Notes = null);
+    string? Notes = null,
+    DeliveryPayRatesRequest? DeliveryPay = null);
+
+/// <summary>Minor-unit rates. A null amount turns that gate off.</summary>
+public sealed record DeliveryPayRatesRequest(
+    int? PerKmMinor = null,
+    int? PerStopMinor = null,
+    string? Combine = null);
+
+/// <summary>Validated delivery pay payload ready to write.</summary>
+public sealed record DeliveryPayRates(int? PerKmMinor, int? PerStopMinor, string Combine);
+
+public static class DeliveryPayValidator
+{
+    public static Dictionary<string, string[]>? Validate(DeliveryPayRatesRequest? request)
+    {
+        if (request is null)
+        {
+            return null;
+        }
+
+        var errors = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        if (request.PerKmMinor is < 0)
+        {
+            errors["deliveryPay.perKmMinor"] = ["Per kilometre pay cannot be negative."];
+        }
+
+        if (request.PerStopMinor is < 0)
+        {
+            errors["deliveryPay.perStopMinor"] = ["Per stop pay cannot be negative."];
+        }
+
+        if (request.Combine is not null && !DeliveryTripEarnings.IsCombine(request.Combine))
+        {
+            errors["deliveryPay.combine"] = ["Choose add them together (sum) or whichever is higher (max)."];
+        }
+
+        return errors.Count == 0 ? null : errors;
+    }
+
+    public static DeliveryPayRates Normalize(DeliveryPayRatesRequest? request)
+    {
+        if (request is null)
+        {
+            return new DeliveryPayRates(null, null, DeliveryTripEarnings.CombineSum);
+        }
+
+        var combine = request.Combine is not null && DeliveryTripEarnings.IsCombine(request.Combine)
+            ? request.Combine
+            : DeliveryTripEarnings.CombineSum;
+        return new DeliveryPayRates(request.PerKmMinor, request.PerStopMinor, combine);
+    }
+}
 
 /// <param name="Areas">Area code to off, view or edit. Areas left out keep their current access; ignored for owners.</param>
 /// <param name="Owner">True makes the member an owner, false makes an owner a regular member; owners only.</param>

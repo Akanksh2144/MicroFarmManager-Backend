@@ -527,6 +527,37 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.True(summary.GetProperty("avgSecondsBetweenStops").GetInt32() >= 60);
         Assert.NotEqual(System.Text.Json.JsonValueKind.Null, summary.GetProperty("startedAt").ValueKind);
         Assert.NotEqual(System.Text.Json.JsonValueKind.Null, summary.GetProperty("endedAt").ValueKind);
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, summary.GetProperty("earnings").ValueKind);
+
+        var members = await farm.Client.GetExpectingOkAsync("/api/v1/organization/members");
+        Guid? membershipId = null;
+        foreach (var member in members.EnumerateArray())
+        {
+            if (member.TryGetProperty("userId", out var userId) && userId.ValueKind != System.Text.Json.JsonValueKind.Null && userId.GetGuid() == driverId)
+            {
+                membershipId = member.GetProperty("id").GetGuid();
+                break;
+            }
+        }
+
+        Assert.NotNull(membershipId);
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Patch,
+            $"/api/v1/organization/members/{membershipId}",
+            new { deliveryPay = new { perKmMinor = 1000, perStopMinor = 2000, combine = "sum" } },
+            HttpStatusCode.OK);
+
+        var paid = await driver.GetExpectingOkAsync($"/api/v1/deliveries/day-summary?date={day:yyyy-MM-dd}");
+        var earnings = paid.GetProperty("earnings");
+        Assert.Equal("INR", earnings.GetProperty("currency").GetString());
+        Assert.Equal("sum", earnings.GetProperty("combine").GetString());
+        Assert.Equal(1000, earnings.GetProperty("perKmMinor").GetInt32());
+        Assert.Equal(2000, earnings.GetProperty("perStopMinor").GetInt32());
+        Assert.Equal(2, earnings.GetProperty("successfulStops").GetInt32());
+        Assert.True(earnings.GetProperty("distanceCounted").GetBoolean());
+        Assert.True(earnings.GetProperty("stopsCounted").GetBoolean());
+        Assert.Equal(4000, earnings.GetProperty("stopsMinor").GetInt32());
+        Assert.True(earnings.GetProperty("totalMinor").GetInt32() >= 4000);
     }
 
     private static async Task<Guid> CreateConfirmedOrderAsync(TestFarm farm, DateOnly day, Guid productId, Guid customerId)

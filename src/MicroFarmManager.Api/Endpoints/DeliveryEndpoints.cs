@@ -352,17 +352,63 @@ public static class DeliveryEndpoints
                 avgSeconds = (int)Math.Round(total / (double)(deliveredAt.Count - 1));
             }
 
+            int? perKmMinor = null;
+            int? perStopMinor = null;
+            var combine = DeliveryTripEarnings.CombineSum;
+            var currency = "INR";
+            await using (var rates = dataSource.CreateCommand("""
+                select m.delivery_pay_per_km_minor, m.delivery_pay_per_stop_minor, m.delivery_pay_combine,
+                       btrim(o.currency)
+                from public.organizations o
+                left join public.organization_memberships m
+                  on m.organization_id = o.id and m.user_id = @driver_id and m.status = 'active'
+                where o.id = @org_id
+                """))
+            {
+                rates.Parameters.AddWithValue("org_id", orgId);
+                rates.Parameters.AddWithValue("driver_id", driverId);
+                await using var rateReader = await rates.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                if (await rateReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    perKmMinor = rateReader.IsDBNull(0) ? null : rateReader.GetInt32(0);
+                    perStopMinor = rateReader.IsDBNull(1) ? null : rateReader.GetInt32(1);
+                    if (!rateReader.IsDBNull(2))
+                    {
+                        combine = rateReader.GetString(2);
+                    }
+
+                    if (!rateReader.IsDBNull(3))
+                    {
+                        var code = rateReader.GetString(3);
+                        if (!string.IsNullOrWhiteSpace(code))
+                        {
+                            currency = code;
+                        }
+                    }
+                }
+            }
+
+            var planned = plannedMeters is null ? null : (int?)Math.Min(plannedMeters.Value, int.MaxValue);
+            var earnings = DeliveryTripEarnings.Compute(
+                planned,
+                successful,
+                perKmMinor,
+                perStopMinor,
+                combine,
+                currency);
+
             return Results.Ok(new DeliveryDaySummaryResponse(
                 day,
                 driverId,
-                plannedMeters is null ? null : (int)Math.Min(plannedMeters.Value, int.MaxValue),
+                planned,
                 successful,
                 failed,
                 skipped,
                 avgSeconds,
                 startedAt,
                 endedAt,
-                Complete: openAssigned == 0 && (successful > 0 || failed > 0 || skipped > 0)));
+                Complete: openAssigned == 0 && (successful > 0 || failed > 0 || skipped > 0),
+                Earnings: earnings));
         })
         .WithName("GetDeliveryDaySummary")
         .RequirePermission("deliveries:view");
@@ -986,7 +1032,8 @@ public sealed record DeliveryDaySummaryResponse(
     int? AvgSecondsBetweenStops,
     DateTimeOffset? StartedAt,
     DateTimeOffset? EndedAt,
-    bool Complete);
+    bool Complete,
+    DeliveryTripEarningsResponse? Earnings = null);
 
 public sealed record DriverResponse(Guid UserId, string Name);
 
