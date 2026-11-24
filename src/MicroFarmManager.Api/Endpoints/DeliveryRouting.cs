@@ -1114,6 +1114,111 @@ public static class DeliveryRouting
         return stops;
     }
 
+    /// <summary>
+    /// Closes gaps in open stop numbers after a stop leaves this driver's route.
+    /// Keeps relative order; clears drive legs so Optimize can measure again.
+    /// </summary>
+    internal static async Task CompactOpenStopsAsync(
+        NpgsqlDataSource dataSource,
+        IRealtimeEventService realtime,
+        Guid orgId,
+        Guid userId,
+        Guid driverUserId,
+        Guid facilityId,
+        DateOnly day,
+        CancellationToken cancellationToken)
+    {
+        var open = await LoadOpenStopsForDriverDayAsync(
+            dataSource,
+            orgId,
+            driverUserId,
+            facilityId,
+            day,
+            cancellationToken).ConfigureAwait(false);
+        if (open.Count == 0)
+        {
+            return;
+        }
+
+        var floor = await DeliveredSequenceFloorAsync(
+            dataSource,
+            orgId,
+            driverUserId,
+            open,
+            day,
+            cancellationToken).ConfigureAwait(false);
+        var ordered = open
+            .OrderBy(stop => stop.Sequence ?? int.MaxValue)
+            .ThenBy(stop => stop.Id)
+            .ToList();
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            ordered[i].Sequence = floor + i + 1;
+            ordered[i].LegSeconds = null;
+            ordered[i].LegMeters = null;
+        }
+
+        await SaveRouteAsync(dataSource, orgId, userId, ordered, keepPins: true, cancellationToken).ConfigureAwait(false);
+        foreach (var stop in ordered)
+        {
+            realtime.Publish(orgId, "delivery.updated", new { orderId = stop.Id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = stop.Status });
+        }
+    }
+
+    /// <summary>Next free stop number for this driver on that day (after delivered and open stops).</summary>
+    internal static async Task<int> NextStopSequenceAsync(
+        NpgsqlDataSource dataSource,
+        Guid orgId,
+        Guid driverUserId,
+        Guid facilityId,
+        DateOnly day,
+        CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("""
+            select coalesce(max(delivery_stop_sequence), 0)::int + 1
+            from public.sales_orders
+            where organization_id = @org_id
+              and assigned_driver_user_id = @driver
+              and facility_id = @facility
+              and target_delivery_date = @day
+              and status::text <> 'cancelled'
+            """);
+        command.Parameters.AddWithValue("org_id", orgId);
+        command.Parameters.AddWithValue("driver", driverUserId);
+        command.Parameters.AddWithValue("facility", facilityId);
+        command.Parameters.AddWithValue("day", day);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is int next ? next : 1;
+    }
+
+    private static async Task<List<RouteStop>> LoadOpenStopsForDriverDayAsync(
+        NpgsqlDataSource dataSource,
+        Guid orgId,
+        Guid driverUserId,
+        Guid facilityId,
+        DateOnly day,
+        CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand($"""
+            select o.id, o.order_number, o.status::text, o.facility_id, o.delivery_stop_sequence,
+                   o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
+                   o.delivery_state_province, o.delivery_postal_code, o.delivery_country,
+                   o.delivery_latitude, o.delivery_longitude, o.delivery_geocoded_address,
+                   o.delivery_geocode_partial, o.delivery_geocoded_place, o.assigned_driver_user_id
+            from public.sales_orders o
+            where o.organization_id = @org_id
+              and o.assigned_driver_user_id = @driver
+              and o.facility_id = @facility
+              and o.target_delivery_date = @day
+              and o.status::text in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery')
+              {DeliveryStopFilters.NotAwaitingPrepaid}
+            """);
+        command.Parameters.AddWithValue("org_id", orgId);
+        command.Parameters.AddWithValue("driver", driverUserId);
+        command.Parameters.AddWithValue("facility", facilityId);
+        command.Parameters.AddWithValue("day", day);
+        return await ReadStopsAsync(command, cancellationToken).ConfigureAwait(false);
+    }
+
     private static async Task SaveRouteAsync(
         NpgsqlDataSource dataSource,
         Guid orgId,

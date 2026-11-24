@@ -501,10 +501,53 @@ public static class DeliveryEndpoints
                 return EndpointHelpers.Invalid(nameof(request.DriverUserId), "That person is not an active driver in this organization.");
             }
 
+            var previousDriver = stop.DriverUserId;
+            var leavingPrevious = previousDriver is { } left
+                && left != request.DriverUserId;
+            var sameDriver = previousDriver is not null
+                && previousDriver == request.DriverUserId;
+
+            short? sequenceToWrite;
+            var clearSequence = false;
+            var clearLegs = false;
+            if (request.DriverUserId is null)
+            {
+                clearSequence = true;
+                clearLegs = true;
+                sequenceToWrite = null;
+            }
+            else if (request.StopSequence is { } explicitSequence)
+            {
+                sequenceToWrite = (short)explicitSequence;
+                clearLegs = leavingPrevious || previousDriver is null;
+            }
+            else if (sameDriver)
+            {
+                // Keep the number it has (e.g. confirming a handback).
+                sequenceToWrite = null;
+            }
+            else
+            {
+                sequenceToWrite = (short)await DeliveryRouting.NextStopSequenceAsync(
+                    dataSource,
+                    orgId,
+                    request.DriverUserId.Value,
+                    stop.FacilityId,
+                    stop.TargetDeliveryDate,
+                    cancellationToken).ConfigureAwait(false);
+                clearLegs = true;
+            }
+
             await using var command = dataSource.CreateCommand("""
                 update public.sales_orders
                 set assigned_driver_user_id = @driver,
-                    delivery_stop_sequence = coalesce(@sequence, delivery_stop_sequence),
+                    delivery_stop_sequence = case
+                        when @clear_sequence then null
+                        when @sequence is not null then @sequence
+                        else delivery_stop_sequence
+                    end,
+                    delivery_leg_seconds = case when @clear_legs then null else delivery_leg_seconds end,
+                    delivery_leg_meters = case when @clear_legs then null else delivery_leg_meters end,
                     delivery_handback_reason = null,
                     delivery_handback_at = null,
                     updated_by_user_id = @user_id,
@@ -514,17 +557,32 @@ public static class DeliveryEndpoints
                   and status::text not in ('delivered', 'cancelled')
                 """);
             command.Parameters.AddTyped("driver", NpgsqlDbType.Uuid, request.DriverUserId);
-            command.Parameters.AddTyped("sequence", NpgsqlDbType.Smallint, request.StopSequence is { } s ? (short)s : null);
+            command.Parameters.AddTyped("sequence", NpgsqlDbType.Smallint, sequenceToWrite);
+            command.Parameters.AddWithValue("clear_sequence", clearSequence);
+            command.Parameters.AddWithValue("clear_legs", clearLegs);
             command.Parameters.AddWithValue("user_id", userId);
             command.Parameters.AddWithValue("id", id);
             command.Parameters.AddWithValue("org_id", orgId);
-            command.Parameters.AddTyped("checked_driver", NpgsqlDbType.Uuid, stop.DriverUserId);
+            command.Parameters.AddTyped("checked_driver", NpgsqlDbType.Uuid, previousDriver);
             if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
             {
                 return Results.Problem(
                     title: "Order changed",
                     detail: "Someone else changed this stop at the same time. Reload and try again.",
                     statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (leavingPrevious && previousDriver is { } previous)
+            {
+                await DeliveryRouting.CompactOpenStopsAsync(
+                    dataSource,
+                    realtime,
+                    orgId,
+                    userId,
+                    previous,
+                    stop.FacilityId,
+                    stop.TargetDeliveryDate,
+                    cancellationToken).ConfigureAwait(false);
             }
 
             realtime.Publish(orgId, "delivery.assigned", new
@@ -537,7 +595,7 @@ public static class DeliveryEndpoints
                 assignedByUserId = userId,
             });
 
-            // Assign only sets the driver. Dispatcher runs Optimize deliberately.
+            // Assign updates the driver and closes gaps on the previous route. Optimize is still deliberate.
             return Results.NoContent();
         })
         .WithName("AssignDelivery")

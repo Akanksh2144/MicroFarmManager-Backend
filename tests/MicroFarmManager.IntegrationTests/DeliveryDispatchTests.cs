@@ -93,6 +93,46 @@ public sealed class DeliveryDispatchTests(ApiFactory factory)
         Assert.Equal(driverId, await IntegrationDatabase.ScalarAsync<Guid>("select assigned_driver_user_id from public.sales_orders where id = @id", orderId));
     }
 
+    [IntegrationFact]
+    public async Task UnassigningTheFirstStopRenumbersTheRestOfTheRoute()
+    {
+        var farm = await factory.CreateFarmAsync("unassign-renumber");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        var (_, driverId) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
+        var first = await CreateConfirmedOrderAsync(farm, day);
+        var second = await CreateConfirmedOrderAsync(farm, day);
+        var third = await CreateConfirmedOrderAsync(farm, day);
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{first}/assign", new { driverUserId = driverId, stopSequence = 1 }, HttpStatusCode.NoContent);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{second}/assign", new { driverUserId = driverId, stopSequence = 2 }, HttpStatusCode.NoContent);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{third}/assign", new { driverUserId = driverId, stopSequence = 3 }, HttpStatusCode.NoContent);
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{first}/assign", new { driverUserId = (Guid?)null }, HttpStatusCode.NoContent);
+
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
+            "select assigned_driver_user_id is null and delivery_stop_sequence is null from public.sales_orders where id = @id",
+            first));
+        Assert.Equal((short)1, await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", second));
+        Assert.Equal((short)2, await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", third));
+        Assert.Equal(driverId, await IntegrationDatabase.ScalarAsync<Guid>("select assigned_driver_user_id from public.sales_orders where id = @id", second));
+        Assert.Equal(driverId, await IntegrationDatabase.ScalarAsync<Guid>("select assigned_driver_user_id from public.sales_orders where id = @id", third));
+    }
+
+    [IntegrationFact]
+    public async Task AssignWithoutSequenceAppendsAtTheEndOfTheRoute()
+    {
+        var farm = await factory.CreateFarmAsync("assign-append");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        var (_, driverId) = await InviteAndAcceptAsync(farm, new() { ["deliveries"] = "edit" });
+        var first = await CreateConfirmedOrderAsync(farm, day);
+        var second = await CreateConfirmedOrderAsync(farm, day);
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{first}/assign", new { driverUserId = driverId, stopSequence = 1 }, HttpStatusCode.NoContent);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{second}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+
+        Assert.Equal((short)2, await IntegrationDatabase.ScalarAsync<short>("select delivery_stop_sequence from public.sales_orders where id = @id", second));
+    }
+
     private static async Task<Guid> CreateConfirmedOrderAsync(TestFarm farm, DateOnly day)
     {
         var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
