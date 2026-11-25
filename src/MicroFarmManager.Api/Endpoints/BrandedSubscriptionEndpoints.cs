@@ -367,12 +367,22 @@ public static class BrandedSubscriptionEndpoints
                   p.first_delivery_date,
                   p.next_delivery_date,
                   p.paid_amount,
-                  p.created_at
+                  p.created_at,
+                  r.code,
+                  case
+                      when so.internal_notes like 'app-checkout method=online%' then 'online'
+                      when so.internal_notes like 'app-checkout method=cod%' then 'cod'
+                      else null
+                  end
               from public.customer_subscription_purchases p
               join public.customers c
                   on c.id = p.customer_id and c.organization_id = p.organization_id
               join public.customer_subscription_variants v
                   on v.id = p.variant_id and v.organization_id = p.organization_id
+              left join public.sales_orders so
+                  on so.id = p.sales_order_id and so.organization_id = p.organization_id
+              left join public.storefront_coupon_redemptions r
+                  on r.sales_order_id = p.sales_order_id and r.organization_id = p.organization_id
               where p.organization_id = @org_id
                 and p.status <> 'awaiting_payment'
               """
@@ -391,7 +401,9 @@ public static class BrandedSubscriptionEndpoints
                 first_delivery_date,
                 next_delivery_date,
                 paid_amount,
-                created_at
+                created_at,
+                coupon_code,
+                payment_method
             from (
                 select
                     p.id,
@@ -406,12 +418,23 @@ public static class BrandedSubscriptionEndpoints
                     p.first_delivery_date,
                     p.next_delivery_date,
                     p.paid_amount,
-                    p.created_at
+                    p.created_at,
+                    r.code as coupon_code,
+                    case
+                        when p.sales_order_id is null then 'staff'
+                        when so.internal_notes like 'app-checkout method=online%' then 'online'
+                        when so.internal_notes like 'app-checkout method=cod%' then 'cod'
+                        else null
+                    end as payment_method
                 from public.branded_subscription_purchases p
                 join public.customers c
                     on c.id = p.customer_id and c.organization_id = p.organization_id
                 join public.branded_subscription_plans pl
                     on pl.id = p.plan_id
+                left join public.sales_orders so
+                    on so.id = p.sales_order_id and so.organization_id = p.organization_id
+                left join public.storefront_coupon_redemptions r
+                    on r.sales_order_id = p.sales_order_id and r.organization_id = p.organization_id
                 where p.organization_id = @org_id
                 {cardRows}
             ) purchases
@@ -617,7 +640,9 @@ public static class BrandedSubscriptionEndpoints
                 reader.IsDBNull(7) ? null : reader.GetFieldValue<DateOnly>(7),
                 reader.IsDBNull(8) ? null : reader.GetFieldValue<DateOnly>(8),
                 reader.GetDecimal(9),
-                reader.GetFieldValue<DateTimeOffset>(10)));
+                reader.GetFieldValue<DateTimeOffset>(10),
+                null,
+                "staff"));
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -776,6 +801,9 @@ public static class BrandedSubscriptionEndpoints
                     connection, transaction, orgId, orderId, firstDate, cancellationToken).ConfigureAwait(false);
             }
 
+            var (couponCode, paymentMethod) = await LoadPurchaseCheckoutExtrasAsync(
+                connection, transaction, orgId, salesOrderId, cancellationToken).ConfigureAwait(false);
+
             return Results.Ok(new BrandedSubscriptionPurchaseDto(
                 id,
                 customerId,
@@ -789,7 +817,9 @@ public static class BrandedSubscriptionEndpoints
                 firstDate,
                 firstDate,
                 paidAmount,
-                createdAt));
+                createdAt,
+                couponCode,
+                paymentMethod));
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -926,7 +956,54 @@ public static class BrandedSubscriptionEndpoints
         reader.IsDBNull(9) ? null : reader.GetFieldValue<DateOnly>(9),
         reader.IsDBNull(10) ? null : reader.GetFieldValue<DateOnly>(10),
         reader.GetDecimal(11),
-        reader.GetFieldValue<DateTimeOffset>(12));
+        reader.GetFieldValue<DateTimeOffset>(12),
+        reader.IsDBNull(13) ? null : reader.GetString(13),
+        reader.IsDBNull(14) ? null : reader.GetString(14));
+
+    /// <summary>
+    /// Coupon code and checkout payment mode for a purchase's sales order.
+    /// Staff-recorded purchases (no order) are payment method "staff".
+    /// </summary>
+    private static async Task<(string? CouponCode, string? PaymentMethod)> LoadPurchaseCheckoutExtrasAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid? salesOrderId,
+        CancellationToken cancellationToken)
+    {
+        if (salesOrderId is null)
+        {
+            return (null, "staff");
+        }
+
+        await using var command = EndpointHelpers.Sql(connection, transaction, """
+            select
+                so.internal_notes,
+                r.code
+            from public.sales_orders so
+            left join public.storefront_coupon_redemptions r
+                on r.sales_order_id = so.id and r.organization_id = so.organization_id
+            where so.id = @order_id and so.organization_id = @org_id
+            """);
+        command.Parameters
+            .AddTyped("order_id", NpgsqlDbType.Uuid, salesOrderId.Value)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return (null, null);
+        }
+
+        var notes = reader.IsDBNull(0) ? null : reader.GetString(0);
+        var coupon = reader.IsDBNull(1) ? null : reader.GetString(1);
+        string? method = notes switch
+        {
+            { } n when n.StartsWith("app-checkout method=online", StringComparison.Ordinal) => "online",
+            { } n when n.StartsWith("app-checkout method=cod", StringComparison.Ordinal) => "cod",
+            _ => null,
+        };
+        return (coupon, method);
+    }
 
     /// <summary>
     /// Confirms a prepaid card bought in Shiso or a branded app. Returns null when this id
@@ -1069,6 +1146,9 @@ public static class BrandedSubscriptionEndpoints
         await AppCheckoutEndpoints.SetPrepaidOrderDeliveryDateAsync(
             connection, transaction, orgId, salesOrderId, firstDate, cancellationToken).ConfigureAwait(false);
 
+        var (couponCode, paymentMethod) = await LoadPurchaseCheckoutExtrasAsync(
+            connection, transaction, orgId, salesOrderId, cancellationToken).ConfigureAwait(false);
+
         return Results.Ok(new BrandedSubscriptionPurchaseDto(
             id,
             customerId,
@@ -1082,7 +1162,9 @@ public static class BrandedSubscriptionEndpoints
             firstDate,
             firstDate,
             paidAmount,
-            createdAt));
+            createdAt,
+            couponCode,
+            paymentMethod));
     }
 
     private static async Task<bool> BrandedAppActiveAsync(
@@ -1253,7 +1335,9 @@ public sealed record BrandedSubscriptionPurchaseDto(
     DateOnly? FirstDeliveryDate,
     DateOnly? NextDeliveryDate,
     decimal PaidAmount,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    string? CouponCode,
+    string? PaymentMethod);
 
 public sealed record BrandedSubscriptionPurchaseWrite(
     Guid CustomerId,
