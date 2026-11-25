@@ -370,8 +370,8 @@ public static class BrandedSubscriptionEndpoints
                   p.created_at,
                   r.code,
                   case
-                      when so.notes like 'app-checkout method=online%' then 'online'
-                      when so.notes like 'app-checkout method=cod%' then 'cod'
+                      when so.internal_notes like 'app-checkout method=online%' then 'online'
+                      when so.internal_notes like 'app-checkout method=cod%' then 'cod'
                       else null
                   end
               from public.customer_subscription_purchases p
@@ -422,8 +422,8 @@ public static class BrandedSubscriptionEndpoints
                     r.code as coupon_code,
                     case
                         when p.sales_order_id is null then 'staff'
-                        when so.notes like 'app-checkout method=online%' then 'online'
-                        when so.notes like 'app-checkout method=cod%' then 'cod'
+                        when so.internal_notes like 'app-checkout method=online%' then 'online'
+                        when so.internal_notes like 'app-checkout method=cod%' then 'cod'
                         else null
                     end as payment_method
                 from public.branded_subscription_purchases p
@@ -978,7 +978,7 @@ public static class BrandedSubscriptionEndpoints
 
         await using var command = EndpointHelpers.Sql(connection, transaction, """
             select
-                so.notes,
+                so.internal_notes,
                 r.code
             from public.sales_orders so
             left join public.storefront_coupon_redemptions r
