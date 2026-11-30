@@ -236,6 +236,7 @@ public static class DeliveryEndpoints
                 ) attempt on true
                 where o.organization_id = @org_id
                   and o.target_delivery_date = @day
+                  and o.status <> 'cancelled'
                   and (@all_facilities or o.facility_id = any(@facility_ids))
                   and (@facility_id is null or o.facility_id = @facility_id)
                   {DeliveryStopFilters.NotAwaitingPrepaid}
