@@ -517,6 +517,16 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
             ("id", second));
         await driver.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{third}/attempt", new { outcome = "failed", reason = "refused" }, HttpStatusCode.NoContent);
 
+        // A re-uploaded spreadsheet cancels the old rows but leaves their driver and legs behind.
+        var replaced = await CreateConfirmedOrderAsync(farm, day, productId, customerId);
+        await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{replaced}/assign", new { driverUserId = driverId }, HttpStatusCode.NoContent);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set status = 'cancelled', delivery_leg_meters = 50000, delivery_stop_sequence = 1 where id = @id",
+            ("id", replaced));
+        var liveMeters = await IntegrationDatabase.ScalarAsync<int>(
+            "select coalesce(sum(delivery_leg_meters), 0)::int from public.sales_orders where id = any(@ids)",
+            ("ids", new[] { first, second, third }));
+
         var summary = await driver.GetExpectingOkAsync($"/api/v1/deliveries/day-summary?date={day:yyyy-MM-dd}");
         Assert.Equal(driverId, summary.GetProperty("driverUserId").GetGuid());
         Assert.Equal(2, summary.GetProperty("successful").GetInt32());
@@ -524,6 +534,7 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
         Assert.Equal(0, summary.GetProperty("skipped").GetInt32());
         Assert.True(summary.GetProperty("complete").GetBoolean());
         Assert.True(summary.GetProperty("plannedMeters").GetInt32() >= 2400);
+        Assert.Equal(liveMeters, summary.GetProperty("plannedMeters").GetInt32());
         Assert.True(summary.GetProperty("avgSecondsBetweenStops").GetInt32() >= 60);
         Assert.NotEqual(System.Text.Json.JsonValueKind.Null, summary.GetProperty("startedAt").ValueKind);
         Assert.NotEqual(System.Text.Json.JsonValueKind.Null, summary.GetProperty("endedAt").ValueKind);
