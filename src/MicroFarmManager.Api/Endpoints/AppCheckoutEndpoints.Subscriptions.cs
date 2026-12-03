@@ -206,6 +206,11 @@ public static partial class AppCheckoutEndpoints
                 if (next is { } nextDay && nextDay < today)
                 {
                     next = NextWeekdayOnOrAfter(today, purchase.DeliveryWeekday ?? (int)nextDay.DayOfWeek);
+                    while (purchase.RecordedDeliveries.Contains(next.Value) || purchase.SkippedDates.Contains(next.Value))
+                    {
+                        next = next.Value.AddDays(7);
+                    }
+
                     await SetPurchaseNextDateAsync(conn, tx, purchase, next.Value, cancellationToken);
                     purchase = purchase with { NextDeliveryDate = next };
                 }
@@ -239,6 +244,10 @@ public static partial class AppCheckoutEndpoints
                 }
 
                 var moved = skipDay.AddDays(7);
+                while (purchase.RecordedDeliveries.Contains(moved) || purchase.SkippedDates.Contains(moved))
+                {
+                    moved = moved.AddDays(7);
+                }
                 var skipped = purchase.SkippedDates.Append(skipDay).Distinct().Order().ToArray();
                 await SkipPurchaseAsync(conn, tx, purchase, moved, skipped, cancellationToken);
                 purchase = purchase with
@@ -292,7 +301,8 @@ public static partial class AppCheckoutEndpoints
         string timezone)
     {
         var remaining = Math.Max(0, purchase.BoxesTotal - purchase.BoxesDone);
-        var upcoming = BuildUpcomingDates(purchase.NextDeliveryDate, remaining, purchase.SkippedDates);
+        var upcoming = BuildUpcomingDates(purchase.NextDeliveryDate, remaining,
+            purchase.SkippedDates.Concat(purchase.RecordedDeliveries).ToArray());
         DateOnly? nextDeliveryDate = upcoming.Count > 0 ? upcoming[0] : null;
         var deliveries = BuildDeliveries(purchase, upcoming);
         var cutoffAt = SkipCutoffAt(nextDeliveryDate, settings, timezone);
@@ -373,6 +383,11 @@ public static partial class AppCheckoutEndpoints
             return [];
         }
 
+        if (purchase.RecordedDeliveries.Count >= purchase.BoxesDone)
+        {
+            return purchase.RecordedDeliveries;
+        }
+
         var start = purchase.FirstDeliveryDate
             ?? purchase.NextDeliveryDate
             ?? DateOnly.FromDateTime(DateTime.UtcNow.Date);
@@ -385,12 +400,12 @@ public static partial class AppCheckoutEndpoints
                 purchase.BoxesDone + purchase.SkippedDates.Count);
         }
 
-        var delivered = new List<DateOnly>(purchase.BoxesDone);
+        var delivered = purchase.RecordedDeliveries.ToList();
         var cursor = AlignToWeekday(start, weekday);
         // Cap the walk so a corrupt skip list cannot loop forever.
         for (var guard = 0; delivered.Count < purchase.BoxesDone && guard < purchase.BoxesDone + skipped.Count + 52; guard++)
         {
-            if (!skipped.Contains(cursor))
+            if (!skipped.Contains(cursor) && !delivered.Contains(cursor))
             {
                 delivered.Add(cursor);
             }
@@ -706,7 +721,11 @@ public static partial class AppCheckoutEndpoints
                   p.next_delivery_date,
                   p.delivery_weekday,
                   p.varieties,
-                  coalesce(p.skipped_dates, '{}'::date[])
+                  coalesce(p.skipped_dates, '{}'::date[]),
+                  array(select o.target_delivery_date from public.sales_orders o
+                    where o.organization_id = p.organization_id and o.subscription_delivery_source = 'card'
+                      and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
+                    order by o.target_delivery_date)
               from public.customer_subscription_purchases p
               left join public.customer_subscription_variants v
                   on v.id = p.variant_id and v.organization_id = p.organization_id
@@ -721,7 +740,7 @@ public static partial class AppCheckoutEndpoints
         await using var cmd = new NpgsqlCommand($"""
             select
                 id, plan_name, status, boxes_done, boxes_total, box_size_grams,
-                first_delivery_date, next_delivery_date, delivery_weekday, varieties, skipped_dates
+                first_delivery_date, next_delivery_date, delivery_weekday, varieties, skipped_dates, recorded_deliveries
             from (
                 select
                     p.id,
@@ -734,7 +753,11 @@ public static partial class AppCheckoutEndpoints
                     p.next_delivery_date,
                     p.delivery_weekday,
                     p.varieties,
-                    coalesce(p.skipped_dates, {emptyDates}) as skipped_dates
+                    coalesce(p.skipped_dates, {emptyDates}) as skipped_dates,
+                    array(select o.target_delivery_date from public.sales_orders o
+                    where o.organization_id = p.organization_id and o.subscription_delivery_source = 'branded'
+                      and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
+                    order by o.target_delivery_date) as recorded_deliveries
                 from public.branded_subscription_purchases p
                 join public.branded_subscription_plans pl on pl.id = p.plan_id
                 where p.organization_id = @org_id
@@ -775,7 +798,8 @@ public static partial class AppCheckoutEndpoints
             reader.IsDBNull(8) ? null : reader.GetInt16(8),
             varieties,
             skipped,
-            "branded");
+            "branded",
+            reader.GetFieldValue<DateOnly[]>(11));
     }
 
     private static async Task<Guid?> FindPurchaseOrganizationAsync(
@@ -812,7 +836,11 @@ public static partial class AppCheckoutEndpoints
             select
                 p.id, pl.name, p.status, p.boxes_done, p.boxes_total, p.box_size_grams,
                 p.first_delivery_date, p.next_delivery_date, p.delivery_weekday, p.varieties,
-                coalesce(p.skipped_dates, '{}'::date[]), 'branded'
+                coalesce(p.skipped_dates, '{}'::date[]), 'branded',
+                array(select o.target_delivery_date from public.sales_orders o
+                    where o.organization_id = p.organization_id and o.subscription_delivery_source = 'branded'
+                      and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
+                    order by o.target_delivery_date)
             from public.branded_subscription_purchases p
             join public.branded_subscription_plans pl on pl.id = p.plan_id
             where p.id = @id
@@ -840,7 +868,11 @@ public static partial class AppCheckoutEndpoints
             select
                 p.id, coalesce(v.name, 'Prepaid plan'), p.status, p.boxes_done, p.boxes_total, p.box_size_grams,
                 p.first_delivery_date, p.next_delivery_date, p.delivery_weekday, p.varieties,
-                coalesce(p.skipped_dates, '{}'::date[]), 'card'
+                coalesce(p.skipped_dates, '{}'::date[]), 'card',
+                array(select o.target_delivery_date from public.sales_orders o
+                    where o.organization_id = p.organization_id and o.subscription_delivery_source = 'card'
+                      and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
+                    order by o.target_delivery_date)
             from public.customer_subscription_purchases p
             left join public.customer_subscription_variants v
                 on v.id = p.variant_id and v.organization_id = p.organization_id
@@ -877,7 +909,8 @@ public static partial class AppCheckoutEndpoints
             reader.IsDBNull(8) ? null : reader.GetInt16(8),
             varieties,
             skipped,
-            reader.GetString(11));
+            reader.GetString(11),
+            reader.GetFieldValue<DateOnly[]>(12));
     }
 
     private static async Task SetPurchaseStatusAsync(
@@ -992,7 +1025,8 @@ public static partial class AppCheckoutEndpoints
         short? DeliveryWeekday,
         IReadOnlyList<string> Varieties,
         IReadOnlyList<DateOnly> SkippedDates,
-        string Source);
+        string Source,
+        IReadOnlyList<DateOnly> RecordedDeliveries);
 }
 
 public sealed record AppSubscriptionActionRequest(

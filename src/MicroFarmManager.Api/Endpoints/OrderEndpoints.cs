@@ -819,11 +819,14 @@ public static partial class OrderEndpoints
                 where t.sales_order_id = @id and t.organization_id = @org_id and t.transaction_type = 'order_fulfillment'
                 group by s.product_id
             )
-            select exists (select 1 from items)
-               and not exists (
+            select exists (
+                select 1 from public.sales_orders
+                where id = @id and organization_id = @org_id
+                  and subscription_delivery_purchase_id is not null and not subscription_delivery_hidden)
+               or (exists (select 1 from items) and not exists (
                    select 1 from items i
                    left join shipped d on d.product_id = i.product_id
-                   where i.allocated + greatest(coalesce(d.units, 0) - i.fulfilled, 0) < i.ordered)
+                   where i.allocated + greatest(coalesce(d.units, 0) - i.fulfilled, 0) < i.ordered))
             """);
         command.Parameters.AddWithValue("id", orderId);
         command.Parameters.AddWithValue("org_id", orgId);
@@ -859,8 +862,9 @@ public static partial class OrderEndpoints
 
             string? lockedStatus;
             string? internalNotes;
+            bool subscriptionDelivery;
             await using (var lockOrder = new NpgsqlCommand(
-                "select status::text, internal_notes from public.sales_orders where id = @id and organization_id = @org_id for update",
+                "select status::text, internal_notes, subscription_delivery_purchase_id is not null, subscription_delivery_hidden from public.sales_orders where id = @id and organization_id = @org_id for update",
                 connection, transaction))
             {
                 lockOrder.Parameters.AddWithValue("id", orderId);
@@ -873,6 +877,13 @@ public static partial class OrderEndpoints
 
                 lockedStatus = locked.GetString(0);
                 internalNotes = locked.IsDBNull(1) ? null : locked.GetString(1);
+                subscriptionDelivery = locked.GetBoolean(2);
+                if (locked.GetBoolean(3))
+                {
+                    return Results.Problem(
+                        "This subscription delivery is paused.",
+                        statusCode: StatusCodes.Status409Conflict);
+                }
             }
 
             if (lockedStatus != expectedStatus)
@@ -920,7 +931,7 @@ public static partial class OrderEndpoints
 
             var sql = hasAllocations
                 ? "select public.fulfill_sales_order(@org_id, @id, @notes)"
-                : hasDispatches || spreadsheetImport
+                : hasDispatches || spreadsheetImport || subscriptionDelivery
                     ? StatusOnlyDeliver
                     : null;
 

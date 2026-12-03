@@ -157,7 +157,11 @@ public static partial class AppCheckoutEndpoints
                 updated_at = now()
             where id = @order_id
               and organization_id = @org_id
-              and status <> 'cancelled'
+              and status not in ('cancelled', 'delivered')
+              and not exists (
+                  select 1 from public.sales_order_lines line
+                  where line.sales_order_id = @order_id and line.organization_id = @org_id
+                    and line.line_kind = 'product' and line.product_id is not null)
             """, conn, tx);
         command.Parameters.AddWithValue("order_id", orderId);
         command.Parameters.AddWithValue("org_id", organizationId);
