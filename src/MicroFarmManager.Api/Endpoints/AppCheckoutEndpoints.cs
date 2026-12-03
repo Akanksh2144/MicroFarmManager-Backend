@@ -1622,10 +1622,11 @@ public static partial class AppCheckoutEndpoints
         short? weekday = null;
         var varieties = Array.Empty<string>();
         var planIds = new List<Guid>();
+        var confirmations = new List<AppSubscriptionConfirmation>();
         if (await PurchaseTableExistsAsync(conn, tx, cancellationToken))
         {
             await using var cmd = new NpgsqlCommand("""
-                select variant_id, delivery_weekday, varieties
+                select variant_id, delivery_weekday, varieties, status, first_delivery_date
                 from public.customer_subscription_purchases
                 where sales_order_id = @id and organization_id = @org_id
                 order by created_at, id
@@ -1637,6 +1638,12 @@ public static partial class AppCheckoutEndpoints
             {
                 var id = reader.GetGuid(0);
                 planIds.Add(id);
+                if (placed.PaymentStatus == "paid")
+                {
+                    confirmations.Add(new(id, reader.GetString(3),
+                        reader.IsDBNull(4) ? null : reader.GetFieldValue<DateOnly>(4)));
+                }
+
                 variantId ??= id;
                 if (weekday is null && !reader.IsDBNull(1))
                 {
@@ -1679,6 +1686,25 @@ public static partial class AppCheckoutEndpoints
                 _ = boxes;
                 _ = grams;
             }
+
+            await reader.CloseAsync();
+            if (placed.PaymentStatus == "paid" && planIds.Count > 0)
+            {
+                await using var purchases = new NpgsqlCommand("""
+                    select plan_id, status, first_delivery_date
+                    from public.branded_subscription_purchases
+                    where sales_order_id = @id and organization_id = @org_id
+                    order by created_at, id
+                    """, conn, tx);
+                purchases.Parameters.AddWithValue("id", placed.Id);
+                purchases.Parameters.AddWithValue("org_id", placed.OrganizationId);
+                await using var rows = await purchases.ExecuteReaderAsync(cancellationToken);
+                while (await rows.ReadAsync(cancellationToken))
+                {
+                    confirmations.Add(new(rows.GetGuid(0), rows.GetString(1),
+                        rows.IsDBNull(2) ? null : rows.GetFieldValue<DateOnly>(2)));
+                }
+            }
         }
 
         var discount = 0m;
@@ -1705,6 +1731,7 @@ public static partial class AppCheckoutEndpoints
             Weekday = weekday,
             Varieties = varieties,
             PlanIds = planIds,
+            SubscriptionConfirmations = confirmations,
             Lines = lines,
             CouponCode = redemptionCode ?? placed.CouponCode,
             Discount = discount,
@@ -2751,7 +2778,8 @@ public static partial class AppCheckoutEndpoints
         order.Currency,
         order.Method ?? "online",
         payment,
-        order.CouponCode);
+        order.CouponCode,
+        order.SubscriptionConfirmations ?? []);
 
     private static IResult Conflict(string detail) =>
         Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Cannot check out");
@@ -2861,7 +2889,8 @@ public static partial class AppCheckoutEndpoints
         IReadOnlyList<Guid> PlanIds,
         IReadOnlyList<(Guid? ProductId, int Quantity)> Lines,
         string? CouponCode,
-        decimal Discount);
+        decimal Discount,
+        IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null);
 }
 
 public sealed record AppLineRequest(Guid ProductId, int Quantity);
@@ -2946,6 +2975,8 @@ public sealed record AppShopResponse(
     bool Cod,
     IReadOnlyList<AppShopProduct> Products);
 
+public sealed record AppSubscriptionConfirmation(Guid PlanId, string Status, DateOnly? FirstDeliveryDate);
+
 public sealed record AppOrderResponse(
     Guid OrderId,
     string OrderNumber,
@@ -2959,4 +2990,5 @@ public sealed record AppOrderResponse(
     string Currency,
     string Method,
     BuyerCheckoutResponse? Payment,
-    string? AppliedCouponCode = null);
+    string? AppliedCouponCode = null,
+    IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null);
