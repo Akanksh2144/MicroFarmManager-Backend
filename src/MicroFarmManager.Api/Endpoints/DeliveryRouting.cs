@@ -1061,7 +1061,7 @@ public static class DeliveryRouting
         IReadOnlyList<Guid> ids,
         CancellationToken cancellationToken)
     {
-        await using var command = dataSource.CreateCommand("""
+        await using var command = dataSource.CreateCommand($"""
             select o.id, o.order_number, o.status::text, o.facility_id, o.delivery_stop_sequence,
                    o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
                    o.delivery_state_province, o.delivery_postal_code, o.delivery_country,
@@ -1069,6 +1069,7 @@ public static class DeliveryRouting
                    o.delivery_geocode_partial, o.delivery_geocoded_place, o.assigned_driver_user_id
             from public.sales_orders o
             where o.organization_id = @org_id and o.id = any(@ids)
+              {DeliveryStopFilters.NotAwaitingPrepaid}
             """);
         command.Parameters.AddWithValue("org_id", orgId);
         command.Parameters.Add(new NpgsqlParameter("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = ids.ToArray() });
