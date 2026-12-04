@@ -305,6 +305,11 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             Assert.DoesNotContain(board.EnumerateArray(), row => row.Id() == orderId);
         }
 
+        var openOrders = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders?view=open");
+        Assert.DoesNotContain(openOrders.EnumerateArray(), row => stopIds.Contains(row.Id()));
+        var allOrders = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders");
+        Assert.DoesNotContain(allOrders.EnumerateArray(), row => stopIds.Contains(row.Id()));
+
         var scheduled = monday.AddDays(21);
         await IntegrationDatabase.ExecuteAsync("""
             update public.customer_subscription_purchases set next_delivery_date = @next where id = @id
@@ -663,6 +668,44 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         Assert.Contains(
             boardFirst.EnumerateArray(),
             row => row.GetProperty("id").GetGuid() == firstDeliveryId);
+
+        var openOrders = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders?view=open");
+        Assert.DoesNotContain(openOrders.EnumerateArray(), row => row.GetProperty("id").GetGuid() == firstDeliveryId);
+        var allOrders = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders");
+        Assert.DoesNotContain(allOrders.EnumerateArray(), row => row.GetProperty("id").GetGuid() == firstDeliveryId);
+
+        var schedule = await shop.Farm.Client.GetExpectingOkAsync(
+            $"/api/v1/storefront/subscription-purchases/{purchaseId}/deliveries");
+        var deliveries = schedule.GetProperty("deliveries").EnumerateArray().ToList();
+        Assert.Equal(4, deliveries.Count);
+        Assert.All(deliveries, d => Assert.Equal("scheduled", d.GetProperty("status").GetString()));
+
+        var secondDate = firstDate.AddDays(7).ToString("yyyy-MM-dd");
+        var afterSkip = await shop.Farm.Client.PostExpectingAsync(
+            $"/api/v1/storefront/subscription-purchases/{purchaseId}/actions",
+            new { action = "skip", deliveryDate = secondDate },
+            HttpStatusCode.OK);
+        Assert.Contains(
+            afterSkip.GetProperty("deliveries").EnumerateArray(),
+            d => d.GetProperty("date").GetString() == secondDate && d.GetProperty("status").GetString() == "skipped");
+
+        var afterPause = await shop.Farm.Client.PostExpectingAsync(
+            $"/api/v1/storefront/subscription-purchases/{purchaseId}/actions",
+            new { action = "pause" },
+            HttpStatusCode.OK);
+        Assert.Equal("paused", afterPause.GetProperty("status").GetString());
+        Assert.Contains(
+            afterPause.GetProperty("deliveries").EnumerateArray(),
+            d => d.GetProperty("status").GetString() == "paused");
+
+        var afterResume = await shop.Farm.Client.PostExpectingAsync(
+            $"/api/v1/storefront/subscription-purchases/{purchaseId}/actions",
+            new { action = "resume" },
+            HttpStatusCode.OK);
+        Assert.Equal("active", afterResume.GetProperty("status").GetString());
+        Assert.DoesNotContain(
+            afterResume.GetProperty("deliveries").EnumerateArray(),
+            d => d.GetProperty("status").GetString() == "paused");
     }
 
     [IntegrationFact]

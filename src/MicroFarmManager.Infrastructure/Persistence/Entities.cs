@@ -355,6 +355,14 @@ public sealed class SalesOrderRecord
 
     public string? AppScope { get; set; }
 
+    public string? SubscriptionDeliverySource { get; set; }
+
+    public Guid? SubscriptionDeliveryPurchaseId { get; set; }
+
+    public int? SubscriptionDeliveryNumber { get; set; }
+
+    public bool SubscriptionDeliveryHidden { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }

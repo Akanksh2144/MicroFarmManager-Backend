@@ -65,6 +65,14 @@ public static class BrandedSubscriptionEndpoints
             .WithName("ConfirmStorefrontSubscriptionPurchase")
             .RequirePermission(ManagePermissions);
 
+        group.MapGet("/subscription-purchases/{id:guid}/deliveries", GetPurchaseDeliveriesAsync)
+            .WithName("GetStorefrontSubscriptionPurchaseDeliveries")
+            .RequirePermission(ViewPermissions);
+
+        group.MapPost("/subscription-purchases/{id:guid}/actions", ActOnPurchaseAsync)
+            .WithName("ActOnStorefrontSubscriptionPurchase")
+            .RequirePermission(ManagePermissions);
+
         return app;
     }
 
@@ -1286,6 +1294,392 @@ public static class BrandedSubscriptionEndpoints
         earliest = CustomerSubscriptionLeadTime.ResolveFirstDeliveryDate(orderDate, leadDays, weekdaysForLead);
         return firstDate < earliest;
     }
+
+    private static async Task<IResult> GetPurchaseDeliveriesAsync(
+        Guid id,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        var schedule = await LoadPurchaseScheduleAsync(connection, null, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false);
+        return schedule is null ? EndpointHelpers.NotFound("Purchase not found.") : Results.Ok(schedule);
+    }
+
+    private static async Task<IResult> ActOnPurchaseAsync(
+        Guid id,
+        BrandedSubscriptionActionRequest request,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        var action = request.Action?.Trim().ToLowerInvariant();
+        if (action is not ("pause" or "resume" or "skip"))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Action), "Action must be pause, resume, or skip.");
+        }
+
+        var orgId = tenant.FarmId.Value;
+        var callerId = OrganizationAuthorization.CallerId(user);
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
+        {
+            var includeCards = await AppCheckoutEndpoints.PurchaseTableExistsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+            var (source, status, nextDeliveryDate, skippedDates) = await LockPurchaseForActionAsync(
+                connection, transaction, orgId, id, includeCards, cancellationToken).ConfigureAwait(false);
+            if (source is null)
+            {
+                return EndpointHelpers.NotFound("Purchase not found.");
+            }
+
+            var tableName = source == "card" ? "customer_subscription_purchases" : "branded_subscription_purchases";
+
+            if (action == "pause")
+            {
+                if (!string.Equals(status, "active", StringComparison.Ordinal))
+                {
+                    return Results.Problem("Only active subscriptions can be paused.", statusCode: StatusCodes.Status409Conflict);
+                }
+
+                await using var pauseCmd = EndpointHelpers.Sql(connection, transaction, $"""
+                    update public.{tableName}
+                    set status = 'paused', updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                pauseCmd.Parameters
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                await pauseCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (action == "resume")
+            {
+                if (!string.Equals(status, "paused", StringComparison.Ordinal))
+                {
+                    return Results.Problem("Only paused subscriptions can be resumed.", statusCode: StatusCodes.Status409Conflict);
+                }
+
+                var today = await LoadFarmTodayAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
+                var recorded = await LoadRecordedDeliveryDatesAsync(connection, transaction, orgId, source, id, cancellationToken).ConfigureAwait(false);
+                var next = nextDeliveryDate;
+                if (next is { } nextDay && nextDay < today)
+                {
+                    var weekday = (int)nextDay.DayOfWeek;
+                    var offset = (weekday - (int)today.DayOfWeek + 7) % 7;
+                    next = today.AddDays(offset);
+                    while (recorded.Contains(next.Value) || skippedDates.Contains(next.Value))
+                    {
+                        next = next.Value.AddDays(7);
+                    }
+                }
+
+                await using var resumeCmd = EndpointHelpers.Sql(connection, transaction, $"""
+                    update public.{tableName}
+                    set status = 'active', next_delivery_date = @next, updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                resumeCmd.Parameters
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("next", NpgsqlDbType.Date, next);
+                await resumeCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                if (!string.Equals(status, "active", StringComparison.Ordinal))
+                {
+                    return Results.Problem("Only active subscriptions can skip a delivery.", statusCode: StatusCodes.Status409Conflict);
+                }
+
+                var targetDate = request.DeliveryDate ?? nextDeliveryDate;
+                if (targetDate is null)
+                {
+                    return EndpointHelpers.Invalid(nameof(request.DeliveryDate), "Pick a delivery date to skip.");
+                }
+
+                await using var checkOrder = EndpointHelpers.Sql(connection, transaction, """
+                    select 1
+                    from public.sales_orders
+                    where organization_id = @org_id
+                      and subscription_delivery_source = @source
+                      and subscription_delivery_purchase_id = @id
+                      and target_delivery_date = @target_date
+                      and not subscription_delivery_hidden
+                      and status::text not in ('delivered', 'out_for_delivery', 'cancelled')
+                    limit 1
+                    """);
+                checkOrder.Parameters
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("source", NpgsqlDbType.Text, source)
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("target_date", NpgsqlDbType.Date, targetDate.Value);
+                if (await checkOrder.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+                {
+                    return Results.Problem("This delivery cannot be skipped.", statusCode: StatusCodes.Status409Conflict);
+                }
+
+                var recorded = await LoadRecordedDeliveryDatesAsync(connection, transaction, orgId, source, id, cancellationToken).ConfigureAwait(false);
+                var updatedSkipped = skippedDates.Append(targetDate.Value).Distinct().Order().ToArray();
+                var next = nextDeliveryDate;
+                if (next is { } currentNext && currentNext == targetDate.Value)
+                {
+                    next = currentNext.AddDays(7);
+                    while (updatedSkipped.Contains(next.Value) || recorded.Contains(next.Value))
+                    {
+                        next = next.Value.AddDays(7);
+                    }
+                }
+
+                await using var skipCmd = EndpointHelpers.Sql(connection, transaction, $"""
+                    update public.{tableName}
+                    set skipped_dates = @skipped, next_delivery_date = @next, updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                skipCmd.Parameters
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("skipped", NpgsqlDbType.Array | NpgsqlDbType.Date, updatedSkipped)
+                    .AddTyped("next", NpgsqlDbType.Date, next);
+                await skipCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            var schedule = await LoadPurchaseScheduleAsync(connection, transaction, orgId, id, cancellationToken).ConfigureAwait(false);
+            return schedule is null ? EndpointHelpers.NotFound("Purchase not found.") : Results.Ok(schedule);
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<(string? Source, string Status, DateOnly? NextDeliveryDate, DateOnly[] SkippedDates)> LockPurchaseForActionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        Guid id,
+        bool includeCards,
+        CancellationToken cancellationToken)
+    {
+        await using var brandedCmd = EndpointHelpers.Sql(connection, transaction, """
+            select status, next_delivery_date, coalesce(skipped_dates, '{}'::date[])
+            from public.branded_subscription_purchases
+            where id = @id and organization_id = @org_id
+            for update
+            """);
+        brandedCmd.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, id)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using (var reader = await brandedCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return (
+                    "branded",
+                    reader.GetString(0),
+                    reader.IsDBNull(1) ? null : reader.GetFieldValue<DateOnly>(1),
+                    reader.GetFieldValue<DateOnly[]>(2));
+            }
+        }
+
+        if (!includeCards)
+        {
+            return (null, string.Empty, null, []);
+        }
+
+        await using var cardCmd = EndpointHelpers.Sql(connection, transaction, """
+            select status, next_delivery_date, coalesce(skipped_dates, '{}'::date[])
+            from public.customer_subscription_purchases
+            where id = @id and organization_id = @org_id
+            for update
+            """);
+        cardCmd.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, id)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var cardReader = await cardCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (await cardReader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return (
+                "card",
+                cardReader.GetString(0),
+                cardReader.IsDBNull(1) ? null : cardReader.GetFieldValue<DateOnly>(1),
+                cardReader.GetFieldValue<DateOnly[]>(2));
+        }
+
+        return (null, string.Empty, null, []);
+    }
+
+    private static async Task<DateOnly> LoadFarmTodayAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = EndpointHelpers.Sql(connection, transaction,
+            "select timezone from public.organizations where id = @org_id");
+        cmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        var zone = await cmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+        return FarmCalendar.Today(zone);
+    }
+
+    private static async Task<HashSet<DateOnly>> LoadRecordedDeliveryDatesAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        string source,
+        Guid purchaseId,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = EndpointHelpers.Sql(connection, transaction, """
+            select target_delivery_date
+            from public.sales_orders
+            where organization_id = @org_id
+              and subscription_delivery_source = @source
+              and subscription_delivery_purchase_id = @id
+              and status = 'delivered'
+            """);
+        cmd.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("source", NpgsqlDbType.Text, source)
+            .AddTyped("id", NpgsqlDbType.Uuid, purchaseId);
+        var dates = new HashSet<DateOnly>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            dates.Add(reader.GetFieldValue<DateOnly>(0));
+        }
+
+        return dates;
+    }
+
+    private static async Task<BrandedSubscriptionScheduleDto?> LoadPurchaseScheduleAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        Guid orgId,
+        Guid id,
+        CancellationToken cancellationToken)
+    {
+        var includeCards = await AppCheckoutEndpoints.PurchaseTableExistsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        string? source = null;
+        string status = string.Empty;
+        int boxesDone = 0;
+        int boxesTotal = 0;
+        DateOnly? nextDeliveryDate = null;
+        DateOnly[] skippedDates = [];
+
+        await using (var brandedCmd = new NpgsqlCommand("""
+            select status, boxes_done, boxes_total, next_delivery_date, coalesce(skipped_dates, '{}'::date[])
+            from public.branded_subscription_purchases
+            where id = @id and organization_id = @org_id
+            """, connection, transaction))
+        {
+            brandedCmd.Parameters
+                .AddTyped("id", NpgsqlDbType.Uuid, id)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var reader = await brandedCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                source = "branded";
+                status = reader.GetString(0);
+                boxesDone = reader.GetInt32(1);
+                boxesTotal = reader.GetInt32(2);
+                nextDeliveryDate = reader.IsDBNull(3) ? null : reader.GetFieldValue<DateOnly>(3);
+                skippedDates = reader.GetFieldValue<DateOnly[]>(4);
+            }
+        }
+
+        if (source is null && includeCards)
+        {
+            await using var cardCmd = new NpgsqlCommand("""
+                select status, boxes_done, boxes_total, next_delivery_date, coalesce(skipped_dates, '{}'::date[])
+                from public.customer_subscription_purchases
+                where id = @id and organization_id = @org_id
+                """, connection, transaction);
+            cardCmd.Parameters
+                .AddTyped("id", NpgsqlDbType.Uuid, id)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var reader = await cardCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                source = "card";
+                status = reader.GetString(0);
+                boxesDone = reader.GetInt32(1);
+                boxesTotal = reader.GetInt32(2);
+                nextDeliveryDate = reader.IsDBNull(3) ? null : reader.GetFieldValue<DateOnly>(3);
+                skippedDates = reader.GetFieldValue<DateOnly[]>(4);
+            }
+        }
+
+        if (source is null)
+        {
+            return null;
+        }
+
+        var deliveries = new List<BrandedSubscriptionDeliveryDto>();
+        var deliveredDates = new HashSet<DateOnly>();
+        await using (var ordersCmd = new NpgsqlCommand("""
+            select id, subscription_delivery_number, target_delivery_date, status::text, subscription_delivery_hidden
+            from public.sales_orders
+            where organization_id = @org_id
+              and subscription_delivery_source = @source
+              and subscription_delivery_purchase_id = @id
+            order by target_delivery_date, subscription_delivery_number
+            """, connection, transaction))
+        {
+            ordersCmd.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("source", NpgsqlDbType.Text, source)
+                .AddTyped("id", NpgsqlDbType.Uuid, id);
+            await using var reader = await ordersCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var orderId = reader.GetGuid(0);
+                var deliveryNumber = reader.IsDBNull(1) ? (int?)null : reader.GetInt32(1);
+                var date = reader.GetFieldValue<DateOnly>(2);
+                var orderStatus = reader.GetString(3);
+                var hidden = reader.GetBoolean(4);
+                var effectiveStatus = orderStatus == "delivered"
+                    ? "delivered"
+                    : hidden
+                        ? "paused"
+                        : "scheduled";
+                if (orderStatus == "delivered")
+                {
+                    deliveredDates.Add(date);
+                }
+
+                deliveries.Add(new BrandedSubscriptionDeliveryDto(
+                    orderId,
+                    deliveryNumber,
+                    date,
+                    effectiveStatus,
+                    orderStatus,
+                    hidden));
+            }
+        }
+
+        foreach (var skipped in skippedDates)
+        {
+            if (!deliveredDates.Contains(skipped))
+            {
+                deliveries.Add(new BrandedSubscriptionDeliveryDto(null, null, skipped, "skipped", null, false));
+            }
+        }
+
+        deliveries.Sort((a, b) =>
+        {
+            var byDate = a.Date.CompareTo(b.Date);
+            if (byDate != 0)
+            {
+                return byDate;
+            }
+
+            return (a.DeliveryNumber ?? int.MaxValue).CompareTo(b.DeliveryNumber ?? int.MaxValue);
+        });
+
+        return new BrandedSubscriptionScheduleDto(
+            id,
+            status,
+            boxesDone,
+            boxesTotal,
+            nextDeliveryDate,
+            skippedDates,
+            deliveries);
+    }
 }
 
 public sealed record BrandedSubscriptionCatalogDto(
@@ -1346,3 +1740,22 @@ public sealed record BrandedSubscriptionPurchaseWrite(
     string[]? Varieties);
 
 public sealed record BrandedSubscriptionConfirmWrite(DateOnly FirstDeliveryDate);
+
+public sealed record BrandedSubscriptionActionRequest(string Action, DateOnly? DeliveryDate);
+
+public sealed record BrandedSubscriptionDeliveryDto(
+    Guid? Id,
+    int? DeliveryNumber,
+    DateOnly Date,
+    string Status,
+    string? OrderStatus,
+    bool Hidden);
+
+public sealed record BrandedSubscriptionScheduleDto(
+    Guid PurchaseId,
+    string Status,
+    int BoxesDone,
+    int BoxesTotal,
+    DateOnly? NextDeliveryDate,
+    IReadOnlyList<DateOnly> SkippedDates,
+    IReadOnlyList<BrandedSubscriptionDeliveryDto> Deliveries);
