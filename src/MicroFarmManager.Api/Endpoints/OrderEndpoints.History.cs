@@ -94,6 +94,7 @@ public static partial class OrderEndpoints
                 {OrderChannels.ImportJoin}
                 where so.organization_id = @org_id
                   and so.status::text = any(@statuses)
+                  and so.subscription_delivery_purchase_id is null
                   and (so.internal_notes is null or so.internal_notes not like 'spreadsheet:%')
                   and (@facility_ids::uuid[] is null or so.facility_id = any(@facility_ids))
                   and (@customer_id::uuid is null or so.customer_id = @customer_id)
@@ -226,6 +227,7 @@ internal static class OrderChannels
     public const string ChannelSql = """
         (case when so.app_scope = 'shiso' then 'shiso'
               when so.app_scope = 'branded' then 'app'
+              when so.subscription_delivery_source = 'branded' then 'app'
               when exists (select 1 from public.buyer_orders bo
                             where bo.sales_order_id = so.id and bo.organization_id = so.organization_id) then 'tatsoi'
               when imp.provider in ('shopify', 'woocommerce') then imp.provider

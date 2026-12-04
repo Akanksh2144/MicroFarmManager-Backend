@@ -69,6 +69,7 @@ public static class OperationalAlertScanner
 
         var upcomingOrders = await orders
             .Where(o => o.TargetDeliveryDate <= widestToday.AddDays(1)
+                && !o.SubscriptionDeliveryHidden
                 && o.Status != SalesOrderStatus.Draft
                 && o.Status != SalesOrderStatus.Delivered
                 && o.Status != SalesOrderStatus.Cancelled
