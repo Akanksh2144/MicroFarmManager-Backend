@@ -327,6 +327,103 @@ public sealed class AppCouponTests(ApiFactory factory)
             $"Expected awaiting_confirmation or active, got {purchaseStatus}");
     }
 
+    [IntegrationFact]
+    public async Task SameCodeIsBlockedWhileActiveAndAllowedOnceInactive()
+    {
+        if (!await RedemptionsReadyAsync() || !await ReuseInactiveCodeReadyAsync())
+        {
+            return;
+        }
+
+        var shop = await ShopAsync("coupon-reuse", "shiso");
+        using var client = shop.Client;
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        var yesterday = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1);
+
+        await shop.Farm.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
+        {
+            code = "REUSE10",
+            percent = 10,
+            publishShiso = true,
+            publishBranded = false,
+        }, HttpStatusCode.NoContent);
+
+        await shop.Farm.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
+        {
+            code = "reuse10",
+            percent = 20,
+            publishShiso = true,
+            publishBranded = false,
+        }, HttpStatusCode.Conflict);
+
+        var firstId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            select id from public.storefront_coupons
+            where organization_id = @id and lower(code) = 'reuse10'
+            order by created_at desc limit 1
+            """, shop.Farm.OrganizationId);
+
+        await shop.Farm.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/storefront/coupons/{firstId}", new
+        {
+            code = "REUSE10",
+            percent = 10,
+            publishShiso = true,
+            publishBranded = false,
+            endsOn = yesterday,
+        }, HttpStatusCode.NoContent);
+
+        await shop.Farm.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
+        {
+            code = "REUSE10",
+            percent = 20,
+            publishShiso = true,
+            publishBranded = false,
+        }, HttpStatusCode.NoContent);
+
+        var quote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4, "REUSE10"), HttpStatusCode.OK);
+        Assert.Equal(80m, quote.GetProperty("discount").GetDecimal());
+        Assert.Equal("REUSE10", quote.Text("appliedCouponCode"));
+
+        await shop.Farm.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
+        {
+            code = "ONCEAGAIN",
+            percent = 10,
+            publishShiso = true,
+            publishBranded = false,
+            maxUses = 1,
+        }, HttpStatusCode.NoContent);
+
+        await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, 4, "cod", Guid.NewGuid(), "ONCEAGAIN"), HttpStatusCode.Created);
+
+        await shop.Farm.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
+        {
+            code = "ONCEAGAIN",
+            percent = 25,
+            publishShiso = true,
+            publishBranded = false,
+        }, HttpStatusCode.NoContent);
+
+        var secondQuote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4, "ONCEAGAIN"), HttpStatusCode.OK);
+        Assert.Equal(100m, secondQuote.GetProperty("discount").GetDecimal());
+        Assert.Equal("ONCEAGAIN", secondQuote.Text("appliedCouponCode"));
+    }
+
+    private static async Task<bool> ReuseInactiveCodeReadyAsync()
+    {
+        await using var conn = await IntegrationDatabase.OpenAsync();
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            select not exists (
+                select 1
+                from pg_indexes
+                where schemaname = 'public'
+                  and tablename = 'storefront_coupons'
+                  and indexname = 'uq_storefront_coupons_code'
+            )
+            """;
+        return await cmd.ExecuteScalarAsync() is true;
+    }
+
     private static async Task AssertCouponError(HttpClient client, string path, object body, string code)
     {
         var problem = await client.PostExpectingAsync(path, body, HttpStatusCode.BadRequest);

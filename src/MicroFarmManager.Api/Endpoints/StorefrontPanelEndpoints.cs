@@ -523,7 +523,7 @@ public static class StorefrontPanelEndpoints
                     where r.coupon_id = c.id and r.organization_id = c.organization_id) as client_count
             from public.storefront_coupons c
             where c.organization_id = @org_id
-            order by c.code
+            order by c.code, c.created_at desc, c.id desc
             """, connection);
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         var rows = new List<StorefrontCouponDto>();
@@ -668,6 +668,37 @@ public static class StorefrontPanelEndpoints
                 return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
             }
 
+            await using (var lockCmd = EndpointHelpers.Sql(connection, transaction,
+                "select pg_advisory_xact_lock(hashtextextended(@lock_key, 0))"))
+            {
+                lockCmd.Parameters.AddTyped("lock_key", NpgsqlDbType.Text, $"storefront_coupon:{orgId:D}:{code.ToLowerInvariant()}");
+                await lockCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            var today = await FarmTodayAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
+            var savingActive = request.EndsOn is null || request.EndsOn >= today;
+            if (savingActive && id is { } existingId && request.MaxUses is { } maxUses)
+            {
+                await using var usedCmd = EndpointHelpers.Sql(connection, transaction, """
+                    select count(*)::int
+                    from public.storefront_coupon_redemptions
+                    where coupon_id = @id and organization_id = @org_id
+                    """);
+                usedCmd.Parameters.AddTyped("id", NpgsqlDbType.Uuid, existingId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                if (Convert.ToInt32(await usedCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) >= maxUses)
+                {
+                    savingActive = false;
+                }
+            }
+
+            if (savingActive && await ActiveCouponCodeExistsAsync(connection, transaction, orgId, code, today, id, cancellationToken).ConfigureAwait(false))
+            {
+                return Results.Problem(
+                    title: "Already exists",
+                    detail: "This code is already in use.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
             if (id is null)
             {
                 await using var count = EndpointHelpers.Sql(connection, transaction, """
@@ -753,6 +784,51 @@ public static class StorefrontPanelEndpoints
             "select branded_app_status from public.organizations where id = @org_id");
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is "active";
+    }
+
+    private static async Task<DateOnly> FarmTodayAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction,
+            "select timezone from public.organizations where id = @org_id");
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        var zone = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+        return FarmCalendar.Today(zone);
+    }
+
+    private static async Task<bool> ActiveCouponCodeExistsAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        string code,
+        DateOnly today,
+        Guid? excludeId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction, """
+            select exists(
+                select 1
+                from public.storefront_coupons c
+                where c.organization_id = @org_id
+                  and lower(c.code) = lower(@code)
+                  and (@exclude_id is null or c.id <> @exclude_id)
+                  and (c.ends_on is null or c.ends_on >= @today)
+                  and (
+                      c.max_uses is null
+                      or (
+                          select count(*)
+                          from public.storefront_coupon_redemptions r
+                          where r.coupon_id = c.id and r.organization_id = c.organization_id
+                      ) < c.max_uses
+                  )
+            )
+            """);
+        command.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("code", NpgsqlDbType.Varchar, code)
+            .AddTyped("today", NpgsqlDbType.Date, today)
+            .AddTyped("exclude_id", NpgsqlDbType.Uuid, excludeId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
 
     private static async Task<bool> RowExistsAsync(

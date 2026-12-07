@@ -57,7 +57,8 @@ internal static class StorefrontCouponPricing
             return (null, null, 0m);
         }
 
-        var coupon = await LoadAsync(conn, tx, organizationId, scope, normalized, cancellationToken);
+        var hasRedemptions = await TableExistsAsync(conn, tx, cancellationToken);
+        var coupon = await LoadAsync(conn, tx, organizationId, scope, today, normalized, hasRedemptions, cancellationToken);
         if (coupon is null)
         {
             return (EndpointHelpers.Invalid("couponCode", "not_found"), null, 0m);
@@ -85,7 +86,7 @@ internal static class StorefrontCouponPricing
             return (EndpointHelpers.Invalid("couponCode", "payment_method"), null, 0m);
         }
 
-        if (coupon.MaxUses is { } maxUses && await TableExistsAsync(conn, tx, cancellationToken))
+        if (coupon.MaxUses is { } maxUses && hasRedemptions)
         {
             var used = await CountUsesAsync(conn, tx, organizationId, coupon.Id, cancellationToken);
             if (used >= maxUses)
@@ -94,7 +95,7 @@ internal static class StorefrontCouponPricing
             }
         }
 
-        if (coupon.MaxUsesPerUser is { } maxUsesPerUser && await TableExistsAsync(conn, tx, cancellationToken))
+        if (coupon.MaxUsesPerUser is { } maxUsesPerUser && hasRedemptions)
         {
             var usedByUser = await CountUsesByUserAsync(
                 conn, tx, organizationId, coupon.Id, userId, cancellationToken);
@@ -196,20 +197,39 @@ internal static class StorefrontCouponPricing
         NpgsqlTransaction? tx,
         Guid organizationId,
         string scope,
+        DateOnly today,
         string code,
+        bool hasRedemptions,
         CancellationToken cancellationToken)
     {
-        await using var cmd = new NpgsqlCommand("""
-            select id, code, percent, amount, ends_on, customer_eligibility, min_amount,
-                   payment_method, max_discount, max_uses, max_uses_per_user
-            from public.storefront_coupons
-            where organization_id = @org_id
-              and lower(code) = lower(@code)
-              and case when @scope = 'shiso' then publish_shiso else publish_branded end
+        var activePredicate = hasRedemptions
+            ? """
+              (c.ends_on is null or c.ends_on >= @today)
+              and (
+                  c.max_uses is null
+                  or (
+                      select count(*)
+                      from public.storefront_coupon_redemptions r
+                      where r.coupon_id = c.id and r.organization_id = c.organization_id
+                  ) < c.max_uses
+              )
+              """
+            : "(c.ends_on is null or c.ends_on >= @today)";
+
+        await using var cmd = new NpgsqlCommand($"""
+            select c.id, c.code, c.percent, c.amount, c.ends_on, c.customer_eligibility, c.min_amount,
+                   c.payment_method, c.max_discount, c.max_uses, c.max_uses_per_user
+            from public.storefront_coupons c
+            where c.organization_id = @org_id
+              and lower(c.code) = lower(@code)
+              and case when @scope = 'shiso' then c.publish_shiso else c.publish_branded end
+            order by ({activePredicate}) desc, c.created_at desc, c.id desc
+            limit 1
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("code", code);
         cmd.Parameters.AddWithValue("scope", scope);
+        cmd.Parameters.AddWithValue("today", today);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
