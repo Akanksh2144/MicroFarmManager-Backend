@@ -942,10 +942,11 @@ public static class DeliveryEndpoints
 
     private static async Task<StopState?> LoadStopAsync(NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
     {
-        await using var command = dataSource.CreateCommand("""
+        await using var command = dataSource.CreateCommand($"""
             select facility_id, status::text, order_number, assigned_driver_user_id, target_delivery_date
-            from public.sales_orders
+            from public.sales_orders o
             where id = @id and organization_id = @org_id
+            {DeliveryStopFilters.NotAwaitingPrepaid}
             """);
         command.Parameters.AddWithValue("id", orderId);
         command.Parameters.AddWithValue("org_id", orgId);

@@ -213,7 +213,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task PrepaidStopShowsOnlyAfterConfirmAndOnlyOnThatDate()
+    public async Task PrepaidStopsShowOnAllFourScheduledDatesAfterConfirmation()
     {
         var shop = await ShopAsync("app-board", "shiso");
         using var client = shop.Client;
@@ -291,11 +291,60 @@ public sealed class AppCheckoutTests(ApiFactory factory)
                 row => row.GetProperty("id").GetGuid() == orderId);
         }
 
-        var onDeliveryDay = await shop.Farm.Client.GetExpectingOkAsync(
-            $"/api/v1/deliveries?date={monday:yyyy-MM-dd}");
-        Assert.Contains(
-            onDeliveryDay.EnumerateArray(),
-            row => row.GetProperty("id").GetGuid() == orderId);
+        var stopIds = new List<Guid>();
+        for (var number = 1; number <= 4; number++)
+        {
+            var day = monday.AddDays((number - 1) * 7);
+            var deliveryId = await IntegrationDatabase.ScalarAsync<Guid>("""
+                select id from public.sales_orders
+                where subscription_delivery_purchase_id = @id and subscription_delivery_number = @number
+                """, ("id", purchaseId), ("number", number));
+            stopIds.Add(deliveryId);
+            var board = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+            Assert.Contains(board.EnumerateArray(), row => row.Id() == deliveryId);
+            Assert.DoesNotContain(board.EnumerateArray(), row => row.Id() == orderId);
+        }
+
+        var scheduled = monday.AddDays(21);
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.customer_subscription_purchases set next_delivery_date = @next where id = @id
+            """, ("next", scheduled), ("id", purchaseId));
+
+        async Task ChangeScheduleAsync(string action)
+        {
+            await client.PostExpectingAsync($"/api/v1/app/subscriptions/{purchaseId}",
+                new { scope = "shiso", action }, HttpStatusCode.OK);
+        }
+
+        await ChangeScheduleAsync("skip");
+        var skippedBoard = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={scheduled:yyyy-MM-dd}");
+        Assert.DoesNotContain(skippedBoard.EnumerateArray(), row => stopIds.Contains(row.Id()));
+        var replacement = scheduled.AddDays(28);
+        var replacementBoard = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={replacement:yyyy-MM-dd}");
+        Assert.Contains(replacementBoard.EnumerateArray(), row => row.Id() == stopIds[3]);
+
+        await ChangeScheduleAsync("pause");
+        var pausedBoard = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={replacement:yyyy-MM-dd}");
+        Assert.DoesNotContain(pausedBoard.EnumerateArray(), row => stopIds.Contains(row.Id()));
+        await ChangeScheduleAsync("resume");
+        var resumedBoard = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={replacement:yyyy-MM-dd}");
+        Assert.Contains(resumedBoard.EnumerateArray(), row => row.Id() == stopIds[3]);
+
+        foreach (var stopId in stopIds)
+        {
+            await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{stopId}/status",
+                new { status = "in_preparation" }, HttpStatusCode.OK);
+            await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{stopId}/status",
+                new { status = "packed" }, HttpStatusCode.OK);
+            await shop.Farm.Client.PostExpectingAsync($"/api/v1/deliveries/{stopId}/deliver",
+                new { }, HttpStatusCode.NoContent);
+        }
+        await shop.Farm.Client.PostExpectingAsync($"/api/v1/deliveries/{stopIds[0]}/deliver",
+            new { }, HttpStatusCode.NoContent);
+        Assert.True(await IntegrationDatabase.ScalarAsync<bool>("""
+            select status = 'completed' and boxes_done = 4 and next_delivery_date is null
+            from public.customer_subscription_purchases where id = @id
+            """, purchaseId));
     }
 
     [IntegrationFact]
@@ -378,9 +427,13 @@ public sealed class AppCheckoutTests(ApiFactory factory)
 
         var onDeliveryDay = await shop.Farm.Client.GetExpectingOkAsync(
             $"/api/v1/deliveries?date={monday:yyyy-MM-dd}");
+        var firstDeliveryId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            select id from public.sales_orders
+            where subscription_delivery_purchase_id = @id and subscription_delivery_number = 1
+            """, firstPurchaseId);
         Assert.Contains(
             onDeliveryDay.EnumerateArray(),
-            row => row.GetProperty("id").GetGuid() == orderId);
+            row => row.GetProperty("id").GetGuid() == firstDeliveryId);
     }
 
     [IntegrationFact]
@@ -565,7 +618,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         var orderId = placed.GetProperty("orderId").GetGuid();
         var razorpayOrderId = placed.GetProperty("payment").Text("razorpayOrderId");
         var paid = factory.Razorpay.PayOrder(razorpayOrderId);
-        await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        var settled = await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
         {
             razorpayOrderId,
             razorpayPaymentId = paid.Id,
@@ -596,11 +649,20 @@ public sealed class AppCheckoutTests(ApiFactory factory)
                 row => row.GetProperty("id").GetGuid() == orderId);
         }
 
+        var purchaseId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.branded_subscription_purchases where sales_order_id = @id", orderId);
+        Assert.Equal(4L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_orders where subscription_delivery_purchase_id = @id", purchaseId));
+
         var boardFirst = await shop.Farm.Client.GetExpectingOkAsync(
             $"/api/v1/deliveries?date={firstDate:yyyy-MM-dd}");
+        var firstDeliveryId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            select id from public.sales_orders
+            where subscription_delivery_purchase_id = @id and subscription_delivery_number = 1
+            """, purchaseId);
         Assert.Contains(
             boardFirst.EnumerateArray(),
-            row => row.GetProperty("id").GetGuid() == orderId);
+            row => row.GetProperty("id").GetGuid() == firstDeliveryId);
     }
 
     [IntegrationFact]
