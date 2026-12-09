@@ -166,6 +166,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         Assert.Equal(800m, placed.GetProperty("subtotal").GetDecimal());
         Assert.Equal(25m, placed.GetProperty("deliveryFee").GetDecimal());
         Assert.Equal(825m, placed.GetProperty("total").GetDecimal());
+        Assert.Empty(placed.GetProperty("subscriptionConfirmations").EnumerateArray());
         Assert.Equal(82500L, placed.GetProperty("payment").GetProperty("amountMinor").GetInt64());
         Assert.Equal("awaiting_payment", await IntegrationDatabase.ScalarAsync<string>(
             "select status from public.customer_subscription_purchases where sales_order_id = @id", orderId));
@@ -182,6 +183,9 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             razorpayPaymentId = paid.Id,
             razorpaySignature = Sign(razorpayOrderId, paid.Id, FakeRazorpayClient.ValidSecret),
         }, HttpStatusCode.OK);
+        var confirmation = Assert.Single(settled.GetProperty("subscriptionConfirmations").EnumerateArray());
+        Assert.Equal("awaiting_confirmation", confirmation.Text("status"));
+        Assert.Equal(JsonValueKind.Null, confirmation.GetProperty("firstDeliveryDate").ValueKind);
         Assert.Equal("paid", settled.Text("paymentStatus"));
         Assert.Equal("awaiting_confirmation", await IntegrationDatabase.ScalarAsync<string>(
             "select status from public.customer_subscription_purchases where sales_order_id = @id", orderId));
@@ -572,6 +576,10 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             "select status from public.branded_subscription_purchases where sales_order_id = @id", orderId));
         var firstDate = await IntegrationDatabase.ScalarAsync<DateOnly>(
             "select first_delivery_date from public.branded_subscription_purchases where sales_order_id = @id", orderId);
+        var confirmation = Assert.Single(settled.GetProperty("subscriptionConfirmations").EnumerateArray());
+        Assert.Equal(planId, confirmation.GetProperty("planId").GetGuid());
+        Assert.Equal("active", confirmation.Text("status"));
+        Assert.Equal(firstDate, confirmation.GetProperty("firstDeliveryDate").Deserialize<DateOnly>());
         Assert.Equal(DayOfWeek.Monday, firstDate.DayOfWeek);
         Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
             "select confirmed_at is null from public.branded_subscription_purchases where sales_order_id = @id", orderId));
