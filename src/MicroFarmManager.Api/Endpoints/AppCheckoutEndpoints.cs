@@ -28,6 +28,8 @@ public static partial class AppCheckoutEndpoints
     {
         var group = app.MapGroup("/api/v1/app").RequireAuthorization();
         group.MapGet("/{organizationId:guid}/shop", ShopAsync).WithName("AppShop");
+        group.MapGet("/{organizationId:guid}/delivery-serviceability", DeliveryServiceabilityAsync)
+            .WithName("AppDeliveryServiceability");
         group.MapPost("/quote", QuoteAsync).WithName("AppQuote");
         group.MapPost("/checkout", CheckoutAsync).WithName("AppCheckout");
         group.MapPost("/prepaid-quote", PrepaidQuoteAsync).WithName("AppPrepaidQuote");
@@ -163,6 +165,53 @@ public static partial class AppCheckoutEndpoints
         command.Parameters.AddWithValue("org_id", organizationId);
         command.Parameters.AddWithValue("day", deliveryDate);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task<IResult> DeliveryServiceabilityAsync(
+        Guid organizationId,
+        [FromQuery] string? scope,
+        [FromQuery] string? pincode,
+        ClaimsPrincipal user,
+        HttpResponse response,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        response.Headers.CacheControl = "no-store";
+
+        if (OrganizationAuthorization.CallerId(user) is not { } userId)
+        {
+            return Results.Unauthorized();
+        }
+
+        if (NormalizeScope(scope) != "branded")
+        {
+            return EndpointHelpers.Invalid("scope", "Scope must be branded.");
+        }
+
+        var postalCode = pincode?.Trim();
+        if (postalCode is not { Length: 6 } || !postalCode.All(char.IsAsciiDigit))
+        {
+            return EndpointHelpers.Invalid("pincode", "Enter a six-digit pincode.");
+        }
+
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        if (await LoadFarmAsync(conn, organizationId, cancellationToken) is not { } farm)
+        {
+            return MissingFarm();
+        }
+
+        if (farm.BrandedStatus != "active")
+        {
+            return NotInApp();
+        }
+
+        if (await LoadPersonAsync(conn, userId, "branded", organizationId, cancellationToken) is null)
+        {
+            return await PersonErrorAsync(conn, userId, cancellationToken, "checking delivery coverage");
+        }
+
+        var zoneId = await BuyerAccess.MatchZoneAsync(conn, null, organizationId, postalCode, cancellationToken);
+        return Results.Ok(new { serviceable = zoneId.HasValue });
     }
 
     private static async Task<IResult> ShopAsync(
@@ -2411,17 +2460,21 @@ public static partial class AppCheckoutEndpoints
         return new Person(name!, phone!, email);
     }
 
-    private static async Task<IResult> PersonErrorAsync(NpgsqlConnection conn, Guid userId, CancellationToken cancellationToken)
+    private static async Task<IResult> PersonErrorAsync(
+        NpgsqlConnection conn, Guid userId, CancellationToken cancellationToken, string activity = "ordering")
     {
         await using var cmd = new NpgsqlCommand("select 1 from public.shiso_customers where user_id = @id", conn);
         cmd.Parameters.AddWithValue("id", userId);
         if (await cmd.ExecuteScalarAsync(cancellationToken) is null)
         {
-            return Conflict("Add your name and mobile before ordering.");
+            var detail = $"Add your name and mobile before {activity}.";
+            return activity == "ordering"
+                ? Conflict(detail)
+                : Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Profile required");
         }
 
         return Results.Problem(
-            "Join this app before ordering.",
+            $"Join this app before {activity}.",
             statusCode: StatusCodes.Status403Forbidden,
             title: "Not in this app");
     }
