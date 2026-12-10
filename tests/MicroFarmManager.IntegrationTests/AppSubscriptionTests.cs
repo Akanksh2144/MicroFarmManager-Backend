@@ -116,6 +116,10 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
         Assert.Equal(2, sub.GetProperty("ordersPending").GetInt32());
         Assert.Equal("2026-06-15", sub.GetProperty("nextDeliveryDate").GetString());
         Assert.True(sub.TryGetProperty("skipCutoffAt", out _));
+        Assert.Equal("44 Farm Lane", sub.GetProperty("deliveryAddress").GetProperty("line1").GetString());
+        Assert.Equal("Near market", sub.GetProperty("deliveryAddress").GetProperty("line2").GetString());
+        Assert.Equal("Bengaluru", sub.GetProperty("deliveryAddress").GetProperty("city").GetString());
+        Assert.Equal("560002", sub.GetProperty("deliveryAddress").GetProperty("postalCode").GetString());
 
         var deliveries = sub.GetProperty("deliveries");
         Assert.Equal(4, deliveries.GetArrayLength());
@@ -140,6 +144,7 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
             HttpStatusCode.OK);
         Assert.Equal("paused", paused.Text("status"));
         Assert.Equal(2, paused.GetProperty("ordersDelivered").GetInt32());
+        Assert.Equal("44 Farm Lane", paused.GetProperty("deliveryAddress").GetProperty("line1").GetString());
 
         var pausedList = await client.GetExpectingOkAsync(
             $"/api/v1/app/subscriptions?scope=branded&organizationId={farm.OrganizationId:D}");

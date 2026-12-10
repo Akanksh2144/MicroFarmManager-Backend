@@ -321,6 +321,12 @@ public sealed class AppCheckoutTests(ApiFactory factory)
                 new { scope = "shiso", action }, HttpStatusCode.OK);
         }
 
+        var shisoPlans = await client.GetExpectingOkAsync("/api/v1/app/subscriptions?scope=shiso");
+        var shisoPlan = shisoPlans.GetProperty("farms").EnumerateArray()
+            .Single(f => f.GetProperty("organizationId").GetGuid() == shop.Farm.OrganizationId)
+            .GetProperty("subscriptions")[0];
+        Assert.Equal("12 Lake Road", shisoPlan.GetProperty("deliveryAddress").Text("line1"));
+
         await ChangeScheduleAsync("skip");
         var skippedBoard = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={scheduled:yyyy-MM-dd}");
         Assert.DoesNotContain(skippedBoard.EnumerateArray(), row => stopIds.Contains(row.Id()));
@@ -706,6 +712,76 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         Assert.DoesNotContain(
             afterResume.GetProperty("deliveries").EnumerateArray(),
             d => d.GetProperty("status").GetString() == "paused");
+    }
+
+    [IntegrationFact]
+    public async Task PlanCardKeepsTheOrderAddressAfterSavedAddressesAreDeleted()
+    {
+        var shop = await ShopAsync("app-plan-address", "branded");
+        using var client = shop.Client;
+        var planId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Address month', 100, 4, 999, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.customer_subscription_settings (
+                organization_id, approval_required, delivery_days_mode, delivery_weekdays)
+            values (@id, false, 'farm_assigns', array[1]::smallint[])
+            """, ("id", shop.Farm.OrganizationId));
+        var connected = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/integrations/razorpay",
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.Created);
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        var razorpayOrderId = placed.GetProperty("payment").Text("razorpayOrderId");
+        var paid = factory.Razorpay.PayOrder(razorpayOrderId);
+        await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = paid.Id,
+            razorpaySignature = Sign(razorpayOrderId, paid.Id, FakeRazorpayClient.ValidSecret),
+        }, HttpStatusCode.OK);
+        var purchaseId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.branded_subscription_purchases where sales_order_id = @id", orderId);
+
+        var listUrl = $"/api/v1/app/subscriptions?scope=branded&organizationId={shop.Farm.OrganizationId:D}";
+        var before = await client.GetExpectingOkAsync(listUrl);
+        var ordered = Assert.Single(before.GetProperty("subscriptions").EnumerateArray()).GetProperty("deliveryAddress");
+        Assert.Equal("12 Lake Road", ordered.Text("line1"));
+        Assert.Equal("Bengaluru", ordered.Text("city"));
+        Assert.Equal("560001", ordered.Text("postalCode"));
+
+        // The household deletes every saved address and the farm's customer record moves elsewhere.
+        await IntegrationDatabase.ExecuteAsync("""
+            delete from public.app_customer_address_defaults where address_id = @address;
+            delete from public.app_customer_addresses where id = @address;
+            update public.customers
+               set delivery_address_line1 = '99 Other Street', delivery_postal_code = '560099'
+             where id = (select customer_id from public.branded_subscription_purchases where id = @purchase);
+            """, ("address", shop.AddressId), ("purchase", purchaseId));
+
+        var after = await client.GetExpectingOkAsync(listUrl);
+        var kept = Assert.Single(after.GetProperty("subscriptions").EnumerateArray()).GetProperty("deliveryAddress");
+        Assert.Equal("12 Lake Road", kept.Text("line1"));
+        Assert.Equal("560001", kept.Text("postalCode"));
+
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.branded_subscription_purchases
+               set next_delivery_date = (current_date + 21)
+             where id = @id
+            """, ("id", purchaseId));
+        var paused = await client.PostExpectingAsync(
+            $"/api/v1/app/subscriptions/{purchaseId}",
+            new { scope = "branded", organizationId = shop.Farm.OrganizationId, action = "pause" },
+            HttpStatusCode.OK);
+        Assert.Equal("12 Lake Road", paused.GetProperty("deliveryAddress").Text("line1"));
     }
 
     [IntegrationFact]
