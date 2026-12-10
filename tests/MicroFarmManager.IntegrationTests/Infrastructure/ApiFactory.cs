@@ -66,6 +66,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("Supabase:Url", SupabaseUrl);
         builder.UseSetting("Supabase:JwtSecret", JwtSecret);
         builder.UseSetting("Cors:AllowedOrigins:0", "http://localhost:3000");
+        builder.UseSetting("AppDirectory:CacheSeconds", "0");
         builder.UseSetting(SecretBox.ConfigurationKey, EncryptionKey);
         builder.UseSetting("Integrations:PublicBaseUrl", "https://api.integration.test");
         builder.UseSetting("Shopify:AppClientId", ShopifyAppClientId);

@@ -619,6 +619,9 @@ public sealed class AppCouponTests(ApiFactory factory)
                 ("id", farm.OrganizationId));
         }
 
+        // Checkout only delivers to a pincode the farm has a delivery area for.
+        await farm.AddDeliveryAreaAsync("560001");
+
         var email = $"coupon-{Guid.NewGuid():N}@example.com";
         var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
         var phone = $"+919{Random.Shared.NextInt64(0, 1_000_000_000):000000000}";

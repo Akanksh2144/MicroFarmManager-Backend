@@ -12,6 +12,7 @@ internal static class ApiHardening
     private static readonly PathString SwaggerUiPath = new("/swagger");
     private static readonly PathString OpenApiPath = new("/openapi");
     private static readonly PathString StreamPath = new("/api/v1/realtime/stream");
+    private static readonly PathString DirectoryPath = new("/api/v1/app/farms");
     private const string LockedDownContentSecurityPolicy = "default-src 'none'; frame-ancestors 'none'";
     private const string SwaggerUiContentSecurityPolicy =
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
@@ -35,6 +36,7 @@ internal static class ApiHardening
         var webhooksPerMinute = Math.Max(1, section.GetValue("WebhooksPerMinute", 600));
         var mcpCallsPerMinute = Math.Max(1, section.GetValue("McpCallsPerMinute", 60));
         var calendarFetchesPerMinute = Math.Max(1, section.GetValue("CalendarFetchesPerMinute", 12));
+        var directorySearchesPerMinute = Math.Max(1, section.GetValue("DirectorySearchesPerMinute", 30));
 
         return services.AddRateLimiter(options =>
         {
@@ -90,6 +92,18 @@ internal static class ApiHardening
                     {
                         TokenLimit = calendarFetchesPerMinute,
                         TokensPerPeriod = Math.Max(1, calendarFetchesPerMinute / 6),
+                        ReplenishmentPeriod = TimeSpan.FromSeconds(10),
+                        AutoReplenishment = true,
+                        QueueLimit = 0,
+                    });
+                }
+
+                if (context.Request.Path.StartsWithSegments(DirectoryPath))
+                {
+                    return RateLimitPartition.GetTokenBucketLimiter($"directory:{caller}", _ => new TokenBucketRateLimiterOptions
+                    {
+                        TokenLimit = directorySearchesPerMinute,
+                        TokensPerPeriod = Math.Max(1, directorySearchesPerMinute / 6),
                         ReplenishmentPeriod = TimeSpan.FromSeconds(10),
                         AutoReplenishment = true,
                         QueueLimit = 0,

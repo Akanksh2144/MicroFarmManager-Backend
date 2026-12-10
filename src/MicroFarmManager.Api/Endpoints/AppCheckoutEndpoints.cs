@@ -27,6 +27,7 @@ public static partial class AppCheckoutEndpoints
     public static IEndpointRouteBuilder MapAppCheckoutEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/app").RequireAuthorization();
+        group.MapGet("/farms", ListFarmsAsync).WithName("AppListFarms");
         group.MapGet("/{organizationId:guid}/shop", ShopAsync).WithName("AppShop");
         group.MapGet("/{organizationId:guid}/delivery-serviceability", DeliveryServiceabilityAsync)
             .WithName("AppDeliveryServiceability");
@@ -188,9 +189,9 @@ public static partial class AppCheckoutEndpoints
             return Results.Unauthorized();
         }
 
-        if (NormalizeScope(scope) != "branded")
+        if (NormalizeScope(scope) is not { } appScope)
         {
-            return EndpointHelpers.Invalid("scope", "Scope must be branded.");
+            return EndpointHelpers.Invalid("scope", "Scope must be shiso or branded.");
         }
 
         var postalCode = pincode?.Trim();
@@ -205,18 +206,35 @@ public static partial class AppCheckoutEndpoints
             return MissingFarm();
         }
 
-        if (farm.BrandedStatus != "active")
+        if (appScope == "branded" && farm.BrandedStatus != "active")
         {
             return NotInApp();
         }
 
-        if (await LoadPersonAsync(conn, userId, "branded", organizationId, cancellationToken) is null)
+        // Shiso is one shared account; a farm app joins per farm.
+        if (await LoadPersonAsync(conn, userId, appScope, organizationId, cancellationToken) is null)
         {
             return await PersonErrorAsync(conn, userId, cancellationToken, "checking delivery coverage");
         }
 
-        var zoneId = await BuyerAccess.MatchZoneAsync(conn, null, organizationId, postalCode, cancellationToken);
-        return Results.Ok(new { serviceable = zoneId.HasValue });
+        var coverage = await AppDeliveryCoverage.CheckAsync(
+            conn, null, organizationId, postalCode, requireShisoListing: appScope == "shiso", cancellationToken);
+        if (coverage.Zone is not { } zone)
+        {
+            return Results.Ok(new { serviceable = false, reason = coverage.Reason });
+        }
+
+        return Results.Ok(new
+        {
+            serviceable = true,
+            zone = new
+            {
+                name = zone.Name,
+                deliveryDays = zone.DeliveryDays,
+                cutoffDaysBefore = zone.CutoffDaysBefore,
+                cutoffTime = zone.CutoffText,
+            },
+        });
     }
 
     private static async Task<IResult> ListCouponsAsync(
@@ -412,6 +430,12 @@ public static partial class AppCheckoutEndpoints
             return Conflict("Pick today or a later delivery day.");
         }
 
+        if (await AppDeliveryCoverage.RequireAsync(
+                conn, farm.Id, farm.Name, quoteAddress.Pincode, request.DeliveryDate, null, cancellationToken) is { } undeliverable)
+        {
+            return undeliverable;
+        }
+
         var priced = await PriceBasketAsync(
             conn, farm, scope, userId, request.Lines!, quoteAddress, request.CouponCode, paymentMethod: null, cancellationToken);
         if (priced.Error is not null)
@@ -478,6 +502,12 @@ public static partial class AppCheckoutEndpoints
         if (request.DeliveryDate < farm.Today)
         {
             return Conflict("Pick today or a later delivery day.");
+        }
+
+        if (await AppDeliveryCoverage.RequireAsync(
+                conn, farm.Id, farm.Name, address.Pincode, request.DeliveryDate, null, cancellationToken) is { } undeliverable)
+        {
+            return undeliverable;
         }
 
         var priced = await PriceBasketAsync(
@@ -776,6 +806,12 @@ public static partial class AppCheckoutEndpoints
         if (await LoadAddressAsync(conn, userId, addressId, cancellationToken) is not { } address)
         {
             return (Conflict("Choose one of your saved places."), null, null, null, null, null, null);
+        }
+
+        if (await AppDeliveryCoverage.RequireAsync(
+                conn, farm.Id, farm.Name, address.Pincode, null, deliveryWeekday, cancellationToken) is { } undeliverable)
+        {
+            return (undeliverable, null, null, null, null, null, null);
         }
 
         if (requireGateway && (!await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken) || !farm.OnlineFlag))

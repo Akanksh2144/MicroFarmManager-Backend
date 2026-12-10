@@ -824,6 +824,89 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             "select status::text from public.sales_orders where id = @id", cancelledId));
     }
 
+    [IntegrationFact]
+    public async Task QuoteAndCheckoutRefuseAnAddressTheFarmDoesNotDeliverTo()
+    {
+        var shop = await ShopAsync("app-cover", "shiso");
+        using var client = shop.Client;
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4), HttpStatusCode.OK);
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.app_customer_addresses set pincode = '560099' where id = @id", ("id", shop.AddressId));
+        var quote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4), HttpStatusCode.Conflict);
+        Assert.Equal("Not delivered here", quote.Text("title"));
+        Assert.Equal("pincode_not_covered", quote.Text("code"));
+        Assert.Contains("does not deliver to 560099", quote.Text("detail"), StringComparison.Ordinal);
+
+        var checkout = await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, 4, "cod", Guid.NewGuid()), HttpStatusCode.Conflict);
+        Assert.Equal("pincode_not_covered", checkout.Text("code"));
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_orders where organization_id = @id", shop.Farm.OrganizationId));
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.app_customer_addresses set pincode = '560001' where id = @id", ("id", shop.AddressId));
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.delivery_zones set is_active = false where organization_id = @id", ("id", shop.Farm.OrganizationId));
+        var inactive = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4), HttpStatusCode.Conflict);
+        Assert.Equal("no_delivery_areas", inactive.Text("code"));
+    }
+
+    [IntegrationFact]
+    public async Task QuoteAndCheckoutRefuseADayTheAreaDoesNotDeliverOnOrAfterItsCutoff()
+    {
+        var shop = await ShopAsync("app-days", "shiso");
+        using var client = shop.Client;
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+
+        var otherDay = (short)(((int)day.DayOfWeek + 1) % 7);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.delivery_zones set delivery_days = array[@d]::smallint[] where organization_id = @id",
+            ("d", otherDay), ("id", shop.Farm.OrganizationId));
+        var wrongDay = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4), HttpStatusCode.Conflict);
+        Assert.Equal("delivery_day_not_available", wrongDay.Text("code"));
+        var checkout = await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, 4, "cod", Guid.NewGuid()), HttpStatusCode.Conflict);
+        Assert.Equal("delivery_day_not_available", checkout.Text("code"));
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.delivery_zones set delivery_days = '{}', cutoff_days_before = 7 where organization_id = @id",
+            ("id", shop.Farm.OrganizationId));
+        var closed = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4), HttpStatusCode.Conflict);
+        Assert.Equal("delivery_day_not_available", closed.Text("code"));
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.delivery_zones set delivery_days = array[@d]::smallint[], cutoff_days_before = 0 where organization_id = @id",
+            ("d", (short)day.DayOfWeek), ("id", shop.Farm.OrganizationId));
+        await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4), HttpStatusCode.OK);
+    }
+
+    [IntegrationFact]
+    public async Task PrepaidCardRefusesAnAddressTheFarmDoesNotDeliverTo()
+    {
+        var shop = await ShopAsync("app-card-cover", "branded");
+        using var client = shop.Client;
+        var planId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Single month', 100, 4, 999, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-quote", PrepaidPlans(shop, [(planId, 1)]), HttpStatusCode.OK);
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.app_customer_addresses set pincode = '560099' where id = @id", ("id", shop.AddressId));
+        var quote = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-quote", PrepaidPlans(shop, [(planId, 1)]), HttpStatusCode.Conflict);
+        Assert.Equal("Not delivered here", quote.Text("title"));
+        Assert.Equal("pincode_not_covered", quote.Text("code"));
+        var checkout = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.Conflict);
+        Assert.Equal("pincode_not_covered", checkout.Text("code"));
+    }
+
     private async Task<Shop> ShopAsync(string label, string scope)
     {
         var farm = await factory.CreateFarmAsync(label);
@@ -846,6 +929,9 @@ public sealed class AppCheckoutTests(ApiFactory factory)
                 "update public.organizations set branded_app_status = 'active' where id = @id",
                 ("id", farm.OrganizationId));
         }
+
+        // Checkout only delivers to a pincode the farm has a delivery area for.
+        await farm.AddDeliveryAreaAsync("560001");
 
         var email = $"house-{Guid.NewGuid():N}@example.com";
         var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
