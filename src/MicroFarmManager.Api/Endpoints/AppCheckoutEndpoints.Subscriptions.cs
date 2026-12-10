@@ -315,7 +315,8 @@ public static partial class AppCheckoutEndpoints
             remaining,
             nextDeliveryDate,
             cutoffAt,
-            deliveries);
+            deliveries,
+            purchase.DeliveryAddress);
     }
 
     private static IReadOnlyList<DateOnly> BuildUpcomingDates(
@@ -708,7 +709,7 @@ public static partial class AppCheckoutEndpoints
         var rows = new List<PurchaseRow>();
         var includeCards = await PurchaseTableExistsAsync(conn, null, cancellationToken);
         var cardSql = includeCards
-            ? """
+            ? $$"""
               union all
               select
                   p.id,
@@ -725,10 +726,12 @@ public static partial class AppCheckoutEndpoints
                   array(select o.target_delivery_date from public.sales_orders o
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'card'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
-                    order by o.target_delivery_date)
+                    order by o.target_delivery_date),
+                  addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
               from public.customer_subscription_purchases p
               left join public.customer_subscription_variants v
                   on v.id = p.variant_id and v.organization_id = p.organization_id
+              {{DeliveryAddressJoin}}
               where p.organization_id = @org_id
                 and p.customer_id = @customer_id
                 and p.status in ('active', 'paused')
@@ -740,7 +743,8 @@ public static partial class AppCheckoutEndpoints
         await using var cmd = new NpgsqlCommand($"""
             select
                 id, plan_name, status, boxes_done, boxes_total, box_size_grams,
-                first_delivery_date, next_delivery_date, delivery_weekday, varieties, skipped_dates, recorded_deliveries
+                first_delivery_date, next_delivery_date, delivery_weekday, varieties, skipped_dates, recorded_deliveries,
+                delivery_line1, delivery_line2, delivery_city, delivery_postal
             from (
                 select
                     p.id,
@@ -757,9 +761,11 @@ public static partial class AppCheckoutEndpoints
                     array(select o.target_delivery_date from public.sales_orders o
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'branded'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
-                    order by o.target_delivery_date) as recorded_deliveries
+                    order by o.target_delivery_date) as recorded_deliveries,
+                    addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
                 from public.branded_subscription_purchases p
                 join public.branded_subscription_plans pl on pl.id = p.plan_id
+                {DeliveryAddressJoin}
                 where p.organization_id = @org_id
                   and p.customer_id = @customer_id
                   and p.status in ('active', 'paused')
@@ -799,7 +805,8 @@ public static partial class AppCheckoutEndpoints
             varieties,
             skipped,
             "branded",
-            reader.GetFieldValue<DateOnly[]>(11));
+            reader.GetFieldValue<DateOnly[]>(11),
+            ReadDeliveryAddress(reader, 12));
     }
 
     private static async Task<Guid?> FindPurchaseOrganizationAsync(
@@ -832,7 +839,7 @@ public static partial class AppCheckoutEndpoints
         Guid customerId,
         CancellationToken cancellationToken)
     {
-        await using (var branded = new NpgsqlCommand("""
+        await using (var branded = new NpgsqlCommand($$"""
             select
                 p.id, pl.name, p.status, p.boxes_done, p.boxes_total, p.box_size_grams,
                 p.first_delivery_date, p.next_delivery_date, p.delivery_weekday, p.varieties,
@@ -840,9 +847,11 @@ public static partial class AppCheckoutEndpoints
                 array(select o.target_delivery_date from public.sales_orders o
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'branded'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
-                    order by o.target_delivery_date)
+                    order by o.target_delivery_date),
+                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
             from public.branded_subscription_purchases p
             join public.branded_subscription_plans pl on pl.id = p.plan_id
+            {{DeliveryAddressJoin}}
             where p.id = @id
               and p.organization_id = @org_id
               and p.customer_id = @customer_id
@@ -864,7 +873,7 @@ public static partial class AppCheckoutEndpoints
             return null;
         }
 
-        await using var card = new NpgsqlCommand("""
+        await using var card = new NpgsqlCommand($$"""
             select
                 p.id, coalesce(v.name, 'Prepaid plan'), p.status, p.boxes_done, p.boxes_total, p.box_size_grams,
                 p.first_delivery_date, p.next_delivery_date, p.delivery_weekday, p.varieties,
@@ -872,10 +881,12 @@ public static partial class AppCheckoutEndpoints
                 array(select o.target_delivery_date from public.sales_orders o
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'card'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
-                    order by o.target_delivery_date)
+                    order by o.target_delivery_date),
+                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
             from public.customer_subscription_purchases p
             left join public.customer_subscription_variants v
                 on v.id = p.variant_id and v.organization_id = p.organization_id
+            {{DeliveryAddressJoin}}
             where p.id = @id
               and p.organization_id = @org_id
               and p.customer_id = @customer_id
@@ -910,7 +921,8 @@ public static partial class AppCheckoutEndpoints
             varieties,
             skipped,
             reader.GetString(11),
-            reader.GetFieldValue<DateOnly[]>(12));
+            reader.GetFieldValue<DateOnly[]>(12),
+            ReadDeliveryAddress(reader, 13));
     }
 
     private static async Task SetPurchaseStatusAsync(
@@ -1026,7 +1038,55 @@ public static partial class AppCheckoutEndpoints
         IReadOnlyList<string> Varieties,
         IReadOnlyList<DateOnly> SkippedDates,
         string Source,
-        IReadOnlyList<DateOnly> RecordedDeliveries);
+        IReadOnlyList<DateOnly> RecordedDeliveries,
+        AppSubscriptionAddress? DeliveryAddress);
+
+    /// <summary>
+    /// The address this plan was ordered to: the street copied onto its checkout
+    /// order, else the farm customer's street for plans the farm added without one.
+    /// Saved app addresses are not read, so deleting them does not clear it.
+    /// Exposes <c>delivery_line1</c>, <c>delivery_line2</c>, <c>delivery_city</c>, <c>delivery_postal</c>.
+    /// </summary>
+    private const string DeliveryAddressJoin = """
+        left join lateral (
+            select a.line1 as delivery_line1, a.line2 as delivery_line2,
+                   a.city as delivery_city, a.postal as delivery_postal
+            from (
+                select so.delivery_address_line1 as line1, so.delivery_address_line2 as line2,
+                       so.delivery_city as city, so.delivery_postal_code as postal, 0 as rank
+                from public.sales_orders so
+                where so.id = p.sales_order_id
+                  and so.organization_id = p.organization_id
+                  and nullif(btrim(so.delivery_address_line1), '') is not null
+                union all
+                select c.delivery_address_line1, c.delivery_address_line2,
+                       c.delivery_city, c.delivery_postal_code, 1
+                from public.customers c
+                where c.id = p.customer_id
+                  and c.organization_id = p.organization_id
+                  and nullif(btrim(c.delivery_address_line1), '') is not null
+            ) a
+            order by a.rank
+            limit 1
+        ) addr on true
+        """;
+
+    private static AppSubscriptionAddress? ReadDeliveryAddress(NpgsqlDataReader reader, int first)
+    {
+        if (reader.IsDBNull(first))
+        {
+            return null;
+        }
+
+        static string? Text(NpgsqlDataReader r, int i) =>
+            r.IsDBNull(i) ? null : r.GetString(i).Trim() is { Length: > 0 } s ? s : null;
+
+        return new AppSubscriptionAddress(
+            reader.GetString(first).Trim(),
+            Text(reader, first + 1),
+            Text(reader, first + 2) ?? string.Empty,
+            Text(reader, first + 3) ?? string.Empty);
+    }
 }
 
 public sealed record AppSubscriptionActionRequest(
@@ -1059,7 +1119,8 @@ public sealed record AppSubscriptionDto(
     int OrdersPending,
     DateOnly? NextDeliveryDate,
     DateTimeOffset? SkipCutoffAt,
-    IReadOnlyList<AppSubscriptionDelivery> Deliveries);
+    IReadOnlyList<AppSubscriptionDelivery> Deliveries,
+    AppSubscriptionAddress? DeliveryAddress);
 
 public sealed record AppSubscriptionDelivery(
     DateOnly Date,
