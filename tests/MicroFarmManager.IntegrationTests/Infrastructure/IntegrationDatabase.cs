@@ -46,6 +46,24 @@ public static class IntegrationDatabase
         return userId;
     }
 
+    /// <summary>A login made with an SMS code: the phone is confirmed, there is no email.</summary>
+    public static async Task<Guid> CreatePhoneAuthUserAsync(string e164Phone)
+    {
+        var userId = Guid.NewGuid();
+        await using var command = AdminDataSource.Value.CreateCommand("""
+            insert into auth.users (
+                instance_id, id, aud, role, phone, encrypted_password, phone_confirmed_at,
+                raw_app_meta_data, raw_user_meta_data, created_at, updated_at)
+            values (
+                '00000000-0000-0000-0000-000000000000', @id, 'authenticated', 'authenticated', @phone, '', now(),
+                '{"provider":"phone","providers":["phone"]}', '{}', now(), now());
+            """);
+        command.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, userId);
+        command.Parameters.AddWithValue("phone", NpgsqlDbType.Text, e164Phone.TrimStart('+'));
+        await command.ExecuteNonQueryAsync();
+        return userId;
+    }
+
     /// <summary>Seeds rows the API has no endpoint for.</summary>
     public static async Task ExecuteAsync(string sql, params (string Name, object? Value)[] parameters)
     {

@@ -1045,12 +1045,6 @@ public static partial class AppCheckoutEndpoints
         AppSubscriptionAddress? DeliveryAddress);
 
     /// <summary>
-    /// The address this plan was ordered to: the street copied onto its checkout
-    /// order, else the farm customer's street for plans the farm added without one.
-    /// Saved app addresses are not read, so deleting them does not clear it.
-    /// Exposes <c>delivery_line1</c>, <c>delivery_line2</c>, <c>delivery_city</c>, <c>delivery_postal</c>.
-    /// </summary>
-    /// <summary>
     /// True unless a different login holds <c>@phone</c> as its SMS-verified
     /// number. Such a login owns the farm customer matched by that phone, so an
     /// unverified profile with the same number must not claim it.
@@ -1063,6 +1057,12 @@ public static partial class AppCheckoutEndpoints
                and v.user_id <> @user_id)
         """;
 
+    /// <summary>
+    /// The address this plan was ordered to: the street copied onto its checkout
+    /// order, else the farm customer's street for plans the farm added without one.
+    /// Saved app addresses are not read, so deleting them does not clear it.
+    /// Exposes <c>delivery_line1</c>, <c>delivery_line2</c>, <c>delivery_city</c>, <c>delivery_postal</c>.
+    /// </summary>
     private const string DeliveryAddressJoin = """
         left join lateral (
             select a.line1 as delivery_line1, a.line2 as delivery_line2,
