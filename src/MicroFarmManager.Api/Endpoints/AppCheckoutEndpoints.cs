@@ -30,6 +30,7 @@ public static partial class AppCheckoutEndpoints
         group.MapGet("/{organizationId:guid}/shop", ShopAsync).WithName("AppShop");
         group.MapGet("/{organizationId:guid}/delivery-serviceability", DeliveryServiceabilityAsync)
             .WithName("AppDeliveryServiceability");
+        group.MapGet("/{organizationId:guid}/coupons", ListCouponsAsync).WithName("AppListCoupons");
         group.MapPost("/quote", QuoteAsync).WithName("AppQuote");
         group.MapPost("/checkout", CheckoutAsync).WithName("AppCheckout");
         group.MapPost("/prepaid-quote", PrepaidQuoteAsync).WithName("AppPrepaidQuote");
@@ -216,6 +217,61 @@ public static partial class AppCheckoutEndpoints
 
         var zoneId = await BuyerAccess.MatchZoneAsync(conn, null, organizationId, postalCode, cancellationToken);
         return Results.Ok(new { serviceable = zoneId.HasValue });
+    }
+
+    private static async Task<IResult> ListCouponsAsync(
+        Guid organizationId,
+        [FromQuery] string? scope,
+        ClaimsPrincipal user,
+        HttpResponse response,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        response.Headers.CacheControl = "no-store";
+
+        if (OrganizationAuthorization.CallerId(user) is not { } userId)
+        {
+            return Results.Unauthorized();
+        }
+
+        if (NormalizeScope(scope) is not { } appScope)
+        {
+            return EndpointHelpers.Invalid("scope", "Scope must be shiso or branded.");
+        }
+
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        if (await LoadPersonAsync(conn, userId, appScope, organizationId, cancellationToken) is null)
+        {
+            return await PersonErrorAsync(conn, userId, cancellationToken);
+        }
+
+        if (await LoadFarmAsync(conn, organizationId, cancellationToken) is not { } farm)
+        {
+            return MissingFarm();
+        }
+
+        if (appScope == "branded" && farm.BrandedStatus != "active")
+        {
+            return NotInApp();
+        }
+
+        var coupons = await StorefrontCouponPricing.ListAvailableAsync(
+            conn, organizationId, appScope, farm.Today, userId, cancellationToken);
+        return Results.Ok(new
+        {
+            coupons = coupons.Select(c => new
+            {
+                code = c.Code,
+                description = c.Description,
+                percent = c.Percent,
+                amount = c.Amount,
+                maxDiscount = c.MaxDiscount,
+                minAmount = c.MinAmount,
+                paymentMethod = c.PaymentMethod,
+                endsOn = c.EndsOn,
+                customerEligibility = c.CustomerEligibility,
+            }),
+        });
     }
 
     private static async Task<IResult> ShopAsync(

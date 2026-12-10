@@ -408,6 +408,86 @@ public sealed class AppCouponTests(ApiFactory factory)
         Assert.Equal("ONCEAGAIN", secondQuote.Text("appliedCouponCode"));
     }
 
+    [IntegrationFact]
+    public async Task ListReturnsOnlyActiveCouponsForThisFarmAndAppWithTheirRules()
+    {
+        if (!await RedemptionsReadyAsync() || !await MaxUsesPerUserReadyAsync())
+        {
+            return;
+        }
+
+        var shop = await ShopAsync("coupon-list", "shiso");
+        var yesterday = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-1);
+        var nextWeek = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(7);
+        await InsertCouponAsync(
+            shop, "LISTED10", percent: 10, amount: null, publishShiso: true, publishBranded: false,
+            minAmount: 200m, paymentMethod: "online", endsOn: nextWeek);
+        await InsertCouponAsync(shop, "FLAT50", percent: null, amount: 50m, publishShiso: true, publishBranded: false);
+        await InsertCouponAsync(shop, "OLD10", percent: 10, amount: null, publishShiso: true, publishBranded: false, endsOn: yesterday);
+        await InsertCouponAsync(shop, "BRANDEDONLY", percent: 10, amount: null, publishShiso: false, publishBranded: true);
+        await InsertCouponAsync(shop, "NEWONLY", percent: 10, amount: null, publishShiso: true, publishBranded: false, eligibility: "new");
+        await InsertCouponAsync(shop, "EXISTING", percent: 10, amount: null, publishShiso: true, publishBranded: false, eligibility: "existing");
+        await InsertCouponAsync(shop, "ONCE", percent: 10, amount: null, publishShiso: true, publishBranded: false, maxUses: 1);
+        await InsertCouponAsync(shop, "ONCEEACH", percent: 10, amount: null, publishShiso: true, publishBranded: false, maxUsesPerUser: 1);
+        var other = await factory.CreateFarmAsync("coupon-list-other");
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.storefront_coupons (
+                organization_id, code, percent, amount, publish_shiso, publish_branded)
+            values (@id, 'OTHERFARM', 10, null, true, false)
+            """, ("id", other.OrganizationId));
+        using var client = shop.Client;
+        var url = $"/api/v1/app/{shop.Farm.OrganizationId}/coupons?scope=shiso";
+
+        var before = await client.GetExpectingOkAsync(url);
+        var codes = Codes(before);
+        Assert.Equal(new[] { "FLAT50", "LISTED10", "NEWONLY", "ONCE", "ONCEEACH" }, codes);
+        var listed = before.GetProperty("coupons").EnumerateArray().Single(c => c.Text("code") == "LISTED10");
+        Assert.Equal(10, listed.GetProperty("percent").GetInt32());
+        Assert.Equal(JsonValueKind.Null, listed.GetProperty("amount").ValueKind);
+        Assert.Equal(200m, listed.GetProperty("minAmount").GetDecimal());
+        Assert.Equal("online", listed.Text("paymentMethod"));
+        Assert.Equal("all", listed.Text("customerEligibility"));
+        Assert.Equal(nextWeek.ToString("yyyy-MM-dd"), listed.Text("endsOn"));
+
+        // After placing orders, the farm-wide ONCE cap is used up and the once-per-customer
+        // code drops for this customer (cash orders are unpaid, so new/existing rules stay).
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+        await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, 4, "cod", Guid.NewGuid(), "ONCE"), HttpStatusCode.Created);
+        await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, 4, "cod", Guid.NewGuid(), "ONCEEACH"), HttpStatusCode.Created);
+        var after = Codes(await client.GetExpectingOkAsync(url));
+        Assert.DoesNotContain("ONCE", after);
+        Assert.DoesNotContain("ONCEEACH", after);
+        Assert.Contains("FLAT50", after);
+        Assert.DoesNotContain("OTHERFARM", after);
+
+        // A second customer still sees the per-customer code but not the exhausted one.
+        var second = await SecondCustomerAsync(shop);
+        using var secondClient = second.Client;
+        var secondCodes = Codes(await secondClient.GetExpectingOkAsync(url));
+        Assert.Contains("ONCEEACH", secondCodes);
+        Assert.DoesNotContain("ONCE", secondCodes);
+    }
+
+    [IntegrationFact]
+    public async Task ListRequiresAScopeAndAnAppCustomer()
+    {
+        var shop = await ShopAsync("coupon-list-auth", "shiso");
+        using var client = shop.Client;
+        var org = shop.Farm.OrganizationId;
+
+        using var noScope = await client.GetAsync($"/api/v1/app/{org}/coupons");
+        await noScope.AssertStatusAsync(HttpStatusCode.BadRequest);
+
+        using var anonymous = factory.CreateClient();
+        using var unauthorized = await anonymous.GetAsync($"/api/v1/app/{org}/coupons?scope=shiso");
+        await unauthorized.AssertStatusAsync(HttpStatusCode.Unauthorized);
+    }
+
+    private static IReadOnlyList<string> Codes(JsonElement body) =>
+        body.GetProperty("coupons").EnumerateArray().Select(c => c.Text("code")).Order().ToList();
+
     private static async Task<bool> ReuseInactiveCodeReadyAsync()
     {
         await using var conn = await IntegrationDatabase.OpenAsync();
