@@ -474,7 +474,7 @@ public static partial class AppCheckoutEndpoints
         NpgsqlConnection conn, Guid userId, string phone, CancellationToken cancellationToken)
     {
         var ids = new List<Guid>();
-        await using var cmd = new NpgsqlCommand("""
+        await using var cmd = new NpgsqlCommand($"""
             select distinct organization_id from (
                 select l.organization_id
                   from public.app_customer_farm_links l
@@ -490,6 +490,7 @@ public static partial class AppCheckoutEndpoints
                        select 1 from public.app_customer_farm_links x
                         where x.organization_id = c.organization_id and x.customer_id = c.id
                           and x.user_id <> @user_id)
+                   and {PhoneNotVerifiedElsewhere}
             ) farms
             order by organization_id
             """, conn);
@@ -531,7 +532,7 @@ public static partial class AppCheckoutEndpoints
         string? city = null;
         string? postal = null;
         string? instructions = null;
-        await using (var byPhone = new NpgsqlCommand("""
+        await using (var byPhone = new NpgsqlCommand($"""
             select c.id, c.delivery_address_line1, c.delivery_address_line2, c.delivery_city,
                    c.delivery_postal_code, c.delivery_instructions
             from public.customers c
@@ -543,6 +544,7 @@ public static partial class AppCheckoutEndpoints
               and not exists (
                   select 1 from public.app_customer_farm_links l
                   where l.organization_id = c.organization_id and l.customer_id = c.id)
+              and {PhoneNotVerifiedElsewhere}
             order by c.created_at, c.id
             limit 1
             for update of c
@@ -550,6 +552,7 @@ public static partial class AppCheckoutEndpoints
         {
             byPhone.Parameters.AddWithValue("org_id", organizationId);
             byPhone.Parameters.AddWithValue("phone", phone);
+            byPhone.Parameters.AddWithValue("user_id", userId);
             await using var reader = await byPhone.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
             {
@@ -1047,6 +1050,19 @@ public static partial class AppCheckoutEndpoints
     /// Saved app addresses are not read, so deleting them does not clear it.
     /// Exposes <c>delivery_line1</c>, <c>delivery_line2</c>, <c>delivery_city</c>, <c>delivery_postal</c>.
     /// </summary>
+    /// <summary>
+    /// True unless a different login holds <c>@phone</c> as its SMS-verified
+    /// number. Such a login owns the farm customer matched by that phone, so an
+    /// unverified profile with the same number must not claim it.
+    /// </summary>
+    private const string PhoneNotVerifiedElsewhere = """
+        not exists (
+            select 1 from public.shiso_customers v
+             where v.phone = @phone
+               and v.phone_verified
+               and v.user_id <> @user_id)
+        """;
+
     private const string DeliveryAddressJoin = """
         left join lateral (
             select a.line1 as delivery_line1, a.line2 as delivery_line2,

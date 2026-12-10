@@ -1518,7 +1518,7 @@ public static partial class AppCheckoutEndpoints
         }
 
         Guid? matched = null;
-        await using (var byPhone = EndpointHelpers.Sql(conn, tx, """
+        await using (var byPhone = EndpointHelpers.Sql(conn, tx, $"""
             select c.id
             from public.customers c
             where c.organization_id = @org_id
@@ -1529,6 +1529,7 @@ public static partial class AppCheckoutEndpoints
               and not exists (
                   select 1 from public.app_customer_farm_links l
                   where l.organization_id = c.organization_id and l.customer_id = c.id)
+              and {PhoneNotVerifiedElsewhere}
             order by c.created_at, c.id
             limit 1
             for update of c
@@ -1536,6 +1537,7 @@ public static partial class AppCheckoutEndpoints
         {
             byPhone.Parameters.AddWithValue("org_id", farm.Id);
             byPhone.Parameters.AddWithValue("phone", person.Phone);
+            byPhone.Parameters.AddWithValue("user_id", userId);
             if (await byPhone.ExecuteScalarAsync(cancellationToken) is Guid found)
             {
                 matched = found;
