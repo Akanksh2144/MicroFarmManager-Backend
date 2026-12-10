@@ -58,7 +58,7 @@ public sealed class AppDeliveryServiceabilityTests(ApiFactory factory)
     [InlineData("scope=branded&pincode=500%20089", "pincode")]
     [InlineData("scope=branded&pincode=50008A", "pincode")]
     [InlineData("scope=branded&pincode=५०००८९", "pincode")]
-    [InlineData("scope=shiso&pincode=500089", "scope")]
+    [InlineData("scope=other&pincode=500089", "scope")]
     [InlineData("pincode=500089", "scope")]
     public async Task CoverageRejectsInvalidQueries(string query, string field)
     {
@@ -67,6 +67,76 @@ public sealed class AppDeliveryServiceabilityTests(ApiFactory factory)
         await response.AssertStatusAsync(HttpStatusCode.BadRequest);
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.True(body.GetProperty("errors").TryGetProperty(field, out _));
+    }
+
+    [IntegrationFact]
+    public async Task ShisoCoverageNamesTheAreaOrTheReasonItIsNotServed()
+    {
+        var farm = await factory.CreateFarmAsync("pincode-shiso");
+        using var customer = await CreateCustomerAsync(joinShiso: true);
+
+        await AssertNotServedAsync(customer, farm, "560001", "farm_not_in_shiso");
+
+        var cropId = await farm.CreateCropAsync();
+        var productId = await farm.CreateProductAsync(cropId, "Amaranth", 100m);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.products set publish_shiso = true where id = @id", ("id", productId));
+        await AssertNotServedAsync(customer, farm, "560001", "no_delivery_areas");
+
+        await farm.AddDeliveryAreaAsync("560001", "North Bengaluru", [2, 5], 1, "18:00");
+        await AssertNotServedAsync(customer, farm, "560002", "pincode_not_covered");
+
+        using var response = await customer.GetAsync($"{PathFor(farm)}?scope=shiso&pincode=560001");
+        await response.AssertStatusAsync(HttpStatusCode.OK);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(result.GetProperty("serviceable").GetBoolean());
+        var zone = result.GetProperty("zone");
+        Assert.Equal("North Bengaluru", zone.GetProperty("name").GetString());
+        Assert.Equal([2, 5], zone.GetProperty("deliveryDays").EnumerateArray().Select(d => d.GetInt32()).ToArray());
+        Assert.Equal(1, zone.GetProperty("cutoffDaysBefore").GetInt32());
+        Assert.Equal("18:00", zone.GetProperty("cutoffTime").GetString());
+    }
+
+    [IntegrationFact]
+    public async Task ShisoCoverageNeedsTheSingleShisoAccountNotAFarmApp()
+    {
+        var farm = await factory.CreateFarmAsync("pincode-shiso-access");
+        var url = $"{PathFor(farm)}?scope=shiso&pincode=560001";
+        using var anonymous = factory.CreateClient();
+        await AssertStatusAsync(anonymous, url, HttpStatusCode.Unauthorized);
+
+        await ActivateAppAsync(farm);
+        using var farmAppOnly = await CreateCustomerAsync(farm);
+        await AssertStatusAsync(farmAppOnly, url, HttpStatusCode.Forbidden);
+
+        using var noProfile = await CreateCustomerAsync(hasProfile: false);
+        await AssertStatusAsync(noProfile, url, HttpStatusCode.Conflict);
+
+        using var shiso = await CreateCustomerAsync(joinShiso: true);
+        await AssertStatusAsync(shiso, url, HttpStatusCode.OK);
+        await AssertStatusAsync(shiso, $"/api/v1/app/{Guid.NewGuid()}/delivery-serviceability?scope=shiso&pincode=560001",
+            HttpStatusCode.NotFound);
+    }
+
+    [IntegrationFact]
+    public async Task BrandedCoverageAlsoNamesTheAreaAndTheReason()
+    {
+        var farm = await factory.CreateFarmAsync("pincode-branded-fields");
+        await ActivateAppAsync(farm);
+        using var customer = await CreateCustomerAsync(farm);
+
+        using var none = await customer.GetAsync($"{PathFor(farm)}?scope=branded&pincode=500089");
+        var notServed = await none.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(notServed.GetProperty("serviceable").GetBoolean());
+        Assert.Equal("no_delivery_areas", notServed.GetProperty("reason").GetString());
+
+        await CreateAreaAsync(farm, "500089");
+        using var covered = await customer.GetAsync($"{PathFor(farm)}?scope=branded&pincode=500089");
+        var served = await covered.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.True(served.GetProperty("serviceable").GetBoolean());
+        Assert.Equal("Local deliveries", served.GetProperty("zone").GetProperty("name").GetString());
+        Assert.False(served.TryGetProperty("reason", out _));
     }
 
     private static string PathFor(TestFarm farm) => $"/api/v1/app/{farm.OrganizationId}/delivery-serviceability";
@@ -85,7 +155,7 @@ public sealed class AppDeliveryServiceabilityTests(ApiFactory factory)
         return area.Id();
     }
 
-    private async Task<HttpClient> CreateCustomerAsync(TestFarm? farm = null, bool hasProfile = true)
+    private async Task<HttpClient> CreateCustomerAsync(TestFarm? farm = null, bool hasProfile = true, bool joinShiso = false)
     {
         var email = $"pincode-{Guid.NewGuid():N}@example.test";
         var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
@@ -104,6 +174,12 @@ public sealed class AppDeliveryServiceabilityTests(ApiFactory factory)
                 ("id", userId), ("app", $"branded:{farm.OrganizationId:D}"));
         }
 
+        if (joinShiso)
+        {
+            await IntegrationDatabase.ExecuteAsync(
+                "insert into public.app_accounts (user_id, app_id) values (@id, 'shiso')", ("id", userId));
+        }
+
         return factory.CreateClient(TestTokens.Issue(userId, email));
     }
 
@@ -114,6 +190,16 @@ public sealed class AppDeliveryServiceabilityTests(ApiFactory factory)
         Assert.True(response.Headers.CacheControl?.NoStore);
         var result = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(expected, result.GetProperty("serviceable").GetBoolean());
+    }
+
+    private static async Task AssertNotServedAsync(HttpClient customer, TestFarm farm, string pincode, string reason)
+    {
+        using var response = await customer.GetAsync($"{PathFor(farm)}?scope=shiso&pincode={pincode}");
+        await response.AssertStatusAsync(HttpStatusCode.OK);
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.False(result.GetProperty("serviceable").GetBoolean());
+        Assert.Equal(reason, result.GetProperty("reason").GetString());
+        Assert.False(result.TryGetProperty("zone", out _));
     }
 
     private static async Task AssertStatusAsync(HttpClient client, string url, HttpStatusCode status)
