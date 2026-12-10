@@ -40,7 +40,8 @@ public sealed class AppFarmDirectoryTests(ApiFactory factory)
 
         using var response = await customer.GetAsync($"/api/v1/app/farms?scope=shiso&pincode={pincode}");
         await response.AssertStatusAsync(HttpStatusCode.OK);
-        Assert.Equal("private, max-age=60", response.Headers.CacheControl?.ToString());
+        Assert.True(response.Headers.CacheControl?.Private);
+        Assert.Equal(TimeSpan.FromSeconds(60), response.Headers.CacheControl?.MaxAge);
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(pincode, body.GetProperty("pincode").GetString());
         Assert.Equal(JsonValueKind.Null, body.GetProperty("nextCursor").ValueKind);
