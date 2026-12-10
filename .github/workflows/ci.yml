@@ -93,7 +93,7 @@ jobs:
           printf '%s\n' "$DB_REPO_DEPLOY_KEY" > ~/.ssh/db_deploy_key
           chmod 600 ~/.ssh/db_deploy_key
           export GIT_SSH_COMMAND='ssh -i ~/.ssh/db_deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new'
-          if [ -n "$branch" ] && git ls-remote --heads git@github.com:microfarmmanager/MicroFarmManager-DB.git "$branch" | grep -q .; then
+          if [ -n "$branch" ] && git ls-remote --heads git@github.com:Akanksh2144/MicroFarmManager-DB.git "$branch" | grep -q .; then
             echo "ref=$branch" >> "$GITHUB_OUTPUT"
           else
             echo "ref=main" >> "$GITHUB_OUTPUT"
@@ -103,7 +103,7 @@ jobs:
       - name: Checkout database schema
         uses: actions/checkout@v7
         with:
-          repository: microfarmmanager/MicroFarmManager-DB
+          repository: Akanksh2144/MicroFarmManager-DB
           ref: ${{ steps.db_ref.outputs.ref }}
           path: schema
           # github.token can only read this repository; while the schema repo
