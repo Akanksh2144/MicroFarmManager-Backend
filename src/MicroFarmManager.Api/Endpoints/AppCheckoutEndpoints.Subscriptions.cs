@@ -9,7 +9,7 @@ namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
 /// Prepaid plan cards for the signed-in household: status, box counts, next
-/// date, skip cutoff, each delivery with contents, and pause / resume / skip.
+/// date, skip cutoff, each delivery with contents, and pause / resume / skip / unskip.
 /// </summary>
 public static partial class AppCheckoutEndpoints
 {
@@ -115,9 +115,9 @@ public static partial class AppCheckoutEndpoints
         }
 
         var action = request.Action?.Trim().ToLowerInvariant();
-        if (action is not ("pause" or "resume" or "skip"))
+        if (action is not ("pause" or "resume" or "skip" or "unskip"))
         {
-            return EndpointHelpers.Invalid("action", "Action must be pause, resume, or skip.");
+            return EndpointHelpers.Invalid("action", "Action must be pause, resume, skip, or unskip.");
         }
 
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
@@ -170,6 +170,7 @@ public static partial class AppCheckoutEndpoints
         var today = FarmClock.TodayInZone(timezone, DateTimeOffset.UtcNow);
         var nowUtc = DateTimeOffset.UtcNow;
         var cutoffAt = SkipCutoffAt(purchase.NextDeliveryDate, settings, timezone);
+        var unskipDate = UnskipDate(purchase, settings, timezone, nowUtc);
 
         switch (action)
         {
@@ -182,15 +183,12 @@ public static partial class AppCheckoutEndpoints
                         title: "Cannot pause");
                 }
 
-                if (cutoffAt is { } pauseCutoff && nowUtc >= pauseCutoff)
-                {
-                    return Results.Problem(
-                        "The skip cutoff for the next delivery has passed.",
-                        statusCode: StatusCodes.Status409Conflict,
-                        title: "Cannot pause");
-                }
-
-                await SetPurchaseStatusAsync(conn, tx, purchase, "paused", cancellationToken);
+                // Past the deadline the next box is already committed, so the pause starts after it.
+                var pausedAfter = cutoffAt is { } pauseCutoff && nowUtc >= pauseCutoff
+                    ? purchase.NextDeliveryDate
+                    : null;
+                await SetPurchaseStatusAsync(conn, tx, purchase, "paused", pausedAfter, cancellationToken);
+                purchase = purchase with { PausedAfter = pausedAfter };
                 break;
 
             case "resume":
@@ -215,7 +213,8 @@ public static partial class AppCheckoutEndpoints
                     purchase = purchase with { NextDeliveryDate = next };
                 }
 
-                await SetPurchaseStatusAsync(conn, tx, purchase, "active", cancellationToken);
+                await SetPurchaseStatusAsync(conn, tx, purchase, "active", null, cancellationToken);
+                purchase = purchase with { PausedAfter = null };
                 break;
 
             case "skip":
@@ -231,6 +230,14 @@ public static partial class AppCheckoutEndpoints
                 {
                     return Results.Problem(
                         "This plan has no next delivery to skip.",
+                        statusCode: StatusCodes.Status409Conflict,
+                        title: "Cannot skip");
+                }
+
+                if (unskipDate is not null)
+                {
+                    return Results.Problem(
+                        "Unskip the skipped delivery first.",
                         statusCode: StatusCodes.Status409Conflict,
                         title: "Cannot skip");
                 }
@@ -254,6 +261,24 @@ public static partial class AppCheckoutEndpoints
                 {
                     NextDeliveryDate = moved,
                     SkippedDates = skipped,
+                };
+                break;
+
+            case "unskip":
+                if (purchase.Status != "active" || unskipDate is not { } restored)
+                {
+                    return Results.Problem(
+                        "There is no skipped delivery that can still be restored.",
+                        statusCode: StatusCodes.Status409Conflict,
+                        title: "Cannot unskip");
+                }
+
+                var remainingSkips = purchase.SkippedDates.Where(d => d != restored).ToArray();
+                await SkipPurchaseAsync(conn, tx, purchase, restored, remainingSkips, cancellationToken);
+                purchase = purchase with
+                {
+                    NextDeliveryDate = restored,
+                    SkippedDates = remainingSkips,
                 };
                 break;
         }
@@ -306,6 +331,11 @@ public static partial class AppCheckoutEndpoints
         DateOnly? nextDeliveryDate = upcoming.Count > 0 ? upcoming[0] : null;
         var deliveries = BuildDeliveries(purchase, upcoming);
         var cutoffAt = SkipCutoffAt(nextDeliveryDate, settings, timezone);
+        // Only while the locked box is still to come.
+        var pausedAfter = purchase.Status == "paused" && purchase.PausedAfter is { } locked
+            && nextDeliveryDate is { } due && due <= locked
+                ? purchase.PausedAfter
+                : null;
         return new AppSubscriptionDto(
             purchase.Id,
             purchase.PlanName,
@@ -316,7 +346,24 @@ public static partial class AppCheckoutEndpoints
             nextDeliveryDate,
             cutoffAt,
             deliveries,
-            purchase.DeliveryAddress);
+            purchase.DeliveryAddress,
+            UnskipDate(purchase, settings, timezone, DateTimeOffset.UtcNow),
+            pausedAfter);
+    }
+
+    /// <summary>The skipped box before the next one, while its own deadline is still ahead.</summary>
+    private static DateOnly? UnskipDate(
+        PurchaseRow purchase, AppSkipCutoff settings, string timezone, DateTimeOffset nowUtc)
+    {
+        if (purchase.Status != "active" || purchase.NextDeliveryDate is not { } next)
+        {
+            return null;
+        }
+
+        return purchase.SkippedDates
+            .Where(d => d < next && SkipCutoffAt(d, settings, timezone) is { } cutoff && nowUtc < cutoff)
+            .Select(d => (DateOnly?)d)
+            .Max();
     }
 
     private static IReadOnlyList<DateOnly> BuildUpcomingDates(
@@ -730,7 +777,8 @@ public static partial class AppCheckoutEndpoints
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'card'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
                     order by o.target_delivery_date),
-                  addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
+                  addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal,
+                  p.paused_after
               from public.customer_subscription_purchases p
               left join public.customer_subscription_variants v
                   on v.id = p.variant_id and v.organization_id = p.organization_id
@@ -747,7 +795,7 @@ public static partial class AppCheckoutEndpoints
             select
                 id, plan_name, status, boxes_done, boxes_total, box_size_grams,
                 first_delivery_date, next_delivery_date, delivery_weekday, varieties, skipped_dates, recorded_deliveries,
-                delivery_line1, delivery_line2, delivery_city, delivery_postal
+                delivery_line1, delivery_line2, delivery_city, delivery_postal, paused_after
             from (
                 select
                     p.id,
@@ -765,7 +813,8 @@ public static partial class AppCheckoutEndpoints
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'branded'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
                     order by o.target_delivery_date) as recorded_deliveries,
-                    addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
+                    addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal,
+                    p.paused_after
                 from public.branded_subscription_purchases p
                 join public.branded_subscription_plans pl on pl.id = p.plan_id
                 {DeliveryAddressJoin}
@@ -809,7 +858,8 @@ public static partial class AppCheckoutEndpoints
             skipped,
             "branded",
             reader.GetFieldValue<DateOnly[]>(11),
-            ReadDeliveryAddress(reader, 12));
+            ReadDeliveryAddress(reader, 12),
+            reader.IsDBNull(16) ? null : reader.GetFieldValue<DateOnly>(16));
     }
 
     private static async Task<Guid?> FindPurchaseOrganizationAsync(
@@ -851,7 +901,7 @@ public static partial class AppCheckoutEndpoints
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'branded'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
                     order by o.target_delivery_date),
-                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
+                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal, p.paused_after
             from public.branded_subscription_purchases p
             join public.branded_subscription_plans pl on pl.id = p.plan_id
             {{DeliveryAddressJoin}}
@@ -885,7 +935,7 @@ public static partial class AppCheckoutEndpoints
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'card'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
                     order by o.target_delivery_date),
-                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
+                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal, p.paused_after
             from public.customer_subscription_purchases p
             left join public.customer_subscription_variants v
                 on v.id = p.variant_id and v.organization_id = p.organization_id
@@ -925,7 +975,8 @@ public static partial class AppCheckoutEndpoints
             skipped,
             reader.GetString(11),
             reader.GetFieldValue<DateOnly[]>(12),
-            ReadDeliveryAddress(reader, 13));
+            ReadDeliveryAddress(reader, 13),
+            reader.IsDBNull(17) ? null : reader.GetFieldValue<DateOnly>(17));
     }
 
     private static async Task SetPurchaseStatusAsync(
@@ -933,6 +984,7 @@ public static partial class AppCheckoutEndpoints
         NpgsqlTransaction tx,
         PurchaseRow purchase,
         string status,
+        DateOnly? pausedAfter,
         CancellationToken cancellationToken)
     {
         var table = purchase.Source == "card"
@@ -940,10 +992,11 @@ public static partial class AppCheckoutEndpoints
             : "public.branded_subscription_purchases";
         await using var cmd = new NpgsqlCommand($"""
             update {table}
-               set status = @status, updated_at = now()
+               set status = @status, paused_after = @paused_after, updated_at = now()
              where id = @id
             """, conn, tx);
         cmd.Parameters.AddWithValue("status", status);
+        cmd.Parameters.AddTyped("paused_after", NpgsqlDbType.Date, pausedAfter);
         cmd.Parameters.AddWithValue("id", purchase.Id);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -1042,7 +1095,8 @@ public static partial class AppCheckoutEndpoints
         IReadOnlyList<DateOnly> SkippedDates,
         string Source,
         IReadOnlyList<DateOnly> RecordedDeliveries,
-        AppSubscriptionAddress? DeliveryAddress);
+        AppSubscriptionAddress? DeliveryAddress,
+        DateOnly? PausedAfter);
 
     /// <summary>
     /// True unless a different login holds <c>@phone</c> as its SMS-verified
@@ -1136,7 +1190,9 @@ public sealed record AppSubscriptionDto(
     DateOnly? NextDeliveryDate,
     DateTimeOffset? SkipCutoffAt,
     IReadOnlyList<AppSubscriptionDelivery> Deliveries,
-    AppSubscriptionAddress? DeliveryAddress);
+    AppSubscriptionAddress? DeliveryAddress,
+    DateOnly? UnskipDate,
+    DateOnly? PausedAfter);
 
 public sealed record AppSubscriptionDelivery(
     DateOnly Date,
