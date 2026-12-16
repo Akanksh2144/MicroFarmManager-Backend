@@ -183,6 +183,17 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
         var afterDeliveries = afterSkip.GetProperty("subscriptions")[0].GetProperty("deliveries");
         Assert.Contains(afterDeliveries.EnumerateArray(), d => d.GetProperty("state").GetString() == "skipped");
 
+        // The same button now restores the box; a second skip is refused until then.
+        Assert.Equal(skippedDay.ToString("yyyy-MM-dd"), skipped.GetProperty("unskipDate").GetString());
+        object Change(string action) => new { scope = "branded", organizationId = farm.OrganizationId, action };
+        await client.PostExpectingAsync($"/api/v1/app/subscriptions/{purchaseId}", Change("skip"), HttpStatusCode.Conflict);
+        var restored = await client.PostExpectingAsync(
+            $"/api/v1/app/subscriptions/{purchaseId}", Change("unskip"), HttpStatusCode.OK);
+        Assert.Equal(skippedDay.ToString("yyyy-MM-dd"), restored.GetProperty("nextDeliveryDate").GetString());
+        Assert.True(restored.GetProperty("unskipDate").ValueKind is System.Text.Json.JsonValueKind.Null);
+        await client.PostExpectingAsync($"/api/v1/app/subscriptions/{purchaseId}", Change("unskip"), HttpStatusCode.Conflict);
+        await client.PostExpectingAsync($"/api/v1/app/subscriptions/{purchaseId}", Change("skip"), HttpStatusCode.OK);
+
         // Cutoff already passed: next delivery is today, so the 1-day cutoff ended yesterday.
         await IntegrationDatabase.ExecuteAsync("""
             update public.branded_subscription_purchases
@@ -194,6 +205,14 @@ public sealed class AppSubscriptionTests(ApiFactory factory)
             $"/api/v1/app/subscriptions/{purchaseId}",
             new { scope = "branded", organizationId = farm.OrganizationId, action = "skip" },
             HttpStatusCode.Conflict);
+
+        // Pausing past the deadline keeps the locked box and starts after it.
+        var latePause = await client.PostExpectingAsync(
+            $"/api/v1/app/subscriptions/{purchaseId}",
+            new { scope = "branded", organizationId = farm.OrganizationId, action = "pause" },
+            HttpStatusCode.OK);
+        Assert.Equal("paused", latePause.Text("status"));
+        Assert.Equal(latePause.GetProperty("nextDeliveryDate").GetString(), latePause.GetProperty("pausedAfter").GetString());
 
         var otherEmail = $"other-{Guid.NewGuid():N}@example.com";
         var otherUser = await IntegrationDatabase.CreateAuthUserAsync(otherEmail);

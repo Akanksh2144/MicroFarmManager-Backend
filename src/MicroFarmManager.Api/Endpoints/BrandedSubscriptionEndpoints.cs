@@ -1315,9 +1315,9 @@ public static class BrandedSubscriptionEndpoints
         CancellationToken cancellationToken)
     {
         var action = request.Action?.Trim().ToLowerInvariant();
-        if (action is not ("pause" or "resume" or "skip"))
+        if (action is not ("pause" or "resume" or "skip" or "unskip"))
         {
-            return EndpointHelpers.Invalid(nameof(request.Action), "Action must be pause, resume, or skip.");
+            return EndpointHelpers.Invalid(nameof(request.Action), "Action must be pause, resume, skip, or unskip.");
         }
 
         var orgId = tenant.FarmId.Value;
@@ -1343,7 +1343,7 @@ public static class BrandedSubscriptionEndpoints
 
                 await using var pauseCmd = EndpointHelpers.Sql(connection, transaction, $"""
                     update public.{tableName}
-                    set status = 'paused', updated_at = now()
+                    set status = 'paused', paused_after = null, updated_at = now()
                     where id = @id and organization_id = @org_id
                     """);
                 pauseCmd.Parameters
@@ -1374,7 +1374,7 @@ public static class BrandedSubscriptionEndpoints
 
                 await using var resumeCmd = EndpointHelpers.Sql(connection, transaction, $"""
                     update public.{tableName}
-                    set status = 'active', next_delivery_date = @next, updated_at = now()
+                    set status = 'active', next_delivery_date = @next, paused_after = null, updated_at = now()
                     where id = @id and organization_id = @org_id
                     """);
                 resumeCmd.Parameters
@@ -1382,6 +1382,32 @@ public static class BrandedSubscriptionEndpoints
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                     .AddTyped("next", NpgsqlDbType.Date, next);
                 await resumeCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (action == "unskip")
+            {
+                if (!string.Equals(status, "active", StringComparison.Ordinal))
+                {
+                    return Results.Problem("Only active subscriptions can restore a delivery.", statusCode: StatusCodes.Status409Conflict);
+                }
+
+                // Staff are not bound by the app's deadline, only by today.
+                var today = await LoadFarmTodayAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false);
+                if (request.DeliveryDate is not { } restored || !skippedDates.Contains(restored) || restored < today)
+                {
+                    return Results.Problem("This delivery cannot be restored.", statusCode: StatusCodes.Status409Conflict);
+                }
+
+                await using var unskipCmd = EndpointHelpers.Sql(connection, transaction, $"""
+                    update public.{tableName}
+                    set skipped_dates = @skipped, next_delivery_date = @next, updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                unskipCmd.Parameters
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                    .AddTyped("skipped", NpgsqlDbType.Array | NpgsqlDbType.Date, skippedDates.Where(d => d != restored).ToArray())
+                    .AddTyped("next", NpgsqlDbType.Date, nextDeliveryDate is { } currentNext && currentNext < restored ? currentNext : restored);
+                await unskipCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -1560,9 +1586,10 @@ public static class BrandedSubscriptionEndpoints
         int boxesTotal = 0;
         DateOnly? nextDeliveryDate = null;
         DateOnly[] skippedDates = [];
+        DateOnly? pausedAfter = null;
 
         await using (var brandedCmd = new NpgsqlCommand("""
-            select status, boxes_done, boxes_total, next_delivery_date, coalesce(skipped_dates, '{}'::date[])
+            select status, boxes_done, boxes_total, next_delivery_date, coalesce(skipped_dates, '{}'::date[]), paused_after
             from public.branded_subscription_purchases
             where id = @id and organization_id = @org_id
             """, connection, transaction))
@@ -1579,13 +1606,14 @@ public static class BrandedSubscriptionEndpoints
                 boxesTotal = reader.GetInt32(2);
                 nextDeliveryDate = reader.IsDBNull(3) ? null : reader.GetFieldValue<DateOnly>(3);
                 skippedDates = reader.GetFieldValue<DateOnly[]>(4);
+                pausedAfter = reader.IsDBNull(5) ? null : reader.GetFieldValue<DateOnly>(5);
             }
         }
 
         if (source is null && includeCards)
         {
             await using var cardCmd = new NpgsqlCommand("""
-                select status, boxes_done, boxes_total, next_delivery_date, coalesce(skipped_dates, '{}'::date[])
+                select status, boxes_done, boxes_total, next_delivery_date, coalesce(skipped_dates, '{}'::date[]), paused_after
                 from public.customer_subscription_purchases
                 where id = @id and organization_id = @org_id
                 """, connection, transaction);
@@ -1601,6 +1629,7 @@ public static class BrandedSubscriptionEndpoints
                 boxesTotal = reader.GetInt32(2);
                 nextDeliveryDate = reader.IsDBNull(3) ? null : reader.GetFieldValue<DateOnly>(3);
                 skippedDates = reader.GetFieldValue<DateOnly[]>(4);
+                pausedAfter = reader.IsDBNull(5) ? null : reader.GetFieldValue<DateOnly>(5);
             }
         }
 
@@ -1678,7 +1707,10 @@ public static class BrandedSubscriptionEndpoints
             boxesTotal,
             nextDeliveryDate,
             skippedDates,
-            deliveries);
+            deliveries,
+            status == "paused" && pausedAfter is { } locked && nextDeliveryDate is { } due && due <= locked
+                ? pausedAfter
+                : null);
     }
 }
 
@@ -1758,4 +1790,5 @@ public sealed record BrandedSubscriptionScheduleDto(
     int BoxesTotal,
     DateOnly? NextDeliveryDate,
     IReadOnlyList<DateOnly> SkippedDates,
-    IReadOnlyList<BrandedSubscriptionDeliveryDto> Deliveries);
+    IReadOnlyList<BrandedSubscriptionDeliveryDto> Deliveries,
+    DateOnly? PausedAfter);
