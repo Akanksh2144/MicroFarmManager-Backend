@@ -8,7 +8,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// A Tatsoi buyer asks a farm for credit terms, the farm offers net days and a limit or
+/// A buyer asks a farm for credit terms, the farm offers net days and a limit or
 /// declines, and the buyer accepts or turns the offer down. Accepting writes net terms onto the
 /// customer, or onto the outlet when the farm bills each outlet on its own.
 /// </summary>
@@ -151,7 +151,7 @@ public static class BuyerCreditEndpoints
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
             return Results.Problem(
-                $"You already asked {outlet.FarmName}. They reply in Tatsoi.",
+                $"You already asked {outlet.FarmName}. They reply in the buyer app.",
                 statusCode: StatusCodes.Status409Conflict,
                 title: "Already asked");
         }

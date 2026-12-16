@@ -82,7 +82,7 @@ public sealed class TenantResolutionMiddleware
     /// active organization, and listing or accepting invitations. The database RPCs and queries behind these routes
     /// scope everything to the verified sub claim instead of a tenant. Checking a referral code on the
     /// signup screen and the platform-admin referral review are not farm-scoped either, and neither is
-    /// a Tatsoi buyer looking up which farm a connect code belongs to or asking to buy from it.
+    /// a buyer looking up which farm a connect code belongs to or asking to buy from it.
     /// Shiso and branded-app checkout is the same kind of call: a household token, not a farm member.
     /// Device register is the same: the body carries appScope (shiso or branded:org), not a staff farm_id.
     /// </summary>

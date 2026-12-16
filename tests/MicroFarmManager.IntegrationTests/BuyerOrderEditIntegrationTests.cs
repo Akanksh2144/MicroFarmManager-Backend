@@ -34,7 +34,7 @@ public sealed class BuyerOrderEditIntegrationTests(ApiFactory factory)
         Assert.Equal(8, Assert.Single(bigger.GetProperty("lines").EnumerateArray()).GetProperty("quantity").GetInt32());
         Assert.Equal(1L, await LinesAsync(order.Id()));
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
-            "select count(*) from public.system_alerts where alert_type = 'buyer_order' and entity_id = @id and title like '%changed a Tatsoi order' and not is_dismissed",
+            "select count(*) from public.system_alerts where alert_type = 'buyer_order' and entity_id = @id and title like '%changed an order' and not is_dismissed",
             order.Id()));
 
         var smaller = await buyer.SendExpectingAsync(HttpMethod.Patch, $"{Orders}/{order.Id()}", new

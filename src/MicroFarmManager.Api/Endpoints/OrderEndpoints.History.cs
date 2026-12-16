@@ -194,7 +194,7 @@ public static partial class OrderEndpoints
 /// <summary>One page of order history and how many orders match in all.</summary>
 public sealed record OrderHistoryResponse(IReadOnlyList<OrderSummaryResponse> Items, int Total);
 
-/// <summary>Where an order came from: taken by the farm, placed in Tatsoi, or imported from a storefront.</summary>
+/// <summary>Where an order came from: taken by the farm, placed in the buyer app, or imported from a storefront.</summary>
 internal static class OrderChannels
 {
     public const string Farm = "farm";
@@ -221,7 +221,7 @@ internal static class OrderChannels
     /// <summary>
     /// The channel of an order aliased <c>so</c> with <see cref="ImportJoin"/> joined. App scope wins
     /// before the number guess: Shiso stays Shiso, and a branded checkout is the Farm app. Orders
-    /// without a scope, a Tatsoi row, or a storefront link fall back to what their number says.
+    /// without a scope, a buyer-app row, or a storefront link fall back to what their number says.
     /// No braces: EF reads them as format placeholders in raw SQL.
     /// </summary>
     public const string ChannelSql = """

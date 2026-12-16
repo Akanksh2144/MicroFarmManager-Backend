@@ -6,7 +6,7 @@ using NpgsqlTypes;
 
 namespace MicroFarmManager.Api.Endpoints;
 
-/// <summary>Who a signed-in Tatsoi buyer is inside their business.</summary>
+/// <summary>Who a signed-in buyer is inside their business.</summary>
 public sealed record BuyerMembership(Guid MemberId, Guid BusinessId, string BusinessName, string Role, Guid[] LocationIds, string SupplierChoice)
 {
     public bool IsAdmin => Role == BuyerAccess.Roles.Admin;
