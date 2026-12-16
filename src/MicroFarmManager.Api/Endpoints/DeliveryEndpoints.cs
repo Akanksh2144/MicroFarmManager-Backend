@@ -92,12 +92,15 @@ public static class DeliveryEndpoints
                         where l.sales_order_id = o.id and l.line_kind = 'product')::int,
                        (select count(*) from public.delivery_proofs p where p.sales_order_id = o.id)::int,
                        o.delivery_handback_reason, o.delivery_handback_at,
-                       o.total_amount, o.currency, o.payment_status::text, {OrderPayments.PaidSql("o")},
+                       coalesce(collect.total_amount, o.total_amount), o.currency,
+                       coalesce(collect.payment_status, o.payment_status)::text,
+                       case when collect.id is null then {OrderPayments.PaidSql("o")} else {OrderPayments.PaidSql("collect")} end,
                        {string.Format(CultureInfo.InvariantCulture, TrayMovements.LiveTraysSql, "o")}, tm.dropped, tm.collected,
                        o.delivery_latitude, o.delivery_longitude, o.delivery_geocode_partial, o.delivery_geocoded_place,
                        o.delivery_leg_seconds, o.delivery_leg_meters,
                        attempt.outcome, attempt.reason, attempt.driver_user_id,
-                       coalesce(o.internal_notes, '') like '{DeliveryImport.NotesPrefix}%'
+                       coalesce(o.internal_notes, '') like '{DeliveryImport.NotesPrefix}%',
+                       collect.id is not null
                 from public.sales_orders o
                 join public.customers c on c.id = o.customer_id
                 left join public.customer_tray_movements tm on tm.sales_order_id = o.id
@@ -108,6 +111,7 @@ public static class DeliveryEndpoints
                     order by a.created_at desc
                     limit 1
                 ) attempt on true
+                {SubscriptionPayments.CollectionJoin}
                 where o.organization_id = @org_id
                   and (@all_facilities or o.facility_id = any(@facility_ids))
                   and (@facility_id is null or o.facility_id = @facility_id)
@@ -178,7 +182,8 @@ public static class DeliveryEndpoints
                     Text(38),
                     Text(39),
                     reader.IsDBNull(40) ? null : reader.GetGuid(40),
-                    reader.GetBoolean(41)));
+                    reader.GetBoolean(41),
+                    reader.GetBoolean(42)));
             }
 
             return Results.Ok(EndpointPaging.Truncate(http, stops, MaxStops));
@@ -846,10 +851,23 @@ public static class DeliveryEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
-            var (_, denied) = await AuthorizeDriverAsync(http, dataSource, permissions, orgId, id, userId, cancellationToken).ConfigureAwait(false);
+            var (stop, denied) = await AuthorizeDriverAsync(http, dataSource, permissions, orgId, id, userId, cancellationToken).ConfigureAwait(false);
             if (denied is not null)
             {
                 return denied;
+            }
+
+            // A pay on delivery plan is collected on a stop but owed on its checkout order.
+            if (await SubscriptionPayments.CollectionOrderAsync(dataSource, orgId, id, cancellationToken).ConfigureAwait(false) is { } checkoutId)
+            {
+                if (!CollectStatuses.Contains(stop!.Status))
+                {
+                    return Results.Problem("This order can't take a payment here yet.", statusCode: StatusCodes.Status409Conflict);
+                }
+
+                return await OrderPayments.RecordAsync(
+                    dataSource, realtime, orgId, checkoutId, userId, request, SubscriptionPayments.CheckoutStatuses, cancellationToken)
+                    .ConfigureAwait(false);
             }
 
             return await OrderPayments.RecordAsync(dataSource, realtime, orgId, id, userId, request, CollectStatuses, cancellationToken)
@@ -1021,7 +1039,8 @@ public sealed record DeliveryStopResponse(
     string? AttemptOutcome = null,
     string? AttemptReason = null,
     Guid? AttemptByUserId = null,
-    bool FromSpreadsheet = false);
+    bool FromSpreadsheet = false,
+    bool PlanPayment = false);
 
 /// <summary>Post-run rollup for one driver on one calendar day. Distance is planned RO legs.</summary>
 public sealed record DeliveryDaySummaryResponse(

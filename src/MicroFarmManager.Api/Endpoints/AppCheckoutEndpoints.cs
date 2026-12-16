@@ -54,7 +54,8 @@ public static partial class AppCheckoutEndpoints
 
     /// <summary>
     /// A paid prepaid card leaves awaiting_payment. The webhook and the app verify call
-    /// both land here, through the order's payment status. No-op until the table exists.
+    /// both land here, through the order's payment status. A pay on delivery card
+    /// leaves it as soon as it is placed. No-op until the table exists.
     /// </summary>
     internal static async Task PromotePaidPurchaseAsync(
         NpgsqlConnection conn,
@@ -125,7 +126,7 @@ public static partial class AppCheckoutEndpoints
                   select 1 from public.sales_orders so
                   where so.id = @order_id
                     and so.organization_id = @org_id
-                    and so.payment_status = 'paid'
+                    and (so.payment_status = 'paid' or customer_subscription_purchases.payment_method = 'cod')
                     and so.status <> 'cancelled')
             """, conn, tx);
         promote.Parameters.AddWithValue("org_id", organizationId);
@@ -579,6 +580,7 @@ public static partial class AppCheckoutEndpoints
             request.DeliveryWeekday,
             request.Varieties,
             request.CouponCode,
+            NormalizeMethod(request.Method),
             userId,
             requireGateway: false,
             dataSource,
@@ -590,7 +592,15 @@ public static partial class AppCheckoutEndpoints
         }
 
         var gateway = await GatewayReadyAsync(dataSource, secrets, loaded.Farm!.Id, cancellationToken);
-        return Results.Ok(Quote(loaded.Basket!, loaded.Farm, gateway, resolution: null));
+        var quote = Quote(loaded.Basket!, loaded.Farm, gateway, resolution: null);
+        var online = quote.Online && loaded.Methods!.Contains(SubscriptionPayments.Online);
+        var cod = loaded.Methods!.Contains(SubscriptionPayments.Cod);
+        return Results.Ok(quote with
+        {
+            Online = online,
+            Cod = cod,
+            PaymentMethods = loaded.Methods!.Where(m => m == SubscriptionPayments.Cod || online).ToArray(),
+        });
     }
 
     private static async Task<IResult> PrepaidCheckoutAsync(
@@ -615,15 +625,10 @@ public static partial class AppCheckoutEndpoints
             return EndpointHelpers.Invalid("clientRequestId", "Send an idempotency key for this checkout.");
         }
 
-        var method = EndpointHelpers.TrimOrNull(request.Method)?.ToLowerInvariant();
-        if (method is not (null or "online" or "cod"))
+        var method = EndpointHelpers.TrimOrNull(request.Method) is null ? "online" : NormalizeMethod(request.Method);
+        if (method is null)
         {
-            return EndpointHelpers.Invalid("method", "Pay online.");
-        }
-
-        if (method == "cod")
-        {
-            return Conflict("A prepaid card is paid online.");
+            return EndpointHelpers.Invalid("method", "Pay online or pay on delivery.");
         }
 
         var plans = NormalizePrepaidPlans(request.VariantId, request.Plans);
@@ -642,6 +647,7 @@ public static partial class AppCheckoutEndpoints
             request.DeliveryWeekday,
             request.Varieties,
             request.CouponCode,
+            method,
             userId,
             requireGateway: false,
             dataSource,
@@ -652,7 +658,15 @@ public static partial class AppCheckoutEndpoints
             return loaded.Error;
         }
 
-        if (loaded.Basket!.Total >= 1m
+        if (!loaded.Methods!.Contains(method))
+        {
+            return Conflict(method == "cod"
+                ? "This plan can't be paid on delivery."
+                : "This plan can only be paid on delivery.");
+        }
+
+        if (method == "online"
+            && loaded.Basket!.Total >= 1m
             && (!await GatewayReadyAsync(dataSource, secrets, loaded.Farm!.Id, cancellationToken) || !loaded.Farm.OnlineFlag))
         {
             return Conflict("This farm does not take payments in the app yet.");
@@ -660,7 +674,7 @@ public static partial class AppCheckoutEndpoints
 
         var intent = new CheckoutIntent(
             loaded.Scope!,
-            "online",
+            method,
             request.AddressId,
             loaded.Farm!.Today,
             null,
@@ -674,7 +688,7 @@ public static partial class AppCheckoutEndpoints
             loaded.Farm,
             loaded.Address!,
             intent,
-            loaded.Basket,
+            loaded.Basket!,
             request.ClientRequestId.Value,
             http,
             configuration,
@@ -748,7 +762,8 @@ public static partial class AppCheckoutEndpoints
         FarmContext? Farm,
         SavedAddress? Address,
         PricedBasket? Basket,
-        IReadOnlyList<PurchaseDraft>? Purchases)> LoadPrepaidContextAsync(
+        IReadOnlyList<PurchaseDraft>? Purchases,
+        string[]? Methods)> LoadPrepaidContextAsync(
         NpgsqlConnection conn,
         string? scopeRaw,
         Guid organizationId,
@@ -757,6 +772,7 @@ public static partial class AppCheckoutEndpoints
         int? deliveryWeekday,
         List<string>? varietiesRaw,
         string? couponCode,
+        string? requestedMethod,
         Guid userId,
         bool requireGateway,
         NpgsqlDataSource dataSource,
@@ -765,58 +781,58 @@ public static partial class AppCheckoutEndpoints
     {
         if (NormalizeScope(scopeRaw) is not { } scope)
         {
-            return (EndpointHelpers.Invalid("scope", "Scope must be shiso or branded."), null, null, null, null, null, null);
+            return (EndpointHelpers.Invalid("scope", "Scope must be shiso or branded."), null, null, null, null, null, null, null);
         }
 
         if (organizationId == Guid.Empty)
         {
-            return (EndpointHelpers.Invalid("organizationId", "Pick the farm."), null, null, null, null, null, null);
+            return (EndpointHelpers.Invalid("organizationId", "Pick the farm."), null, null, null, null, null, null, null);
         }
 
         if (addressId == Guid.Empty)
         {
-            return (EndpointHelpers.Invalid("addressId", "Choose one of your saved places."), null, null, null, null, null, null);
+            return (EndpointHelpers.Invalid("addressId", "Choose one of your saved places."), null, null, null, null, null, null, null);
         }
 
         if (NormalizeVarieties(varietiesRaw) is not { } varieties)
         {
-            return (EndpointHelpers.Invalid("varieties", "Send at most 40 varieties, each 40 characters or fewer."), null, null, null, null, null, null);
+            return (EndpointHelpers.Invalid("varieties", "Send at most 40 varieties, each 40 characters or fewer."), null, null, null, null, null, null, null);
         }
 
         if (await LoadPersonAsync(conn, userId, scope, organizationId, cancellationToken) is not { } person)
         {
-            return (await PersonErrorAsync(conn, userId, cancellationToken), null, null, null, null, null, null);
+            return (await PersonErrorAsync(conn, userId, cancellationToken), null, null, null, null, null, null, null);
         }
 
         if (await LoadFarmAsync(conn, organizationId, cancellationToken) is not { } farm)
         {
-            return (MissingFarm(), null, null, null, null, null, null);
+            return (MissingFarm(), null, null, null, null, null, null, null);
         }
 
         if (scope == "branded" && farm.BrandedStatus != "active")
         {
-            return (NotInApp(), null, null, null, null, null, null);
+            return (NotInApp(), null, null, null, null, null, null, null);
         }
 
         if (farm.FacilityId is null)
         {
-            return (Conflict("This farm is not ready for orders."), null, null, null, null, null, null);
+            return (Conflict("This farm is not ready for orders."), null, null, null, null, null, null, null);
         }
 
         if (await LoadAddressAsync(conn, userId, addressId, cancellationToken) is not { } address)
         {
-            return (Conflict("Choose one of your saved places."), null, null, null, null, null, null);
+            return (Conflict("Choose one of your saved places."), null, null, null, null, null, null, null);
         }
 
         if (await AppDeliveryCoverage.RequireAsync(
                 conn, farm.Id, farm.Name, address.Pincode, null, deliveryWeekday, cancellationToken) is { } undeliverable)
         {
-            return (undeliverable, null, null, null, null, null, null);
+            return (undeliverable, null, null, null, null, null, null, null);
         }
 
         if (requireGateway && (!await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken) || !farm.OnlineFlag))
         {
-            return (Conflict("This farm does not take payments in the app yet."), null, null, null, null, null, null);
+            return (Conflict("This farm does not take payments in the app yet."), null, null, null, null, null, null, null);
         }
 
         var productLines = new List<PricedLine>();
@@ -829,7 +845,7 @@ public static partial class AppCheckoutEndpoints
                 var card = await LoadCardAsync(conn, farm, variantId, deliveryWeekday, varieties, address, cancellationToken);
                 if (card.Error is not null)
                 {
-                    return (card.Error, null, null, null, null, null, null);
+                    return (card.Error, null, null, null, null, null, null, null);
                 }
 
                 productLines.AddRange(card.Basket!.Lines.Where(line => line.Kind == SalesOrderLineKinds.Product));
@@ -838,14 +854,22 @@ public static partial class AppCheckoutEndpoints
             }
         }
 
-        var priced = await ApplyMerchandiseCouponAsync(
-            conn, farm, scope, userId, couponCode, paymentMethod: "online", WithFee(productLines, deliveryFee), cancellationToken);
-        if (priced.Error is not null)
+        var methods = await SubscriptionPayments.AllowedForCardsAsync(
+            conn, farm.Id, plans.Select(p => p.VariantId).ToList(), cancellationToken);
+        if (methods.Length == 0)
         {
-            return (priced.Error, null, null, null, null, null, null);
+            return (Conflict("These plans can't be paid for the same way. Buy them separately."), null, null, null, null, null, null, null);
         }
 
-        return (null, scope, person, farm, address, priced.Basket, drafts);
+        // A coupon can be for one way of paying, so price it for the one in use.
+        var priced = await ApplyMerchandiseCouponAsync(
+            conn, farm, scope, userId, couponCode, requestedMethod ?? methods[0], WithFee(productLines, deliveryFee), cancellationToken);
+        if (priced.Error is not null)
+        {
+            return (priced.Error, null, null, null, null, null, null, null);
+        }
+
+        return (null, scope, person, farm, address, priced.Basket, drafts, methods);
     }
 
     /// <summary>
@@ -1186,7 +1210,7 @@ public static partial class AppCheckoutEndpoints
                         }
                     }
 
-                    if (!IsPayable(basket))
+                    if (!IsPayable(basket) || (intent.Method == "cod" && intent.Purchases is { Count: > 0 }))
                     {
                         await PromotePaidPurchaseAsync(conn, tx, farm.Id, orderId, cancellationToken);
                     }
@@ -1572,11 +1596,11 @@ public static partial class AppCheckoutEndpoints
             insert into public.customer_subscription_purchases (
                 organization_id, variant_id, customer_id, consumer_user_id, app_scope,
                 sales_order_id, address_id, status, boxes_total, boxes_done, box_size_grams,
-                delivery_weekday, varieties, paid_amount)
+                delivery_weekday, varieties, paid_amount, payment_method)
             values (
                 @org_id, @variant_id, @customer_id, @user_id, @scope,
                 @order_id, @address_id, 'awaiting_payment', @boxes, 0, @grams,
-                @weekday, @varieties, @amount)
+                @weekday, @varieties, @amount, @method)
             """);
         insert.Parameters.AddWithValue("org_id", orgId);
         insert.Parameters.AddWithValue("variant_id", card.VariantId);
@@ -1590,6 +1614,7 @@ public static partial class AppCheckoutEndpoints
         insert.Parameters.AddTyped("weekday", NpgsqlDbType.Smallint, card.Weekday);
         insert.Parameters.AddTyped("varieties", NpgsqlDbType.Array | NpgsqlDbType.Text, card.Varieties);
         insert.Parameters.AddWithValue("amount", card.CardAmount);
+        insert.Parameters.AddWithValue("method", intent.Method);
         await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -2141,7 +2166,8 @@ public static partial class AppCheckoutEndpoints
 
         var expected = cards.Select(card => card.VariantId).ToArray();
         var same =
-            open.Total == basket.Header.Total
+            intent.Method == "online"
+            && open.Total == basket.Header.Total
             && open.PlanIds.SequenceEqual(expected)
             && open.Weekday == cards[0].Weekday
             && open.Varieties.SequenceEqual(cards[0].Varieties)
@@ -3074,7 +3100,8 @@ public sealed record AppPrepaidQuoteRequest(
     int? DeliveryWeekday,
     List<string>? Varieties,
     string? CouponCode = null,
-    List<AppPrepaidPlanRequest>? Plans = null);
+    List<AppPrepaidPlanRequest>? Plans = null,
+    string? Method = null);
 
 public sealed record AppPrepaidRequest(
     string? Scope,
@@ -3104,7 +3131,8 @@ public sealed record AppQuoteResponse(
     decimal? MinimumOrderAmount,
     string? DeliveryRateName = null,
     decimal? DeliveryDistanceKm = null,
-    string? AppliedCouponCode = null);
+    string? AppliedCouponCode = null,
+    IReadOnlyList<string>? PaymentMethods = null);
 
 public sealed record AppShopProduct(
     Guid Id,
