@@ -8,7 +8,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Tatsoi buyers asking to buy from a farm, outlet by outlet, and the farm's answer. A request
+/// buyers asking to buy from a farm, outlet by outlet, and the farm's answer. A request
 /// belongs to the buyer's business; the farm creates or links a customer and approves or
 /// declines each outlet. Once a business is a customer, new outlets inside one of the farm's
 /// delivery areas are approved straight away and others wait for the farm.
@@ -422,7 +422,7 @@ public static class BuyerRequestEndpoints
                 : $"{member.BusinessName} wants delivery to {Names(waiting)}";
             var cities = fresh.Select(l => l.City).Where(c => c is not null).Distinct().ToList();
             var message = isNew
-                ? $"New buyer request from Tatsoi for {Plural(waiting.Count, "outlet")}{(cities.Count > 0 ? $" ({string.Join(", ", cities)})" : string.Empty)}. Approve it in Customers."
+                ? $"New buyer request from the buyer app for {Plural(waiting.Count, "outlet")}{(cities.Count > 0 ? $" ({string.Join(", ", cities)})" : string.Empty)}. Approve it in Customers."
                 : "Approve or decline the new outlets in Customers.";
             var (alertId, at) = await RaiseAlertAsync(conn, tx, orgId, requestId, BuyerOutlets.Clip(title, 255), message, cancellationToken);
             alert = (alertId, BuyerOutlets.Clip(title, 255), message, at);
@@ -1241,8 +1241,8 @@ public static class BuyerRequestEndpoints
         CancellationToken cancellationToken)
     {
         var notes = request.Note is { } note
-            ? $"Joined through Tatsoi. Their note: {note}"
-            : "Joined through Tatsoi.";
+            ? $"Joined through the buyer app. Their note: {note}"
+            : "Joined through the buyer app.";
         var location = first.Location;
         if (!string.Equals(location.Name, request.BusinessName, StringComparison.OrdinalIgnoreCase))
         {
@@ -1278,7 +1278,7 @@ public static class BuyerRequestEndpoints
         return (Guid)(await insert.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    /// <summary>Tatsoi's business types (Restaurant, Café, Hotel, Retail or grocery…) mapped to the farm's customer types.</summary>
+    /// <summary>The buyer app's business types (Restaurant, Café, Hotel, Retail or grocery…) mapped to the farm's customer types.</summary>
     public static string CustomerTypeFor(string? businessType)
     {
         var type = businessType?.Trim().ToLowerInvariant() ?? string.Empty;

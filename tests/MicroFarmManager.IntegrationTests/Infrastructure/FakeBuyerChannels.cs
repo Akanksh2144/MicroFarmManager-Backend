@@ -3,7 +3,7 @@ using MicroFarmManager.Api.Integrations;
 
 namespace MicroFarmManager.IntegrationTests.Infrastructure;
 
-/// <summary>Records Tatsoi WhatsApp alerts instead of calling the Graph API.</summary>
+/// <summary>Records buyer WhatsApp alerts instead of calling the Graph API.</summary>
 public sealed class FakeTatsoiWhatsApp : ITatsoiWhatsApp
 {
     private readonly ConcurrentQueue<(string To, string Title, string Body)> _sent = new();

@@ -8,7 +8,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// The farm's side of Tatsoi change requests and problem reports: what is waiting, and the
+/// The farm's side of change requests and problem reports: what is waiting, and the
 /// answers. Accepting a change means the farm will edit the order itself. Accepting a problem
 /// can credit the buyer: a credit note for the reported units at the order's price and tax,
 /// applied to the order's invoice when it has that much left to pay, otherwise left on the
@@ -246,7 +246,7 @@ public static class BuyerIssueEndpoints
                         order by i.created_at desc
                         limit 1),
                        @number, so.currency,
-                       left(l.product_name || ' on ' || upper(so.order_number) || ', reported in Tatsoi', 500)
+                       left(l.product_name || ' on ' || upper(so.order_number) || ', reported in the buyer app', 500)
                 from public.buyer_problem_reports r
                 join public.sales_orders so on so.id = r.sales_order_id and so.organization_id = r.organization_id
                 join public.sales_order_lines l on l.id = r.sales_order_line_id

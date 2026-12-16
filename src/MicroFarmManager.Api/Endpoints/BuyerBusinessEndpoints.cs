@@ -9,7 +9,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// A Tatsoi buyer's business, outlets and team, shared by everyone who signs in to it. Routes
+/// A buyer's business, outlets and team, shared by everyone who signs in to it. Routes
 /// sit under /api/v1/buyer, scoped to the verified sub claim rather than a farm tenant.
 /// </summary>
 public static partial class BuyerBusinessEndpoints
@@ -111,7 +111,7 @@ public static partial class BuyerBusinessEndpoints
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
         if (await BuyerAccess.LoadAsync(conn, tx, user, cancellationToken) is not null)
         {
-            return Results.Problem("You already belong to a business on Tatsoi.", statusCode: StatusCodes.Status409Conflict, title: "Business exists");
+            return Results.Problem("You already belong to a business in the buyer app.", statusCode: StatusCodes.Status409Conflict, title: "Business exists");
         }
 
         var email = EndpointHelpers.TrimOrNull(user.FindFirstValue("email"))?.ToLowerInvariant();

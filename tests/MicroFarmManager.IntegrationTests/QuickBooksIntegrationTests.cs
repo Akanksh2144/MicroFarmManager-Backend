@@ -264,7 +264,7 @@ public sealed class QuickBooksIntegrationTests(ApiFactory factory)
     private static Task<Guid> CustomerIdAsync(Guid orderId) =>
         IntegrationDatabase.ScalarAsync<Guid>("select customer_id from public.sales_orders where id = @id", orderId);
 
-    /// <summary>The fee line a Tatsoi order carries, added to a farm-entered order.</summary>
+    /// <summary>The fee line an order carries, added to a farm-entered order.</summary>
     private static Task AddDeliveryFeeAsync(Guid orderId, decimal fee) => IntegrationDatabase.ExecuteAsync("""
         with fee as (
             insert into public.sales_order_lines (

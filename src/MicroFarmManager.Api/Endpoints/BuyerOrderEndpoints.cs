@@ -16,7 +16,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Orders a Tatsoi buyer places with a farm, one farm and one outlet per order. Each is a
+/// Orders a buyer places with a farm, one farm and one outlet per order. Each is a
 /// sales order (numbered like t1007-k4m, draft until the farm confirms it) priced at the outlet's
 /// prices, checked against its delivery area's days, cutoff and minimum, and its credit limit.
 /// The buyer can cancel until the farm confirms, and pay in the app when the farm has
@@ -57,7 +57,7 @@ public static partial class BuyerOrderEndpoints
         string? RazorpayPaymentId,
         string? RazorpaySignature);
 
-    /// <summary>Tatsoi checkouts are short: Stripe allows 30 minutes to 24 hours.</summary>
+    /// <summary>Buyer checkouts are short: Stripe allows 30 minutes to 24 hours.</summary>
     private static readonly TimeSpan StripeCheckoutLifetime = TimeSpan.FromHours(2);
 
     public static IEndpointRouteBuilder MapBuyerOrderEndpoints(this IEndpointRouteBuilder app)
@@ -281,7 +281,7 @@ public static partial class BuyerOrderEndpoints
             return await ReplayAsync(conn, tx, member, idempotencyKey, requestHash, includeHolds: false, cancellationToken) ?? Results.Conflict();
         }
 
-        var title = BuyerOutlets.Clip($"New Tatsoi order from {member.BusinessName}", 255);
+        var title = BuyerOutlets.Clip($"New order from {member.BusinessName}", 255);
         var message = $"{outlet.OutletName} wants delivery on {request.DeliveryDate:ddd d MMM}: {lines.Count} {(lines.Count == 1 ? "product" : "products")}, {Money(total, outlet.Currency)}. Confirm or decline it in Orders.";
         var (alertId, alertAt) = await RaiseAlertAsync(conn, tx, outlet.OrganizationId, orderId, title, message, cancellationToken);
         var order = await LoadOneAsync(conn, tx, member, orderId, cancellationToken);
@@ -374,7 +374,7 @@ public static partial class BuyerOrderEndpoints
             with cancelled as (
                 update public.sales_orders
                 set status = 'cancelled', fulfillment_status = 'cancelled',
-                    internal_notes = concat_ws(E'\n', nullif(internal_notes, ''), 'Cancelled by the buyer in Tatsoi.'),
+                    internal_notes = concat_ws(E'\n', nullif(internal_notes, ''), 'Cancelled by the buyer in the buyer app.'),
                     updated_at = now()
                 where id = @id and organization_id = @org_id and status = 'draft'
                   and not exists (select 1 from public.sales_order_allocations a where a.sales_order_id = @id)
@@ -957,7 +957,7 @@ public static partial class BuyerOrderEndpoints
     {
         var internalNote = string.Join(' ', new[]
         {
-            $"Placed in Tatsoi{(placedBy is null ? string.Empty : $" by {placedBy}")} for {outlet.OutletName}.",
+            $"Placed in the buyer app{(placedBy is null ? string.Empty : $" by {placedBy}")} for {outlet.OutletName}.",
             poNumber is null ? null : $"PO {poNumber}.",
             deliveryFee > 0 ? $"Includes a {Money(deliveryFee, outlet.Currency)} delivery fee." : null,
             request.AllowSubstitutes == false ? "No substitutes." : null,

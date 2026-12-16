@@ -8,7 +8,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Infrastructure.Push;
 
 /// <summary>
-/// Sends what database triggers put in <c>buyer_push_outbox</c> to the Tatsoi phones
+/// Sends what database triggers put in <c>buyer_push_outbox</c> to the buyer-app phones
 /// of the buyer business members who cover the outlet, or to one member when the row
 /// names a user. Rows are leased through
 /// <c>claimed_until</c> by one auto-committed claim, so replicas never send the same

@@ -7,7 +7,7 @@ using Npgsql;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Places one delivery of a standing order as a normal Tatsoi order, as the standing order's owner,
+/// Places one delivery of a standing order as a normal order, as the standing order's owner,
 /// and records the attempt in buyer_standing_order_runs whether it was placed or refused.
 /// </summary>
 public static partial class BuyerOrderEndpoints

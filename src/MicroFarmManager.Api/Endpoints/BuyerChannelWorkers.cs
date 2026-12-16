@@ -13,7 +13,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// Copies buyer alerts from <c>buyer_push_outbox</c> to the WhatsApp numbers of members who
 /// asked for them, skipping kinds they turned off. Each row is stamped before sending, so an
 /// alert goes out at most once; alerts older than an hour are not sent at all. Does nothing
-/// while the Tatsoi WhatsApp number is not set up.
+/// while the buyer WhatsApp number is not set up.
 /// </summary>
 public sealed class BuyerWhatsAppWorker(
     ILogger<BuyerWhatsAppWorker> logger,
@@ -158,7 +158,7 @@ public sealed class BuyerWhatsAppWorker(
 }
 
 /// <summary>
-/// Emails each Tatsoi user who asked for it a statement of last month at each of their farms:
+/// Emails each buyer-app user who asked for it a statement of last month at each of their farms:
 /// what was invoiced, what is still owed and what is overdue. Sent during the first week of the
 /// month (India time), once per user per month. Does nothing while email is not set up.
 /// </summary>
@@ -270,7 +270,7 @@ public sealed class BuyerStatementWorker(
             var month = period.ToString("MMMM yyyy", CultureInfo.InvariantCulture);
             try
             {
-                await email.SendAsync(address, $"Your Tatsoi statement for {month}", Html(month, lines), Text(month, lines), cancellationToken);
+                await email.SendAsync(address, $"Your statement for {month}", Html(month, lines), Text(month, lines), cancellationToken);
                 heartbeats.Succeeded("BuyerStatementEmail");
                 sent++;
             }
@@ -358,14 +358,14 @@ public sealed class BuyerStatementWorker(
             html.Append("</table>");
         }
 
-        html.Append("<p style=\"margin:16px 0 0;color:#5b665b\">Open Tatsoi to see each invoice and pay. You can stop these emails in Tatsoi under Account → Notifications.</p></div>");
+        html.Append("<p style=\"margin:16px 0 0;color:#5b665b\">Open the buyer app to see each invoice and pay. You can stop these emails in the buyer app under Account → Notifications.</p></div>");
         return html.ToString();
     }
 
     private static string Text(string month, List<StatementLine> lines)
     {
         var text = new StringBuilder();
-        text.AppendLine(CultureInfo.InvariantCulture, $"Your Tatsoi statement for {month}");
+        text.AppendLine(CultureInfo.InvariantCulture, $"Your statement for {month}");
         foreach (var business in lines.GroupBy(l => l.BusinessName))
         {
             text.AppendLine().AppendLine(business.Key);
@@ -376,7 +376,7 @@ public sealed class BuyerStatementWorker(
             }
         }
 
-        text.AppendLine().AppendLine("Open Tatsoi to see each invoice and pay. You can stop these emails in Tatsoi under Account → Notifications.");
+        text.AppendLine().AppendLine("Open the buyer app to see each invoice and pay. You can stop these emails in the buyer app under Account → Notifications.");
         return text.ToString();
     }
 }

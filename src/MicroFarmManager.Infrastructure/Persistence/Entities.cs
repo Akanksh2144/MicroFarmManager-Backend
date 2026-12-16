@@ -18,7 +18,7 @@ public sealed class OrganizationRecord
     /// <summary>Public URL of the wide photo shown with the farm. Null hides it.</summary>
     public string? HeroImageUrl { get; set; }
 
-    /// <summary>UPI ID buyers can pay directly and then report in Tatsoi.</summary>
+    /// <summary>UPI ID buyers can pay directly and then report in the buyer app.</summary>
     public string? UpiId { get; set; }
 
     /// <summary>Short line under the farm name on invoices and the buyer catalog.</summary>

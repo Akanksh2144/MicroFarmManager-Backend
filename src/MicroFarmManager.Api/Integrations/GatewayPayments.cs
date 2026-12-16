@@ -190,7 +190,7 @@ public static class GatewayPayments
                        case
                            when so.app_scope = 'shiso' then @test_prefix || 'Paid in Shiso with ' || @gateway
                            when so.app_scope = 'branded' then @test_prefix || 'Paid in the farm app with ' || @gateway
-                           when @checkout then @test_prefix || 'Paid in Tatsoi with ' || @gateway
+                           when @checkout then @test_prefix || 'Paid in the buyer app with ' || @gateway
                            else @test_prefix || 'Paid by ' || @gateway || ' payment link'
                        end,
                        @gateway_live

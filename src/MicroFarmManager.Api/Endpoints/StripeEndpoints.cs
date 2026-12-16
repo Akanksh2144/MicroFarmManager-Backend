@@ -17,7 +17,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <summary>
 /// Stripe connection for one farm. The farm pastes its own secret key (or a restricted
 /// key); we check it, then create the webhook endpoint in the farm's Stripe account
-/// ourselves, so there is nothing to paste back into Stripe. Payment links and Tatsoi
+/// ourselves, so there is nothing to paste back into Stripe. Payment links and buyer-app
 /// checkouts are Stripe Checkout Sessions made with the farm's key, and Stripe's signed
 /// webhooks record the payments against the farm's sales orders.
 /// </summary>
@@ -346,7 +346,7 @@ public static partial class StripeEndpoints
             return Results.Ok();
         }).AllowAnonymous().DisableAntiforgery();
 
-        // Where Stripe Checkout sends the payer afterwards. A Tatsoi checkout goes back to the app,
+        // Where Stripe Checkout sends the payer afterwards. A checkout goes back to the app,
         // which then asks the API for the result; anyone else is told they can close the page.
         app.MapGet(ReturnPath, (string? result, [FromQuery(Name = "app")] string? client) =>
         {
