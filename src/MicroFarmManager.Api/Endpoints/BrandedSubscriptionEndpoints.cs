@@ -1315,9 +1315,9 @@ public static class BrandedSubscriptionEndpoints
         CancellationToken cancellationToken)
     {
         var action = request.Action?.Trim().ToLowerInvariant();
-        if (action is not ("pause" or "resume" or "skip" or "unskip"))
+        if (action is not ("pause" or "resume" or "skip" or "unskip" or "cancel"))
         {
-            return EndpointHelpers.Invalid(nameof(request.Action), "Action must be pause, resume, skip, or unskip.");
+            return EndpointHelpers.Invalid(nameof(request.Action), "Action must be pause, resume, skip, unskip, or cancel.");
         }
 
         var orgId = tenant.FarmId.Value;
@@ -1382,6 +1382,25 @@ public static class BrandedSubscriptionEndpoints
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                     .AddTyped("next", NpgsqlDbType.Date, next);
                 await resumeCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else if (action == "cancel")
+            {
+                if (status is not ("awaiting_confirmation" or "active" or "paused"))
+                {
+                    return Results.Problem("Only subscriptions that are not finished can be cancelled.", statusCode: StatusCodes.Status409Conflict);
+                }
+
+                // The sync trigger hides every undelivered box once the plan leaves "active".
+                // Delivered boxes keep their rows. No refund is issued here.
+                await using var cancelCmd = EndpointHelpers.Sql(connection, transaction, $"""
+                    update public.{tableName}
+                    set status = 'cancelled', paused_after = null, updated_at = now()
+                    where id = @id and organization_id = @org_id
+                    """);
+                cancelCmd.Parameters
+                    .AddTyped("id", NpgsqlDbType.Uuid, id)
+                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                await cancelCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
             else if (action == "unskip")
             {
