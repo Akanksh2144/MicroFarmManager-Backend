@@ -316,7 +316,11 @@ public static partial class AppCheckoutEndpoints
             nextDeliveryDate,
             cutoffAt,
             deliveries,
-            purchase.DeliveryAddress);
+            purchase.DeliveryAddress,
+            purchase.PaymentMethod,
+            purchase.PaymentStatus,
+            purchase.AmountDue,
+            purchase.PaymentStatus == "due" && purchase.BoxesDone > 0);
     }
 
     private static IReadOnlyList<DateOnly> BuildUpcomingDates(
@@ -730,7 +734,8 @@ public static partial class AppCheckoutEndpoints
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'card'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
                     order by o.target_delivery_date),
-                  addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
+                  addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal,
+                  p.payment_method, p.payment_status, {{AmountDueSql}}
               from public.customer_subscription_purchases p
               left join public.customer_subscription_variants v
                   on v.id = p.variant_id and v.organization_id = p.organization_id
@@ -747,7 +752,8 @@ public static partial class AppCheckoutEndpoints
             select
                 id, plan_name, status, boxes_done, boxes_total, box_size_grams,
                 first_delivery_date, next_delivery_date, delivery_weekday, varieties, skipped_dates, recorded_deliveries,
-                delivery_line1, delivery_line2, delivery_city, delivery_postal
+                delivery_line1, delivery_line2, delivery_city, delivery_postal,
+                payment_method, payment_status, amount_due
             from (
                 select
                     p.id,
@@ -765,7 +771,8 @@ public static partial class AppCheckoutEndpoints
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'branded'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
                     order by o.target_delivery_date) as recorded_deliveries,
-                    addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
+                    addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal,
+                    'online' as payment_method, 'paid' as payment_status, 0::numeric as amount_due
                 from public.branded_subscription_purchases p
                 join public.branded_subscription_plans pl on pl.id = p.plan_id
                 {DeliveryAddressJoin}
@@ -809,7 +816,10 @@ public static partial class AppCheckoutEndpoints
             skipped,
             "branded",
             reader.GetFieldValue<DateOnly[]>(11),
-            ReadDeliveryAddress(reader, 12));
+            ReadDeliveryAddress(reader, 12),
+            reader.GetString(16),
+            reader.GetString(17),
+            reader.GetDecimal(18));
     }
 
     private static async Task<Guid?> FindPurchaseOrganizationAsync(
@@ -851,7 +861,8 @@ public static partial class AppCheckoutEndpoints
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'branded'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
                     order by o.target_delivery_date),
-                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
+                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal,
+                'online', 'paid', 0::numeric
             from public.branded_subscription_purchases p
             join public.branded_subscription_plans pl on pl.id = p.plan_id
             {{DeliveryAddressJoin}}
@@ -885,7 +896,8 @@ public static partial class AppCheckoutEndpoints
                     where o.organization_id = p.organization_id and o.subscription_delivery_source = 'card'
                       and o.subscription_delivery_purchase_id = p.id and o.status = 'delivered'
                     order by o.target_delivery_date),
-                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal
+                addr.delivery_line1, addr.delivery_line2, addr.delivery_city, addr.delivery_postal,
+                p.payment_method, p.payment_status, {{AmountDueSql}}
             from public.customer_subscription_purchases p
             left join public.customer_subscription_variants v
                 on v.id = p.variant_id and v.organization_id = p.organization_id
@@ -925,7 +937,10 @@ public static partial class AppCheckoutEndpoints
             skipped,
             reader.GetString(11),
             reader.GetFieldValue<DateOnly[]>(12),
-            ReadDeliveryAddress(reader, 13));
+            ReadDeliveryAddress(reader, 13),
+            reader.GetString(17),
+            reader.GetString(18),
+            reader.GetDecimal(19));
     }
 
     private static async Task SetPurchaseStatusAsync(
@@ -1042,7 +1057,18 @@ public static partial class AppCheckoutEndpoints
         IReadOnlyList<DateOnly> SkippedDates,
         string Source,
         IReadOnlyList<DateOnly> RecordedDeliveries,
-        AppSubscriptionAddress? DeliveryAddress);
+        AppSubscriptionAddress? DeliveryAddress,
+        string PaymentMethod,
+        string PaymentStatus,
+        decimal AmountDue);
+
+    /// <summary>What is still to be collected for a pay on delivery plan's checkout.</summary>
+    private static readonly string AmountDueSql = $"""
+        coalesce((select greatest(co.total_amount - {OrderPayments.PaidSql("co")}, 0)
+                  from public.sales_orders co
+                  where co.id = p.sales_order_id and co.organization_id = p.organization_id
+                    and p.payment_method = 'cod' and p.payment_status = 'due'), 0)
+        """;
 
     /// <summary>
     /// True unless a different login holds <c>@phone</c> as its SMS-verified
@@ -1136,7 +1162,11 @@ public sealed record AppSubscriptionDto(
     DateOnly? NextDeliveryDate,
     DateTimeOffset? SkipCutoffAt,
     IReadOnlyList<AppSubscriptionDelivery> Deliveries,
-    AppSubscriptionAddress? DeliveryAddress);
+    AppSubscriptionAddress? DeliveryAddress,
+    string PaymentMethod,
+    string PaymentStatus,
+    decimal AmountDue,
+    bool DeliveriesOnHold);
 
 public sealed record AppSubscriptionDelivery(
     DateOnly Date,

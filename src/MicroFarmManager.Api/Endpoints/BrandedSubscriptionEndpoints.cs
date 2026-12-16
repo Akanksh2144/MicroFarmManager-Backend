@@ -69,6 +69,10 @@ public static class BrandedSubscriptionEndpoints
             .WithName("GetStorefrontSubscriptionPurchaseDeliveries")
             .RequirePermission(ViewPermissions);
 
+        group.MapPost("/subscription-purchases/{id:guid}/mark-paid", MarkPurchasePaidAsync)
+            .WithName("MarkStorefrontSubscriptionPurchasePaid")
+            .RequirePermission(ManagePermissions);
+
         group.MapPost("/subscription-purchases/{id:guid}/actions", ActOnPurchaseAsync)
             .WithName("ActOnStorefrontSubscriptionPurchase")
             .RequirePermission(ManagePermissions);
@@ -360,7 +364,7 @@ public static class BrandedSubscriptionEndpoints
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var includeCards = await AppCheckoutEndpoints.PurchaseTableExistsAsync(connection, null, cancellationToken).ConfigureAwait(false);
         var cardRows = includeCards
-            ? """
+            ? $"""
               union all
               select
                   p.id,
@@ -381,7 +385,11 @@ public static class BrandedSubscriptionEndpoints
                       when so.internal_notes like 'app-checkout method=online%' then 'online'
                       when so.internal_notes like 'app-checkout method=cod%' then 'cod'
                       else null
-                  end
+                  end,
+                  p.payment_status,
+                  case when p.payment_method = 'cod' and p.payment_status = 'due'
+                       then greatest(so.total_amount - {OrderPayments.PaidSql("so")}, 0) else 0 end,
+                  p.payment_method = 'cod' and p.payment_status = 'due' and p.boxes_done > 0
               from public.customer_subscription_purchases p
               join public.customers c
                   on c.id = p.customer_id and c.organization_id = p.organization_id
@@ -411,7 +419,10 @@ public static class BrandedSubscriptionEndpoints
                 paid_amount,
                 created_at,
                 coupon_code,
-                payment_method
+                payment_method,
+                payment_status,
+                amount_due,
+                on_hold
             from (
                 select
                     p.id,
@@ -433,7 +444,10 @@ public static class BrandedSubscriptionEndpoints
                         when so.internal_notes like 'app-checkout method=online%' then 'online'
                         when so.internal_notes like 'app-checkout method=cod%' then 'cod'
                         else null
-                    end as payment_method
+                    end as payment_method,
+                    null::text as payment_status,
+                    0::numeric as amount_due,
+                    false as on_hold
                 from public.branded_subscription_purchases p
                 join public.customers c
                     on c.id = p.customer_id and c.organization_id = p.organization_id
@@ -966,7 +980,10 @@ public static class BrandedSubscriptionEndpoints
         reader.GetDecimal(11),
         reader.GetFieldValue<DateTimeOffset>(12),
         reader.IsDBNull(13) ? null : reader.GetString(13),
-        reader.IsDBNull(14) ? null : reader.GetString(14));
+        reader.IsDBNull(14) ? null : reader.GetString(14),
+        reader.IsDBNull(15) ? null : reader.GetString(15),
+        reader.GetDecimal(16),
+        reader.GetBoolean(17));
 
     /// <summary>
     /// Coupon code and checkout payment mode for a purchase's sales order.
@@ -1293,6 +1310,59 @@ public static class BrandedSubscriptionEndpoints
         var orderDate = DateOnly.FromDateTime(createdAt.UtcDateTime);
         earliest = CustomerSubscriptionLeadTime.ResolveFirstDeliveryDate(orderDate, leadDays, weekdaysForLead);
         return firstDate < earliest;
+    }
+
+    /// <summary>Records the whole balance of a pay on delivery checkout.</summary>
+    private static async Task<IResult> MarkPurchasePaidAsync(
+        Guid id,
+        SubscriptionMarkPaidRequest request,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] IRealtimeEventService realtime,
+        CancellationToken cancellationToken)
+    {
+        if (OrganizationAuthorization.CallerId(user) is not { } callerId)
+        {
+            return Results.Unauthorized();
+        }
+
+        var orgId = tenant.FarmId.Value;
+        Guid orderId;
+        decimal due;
+        await using (var command = dataSource.CreateCommand($"""
+            select so.id, so.total_amount - {OrderPayments.PaidSql("so")}, p.payment_method, p.payment_status
+            from public.customer_subscription_purchases p
+            join public.sales_orders so on so.id = p.sales_order_id and so.organization_id = p.organization_id
+            where p.id = @id and p.organization_id = @org_id
+            """))
+        {
+            command.Parameters.AddWithValue("id", id);
+            command.Parameters.AddWithValue("org_id", orgId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.NotFound("Purchase not found.");
+            }
+
+            if (reader.GetString(2) != SubscriptionPayments.Cod)
+            {
+                return Results.Problem("This plan was not bought as pay on delivery.", statusCode: StatusCodes.Status409Conflict);
+            }
+
+            if (reader.GetString(3) == "paid")
+            {
+                return Results.Problem("This plan is already paid.", statusCode: StatusCodes.Status409Conflict);
+            }
+
+            orderId = reader.GetGuid(0);
+            due = reader.GetDecimal(1);
+        }
+
+        return await OrderPayments.RecordAsync(
+            dataSource, realtime, orgId, orderId, callerId,
+            new RecordPaymentRequest(due, request.Method, request.Reference, request.Notes),
+            SubscriptionPayments.CheckoutStatuses, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<IResult> GetPurchaseDeliveriesAsync(
@@ -1731,7 +1801,10 @@ public sealed record BrandedSubscriptionPurchaseDto(
     decimal PaidAmount,
     DateTimeOffset CreatedAt,
     string? CouponCode,
-    string? PaymentMethod);
+    string? PaymentMethod,
+    string? PaymentStatus = null,
+    decimal AmountDue = 0m,
+    bool DeliveriesOnHold = false);
 
 public sealed record BrandedSubscriptionPurchaseWrite(
     Guid CustomerId,
@@ -1740,6 +1813,8 @@ public sealed record BrandedSubscriptionPurchaseWrite(
     string[]? Varieties);
 
 public sealed record BrandedSubscriptionConfirmWrite(DateOnly FirstDeliveryDate);
+
+public sealed record SubscriptionMarkPaidRequest(string? Method, string? Reference = null, string? Notes = null);
 
 public sealed record BrandedSubscriptionActionRequest(string Action, DateOnly? DeliveryDate);
 

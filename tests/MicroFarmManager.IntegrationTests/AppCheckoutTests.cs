@@ -907,6 +907,179 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         Assert.Equal("pincode_not_covered", checkout.Text("code"));
     }
 
+    [IntegrationFact]
+    public async Task PayOnDeliveryIsCollectedOnceOnTheFirstStop()
+    {
+        var shop = await ShopAsync("app-cod-first", "shiso");
+        using var client = shop.Client;
+        var (planId, variantId) = await CodCardAsync(shop);
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            $"/api/v1/customer-subscriptions/plans/{planId}/payment-methods",
+            new { methods = new[] { "cod" } },
+            HttpStatusCode.NoContent);
+
+        var catalog = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/customer-subscriptions/plans");
+        var listedPlan = Assert.Single(catalog.GetProperty("plans").EnumerateArray());
+        Assert.Equal("cod", Assert.Single(listedPlan.GetProperty("paymentMethods").EnumerateArray()).GetString());
+
+        var quote = await client.PostExpectingAsync("/api/v1/app/prepaid-quote", new
+        {
+            scope = "shiso",
+            organizationId = shop.Farm.OrganizationId,
+            variantId,
+            addressId = shop.AddressId,
+        }, HttpStatusCode.OK);
+        Assert.True(quote.GetProperty("cod").GetBoolean());
+        Assert.False(quote.GetProperty("online").GetBoolean());
+
+        await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout", Prepaid(shop, variantId, null, Guid.NewGuid()), HttpStatusCode.Conflict);
+
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout", PrepaidCod(shop, variantId), HttpStatusCode.Created);
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        Assert.Equal("cod", placed.Text("method"));
+        Assert.Equal("confirmed", placed.Text("status"));
+        Assert.Equal("pending", placed.Text("paymentStatus"));
+        Assert.Equal(JsonValueKind.Null, placed.GetProperty("payment").ValueKind);
+        var total = placed.GetProperty("total").GetDecimal();
+        var purchaseId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.customer_subscription_purchases where sales_order_id = @id", orderId);
+
+        var first = await StopAsync(purchaseId, 1);
+        var second = await StopAsync(purchaseId, 2);
+        var due = await BoardRowAsync(shop, first);
+        Assert.Equal(total, due.GetProperty("totalAmount").GetDecimal());
+        Assert.Equal("pending", due.Text("paymentStatus"));
+        Assert.True(due.GetProperty("planPayment").GetBoolean());
+        var later = await BoardRowAsync(shop, second);
+        Assert.Equal(0m, later.GetProperty("totalAmount").GetDecimal());
+        Assert.False(later.GetProperty("planPayment").GetBoolean());
+
+        // Skipping the first box moves the money to the next one.
+        var firstDate = due.GetProperty("targetDeliveryDate").GetString()!;
+        await shop.Farm.Client.PostExpectingAsync(
+            $"/api/v1/storefront/subscription-purchases/{purchaseId}/actions",
+            new { action = "skip", deliveryDate = firstDate },
+            HttpStatusCode.OK);
+        var moved = await BoardRowAsync(shop, first);
+        Assert.NotEqual(firstDate, moved.GetProperty("targetDeliveryDate").GetString());
+        Assert.Equal(total, moved.GetProperty("totalAmount").GetDecimal());
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set status = 'packed' where id = @id", ("id", first));
+        await shop.Farm.Client.PostExpectingAsync(
+            $"/api/v1/deliveries/{first}/payments", new { amount = total, method = "cash" }, HttpStatusCode.OK);
+
+        var paid = await BoardRowAsync(shop, first);
+        Assert.Equal("paid", paid.Text("paymentStatus"));
+        Assert.Equal(total, paid.GetProperty("amountPaid").GetDecimal());
+        Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>(
+            "select payment_status::text from public.sales_orders where id = @id", orderId));
+        Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>(
+            "select payment_status from public.customer_subscription_purchases where id = @id", purchaseId));
+    }
+
+    [IntegrationFact]
+    public async Task UnpaidFirstBoxHoldsLaterDeliveriesUntilMarkedPaid()
+    {
+        var shop = await ShopAsync("app-cod-hold", "shiso");
+        using var client = shop.Client;
+        var (_, variantId) = await CodCardAsync(shop);
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/customer-subscriptions/payment-methods",
+            new { methods = new[] { "online", "cod" } },
+            HttpStatusCode.NoContent);
+
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/prepaid-checkout", PrepaidCod(shop, variantId), HttpStatusCode.Created);
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        var total = placed.GetProperty("total").GetDecimal();
+        var purchaseId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select id from public.customer_subscription_purchases where sales_order_id = @id", orderId);
+        var first = await StopAsync(purchaseId, 1);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set status = 'packed' where id = @id", ("id", first));
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Post, $"/api/v1/deliveries/{first}/deliver", new { }, HttpStatusCode.NoContent);
+
+        const string hiddenStops = """
+            select count(*) from public.sales_orders
+            where subscription_delivery_purchase_id = @id and subscription_delivery_hidden
+            """;
+        Assert.Equal(3L, await IntegrationDatabase.ScalarAsync<long>(hiddenStops, purchaseId));
+
+        var mine = await client.GetExpectingOkAsync("/api/v1/app/subscriptions?scope=shiso");
+        var card = Assert.Single(Assert.Single(mine.GetProperty("farms").EnumerateArray())
+            .GetProperty("subscriptions").EnumerateArray());
+        Assert.Equal("cod", card.Text("paymentMethod"));
+        Assert.Equal("due", card.Text("paymentStatus"));
+        Assert.Equal(total, card.GetProperty("amountDue").GetDecimal());
+        Assert.True(card.GetProperty("deliveriesOnHold").GetBoolean());
+
+        // The delivered stop still carries the balance, so it can be collected there.
+        var owed = await BoardRowAsync(shop, first);
+        Assert.Equal(total, owed.GetProperty("totalAmount").GetDecimal());
+
+        var listed = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/storefront/subscription-purchases");
+        var row = Assert.Single(listed.EnumerateArray(), item => item.Id() == purchaseId);
+        Assert.Equal("due", row.Text("paymentStatus"));
+        Assert.Equal(total, row.GetProperty("amountDue").GetDecimal());
+        Assert.True(row.GetProperty("deliveriesOnHold").GetBoolean());
+
+        var markPaid = $"/api/v1/storefront/subscription-purchases/{purchaseId}/mark-paid";
+        await shop.Farm.Client.PostExpectingAsync(markPaid, new { method = "upi" }, HttpStatusCode.OK);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(hiddenStops, purchaseId));
+        await shop.Farm.Client.PostExpectingAsync(markPaid, new { method = "upi" }, HttpStatusCode.Conflict);
+    }
+
+    private static async Task<(Guid PlanId, Guid VariantId)> CodCardAsync(Shop shop)
+    {
+        var planId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.customer_subscription_plans (organization_id, name)
+            values (@id, 'Weekly')
+            returning id
+            """, shop.Farm.OrganizationId);
+        var variantId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.customer_subscription_variants (
+                organization_id, plan_id, name, box_size_grams, deliveries_total, price_total)
+            values (@org, @plan, 'Weekly box', 250, 4, 800)
+            returning id
+            """, ("org", shop.Farm.OrganizationId), ("plan", planId));
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.customer_subscription_settings (
+                organization_id, approval_required, delivery_days_mode, delivery_weekdays)
+            values (@id, false, 'farm_assigns', array[1]::smallint[])
+            """, ("id", shop.Farm.OrganizationId));
+        return (planId, variantId);
+    }
+
+    private static object PrepaidCod(Shop shop, Guid variantId) => new
+    {
+        scope = shop.Scope,
+        organizationId = shop.Farm.OrganizationId,
+        variantId,
+        addressId = shop.AddressId,
+        clientRequestId = Guid.NewGuid(),
+        method = "cod",
+    };
+
+    private static Task<Guid> StopAsync(Guid purchaseId, int number) =>
+        IntegrationDatabase.ScalarAsync<Guid>("""
+            select id from public.sales_orders
+            where subscription_delivery_purchase_id = @id and subscription_delivery_number = @number
+            """, ("id", purchaseId), ("number", number));
+
+    private static async Task<JsonElement> BoardRowAsync(Shop shop, Guid stopId)
+    {
+        var day = await IntegrationDatabase.ScalarAsync<DateOnly>(
+            "select target_delivery_date from public.sales_orders where id = @id", stopId);
+        var board = await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+        return Assert.Single(board.EnumerateArray(), row => row.Id() == stopId);
+    }
+
     private async Task<Shop> ShopAsync(string label, string scope)
     {
         var farm = await factory.CreateFarmAsync(label);

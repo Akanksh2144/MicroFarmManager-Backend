@@ -38,6 +38,14 @@ public static class CustomerSubscriptionCatalogEndpoints
             .WithName("ListCustomerSubscriptionPlans")
             .RequirePermission(ViewPermissions);
 
+        group.MapPut("/plans/{planId:guid}/payment-methods", PutPlanPaymentMethodsAsync)
+            .WithName("PutCustomerSubscriptionPlanPaymentMethods")
+            .RequirePermission(ManagePermissions);
+
+        group.MapPut("/payment-methods", PutDefaultPaymentMethodsAsync)
+            .WithName("PutCustomerSubscriptionPaymentMethods")
+            .RequirePermission(ManagePermissions);
+
         group.MapPost("/plans/{planId:guid}/sizes", CreateSizeAsync)
             .WithName("CreateCustomerSubscriptionSize")
             .RequirePermission(ManagePermissions);
@@ -113,7 +121,7 @@ public static class CustomerSubscriptionCatalogEndpoints
     {
         var plans = new List<CustomerSubscriptionPlanDto>();
         await using (var command = new NpgsqlCommand("""
-            select id, name, description, group_by, is_active, sort_order
+            select id, name, description, group_by, is_active, sort_order, payment_methods
             from public.customer_subscription_plans
             where organization_id = @org_id
               and (@visible_only = false or is_active)
@@ -134,7 +142,8 @@ public static class CustomerSubscriptionCatalogEndpoints
                     reader.GetBoolean(4),
                     reader.GetInt16(5),
                     Array.Empty<CustomerSubscriptionSizeDto>(),
-                    Array.Empty<CustomerSubscriptionCardDto>()));
+                    Array.Empty<CustomerSubscriptionCardDto>(),
+                    PaymentMethodsOverride: reader.IsDBNull(6) ? null : reader.GetFieldValue<string[]>(6)));
             }
         }
 
@@ -225,8 +234,20 @@ public static class CustomerSubscriptionCatalogEndpoints
             }
         }
 
+        string[] defaultMethods = [SubscriptionPayments.Online];
+        await using (var command = new NpgsqlCommand(
+            "select payment_methods from public.customer_subscription_settings where organization_id = @org_id", connection))
+        {
+            command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is string[] stored)
+            {
+                defaultMethods = stored;
+            }
+        }
+
         var withChildren = plans.Select(plan => plan with
         {
+            PaymentMethods = plan.PaymentMethodsOverride ?? defaultMethods,
             Sizes = sizesByPlan.TryGetValue(plan.Id, out var sizes) ? sizes : Array.Empty<CustomerSubscriptionSizeDto>(),
             Cards = cardsByPlan.TryGetValue(plan.Id, out var cards) ? cards : Array.Empty<CustomerSubscriptionCardDto>()
         }).ToList();
@@ -256,7 +277,69 @@ public static class CustomerSubscriptionCatalogEndpoints
             connection, orgId, HouseholdDeliveryPricing.ChannelSubscription, cancellationToken).ConfigureAwait(false);
         var deliveryCharge = HouseholdDeliveryPricing.DisplayCharge(subscriptionProfile);
 
-        return new CustomerSubscriptionCatalogDto(withChildren, terms, feeMode, customFee, deliveryCharge);
+        return new CustomerSubscriptionCatalogDto(withChildren, terms, feeMode, customFee, deliveryCharge, defaultMethods);
+    }
+
+    private static async Task<IResult> PutPlanPaymentMethodsAsync(
+        Guid planId,
+        SubscriptionPaymentMethodsWrite request,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        // Null puts the plan back on the farm default.
+        var methods = request.Methods is null ? null : SubscriptionPayments.Normalize(request.Methods);
+        if (request.Methods is not null && methods is null)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Methods), "Choose online, cod, or both.");
+        }
+
+        var orgId = tenant.FarmId.Value;
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            await using var update = EndpointHelpers.Sql(connection, transaction, """
+                update public.customer_subscription_plans
+                set payment_methods = @methods, updated_at = now()
+                where id = @id and organization_id = @org_id
+                """);
+            update.Parameters
+                .AddTyped("id", NpgsqlDbType.Uuid, planId)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("methods", NpgsqlDbType.Array | NpgsqlDbType.Text, methods);
+            return await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0
+                ? EndpointHelpers.NotFound("Plan not found.")
+                : Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<IResult> PutDefaultPaymentMethodsAsync(
+        SubscriptionPaymentMethodsWrite request,
+        ClaimsPrincipal user,
+        [FromServices] ITenantContext tenant,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        if (SubscriptionPayments.Normalize(request.Methods) is not { } methods)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Methods), "Choose online, cod, or both.");
+        }
+
+        var orgId = tenant.FarmId.Value;
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        {
+            await using var upsert = EndpointHelpers.Sql(connection, transaction, """
+                insert into public.customer_subscription_settings (organization_id, payment_methods)
+                values (@org_id, @methods)
+                on conflict (organization_id)
+                do update set payment_methods = excluded.payment_methods, updated_at = now()
+                """);
+            upsert.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("methods", NpgsqlDbType.Array | NpgsqlDbType.Text, methods);
+            await upsert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return Results.NoContent();
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<IResult> CreateSizeAsync(
@@ -740,7 +823,10 @@ public sealed record CustomerSubscriptionCatalogDto(
     IReadOnlyList<CustomerSubscriptionTermDto> Terms,
     string DeliveryFeeMode = "included",
     decimal? DeliveryFeeCustomAmount = null,
-    decimal DeliveryCharge = 0m);
+    decimal DeliveryCharge = 0m,
+    IReadOnlyList<string>? DefaultPaymentMethods = null);
+
+public sealed record SubscriptionPaymentMethodsWrite(string[]? Methods);
 
 public sealed record CustomerSubscriptionPlanDto(
     Guid Id,
@@ -750,7 +836,9 @@ public sealed record CustomerSubscriptionPlanDto(
     bool IsActive,
     int SortOrder,
     IReadOnlyList<CustomerSubscriptionSizeDto> Sizes,
-    IReadOnlyList<CustomerSubscriptionCardDto> Cards);
+    IReadOnlyList<CustomerSubscriptionCardDto> Cards,
+    IReadOnlyList<string>? PaymentMethods = null,
+    IReadOnlyList<string>? PaymentMethodsOverride = null);
 
 public sealed record CustomerSubscriptionSizeDto(
     Guid Id,
