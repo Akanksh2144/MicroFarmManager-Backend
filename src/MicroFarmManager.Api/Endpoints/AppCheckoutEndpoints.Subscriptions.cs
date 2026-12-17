@@ -214,6 +214,15 @@ public static partial class AppCheckoutEndpoints
                 }
 
                 await SetPurchaseStatusAsync(conn, tx, purchase, "active", null, cancellationToken);
+                if (appScope == "shiso")
+                {
+                    // A vacation booked while the plan was paused still applies.
+                    await ApplyVacationsAsync(
+                        conn, tx, userId, [new VacationPlan(purchase.Id, organizationId, customerId.Value)], cancellationToken);
+                    purchase = await LoadPurchaseForUpdateAsync(conn, tx, id, organizationId, customerId.Value, cancellationToken)
+                        ?? purchase;
+                }
+
                 purchase = purchase with { PausedAfter = null };
                 break;
 
@@ -713,7 +722,11 @@ public static partial class AppCheckoutEndpoints
 
         await using var def = new NpgsqlCommand("""
             insert into public.app_customer_address_defaults (user_id, scope, organization_id, address_id)
-            values (@user_id, 'branded', @org_id, @address_id)
+            select @user_id, 'branded', @org_id, @address_id
+            -- A Shiso-only person has no branded account for this farm to hold a default.
+            where exists (
+                select 1 from public.app_accounts
+                where user_id = @user_id and app_id = 'branded:' || @org_id::text)
             on conflict (user_id, scope, organization_id)
             do update set address_id = excluded.address_id
             """, conn);
