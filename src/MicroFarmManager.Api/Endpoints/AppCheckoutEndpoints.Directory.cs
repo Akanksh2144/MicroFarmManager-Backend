@@ -173,8 +173,7 @@ public static partial class AppCheckoutEndpoints
                 limit 1
             ) f on true
             left join public.branded_app_settings s on s.organization_id = o.id
-            where p.postal_code = @postal
-              and exists (
+            where exists (
                   select 1 from public.products pr
                   where pr.organization_id = o.id and pr.is_active and pr.publish_shiso)
             """, conn))
