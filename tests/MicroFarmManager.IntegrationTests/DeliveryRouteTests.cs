@@ -510,6 +510,12 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
             "update public.sales_orders set delivered_at = @at where id = @id",
             ("at", DateTimeOffset.UtcNow.AddMinutes(-20)),
             ("id", first));
+        var live = await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries/day-summary?date={day:yyyy-MM-dd}&driverUserId={driverId}");
+        Assert.Equal(3, live.GetProperty("totalOrders").GetInt32());
+        Assert.Equal(2, live.GetProperty("pendingOrders").GetInt32());
+        Assert.False(live.GetProperty("complete").GetBoolean());
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, live.GetProperty("earnings").ValueKind);
+
         await driver.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{second}/deliver", new { }, HttpStatusCode.NoContent);
         await IntegrationDatabase.ExecuteAsync(
             "update public.sales_orders set delivered_at = @at where id = @id",

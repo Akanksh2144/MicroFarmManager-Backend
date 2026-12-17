@@ -25,6 +25,15 @@ public static class DeliveryTripEarnings
     public static int LineMinor(decimal quantity, int rateMinor) =>
         (int)Math.Round(quantity * rateMinor, MidpointRounding.AwayFromZero);
 
+    public static (bool Complete, bool RequiresDistance, DeliveryTripEarningsResponse? Earnings) ForSummary(
+        int? plannedMeters, int successful, int pending, int? perKmMinor, int? perStopMinor,
+        string combine, string currency)
+    {
+        if (pending != 0 || successful == 0) return (false, false, null);
+        if (perKmMinor is not null && plannedMeters is null) return (true, true, null);
+        return (true, false, Compute(plannedMeters, successful, perKmMinor, perStopMinor, combine, currency));
+    }
+
     /// <summary>Builds the trip pay rollup. Null when every gate is off.</summary>
     public static DeliveryTripEarningsResponse? Compute(
         int? plannedMeters,

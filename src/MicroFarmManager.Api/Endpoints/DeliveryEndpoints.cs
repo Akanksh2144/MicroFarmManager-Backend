@@ -20,6 +20,15 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static class DeliveryEndpoints
 {
+    private static readonly string RouteDayFilter = $"""
+                and (
+                        (o.target_delivery_date = @day and o.status in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery', 'delivered'))
+                     or (o.target_delivery_date < @day
+                         and o.status in ('packed', 'out_for_delivery')
+                         and coalesce(o.internal_notes, '') not like '{DeliveryImport.NotesPrefix}%')
+                  )
+                """;
+
     private static readonly string[] Dispatchers = DeliveryDispatch.PermissionCodes;
 
     private const int MaxHandbackReason = 300;
@@ -111,12 +120,7 @@ public static class DeliveryEndpoints
                 where o.organization_id = @org_id
                   and (@all_facilities or o.facility_id = any(@facility_ids))
                   and (@facility_id is null or o.facility_id = @facility_id)
-                  and (
-                        (o.target_delivery_date = @day and o.status in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery', 'delivered'))
-                     or (o.target_delivery_date < @day
-                         and o.status in ('packed', 'out_for_delivery')
-                         and coalesce(o.internal_notes, '') not like '{DeliveryImport.NotesPrefix}%')
-                  )
+                  {RouteDayFilter}
                   {DeliveryStopFilters.NotAwaitingPrepaid}
                   and (@see_all or o.assigned_driver_user_id = @user_id)
                 order by o.delivery_stop_sequence nulls last, o.delivery_postal_code, o.created_at, o.id
@@ -225,7 +229,7 @@ public static class DeliveryEndpoints
             await using var command = dataSource.CreateCommand($"""
                 select o.id, o.status::text, o.assigned_driver_user_id,
                        o.delivery_started_at, o.delivered_at, o.delivery_leg_meters,
-                       attempt.outcome
+                       attempt.outcome, o.delivery_leg_seconds
                 from public.sales_orders o
                 left join lateral (
                     select a.outcome
@@ -235,8 +239,7 @@ public static class DeliveryEndpoints
                     limit 1
                 ) attempt on true
                 where o.organization_id = @org_id
-                  and o.target_delivery_date = @day
-                  and o.status <> 'cancelled'
+                  {RouteDayFilter}
                   and (@all_facilities or o.facility_id = any(@facility_ids))
                   and (@facility_id is null or o.facility_id = @facility_id)
                   {DeliveryStopFilters.NotAwaitingPrepaid}
@@ -261,6 +264,7 @@ public static class DeliveryEndpoints
             var skipped = 0;
             var openAssigned = 0;
             long? plannedMeters = null;
+            var missingLeg = false;
             DateTimeOffset? startedAt = null;
             DateTimeOffset? endedAt = null;
             var deliveredAt = new List<DateTimeOffset>();
@@ -276,7 +280,11 @@ public static class DeliveryEndpoints
                     var meters = reader.IsDBNull(5) ? (int?)null : reader.GetInt32(5);
                     var outcome = reader.IsDBNull(6) ? null : reader.GetString(6);
 
-                    if (assigned == driverId && meters is not null)
+                    if (assigned == driverId && (meters is null or < 0 || (meters == 0 && reader.IsDBNull(7))))
+                    {
+                        missingLeg = true;
+                    }
+                    else if (assigned == driverId && meters is not null)
                     {
                         plannedMeters = (plannedMeters ?? 0) + meters.Value;
                     }
@@ -389,14 +397,9 @@ public static class DeliveryEndpoints
                 }
             }
 
-            var planned = plannedMeters is null ? null : (int?)Math.Min(plannedMeters.Value, int.MaxValue);
-            var earnings = DeliveryTripEarnings.Compute(
-                planned,
-                successful,
-                perKmMinor,
-                perStopMinor,
-                combine,
-                currency);
+            var planned = missingLeg || plannedMeters is null ? null : (int?)Math.Min(plannedMeters.Value, int.MaxValue);
+            var (complete, needsDistance, earnings) = DeliveryTripEarnings.ForSummary(
+                planned, successful, openAssigned, perKmMinor, perStopMinor, combine, currency);
 
             return Results.Ok(new DeliveryDaySummaryResponse(
                 day,
@@ -408,7 +411,10 @@ public static class DeliveryEndpoints
                 avgSeconds,
                 startedAt,
                 endedAt,
-                Complete: openAssigned == 0 && (successful > 0 || failed > 0 || skipped > 0),
+                Complete: complete,
+                TotalOrders: successful + openAssigned,
+                PendingOrders: openAssigned,
+                EarningsRequireDistance: needsDistance,
                 Earnings: earnings));
         })
         .WithName("GetDeliveryDaySummary")
@@ -1035,6 +1041,9 @@ public sealed record DeliveryDaySummaryResponse(
     DateTimeOffset? StartedAt,
     DateTimeOffset? EndedAt,
     bool Complete,
+    int TotalOrders,
+    int PendingOrders,
+    bool EarningsRequireDistance,
     DeliveryTripEarningsResponse? Earnings = null);
 
 public sealed record DriverResponse(Guid UserId, string Name);

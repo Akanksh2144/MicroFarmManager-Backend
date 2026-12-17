@@ -6,6 +6,42 @@ namespace MicroFarmManager.Api.Tests;
 public class DeliveryTripEarningsTests
 {
     [Theory]
+    [InlineData(0, 0)]
+    [InlineData(2, 1)]
+    public void EmptyOrReopenedRouteHidesEarnings(int delivered, int pending)
+    {
+        var summary = DeliveryTripEarnings.ForSummary(5000, delivered, pending, 1000, 2000, "sum", "INR");
+        Assert.False(summary.Complete);
+        Assert.Null(summary.Earnings);
+    }
+
+    [Fact]
+    public void SameRouteUsesEachPartnersRates()
+    {
+        var first = DeliveryTripEarnings.ForSummary(5000, 2, 0, 1000, 2000, "sum", "INR");
+        var second = DeliveryTripEarnings.ForSummary(5000, 2, 0, 500, 1500, "max", "INR");
+        Assert.Equal(9000, first.Earnings!.TotalMinor);
+        Assert.Equal(3000, second.Earnings!.TotalMinor);
+        Assert.True(second.Earnings.StopsCounted);
+    }
+
+    [Theory]
+    [InlineData("sum")]
+    [InlineData("max")]
+    public void MissingLegBlocksOnlyDistanceDependentEstimates(string mode)
+    {
+        var missing = DeliveryTripEarnings.ForSummary(null, 2, 0, 1000, 2000, mode, "INR");
+        Assert.True(missing.Complete);
+        Assert.True(missing.RequiresDistance);
+        Assert.Null(missing.Earnings);
+        var stops = DeliveryTripEarnings.ForSummary(null, 2, 0, null, 2000, mode, "INR");
+        Assert.Equal(4000, stops.Earnings!.TotalMinor);
+        var unconfigured = DeliveryTripEarnings.ForSummary(null, 2, 0, null, null, mode, "INR");
+        Assert.False(unconfigured.RequiresDistance);
+        Assert.Null(unconfigured.Earnings);
+    }
+
+    [Theory]
     [InlineData(850, 0.85)]
     [InlineData(4500, 4.5)]
     [InlineData(22000, 22)]
