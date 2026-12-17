@@ -40,6 +40,10 @@ public sealed class AppDeliveryServiceabilityTests(ApiFactory factory)
 
         await AssertCoverageAsync(customer, farm, "500033", false);
 
+        var cities = await farm.Client.GetExpectingOkAsync("/api/v1/delivery-zones/cities");
+        var hyderabad = cities.EnumerateArray().Single(c => c.GetProperty("slug").GetString() == "hyderabad");
+        Assert.Contains(hyderabad.GetProperty("pincodes").EnumerateArray(), p => p.GetString() == "500033");
+
         var cityArea = await farm.Client.PostExpectingAsync("/api/v1/delivery-zones", new
         {
             name = "All Hyderabad",

@@ -29,7 +29,7 @@ public static class DeliveryZoneEndpoints
         List<string>? Cities,
         bool? IsActive);
 
-    public sealed record ServiceCityResponse(Guid Id, string Slug, string Name, string State, int PincodeCount);
+    public sealed record ServiceCityResponse(Guid Id, string Slug, string Name, string State, int PincodeCount, string[] Pincodes);
 
     public static IEndpointRouteBuilder MapDeliveryZoneEndpoints(this IEndpointRouteBuilder app)
     {
@@ -58,7 +58,8 @@ public static class DeliveryZoneEndpoints
     {
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = new NpgsqlCommand("""
-            select c.id, c.slug, c.name, c.state, (select count(*) from public.service_city_pincodes p where p.city_id = c.id)
+            select c.id, c.slug, c.name, c.state, (select count(*) from public.service_city_pincodes p where p.city_id = c.id),
+                   coalesce((select array_agg(p.postal_code order by p.postal_code) from public.service_city_pincodes p where p.city_id = c.id), '{}')
             from public.service_cities c
             order by c.sort_order, c.name
             """, conn);
@@ -66,7 +67,7 @@ public static class DeliveryZoneEndpoints
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            cities.Add(new ServiceCityResponse(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), (int)reader.GetInt64(4)));
+            cities.Add(new ServiceCityResponse(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), (int)reader.GetInt64(4), reader.GetFieldValue<string[]>(5)));
         }
 
         return Results.Ok(cities);
