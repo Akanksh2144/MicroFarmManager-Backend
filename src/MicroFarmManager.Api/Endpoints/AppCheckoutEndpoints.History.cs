@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
@@ -161,6 +162,8 @@ public static partial class AppCheckoutEndpoints
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         HistoryHeader? header = null;
         AppOrderAddress? address = null;
+        string? fssai = null;
+        string? gstin = null;
         await using (var cmd = new NpgsqlCommand("""
             select so.id, so.organization_id, o.name, so.order_number, so.status::text, so.payment_status::text,
                    btrim(so.currency), so.target_delivery_date, so.created_at,
@@ -177,7 +180,8 @@ public static partial class AppCheckoutEndpoints
                              where l.sales_order_id = so.id and l.organization_id = so.organization_id
                                and l.line_kind = 'product'), 0),
                    so.delivery_address_line1, so.delivery_address_line2, so.delivery_city,
-                   so.delivery_postal_code, so.delivery_country
+                   so.delivery_postal_code, so.delivery_country,
+                   nullif(btrim(o.fssai), ''), nullif(btrim(o.tax_id), '')
             from public.sales_orders so
             join public.organizations o on o.id = so.organization_id
             where so.id = @id
@@ -218,6 +222,10 @@ public static partial class AppCheckoutEndpoints
                 reader.IsDBNull(18) ? "" : reader.GetString(18),
                 reader.IsDBNull(19) ? "" : reader.GetString(19),
                 reader.IsDBNull(20) ? "IN" : reader.GetString(20));
+            fssai = reader.IsDBNull(21) ? null : reader.GetString(21);
+            // The farm's tax id is free text; only a GSTIN is printed as one.
+            var taxId = reader.IsDBNull(22) ? null : reader.GetString(22);
+            gstin = taxId is not null && GstinShape().IsMatch(taxId) ? taxId : null;
         }
 
         if (await LoadPersonAsync(conn, userId, appScope, header.OrganizationId, cancellationToken) is null)
@@ -255,8 +263,13 @@ public static partial class AppCheckoutEndpoints
             extras?.Weekday,
             extras?.Varieties ?? [],
             lines,
-            address));
+            address,
+            fssai,
+            gstin));
     }
+
+    [GeneratedRegex("^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$")]
+    private static partial Regex GstinShape();
 
     private static async Task<bool> HasAppAccountAsync(
         NpgsqlConnection conn, Guid userId, string appId, CancellationToken cancellationToken)
@@ -548,4 +561,6 @@ public sealed record AppOrderDetail(
     short? Weekday,
     IReadOnlyList<string> Varieties,
     IReadOnlyList<AppOrderLine> Lines,
-    AppOrderAddress Address);
+    AppOrderAddress Address,
+    string? Fssai = null,
+    string? Gstin = null);

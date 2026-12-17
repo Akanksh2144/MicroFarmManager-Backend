@@ -57,6 +57,22 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         var free = await client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, day, 6, "cod", Guid.NewGuid()), HttpStatusCode.Created);
         Assert.Equal(0m, free.GetProperty("deliveryFee").GetDecimal());
         Assert.Equal(630m, free.GetProperty("total").GetDecimal());
+
+        // Receipts carry the farm's licence numbers; a tax id that is not a GSTIN stays out.
+        var detailPath = $"/api/v1/app/orders/{placed.GetProperty("orderId").GetGuid()}?scope=shiso";
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.organizations set fssai = '12345678901234', tax_id = '36ABCDE1234F1Z5' where id = @id",
+            ("id", shop.Farm.OrganizationId));
+        var detail = await client.GetExpectingOkAsync(detailPath);
+        Assert.Equal("12345678901234", detail.Text("fssai"));
+        Assert.Equal("36ABCDE1234F1Z5", detail.Text("gstin"));
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.organizations set fssai = null, tax_id = 'PAN-123' where id = @id",
+            ("id", shop.Farm.OrganizationId));
+        detail = await client.GetExpectingOkAsync(detailPath);
+        Assert.Equal(JsonValueKind.Null, detail.GetProperty("fssai").ValueKind);
+        Assert.Equal(JsonValueKind.Null, detail.GetProperty("gstin").ValueKind);
     }
 
     [IntegrationFact]
