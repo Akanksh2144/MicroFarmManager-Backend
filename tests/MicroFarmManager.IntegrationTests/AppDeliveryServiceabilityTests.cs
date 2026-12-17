@@ -32,6 +32,45 @@ public sealed class AppDeliveryServiceabilityTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task CityAreaCoversEveryPincodeInTheCityAndAPincodeAreaWins()
+    {
+        var farm = await factory.CreateFarmAsync("city-area");
+        await ActivateAppAsync(farm);
+        using var customer = await CreateCustomerAsync(farm);
+
+        await AssertCoverageAsync(customer, farm, "500033", false);
+
+        var cityArea = await farm.Client.PostExpectingAsync("/api/v1/delivery-zones", new
+        {
+            name = "All Hyderabad",
+            deliveryDays = new[] { 2 },
+            cities = new[] { "hyderabad" },
+        }, HttpStatusCode.Created);
+        Assert.Equal("hyderabad", Assert.Single(cityArea.GetProperty("cities").EnumerateArray()).GetString());
+
+        await AssertCoverageAsync(customer, farm, "500033", true);
+        await AssertCoverageAsync(customer, farm, "500081", true);
+        await AssertCoverageAsync(customer, farm, "560001", false);
+
+        await farm.Client.PostExpectingAsync("/api/v1/delivery-zones", new
+        {
+            name = "Another area",
+            cities = new[] { "hyderabad" },
+        }, HttpStatusCode.BadRequest);
+        await farm.Client.PostExpectingAsync("/api/v1/delivery-zones", new
+        {
+            name = "Unknown",
+            cities = new[] { "atlantis" },
+        }, HttpStatusCode.BadRequest);
+
+        await CreateAreaAsync(farm, "500033");
+        var match = await farm.Client.GetExpectingOkAsync("/api/v1/delivery-zones/match?postalCode=500033");
+        Assert.Equal("Local deliveries", match.GetProperty("name").GetString());
+        var other = await farm.Client.GetExpectingOkAsync("/api/v1/delivery-zones/match?postalCode=500081");
+        Assert.Equal("All Hyderabad", other.GetProperty("name").GetString());
+    }
+
+    [IntegrationFact]
     public async Task CoverageRequiresSignInProfileAndMembershipInAnActiveBrandedApp()
     {
         var farm = await factory.CreateFarmAsync("pincode-access");
