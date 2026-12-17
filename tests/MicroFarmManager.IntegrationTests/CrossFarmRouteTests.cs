@@ -34,6 +34,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         "/api/v1/branded",
         // Shared prepaid catalog browse: ungated by design so Shiso can read it.
         "/api/v1/customer-subscriptions/catalog",
+        // Owned by a person, not a farm. AppSubscriptionTests covers another person's id.
+        "/api/v1/app/vacations",
     ];
 
     [IntegrationFact]
