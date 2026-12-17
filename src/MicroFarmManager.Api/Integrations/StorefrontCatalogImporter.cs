@@ -13,7 +13,7 @@ public sealed record CatalogImportResult(int Created, int Updated, int Skipped, 
 
 /// <summary>
 /// Writes store catalog items onto the farm's products. A matching SKU is updated.
-/// A new SKU becomes a shop product with no crop. Tatsoi and Shiso stay off.
+/// A new SKU becomes a shop product with no crop. The buyer app and Shiso stay off.
 /// </summary>
 public static class StorefrontCatalogImporter
 {

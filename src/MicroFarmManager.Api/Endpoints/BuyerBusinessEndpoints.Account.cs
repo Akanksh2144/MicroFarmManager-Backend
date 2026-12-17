@@ -8,7 +8,7 @@ namespace MicroFarmManager.Api.Endpoints;
 
 public static partial class BuyerBusinessEndpoints
 {
-    /// <param name="SignInDeleted">False when the same sign-in also works for a farm, so only the Tatsoi side went.</param>
+    /// <param name="SignInDeleted">False when the same sign-in also works for a farm, so only the buyer side went.</param>
     public sealed record DeleteAccountResponse(bool SignInDeleted);
 
     public static IEndpointRouteBuilder MapBuyerAccountEndpoints(this IEndpointRouteBuilder app)

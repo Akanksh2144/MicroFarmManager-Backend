@@ -5,7 +5,7 @@ using Npgsql;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Places Tatsoi standing-order deliveries as their cutoffs come within two days. Every replica runs
+/// Places standing-order deliveries as their cutoffs come within two days. Every replica runs
 /// it; each delivery is claimed with an advisory lock and recorded once, so none is placed twice.
 /// </summary>
 public sealed class StandingOrderWorker(

@@ -6,7 +6,7 @@ using Npgsql;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Push registration for Tatsoi. A token belongs to the user signed in on that phone;
+/// Push registration for the buyer app. A token belongs to the user signed in on that phone;
 /// signing in as someone else moves it.
 /// </summary>
 public static class BuyerDeviceEndpoints

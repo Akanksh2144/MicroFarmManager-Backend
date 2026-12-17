@@ -3,7 +3,7 @@ using System.Net.Http.Json;
 
 namespace MicroFarmManager.Api.Integrations;
 
-/// <summary>Transactional email for Tatsoi buyers, such as monthly statements.</summary>
+/// <summary>Transactional email for buyers, such as monthly statements.</summary>
 /// <summary>A file already encoded for Resend. <see cref="ContentBase64"/> is the raw base64, not a data URL.</summary>
 public sealed record EmailAttachment(string FileName, string ContentBase64);
 

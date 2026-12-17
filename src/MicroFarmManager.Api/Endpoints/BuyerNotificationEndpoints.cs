@@ -9,7 +9,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// What each Tatsoi user wants to be told and where: which kinds of push, a WhatsApp copy of
+/// What each buyer-app user wants to be told and where: which kinds of push, a WhatsApp copy of
 /// alerts on a number they give, and a monthly emailed statement. Channels whose outside service
 /// is not set up report themselves unavailable so the app can hide them.
 /// </summary>
@@ -153,7 +153,7 @@ public static class BuyerNotificationEndpoints
 
 /// <param name="PushOff">Notice kinds this user turned off.</param>
 /// <param name="Email">Where statements are emailed: the address the user signed in with.</param>
-/// <param name="WhatsappAvailable">False while Tatsoi's WhatsApp number is not set up; hide the option.</param>
+/// <param name="WhatsappAvailable">False while the buyer app's WhatsApp number is not set up; hide the option.</param>
 /// <param name="EmailAvailable">False while email is not set up; hide the option.</param>
 public sealed record BuyerNotificationPrefsResponse(
     string[] PushOff,

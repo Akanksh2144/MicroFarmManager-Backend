@@ -243,7 +243,7 @@ public static partial class BuyerOrderEndpoints
             update.Parameters.AddWithValue("tax", header.Tax);
             update.Parameters.AddWithValue("total", total);
             update.Parameters.AddTyped("note", NpgsqlDbType.Text, note);
-            update.Parameters.AddWithValue("change", $"Changed in Tatsoi{(changedBy is null ? string.Empty : $" by {changedBy}")}: {summary}.");
+            update.Parameters.AddWithValue("change", $"Changed in the buyer app{(changedBy is null ? string.Empty : $" by {changedBy}")}: {summary}.");
             update.Parameters.AddWithValue("user_id", userId);
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -262,7 +262,7 @@ public static partial class BuyerOrderEndpoints
             await link.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        var title = BuyerOutlets.Clip($"{member.BusinessName} changed a Tatsoi order", 255);
+        var title = BuyerOutlets.Clip($"{member.BusinessName} changed an order", 255);
         var message = $"{outlet.OutletName} changed order {number} for {merged.DeliveryDate:ddd d MMM}: {summary}. Confirm or decline it in Orders.";
         var (alertId, alertAt) = await RaiseAlertAsync(conn, tx, orgId, id, title, message, cancellationToken);
         var order = await LoadOneAsync(conn, tx, member, id, cancellationToken);

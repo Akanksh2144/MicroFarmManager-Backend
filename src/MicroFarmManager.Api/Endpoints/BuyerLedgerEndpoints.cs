@@ -6,7 +6,7 @@ using Npgsql;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// What a Tatsoi buyer's farms hold on account for them besides invoices: credit notes the
+/// What a buyer's farms hold on account for them besides invoices: credit notes the
 /// farms issued (for problems, referrals) and the live trays left with their outlets.
 /// </summary>
 public static class BuyerLedgerEndpoints

@@ -8,7 +8,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// The code restaurants and shops scan or type in the Tatsoi buyer app to ask to buy
+/// The code restaurants and shops scan or type in the buyer app to ask to buy
 /// from a farm. Anyone who can see customers can read and share it; replacing a leaked
 /// code needs customers:manage. The lookup is public so the /f/CODE page and the app can
 /// show which farm a code belongs to before the buyer signs in.

@@ -712,6 +712,19 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         Assert.DoesNotContain(
             afterResume.GetProperty("deliveries").EnumerateArray(),
             d => d.GetProperty("status").GetString() == "paused");
+
+        var afterCancel = await shop.Farm.Client.PostExpectingAsync(
+            $"/api/v1/storefront/subscription-purchases/{purchaseId}/actions",
+            new { action = "cancel" },
+            HttpStatusCode.OK);
+        Assert.Equal("cancelled", afterCancel.GetProperty("status").GetString());
+        Assert.All(
+            afterCancel.GetProperty("deliveries").EnumerateArray().Where(d => d.GetProperty("status").GetString() != "skipped"),
+            d => Assert.True(d.GetProperty("hidden").GetBoolean()));
+        await shop.Farm.Client.PostExpectingAsync(
+            $"/api/v1/storefront/subscription-purchases/{purchaseId}/actions",
+            new { action = "cancel" },
+            HttpStatusCode.Conflict);
     }
 
     [IntegrationFact]

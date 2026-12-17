@@ -11,7 +11,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <summary>
 /// Standing orders: one outlet orders the same products from a farm on chosen weekdays. About
 /// <see cref="PlaceAhead"/> before each delivery's cutoff, <see cref="PlaceDueAsync"/> places it as a
-/// normal Tatsoi order, which the buyer can cancel until the farm confirms. Admins and outlet managers
+/// normal order, which the buyer can cancel until the farm confirms. Admins and outlet managers
 /// set them up and change their items and days (orders go out without approval, and as them); anyone
 /// who orders for the outlet can skip a date or pause it.
 /// </summary>

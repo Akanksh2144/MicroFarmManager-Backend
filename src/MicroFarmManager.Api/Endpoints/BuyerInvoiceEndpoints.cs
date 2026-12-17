@@ -9,7 +9,7 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// The invoices a farm issued a Tatsoi buyer (one per delivered order, created by the
+/// The invoices a farm issued a buyer (one per delivered order, created by the
 /// database when the order is marked delivered). Buyers pay them through the order's
 /// checkout, or report a UPI payment that the farm then confirms or rejects.
 /// </summary>
@@ -286,7 +286,7 @@ public static class BuyerInvoiceEndpoints
                  payment_date, reference_number, notes)
             select i.organization_id, i.customer_id, i.sales_order_id, @number, 'digital_wallet', 'succeeded', i.currency, @amount,
                    (now() at time zone coalesce(nullif(o.timezone, ''), 'UTC'))::date, coalesce(@reference, i.invoice_number),
-                   'UPI payment reported in Tatsoi'
+                   'UPI payment reported in the buyer app'
             from public.invoices i
             join public.organizations o on o.id = i.organization_id
             where i.id = @invoice_id and i.organization_id = @org_id

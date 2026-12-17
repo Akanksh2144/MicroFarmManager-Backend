@@ -1,6 +1,6 @@
 namespace MicroFarmManager.Infrastructure.Push;
 
-/// <summary>The kinds of notice a Tatsoi user can turn off, as Tatsoi names them.</summary>
+/// <summary>The kinds of notice a buyer-app user can turn off, as the buyer app names them.</summary>
 public static class BuyerNoticeKinds
 {
     public static readonly string[] All = ["order", "money", "approval", "surplus", "price", "farm"];

@@ -15,7 +15,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <summary>
 /// Razorpay connection for one farm. The farm pastes its own Key ID and Key
 /// Secret; we check them, generate a webhook secret and show the webhook URL
-/// for the farm to add in its Razorpay dashboard. Payment links and Tatsoi
+/// for the farm to add in its Razorpay dashboard. Payment links and buyer-app
 /// checkout orders are then created with the farm's keys, and Razorpay's signed
 /// webhooks record the payments against the farm's sales orders.
 /// </summary>

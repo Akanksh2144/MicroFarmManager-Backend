@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 namespace MicroFarmManager.Api.Integrations;
 
 /// <summary>
-/// Tatsoi's own WhatsApp number, which copies buyer alerts to the members who asked for them.
+/// The buyer app's own WhatsApp number, which copies buyer alerts to the members who asked for them.
 /// Business-initiated WhatsApp messages must use an approved template, so every alert goes out
 /// as <c>TatsoiWhatsApp:AlertTemplate</c> with two body parameters: the title and the text.
 /// </summary>
@@ -33,7 +33,7 @@ public sealed partial class TatsoiWhatsApp(HttpClient http, IConfiguration confi
     {
         if (!Configured)
         {
-            throw new WhatsAppApiException("The Tatsoi WhatsApp number is not set up.");
+            throw new WhatsAppApiException("The buyer WhatsApp number is not set up.");
         }
 
         using var request = new HttpRequestMessage(
