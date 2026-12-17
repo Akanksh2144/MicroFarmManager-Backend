@@ -26,12 +26,16 @@ public static class DeliveryZoneEndpoints
         decimal? FreeDeliveryAbove,
         bool? ClearFreeDeliveryAbove,
         List<string>? PostalCodes,
+        List<string>? Cities,
         bool? IsActive);
+
+    public sealed record ServiceCityResponse(Guid Id, string Slug, string Name, string State, int PincodeCount);
 
     public static IEndpointRouteBuilder MapDeliveryZoneEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/delivery-zones").RequireAuthorization().RequireActiveMember();
         group.MapGet("/", ListAsync).WithName("ListDeliveryZones").RequirePermission("customers:view", "customers:manage", "orders:view");
+        group.MapGet("/cities", ListCitiesAsync).WithName("ListServiceCities").RequirePermission("customers:view", "customers:manage", "orders:view");
         group.MapGet("/match", MatchAsync).WithName("MatchDeliveryZone").RequirePermission("customers:view", "customers:manage", "orders:view");
         group.MapPost("/", CreateAsync).WithName("CreateDeliveryZone").RequirePermission("customers:manage");
         group.MapPatch("/{id:guid}", UpdateAsync).WithName("UpdateDeliveryZone").RequirePermission("customers:manage");
@@ -46,6 +50,26 @@ public static class DeliveryZoneEndpoints
     {
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         return Results.Ok(await LoadAsync(conn, null, tenant.FarmId.Value, null, cancellationToken));
+    }
+
+    private static async Task<IResult> ListCitiesAsync(
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var cmd = new NpgsqlCommand("""
+            select c.id, c.slug, c.name, c.state, (select count(*) from public.service_city_pincodes p where p.city_id = c.id)
+            from public.service_cities c
+            order by c.sort_order, c.name
+            """, conn);
+        var cities = new List<ServiceCityResponse>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            cities.Add(new ServiceCityResponse(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), (int)reader.GetInt64(4)));
+        }
+
+        return Results.Ok(cities);
     }
 
     private static async Task<IResult> MatchAsync(
@@ -141,6 +165,52 @@ public static class DeliveryZoneEndpoints
             }
         }
 
+        Guid[]? cityIds = null;
+        if (values.Cities is { } slugs)
+        {
+            await using var lookup = EndpointHelpers.Sql(conn, tx, "select id, slug from public.service_cities where slug = any(@slugs)");
+            lookup.Parameters.AddWithValue("slugs", slugs);
+            var found = new Dictionary<string, Guid>();
+            await using (var reader = await lookup.ExecuteReaderAsync(cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    found[reader.GetString(1)] = reader.GetGuid(0);
+                }
+            }
+
+            if (slugs.FirstOrDefault(slug => !found.ContainsKey(slug)) is { } unknown)
+            {
+                return EndpointHelpers.Invalid("cities", $"{unknown} is not a city we deliver to yet.");
+            }
+
+            cityIds = found.Values.ToArray();
+            await using var takenCities = EndpointHelpers.Sql(conn, tx, """
+                select c.name, z.name from public.delivery_zone_cities zc
+                join public.service_cities c on c.id = zc.city_id
+                join public.delivery_zones z on z.id = zc.zone_id
+                where zc.organization_id = @org_id and zc.city_id = any(@ids) and (@id::uuid is null or zc.zone_id <> @id)
+                order by c.name
+                limit 5
+                """);
+            takenCities.Parameters.AddWithValue("org_id", orgId);
+            takenCities.Parameters.AddWithValue("ids", cityIds);
+            takenCities.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id);
+            var cityClashes = new List<string>();
+            await using (var reader = await takenCities.ExecuteReaderAsync(cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    cityClashes.Add($"{reader.GetString(0)} is in {reader.GetString(1)}");
+                }
+            }
+
+            if (cityClashes.Count > 0)
+            {
+                return EndpointHelpers.Invalid("cities", $"A city can be in one area only: {string.Join("; ", cityClashes)}.");
+            }
+        }
+
         Guid zoneId;
         try
         {
@@ -216,12 +286,50 @@ public static class DeliveryZoneEndpoints
                 join.Parameters.AddWithValue("codes", replace);
                 await join.ExecuteNonQueryAsync(cancellationToken);
             }
+
+            if (cityIds is not null)
+            {
+                await using var replaceCities = EndpointHelpers.Sql(conn, tx, """
+                    with removed as (
+                        delete from public.delivery_zone_cities where zone_id = @zone_id and not (city_id = any(@ids))
+                    )
+                    insert into public.delivery_zone_cities (zone_id, organization_id, city_id)
+                    select @zone_id, @org_id, city from unnest(@ids) as city
+                    on conflict (zone_id, city_id) do nothing
+                    """);
+                replaceCities.Parameters.AddWithValue("zone_id", zoneId);
+                replaceCities.Parameters.AddWithValue("org_id", orgId);
+                replaceCities.Parameters.AddWithValue("ids", cityIds);
+                await replaceCities.ExecuteNonQueryAsync(cancellationToken);
+
+                // Outlets in the area's cities join it, unless a pincode area of the farm already holds them.
+                await using var joinCities = EndpointHelpers.Sql(conn, tx, """
+                    update public.customer_locations l
+                    set delivery_zone_id = @zone_id, updated_at = now()
+                    where l.organization_id = @org_id
+                      and l.status = 'active'
+                      and l.delivery_zone_id is distinct from @zone_id
+                      and exists (select 1 from public.service_city_pincodes sp
+                                  where sp.postal_code = upper(regexp_replace(l.postal_code, '\s', '', 'g'))
+                                    and sp.city_id = any(@ids))
+                      and not exists (select 1 from public.delivery_zone_postal_codes p
+                                      where p.organization_id = @org_id
+                                        and p.postal_code = upper(regexp_replace(l.postal_code, '\s', '', 'g')))
+                    """);
+                joinCities.Parameters.AddWithValue("zone_id", zoneId);
+                joinCities.Parameters.AddWithValue("org_id", orgId);
+                joinCities.Parameters.AddWithValue("ids", cityIds);
+                await joinCities.ExecuteNonQueryAsync(cancellationToken);
+            }
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
-            return exception.ConstraintName == "uq_zone_postal_codes_org"
-                ? EndpointHelpers.Invalid("postalCodes", "One of these pincodes is already in another area.")
-                : EndpointHelpers.Invalid("name", "You already have an area with that name.");
+            return exception.ConstraintName switch
+            {
+                "uq_zone_postal_codes_org" => EndpointHelpers.Invalid("postalCodes", "One of these pincodes is already in another area."),
+                "uq_zone_cities_org" => EndpointHelpers.Invalid("cities", "One of these cities is already in another area."),
+                _ => EndpointHelpers.Invalid("name", "You already have an area with that name."),
+            };
         }
         catch (PostgresException exception)
         {
@@ -249,7 +357,7 @@ public static class DeliveryZoneEndpoints
             : Results.NoContent();
     }
 
-    private sealed record ZoneValues(short[]? Days, TimeOnly? CutoffTime, string[]? PostalCodes);
+    private sealed record ZoneValues(short[]? Days, TimeOnly? CutoffTime, string[]? PostalCodes, string[]? Cities);
 
     private static (IResult? Error, ZoneValues? Values) Validate(ZoneRequest request)
     {
@@ -304,7 +412,17 @@ public static class DeliveryZoneEndpoints
             }
         }
 
-        return (null, new ZoneValues(days, cutoff, codes));
+        string[]? cities = null;
+        if (request.Cities is { } rawCities)
+        {
+            cities = rawCities.Select(c => c?.Trim().ToLowerInvariant()).OfType<string>().Where(c => c.Length > 0).Distinct().Order(StringComparer.Ordinal).ToArray();
+            if (cities.Length > 20)
+            {
+                return (EndpointHelpers.Invalid("cities", "An area can have up to 20 cities."), null);
+            }
+        }
+
+        return (null, new ZoneValues(days, cutoff, codes, cities));
     }
 
     private static void Bind(NpgsqlParameterCollection parameters, Guid orgId, ZoneRequest request, ZoneValues values)
@@ -328,11 +446,16 @@ public static class DeliveryZoneEndpoints
             select z.id, z.name, z.facility_id, f.name, z.delivery_days, z.cutoff_days_before, to_char(z.cutoff_time, 'HH24:MI'),
                    z.minimum_order_amount, z.delivery_fee, z.free_delivery_above, z.is_active,
                    coalesce((select array_agg(p.postal_code order by p.postal_code) from public.delivery_zone_postal_codes p where p.zone_id = z.id), '{}'),
+                   coalesce((select array_agg(c.slug order by c.sort_order) from public.delivery_zone_cities zc
+                             join public.service_cities c on c.id = zc.city_id where zc.zone_id = z.id), '{}'),
                    (select count(*) from public.customer_locations l where l.delivery_zone_id = z.id and l.status = 'active'),
                    (select count(*) from public.customer_locations l
                     where l.delivery_zone_id = z.id and l.status = 'active'
                       and not exists (select 1 from public.delivery_zone_postal_codes p
-                                      where p.zone_id = z.id and p.postal_code = upper(regexp_replace(l.postal_code, '\s', '', 'g'))))
+                                      where p.zone_id = z.id and p.postal_code = upper(regexp_replace(l.postal_code, '\s', '', 'g')))
+                      and not exists (select 1 from public.delivery_zone_cities zc
+                                      join public.service_city_pincodes sp on sp.city_id = zc.city_id
+                                      where zc.zone_id = z.id and sp.postal_code = upper(regexp_replace(l.postal_code, '\s', '', 'g'))))
             from public.delivery_zones z
             join public.facilities f on f.id = z.facility_id
             where z.organization_id = @org_id and (@zone_id::uuid is null or z.id = @zone_id)
@@ -357,8 +480,9 @@ public static class DeliveryZoneEndpoints
                 reader.IsDBNull(9) ? null : reader.GetDecimal(9),
                 reader.GetBoolean(10),
                 reader.GetFieldValue<string[]>(11),
-                reader.GetInt64(12),
-                reader.GetInt64(13)));
+                reader.GetFieldValue<string[]>(12),
+                reader.GetInt64(13),
+                reader.GetInt64(14)));
         }
 
         return zones;
@@ -379,5 +503,6 @@ public sealed record DeliveryZoneResponse(
     decimal? FreeDeliveryAbove,
     bool IsActive,
     string[] PostalCodes,
+    string[] Cities,
     long OutletCount,
     long OutletsOutsideArea);

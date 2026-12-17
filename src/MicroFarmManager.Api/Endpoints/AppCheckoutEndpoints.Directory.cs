@@ -150,7 +150,19 @@ public static partial class AppCheckoutEndpoints
                          where c.organization_id = o.id and c.publish_shiso
                          order by c.sort_order
                          limit @max_categories)
-            from public.delivery_zone_postal_codes p
+            from (
+                select distinct on (organization_id) organization_id, zone_id from (
+                    select p.organization_id, p.zone_id, 1 as priority
+                    from public.delivery_zone_postal_codes p
+                    where p.postal_code = @postal
+                    union all
+                    select c.organization_id, c.zone_id, 2
+                    from public.service_city_pincodes sp
+                    join public.delivery_zone_cities c on c.city_id = sp.city_id
+                    where sp.postal_code = @postal
+                ) hits
+                order by organization_id, priority
+            ) p
             join public.delivery_zones z
               on z.id = p.zone_id and z.organization_id = p.organization_id and z.is_active
             join public.organizations o on o.id = p.organization_id and o.status = 'active'
@@ -161,8 +173,7 @@ public static partial class AppCheckoutEndpoints
                 limit 1
             ) f on true
             left join public.branded_app_settings s on s.organization_id = o.id
-            where p.postal_code = @postal
-              and exists (
+            where exists (
                   select 1 from public.products pr
                   where pr.organization_id = o.id and pr.is_active and pr.publish_shiso)
             """, conn))

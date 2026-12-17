@@ -52,10 +52,20 @@ internal static class AppDeliveryCoverage
         if (BuyerAccess.NormalizePostalCode(pincode) is { } postal)
         {
             await using var match = new NpgsqlCommand("""
-                select z.id, z.name, z.delivery_days, z.cutoff_days_before, z.cutoff_time
-                from public.delivery_zone_postal_codes p
-                join public.delivery_zones z on z.id = p.zone_id and z.organization_id = p.organization_id
-                where p.organization_id = @org_id and p.postal_code = @postal and z.is_active
+                select id, name, delivery_days, cutoff_days_before, cutoff_time from (
+                    select z.id, z.name, z.delivery_days, z.cutoff_days_before, z.cutoff_time, 1 as priority
+                    from public.delivery_zone_postal_codes p
+                    join public.delivery_zones z on z.id = p.zone_id and z.organization_id = p.organization_id
+                    where p.organization_id = @org_id and p.postal_code = @postal and z.is_active
+                    union all
+                    select z.id, z.name, z.delivery_days, z.cutoff_days_before, z.cutoff_time, 2
+                    from public.service_city_pincodes sp
+                    join public.delivery_zone_cities c on c.city_id = sp.city_id and c.organization_id = @org_id
+                    join public.delivery_zones z on z.id = c.zone_id and z.organization_id = c.organization_id
+                    where sp.postal_code = @postal and z.is_active
+                ) m
+                order by priority
+                limit 1
                 """, conn, tx);
             match.Parameters.AddWithValue("org_id", organizationId);
             match.Parameters.AddWithValue("postal", postal);
@@ -77,8 +87,11 @@ internal static class AppDeliveryCoverage
             select exists (
                 select 1
                 from public.delivery_zones z
-                join public.delivery_zone_postal_codes p on p.zone_id = z.id and p.organization_id = z.organization_id
-                where z.organization_id = @org_id and z.is_active)
+                where z.organization_id = @org_id and z.is_active
+                  and (exists (select 1 from public.delivery_zone_postal_codes p
+                               where p.zone_id = z.id and p.organization_id = z.organization_id)
+                    or exists (select 1 from public.delivery_zone_cities c
+                               where c.zone_id = z.id and c.organization_id = z.organization_id)))
             """, conn, tx);
         any.Parameters.AddWithValue("org_id", organizationId);
         return new Result(null, await any.ExecuteScalarAsync(cancellationToken) is true ? PincodeNotCovered : NoDeliveryAreas);

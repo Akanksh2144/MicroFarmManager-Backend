@@ -156,9 +156,18 @@ public static partial class BuyerAccess
         }
 
         await using var cmd = new NpgsqlCommand("""
-            select z.id from public.delivery_zone_postal_codes p
-            join public.delivery_zones z on z.id = p.zone_id
-            where p.organization_id = @org_id and p.postal_code = @postal and z.is_active
+            select id from (
+                select z.id, 1 as priority from public.delivery_zone_postal_codes p
+                join public.delivery_zones z on z.id = p.zone_id
+                where p.organization_id = @org_id and p.postal_code = @postal and z.is_active
+                union all
+                select z.id, 2 from public.service_city_pincodes sp
+                join public.delivery_zone_cities c on c.city_id = sp.city_id and c.organization_id = @org_id
+                join public.delivery_zones z on z.id = c.zone_id and z.organization_id = c.organization_id
+                where sp.postal_code = @postal and z.is_active
+            ) m
+            order by priority
+            limit 1
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", orgId);
         cmd.Parameters.AddWithValue("postal", postal);
