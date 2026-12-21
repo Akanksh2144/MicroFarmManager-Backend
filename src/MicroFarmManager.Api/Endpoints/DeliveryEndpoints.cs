@@ -35,6 +35,23 @@ public static class DeliveryEndpoints
 
     private const int MaxStops = 300;
 
+    private readonly record struct MeasuredVisit(Guid Facility, short Sequence, long Latitude, long Longitude)
+    {
+        public static MeasuredVisit? From(Guid facility, short? sequence, double? latitude, double? longitude) =>
+            sequence is { } number && latitude is { } lat && longitude is { } lng
+                ? new(facility, number, DeliveryRouting.Scale(lat), DeliveryRouting.Scale(lng))
+                : null;
+
+        public static bool HasDistance(int? meters, int? seconds) =>
+            meters is >= 0 && (meters > 0 || seconds is not null);
+
+        // Older routes left both fields null on subsequent orders at the same visit.
+        public static bool IsSharedStop(int? meters, int? seconds, MeasuredVisit? pin, MeasuredVisit? previous) =>
+            meters is null && seconds is null && pin is { } current && previous is { } prior
+            && current.Facility == prior.Facility && current.Sequence == prior.Sequence + 1
+            && current.Latitude == prior.Latitude && current.Longitude == prior.Longitude;
+    }
+
     private static readonly HashSet<string> ProofTypes = ["photo", "signature"];
 
     /// <summary>A driver takes payment once the order is packed, at the door or just after.</summary>
@@ -136,11 +153,12 @@ public static class DeliveryEndpoints
             command.Parameters.AddWithValue("user_id", userId);
 
             var stops = new List<DeliveryStopResponse>();
+            var previousVisits = new Dictionary<(Guid Driver, Guid Facility), MeasuredVisit>();
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
                 string? Text(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
-                stops.Add(new DeliveryStopResponse(
+                var stop = new DeliveryStopResponse(
                     reader.GetGuid(0),
                     reader.GetString(1),
                     reader.GetString(2),
@@ -182,7 +200,28 @@ public static class DeliveryEndpoints
                     Text(38),
                     Text(39),
                     reader.IsDBNull(40) ? null : reader.GetGuid(40),
-                    reader.GetBoolean(41)));
+                    reader.GetBoolean(41));
+                if (stop.AssignedDriverUserId is { } driver)
+                {
+                    var key = (driver, stop.FacilityId);
+                    var pin = MeasuredVisit.From(stop.FacilityId, stop.StopSequence, stop.Latitude, stop.Longitude);
+                    var previous = previousVisits.TryGetValue(key, out var visit) ? visit : (MeasuredVisit?)null;
+                    if (MeasuredVisit.IsSharedStop(stop.LegMeters, stop.LegSeconds, pin, previous))
+                    {
+                        stop = stop with { LegMeters = 0, LegSeconds = 0 };
+                    }
+
+                    if (MeasuredVisit.HasDistance(stop.LegMeters, stop.LegSeconds) && pin is { } measured)
+                    {
+                        previousVisits[key] = measured;
+                    }
+                    else
+                    {
+                        previousVisits.Remove(key);
+                    }
+                }
+
+                stops.Add(stop);
             }
 
             return Results.Ok(EndpointPaging.Truncate(http, stops, MaxStops));
@@ -194,12 +233,15 @@ public static class DeliveryEndpoints
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] IGoogleRoutes google,
+            [FromServices] ILoggerFactory logs,
             [FromServices] ITenantContext tenant,
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
             DateOnly? date,
             Guid? driverUserId,
             Guid? facilityId,
+            bool? estimateDistance,
             CancellationToken cancellationToken) =>
         {
             if (caller.UserId is not { } userId)
@@ -229,7 +271,8 @@ public static class DeliveryEndpoints
             await using var command = dataSource.CreateCommand($"""
                 select o.id, o.status::text, o.assigned_driver_user_id,
                        o.delivery_started_at, o.delivered_at, o.delivery_leg_meters,
-                       attempt.outcome, o.delivery_leg_seconds
+                       attempt.outcome, o.delivery_leg_seconds, o.facility_id, o.delivery_stop_sequence,
+                       o.delivery_latitude, o.delivery_longitude
                 from public.sales_orders o
                 left join lateral (
                     select a.outcome
@@ -251,6 +294,7 @@ public static class DeliveryEndpoints
                               and a.organization_id = o.organization_id
                               and a.driver_user_id = @driver_id)
                   )
+                order by o.facility_id, o.delivery_stop_sequence nulls last, o.id
                 """);
             command.Parameters.AddWithValue("org_id", orgId);
             command.Parameters.AddWithValue("day", day);
@@ -268,6 +312,9 @@ public static class DeliveryEndpoints
             DateTimeOffset? startedAt = null;
             DateTimeOffset? endedAt = null;
             var deliveredAt = new List<DateTimeOffset>();
+            var deliveredIds = new List<Guid>();
+            var deliveredFacilities = new HashSet<Guid>();
+            MeasuredVisit? previousMeasuredStop = null;
 
             await using (var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
             {
@@ -280,13 +327,25 @@ public static class DeliveryEndpoints
                     var meters = reader.IsDBNull(5) ? (int?)null : reader.GetInt32(5);
                     var outcome = reader.IsDBNull(6) ? null : reader.GetString(6);
 
-                    if (assigned == driverId && (meters is null or < 0 || (meters == 0 && reader.IsDBNull(7))))
+                    if (assigned == driverId)
                     {
-                        missingLeg = true;
-                    }
-                    else if (assigned == driverId && meters is not null)
-                    {
-                        plannedMeters = (plannedMeters ?? 0) + meters.Value;
+                        var seconds = reader.IsDBNull(7) ? (int?)null : reader.GetInt32(7);
+                        var legKnown = MeasuredVisit.HasDistance(meters, seconds);
+                        var stopPin = MeasuredVisit.From(reader.GetGuid(8),
+                            reader.IsDBNull(9) ? null : reader.GetInt16(9),
+                            reader.IsDBNull(10) ? null : reader.GetDouble(10),
+                            reader.IsDBNull(11) ? null : reader.GetDouble(11));
+                        var sharedVisit = MeasuredVisit.IsSharedStop(meters, seconds, stopPin, previousMeasuredStop);
+                        if (legKnown || sharedVisit)
+                        {
+                            plannedMeters = (plannedMeters ?? 0) + (meters ?? 0);
+                        }
+                        else
+                        {
+                            missingLeg = true;
+                        }
+
+                        previousMeasuredStop = legKnown || sharedVisit ? stopPin : null;
                     }
 
                     if (assigned == driverId && status is not ("delivered" or "cancelled"))
@@ -297,6 +356,8 @@ public static class DeliveryEndpoints
                     if (status == "delivered" && assigned == driverId)
                     {
                         successful++;
+                        deliveredIds.Add(reader.GetGuid(0));
+                        deliveredFacilities.Add(reader.GetGuid(8));
                         if (delivered is { } at)
                         {
                             deliveredAt.Add(at);
@@ -398,6 +459,14 @@ public static class DeliveryEndpoints
             }
 
             var planned = missingLeg || plannedMeters is null ? null : (int?)Math.Min(plannedMeters.Value, int.MaxValue);
+            var distanceReconstructed = false;
+            if (estimateDistance == true && planned is null && openAssigned == 0 && failed == 0 && deliveredFacilities.Count == 1)
+            {
+                planned = await DeliveryRouting.EstimateCompletedRouteAsync(
+                    dataSource, google, logs.CreateLogger(nameof(DeliveryRouting)), orgId, driverId,
+                    deliveredFacilities.Single(), deliveredIds, cancellationToken).ConfigureAwait(false);
+                distanceReconstructed = planned is not null;
+            }
             var (complete, needsDistance, earnings) = DeliveryTripEarnings.ForSummary(
                 planned, successful, openAssigned, perKmMinor, perStopMinor, combine, currency);
 
@@ -414,6 +483,7 @@ public static class DeliveryEndpoints
                 Complete: complete,
                 TotalOrders: successful + openAssigned,
                 PendingOrders: openAssigned,
+                DistanceReconstructed: distanceReconstructed,
                 EarningsRequireDistance: needsDistance,
                 Earnings: earnings));
         })
@@ -1043,6 +1113,7 @@ public sealed record DeliveryDaySummaryResponse(
     bool Complete,
     int TotalOrders,
     int PendingOrders,
+    bool DistanceReconstructed,
     bool EarningsRequireDistance,
     DeliveryTripEarningsResponse? Earnings = null);
 
