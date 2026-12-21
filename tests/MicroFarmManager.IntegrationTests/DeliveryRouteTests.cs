@@ -470,6 +470,65 @@ public sealed class DeliveryRouteTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task CompletedSummaryRecoversSharedStopsAndCanEstimateMissingDistance()
+    {
+        var farm = await factory.CreateFarmAsync("completed-route-distance");
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(8);
+        var (_, driverId) = await InviteAsync(farm);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.facilities set pickup_latitude = 17.44, pickup_longitude = 78.35 where id = @id",
+            ("id", farm.RequireFacility()));
+        var productId = await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()));
+        var customerId = await farm.CreateCustomerAsync();
+        var ids = new[]
+        {
+            await CreateConfirmedOrderAsync(farm, day, productId, customerId),
+            await CreateConfirmedOrderAsync(farm, day, productId, customerId),
+        };
+
+        foreach (var id in ids)
+        {
+            await farm.Client.SendExpectingAsync(HttpMethod.Post, $"/api/v1/deliveries/{id}/assign",
+                new { driverUserId = driverId }, HttpStatusCode.NoContent);
+            await IntegrationDatabase.ExecuteAsync(
+                "update public.sales_orders set delivery_address_line1 = 'pin:17.50,78.40' where id = @id",
+                ("id", id));
+        }
+
+        await farm.Client.PostExpectingAsync("/api/v1/deliveries/optimize", new { date = day, driverUserId = driverId }, HttpStatusCode.OK);
+        var sharedMeters = await IntegrationDatabase.ScalarAsync<int>(
+            "select min(delivery_leg_meters) from public.sales_orders where id = any(@ids)",
+            ("ids", ids));
+        Assert.Equal(0, sharedMeters);
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.sales_orders
+            set status = 'delivered', delivered_at = now(),
+                delivery_leg_meters = nullif(delivery_leg_meters, 0),
+                delivery_leg_seconds = nullif(delivery_leg_seconds, 0)
+            where id = any(@ids)
+            """, ("ids", ids));
+
+        var path = $"/api/v1/deliveries/day-summary?date={day:yyyy-MM-dd}&driverUserId={driverId}";
+        var legacy = await farm.Client.GetExpectingOkAsync(path);
+        Assert.Equal(1200, legacy.GetProperty("plannedMeters").GetInt32());
+        Assert.False(legacy.GetProperty("distanceReconstructed").GetBoolean());
+        var board = await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+        Assert.Equal(new[] { 1200, 0 }, board.EnumerateArray().Select(stop => stop.GetProperty("legMeters").GetInt32()));
+
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.sales_orders set delivery_leg_meters = null, delivery_leg_seconds = null
+            where id = any(@ids)
+            """, ("ids", ids));
+        var missing = await farm.Client.GetExpectingOkAsync(path);
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, missing.GetProperty("plannedMeters").ValueKind);
+        var estimated = await farm.Client.GetExpectingOkAsync(path + "&estimateDistance=true");
+        Assert.Equal(1200, estimated.GetProperty("plannedMeters").GetInt32());
+        Assert.True(estimated.GetProperty("distanceReconstructed").GetBoolean());
+        var unchanged = await farm.Client.GetExpectingOkAsync(path);
+        Assert.Equal(System.Text.Json.JsonValueKind.Null, unchanged.GetProperty("plannedMeters").ValueKind);
+    }
+
+    [IntegrationFact]
     public async Task DaySummaryUsesPlannedLegsAndStopOutcomes()
     {
         var farm = await factory.CreateFarmAsync("day-summary");

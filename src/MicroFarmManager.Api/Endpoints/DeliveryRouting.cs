@@ -313,31 +313,7 @@ public static class DeliveryRouting
         bool keepSavedOrderOnFailure,
         CancellationToken cancellationToken)
     {
-        foreach (var stop in stops)
-        {
-            if (stop.Latitude is not null && stop.GeocodedAddress == stop.Address)
-            {
-                continue;
-            }
-
-            var hit = await google.GeocodeAsync(stop.Address, cancellationToken).ConfigureAwait(false);
-            if (hit is null)
-            {
-                stop.Latitude = null;
-                stop.Longitude = null;
-                stop.GeocodedAddress = null;
-                stop.Partial = false;
-                stop.Place = null;
-            }
-            else
-            {
-                stop.Latitude = hit.Latitude;
-                stop.Longitude = hit.Longitude;
-                stop.GeocodedAddress = stop.Address;
-                stop.Partial = hit.Partial;
-                stop.Place = hit.Place;
-            }
-        }
+        await PlaceStopsAsync(google, stops, cancellationToken).ConfigureAwait(false);
 
         var placed = stops.Where(s => s.Latitude is not null && s.Longitude is not null).ToList();
         var unplaced = stops.Where(s => s.Latitude is null).OrderBy(s => s.Sequence ?? int.MaxValue).ThenBy(s => s.Id).ToList();
@@ -416,6 +392,66 @@ public static class DeliveryRouting
                     stop.Partial ? stop.Place : null)).ToList(),
                 fromGoogle,
                 null));
+    }
+
+    private static async Task PlaceStopsAsync(
+        IGoogleRoutes google, List<RouteStop> stops, CancellationToken cancellationToken)
+    {
+        foreach (var stop in stops)
+        {
+            if (stop.Latitude is not null && stop.Longitude is not null && stop.GeocodedAddress == stop.Address)
+            {
+                continue;
+            }
+
+            var hit = await google.GeocodeAsync(stop.Address, cancellationToken).ConfigureAwait(false);
+            stop.Latitude = hit?.Latitude;
+            stop.Longitude = hit?.Longitude;
+            stop.GeocodedAddress = hit is null ? null : stop.Address;
+            stop.Partial = hit?.Partial ?? false;
+            stop.Place = hit?.Place;
+        }
+    }
+
+    internal static async Task<int?> EstimateCompletedRouteAsync(
+        NpgsqlDataSource dataSource,
+        IGoogleRoutes google,
+        ILogger logger,
+        Guid organizationId,
+        Guid driverId,
+        Guid facilityId,
+        IReadOnlyList<Guid> deliveredIds,
+        CancellationToken cancellationToken)
+    {
+        if (deliveredIds.Count is < 1 or > 300) return null;
+
+        var stops = await LoadByIdsAsync(dataSource, organizationId, deliveredIds, cancellationToken).ConfigureAwait(false);
+        if (stops.Count != deliveredIds.Count
+            || stops.Any(stop => stop.Status != "delivered" || stop.DriverUserId != driverId || stop.FacilityId != facilityId))
+        {
+            return null;
+        }
+
+        var pickup = await DeliveryPickup.SavedOriginAsync(dataSource, organizationId, facilityId, cancellationToken).ConfigureAwait(false);
+        if (pickup is null) return null;
+
+        try
+        {
+            await PlaceStopsAsync(google, stops, cancellationToken).ConfigureAwait(false);
+            if (stops.Any(stop => stop.Latitude is null || stop.Longitude is null || stop.Partial)) return null;
+
+            var (ordered, fromGoogle) = await ArrangeAsync(
+                google, logger, driverId, stops, pickup.Value.Latitude, pickup.Value.Longitude,
+                keepSavedOrderOnFailure: true, cancellationToken).ConfigureAwait(false);
+            return fromGoogle && ordered.Count == stops.Count
+                ? (int)Math.Min(ordered.Sum(stop => (long)(stop.LegMeters ?? 0)), int.MaxValue)
+                : null;
+        }
+        catch (Exception ex) when (ex is GoogleRoutesException or HttpRequestException)
+        {
+            logger.LogWarning(ex, "Could not estimate completed route for driver {DriverId}", driverId);
+            return null;
+        }
     }
 
     private static async Task<(List<RouteStop> Ordered, bool FromGoogle)> ArrangeAsync(
@@ -588,8 +624,8 @@ public static class DeliveryRouting
                 }
                 else
                 {
-                    stop.LegSeconds = null;
-                    stop.LegMeters = null;
+                    stop.LegSeconds = 0;
+                    stop.LegMeters = 0;
                 }
 
                 ordered.Add(stop);
@@ -617,7 +653,7 @@ public static class DeliveryRouting
         return groups.Values.ToList();
     }
 
-    private static long Scale(double degrees) => (long)Math.Round(degrees * 100_000);
+    internal static long Scale(double degrees) => (long)Math.Round(degrees * 100_000);
 
     private static List<RouteStop> KeepSaved(List<RouteStop> placed)
     {
