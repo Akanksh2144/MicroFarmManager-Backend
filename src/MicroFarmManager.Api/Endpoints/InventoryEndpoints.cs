@@ -606,6 +606,7 @@ public static class InventoryEndpoints
             return Results.Ok(responses);
         })
         .WithName("ListSeedLots")
+        .RequireModule(Modules.Farm)
         .RequirePermission("inventory:view");
 
         group.MapPost("/seed-lots", async (
@@ -707,6 +708,7 @@ public static class InventoryEndpoints
             }, cancellationToken).ConfigureAwait(false);
         })
         .WithName("ReceiveSeedLot")
+        .RequireModule(Modules.Farm)
         .RequirePermission("inventory:receive")
         .WithIdempotency();
 

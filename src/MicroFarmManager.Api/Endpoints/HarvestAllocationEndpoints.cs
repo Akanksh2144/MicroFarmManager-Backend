@@ -19,7 +19,7 @@ public static class HarvestAllocationEndpoints
 {
     public static IEndpointRouteBuilder MapHarvestAllocationEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/harvest").RequireAuthorization().RequireActiveMember();
+        var group = app.MapGroup("/api/v1/harvest").RequireAuthorization().RequireActiveMember().RequireModule(Modules.Farm);
 
         group.MapPost("/log", async (
             LogHarvestRequest request,

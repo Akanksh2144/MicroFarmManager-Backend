@@ -106,6 +106,7 @@ public sealed class BuyerConnectTests
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
+                ["DeliveryTest:AllowedEmails"] = "driver@example.com",
                 ["DeliveryTest:OwnerEmail"] = "mgmhyderabad@gmail.com",
                 ["DeliveryTest:OwnerBcc"] = "akanksh2144@gmail.com",
             })
@@ -113,6 +114,7 @@ public sealed class BuyerConnectTests
 
         await DemoDeliveryNotice.SendAsync(
             new DemoDeliveryNoticeRequest("Green Bowl", null, null, null, null, null, null, null, null, null),
+            SignedInAs("driver@example.com"),
             email,
             new SilentWhatsApp(),
             configuration,
@@ -122,6 +124,45 @@ public sealed class BuyerConnectTests
         Assert.Equal("mgmhyderabad@gmail.com", email.To);
         Assert.Equal(["akanksh2144@gmail.com"], email.Bcc);
     }
+
+    [Fact]
+    public async Task ALoginThatIsNotListedSendsNothing()
+    {
+        var email = new RecordingEmail();
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["DeliveryTest:AllowedEmails"] = "driver@example.com",
+                ["DeliveryTest:OwnerEmail"] = "owner@example.com",
+            })
+            .Build();
+
+        var result = await DemoDeliveryNotice.SendAsync(
+            new DemoDeliveryNoticeRequest("Green Bowl", "9876543210", null, null, null, null, null, null, null, null),
+            SignedInAs("someone-else@example.com"),
+            email,
+            new SilentWhatsApp(),
+            configuration,
+            NullLoggerFactory.Instance,
+            CancellationToken.None);
+
+        Assert.Equal(403, Assert.IsAssignableFrom<Microsoft.AspNetCore.Http.IStatusCodeHttpResult>(result).StatusCode);
+        Assert.Null(email.To);
+    }
+
+    [Theory]
+    [InlineData("driver@example.com", "Driver@Example.com", true)]
+    [InlineData("a@example.com, driver@example.com", "driver@example.com", true)]
+    [InlineData("driver@example.com", "river@example.com", false)]
+    [InlineData("driver@example.com", null, false)]
+    [InlineData("", "driver@example.com", false)]
+    [InlineData(null, "driver@example.com", false)]
+    [InlineData("", "", false)]
+    public void OnlyListedLoginsMaySendTestMessages(string? allowed, string? email, bool expected) =>
+        Assert.Equal(expected, DemoDeliveryNotice.IsAllowed(allowed, email));
+
+    private static System.Security.Claims.ClaimsPrincipal SignedInAs(string email) =>
+        new(new System.Security.Claims.ClaimsIdentity([new System.Security.Claims.Claim("email", email)], "test"));
 
     private sealed class RecordingEmail : IEmailSender
     {

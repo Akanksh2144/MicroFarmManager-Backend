@@ -98,6 +98,7 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
         [Description("Last date, yyyy-MM-dd. Defaults to tomorrow.")] string? to = null,
         CancellationToken cancellationToken = default)
     {
+        await farm.RequireModuleAsync(Modules.Farm, cancellationToken);
         await farm.RequireAsync("harvests", ReadAccess.Harvest, cancellationToken);
         var today = await farm.TodayAsync(cancellationToken);
         var (start, end) = McpArgs.Range(from, to, today, today.AddDays(1));
@@ -165,6 +166,7 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
         [Description("How many days ahead to plan for (1-90, default 14).")] int? horizonDays = null,
         CancellationToken cancellationToken = default)
     {
+        await farm.RequireModuleAsync(Modules.Farm, cancellationToken);
         await farm.RequireAsync("the production plan", ["production:batch_view"], cancellationToken);
         var days = Math.Clamp(horizonDays ?? 14, 1, 90);
 
@@ -267,6 +269,7 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
         [Description("At most this many batches (1-200, default 50).")] int? limit = null,
         CancellationToken cancellationToken = default)
     {
+        await farm.RequireModuleAsync(Modules.Farm, cancellationToken);
         await farm.RequireAsync("batches", ReadAccess.Batches, cancellationToken);
         var stage = McpArgs.OneOf(status, "status", BatchStatuses);
         var take = McpArgs.Limit(limit);

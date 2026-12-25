@@ -46,6 +46,25 @@ public sealed class RequireActiveMemberFilter : IEndpointFilter
     }
 }
 
+/// <summary>
+/// Endpoint filter for routes that belong to a module. A brand that has the module
+/// switched off gets a 403 with code "module_off", so the panel can tell it apart
+/// from a missing permission.
+/// </summary>
+public sealed class RequireModuleFilter(string moduleCode) : IEndpointFilter
+{
+    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var checker = context.HttpContext.RequestServices.GetRequiredService<IPermissionChecker>();
+        if (!await checker.IsModuleEnabledAsync(moduleCode, context.HttpContext.RequestAborted).ConfigureAwait(false))
+        {
+            return PermissionAuthorizationExtensions.ModuleOff(moduleCode);
+        }
+
+        return await next(context).ConfigureAwait(false);
+    }
+}
+
 public static class PermissionAuthorizationExtensions
 {
     /// <summary>Requires an active membership in the resolved tenant for every route in the group.</summary>
@@ -55,6 +74,21 @@ public static class PermissionAuthorizationExtensions
         ArgumentNullException.ThrowIfNull(builder);
         return builder.AddEndpointFilter(new RequireActiveMemberFilter());
     }
+
+    /// <summary>Requires the module to be on for the resolved tenant.</summary>
+    public static TBuilder RequireModule<TBuilder>(this TBuilder builder, string moduleCode)
+        where TBuilder : IEndpointConventionBuilder
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentException.ThrowIfNullOrWhiteSpace(moduleCode);
+        return builder.AddEndpointFilter(new RequireModuleFilter(moduleCode));
+    }
+
+    public static IResult ModuleOff(string moduleCode) => Results.Problem(
+        title: "Not switched on",
+        detail: "This part of the product is switched off for your brand.",
+        statusCode: StatusCodes.Status403Forbidden,
+        extensions: new Dictionary<string, object?> { ["code"] = "module_off", ["module"] = moduleCode });
 
     public static IResult NotAMember() => Results.Problem(
         title: "Not a member of this farm",

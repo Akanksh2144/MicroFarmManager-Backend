@@ -72,6 +72,12 @@ public sealed class SqlPermissionChecker(
         return grants.RoleCodes.Contains(roleCode);
     }
 
+    public async Task<bool> IsModuleEnabledAsync(string moduleCode, CancellationToken cancellationToken = default)
+    {
+        var grants = await GetGrantsAsync(cancellationToken).ConfigureAwait(false);
+        return grants.ModuleCodes.Contains(moduleCode);
+    }
+
     public async Task<FacilityGrant> GetFacilityGrantAsync(CancellationToken cancellationToken = default)
     {
         var grants = await GetGrantsAsync(cancellationToken).ConfigureAwait(false);
@@ -131,7 +137,10 @@ public sealed class SqlPermissionChecker(
                     select fa.facility_id
                     from public.facility_access fa
                     where fa.membership_id = cm.id and fa.organization_id = cm.organization_id
-                ) as facility_ids
+                ) as facility_ids,
+                array(
+                    select code from private.organization_module_codes(cm.organization_id) as code
+                ) as module_codes
             from caller_membership cm;
             """;
         cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, farmId);
@@ -149,7 +158,8 @@ public sealed class SqlPermissionChecker(
             AllFacilitiesAccess: reader.GetBoolean(0),
             PermissionCodes: new HashSet<string>(reader.GetFieldValue<string[]>(1), StringComparer.Ordinal),
             RoleCodes: new HashSet<string>(reader.GetFieldValue<string[]>(2), StringComparer.Ordinal),
-            FacilityIds: new HashSet<Guid>(reader.GetFieldValue<Guid[]>(3)));
+            FacilityIds: new HashSet<Guid>(reader.GetFieldValue<Guid[]>(3)),
+            ModuleCodes: new HashSet<string>(reader.GetFieldValue<string[]>(4), StringComparer.Ordinal));
     }
 
     private sealed record CallerGrants(
@@ -157,8 +167,9 @@ public sealed class SqlPermissionChecker(
         bool AllFacilitiesAccess,
         HashSet<string> PermissionCodes,
         HashSet<string> RoleCodes,
-        HashSet<Guid> FacilityIds)
+        HashSet<Guid> FacilityIds,
+        HashSet<string> ModuleCodes)
     {
-        public static CallerGrants None { get; } = new(false, false, new(StringComparer.Ordinal), new(StringComparer.Ordinal), []);
+        public static CallerGrants None { get; } = new(false, false, new(StringComparer.Ordinal), new(StringComparer.Ordinal), [], new(StringComparer.Ordinal));
     }
 }

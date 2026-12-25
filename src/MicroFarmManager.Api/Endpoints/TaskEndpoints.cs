@@ -501,6 +501,7 @@ public static class TaskEndpoints
             return Results.Ok(grouped);
         })
         .WithName("GetSeedPrep")
+        .RequireModule(Modules.Farm)
         .RequirePermission("tasks:view", "production:batch_view");
 
         group.MapPost("/", async (
