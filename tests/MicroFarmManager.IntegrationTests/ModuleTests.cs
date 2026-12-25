@@ -36,6 +36,7 @@ public sealed class ModuleTests(ApiFactory factory)
         "/api/v1/customers",
         "/api/v1/deliveries",
         "/api/v1/packaged-stock",
+        "/api/v1/harvest/allocations",
         "/api/v1/inventory/consumables",
         "/api/v1/tasks",
         "/api/v1/analytics/financial",
@@ -64,6 +65,11 @@ public sealed class ModuleTests(ApiFactory factory)
             using var response = await brand.Client.GetAsync(route);
             Assert.True(response.StatusCode == HttpStatusCode.OK, $"{route} returned {(int)response.StatusCode}");
         }
+
+        // Every brand sets packs aside for its orders: this one is refused for the made-up line, not the module.
+        using var setAside = await brand.Client.PostAsJsonAsync(
+            "/api/v1/harvest/allocate", new { salesOrderLineId = Guid.NewGuid(), packagedStockId = Guid.NewGuid(), quantity = 1 });
+        await setAside.AssertStatusAsync(HttpStatusCode.NotFound);
     }
 
     [IntegrationFact]
