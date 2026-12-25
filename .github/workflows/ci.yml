@@ -78,6 +78,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # The database's port is one Linux also gives to outgoing connections, so an
+      # image download could take it first and the database then can't start.
+      - name: Reserve the database's ports
+        run: |
+          reserved=$(sysctl -n net.ipv4.ip_local_reserved_ports)
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports="${reserved:+$reserved,}54320-54329"
+
       - name: Checkout
         uses: actions/checkout@v7
 
