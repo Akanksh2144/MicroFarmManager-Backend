@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using MicroFarmManager.Api.Security;
+using MicroFarmManager.Infrastructure.Persistence;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
 using NpgsqlTypes;
@@ -21,7 +22,8 @@ public sealed class OrderTools(McpFarm farm)
         string? Customer,
         string Currency,
         decimal Total,
-        string? Items);
+        string? Items,
+        bool PlanPayment);
 
     public sealed record OrderList(DateOnly From, DateOnly To, int Count, bool Truncated, IReadOnlyList<OrderSummary> Orders);
 
@@ -93,7 +95,7 @@ public sealed class OrderTools(McpFarm farm)
         IReadOnlyList<OrderSummary>? RecentOrders);
 
     [McpServerTool(Name = "list_orders", Title = "List orders", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Sales orders by delivery date, earliest first, with customer, status, payment status, total and items. Defaults to deliveries from today through the next 14 days.")]
+    [Description("Sales orders by delivery date, earliest first, with customer, status, payment status, total and items. Defaults to deliveries from today through the next 14 days. planPayment means the order only paid for a prepaid plan: its boxes are listed as their own orders, so it is not a delivery and is never late.")]
     public async Task<OrderList> ListOrders(
         [Description("First delivery date, yyyy-MM-dd. Defaults to today.")] string? from = null,
         [Description("Last delivery date, yyyy-MM-dd. Defaults to 14 days from today.")] string? to = null,
@@ -114,12 +116,14 @@ public sealed class OrderTools(McpFarm farm)
                    o.target_delivery_date, coalesce(c.name, o.delivery_recipient_name), o.currency, o.total_amount,
                    (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
                       from public.sales_order_lines l
-                     where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product')
+                     where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product'),
+                   {PlanCheckouts.Is("o")}
             from public.sales_orders o
             left join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             where o.organization_id = @org
               and {McpFarm.InScope("o.facility_id")}
               and (o.internal_notes is null or o.internal_notes not like 'spreadsheet:%')
+              and not o.subscription_delivery_hidden
               and o.target_delivery_date between @from and @to
               and (@status::text is null or o.status::text = @status::text)
               and (@customer::text is null or c.name ilike @customer::text or c.company_name ilike @customer::text)
@@ -210,7 +214,7 @@ public sealed class OrderTools(McpFarm farm)
     }
 
     [McpServerTool(Name = "list_customers", Title = "List customers", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("The farm's customers with contact details, payment terms, last order date and number of open orders, by name.")]
+    [Description("The farm's customers with contact details, payment terms, last order date and number of open orders (plan payments not counted), by name.")]
     public async Task<CustomerList> ListCustomers(
         [Description("Only customers whose name, company, contact, phone or email contains this text.")] string? search = null,
         [Description("Include customers marked inactive. Default false.")] bool includeInactive = false,
@@ -228,7 +232,8 @@ public sealed class OrderTools(McpFarm farm)
                        and o.status <> 'cancelled' and {McpFarm.InScope("o.facility_id")}),
                    (select count(*) from public.sales_orders o
                      where o.customer_id = c.id and o.organization_id = c.organization_id
-                       and o.status not in ('delivered', 'cancelled') and {McpFarm.InScope("o.facility_id")})
+                       and o.status not in ('delivered', 'cancelled') and {McpFarm.InScope("o.facility_id")}
+                       and not o.subscription_delivery_hidden and not {PlanCheckouts.Is("o")})
             from public.customers c
             where c.organization_id = @org
               and (@inactive or c.is_active)
@@ -311,10 +316,12 @@ public sealed class OrderTools(McpFarm farm)
                    o.target_delivery_date, c.name, o.currency, o.total_amount,
                    (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
                       from public.sales_order_lines l
-                     where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product')
+                     where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product'),
+                   {PlanCheckouts.Is("o")}
             from public.sales_orders o
             join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             where o.organization_id = @org and o.customer_id = @customer and {McpFarm.InScope("o.facility_id")}
+              and not o.subscription_delivery_hidden
             order by o.order_date desc, o.created_at desc
             limit 10
             """,
@@ -326,7 +333,7 @@ public sealed class OrderTools(McpFarm farm)
     }
 
     internal static OrderSummary ReadSummary(Npgsql.NpgsqlDataReader r) => new(
-        r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.Day(4), r.Str(5), r.GetString(6), r.GetDecimal(7), r.Str(8));
+        r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.Day(4), r.Str(5), r.GetString(6), r.GetDecimal(7), r.Str(8), r.GetBoolean(9));
 
     private static string Terms(string terms, int? days) => terms switch
     {

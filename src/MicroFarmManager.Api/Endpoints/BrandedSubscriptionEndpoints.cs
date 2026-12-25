@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using NpgsqlTypes;
@@ -360,7 +361,7 @@ public static class BrandedSubscriptionEndpoints
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var includeCards = await AppCheckoutEndpoints.PurchaseTableExistsAsync(connection, null, cancellationToken).ConfigureAwait(false);
         var cardRows = includeCards
-            ? """
+            ? $"""
               union all
               select
                   p.id,
@@ -382,10 +383,7 @@ public static class BrandedSubscriptionEndpoints
                       when so.internal_notes like 'app-checkout method=cod%' then 'cod'
                       else null
                   end,
-                  case when not exists (
-                      select 1 from public.sales_order_lines l
-                      where l.sales_order_id = so.id and l.organization_id = so.organization_id
-                        and l.line_kind = 'product' and l.product_id is not null) then so.id end
+                  case when {PlanCheckouts.Is("so")} then so.id end
               from public.customer_subscription_purchases p
               join public.customers c
                   on c.id = p.customer_id and c.organization_id = p.organization_id
@@ -439,10 +437,7 @@ public static class BrandedSubscriptionEndpoints
                         when so.internal_notes like 'app-checkout method=cod%' then 'cod'
                         else null
                     end as payment_method,
-                    case when not exists (
-                        select 1 from public.sales_order_lines l
-                        where l.sales_order_id = so.id and l.organization_id = so.organization_id
-                          and l.line_kind = 'product' and l.product_id is not null) then so.id end as plan_only_order_id
+                    case when {PlanCheckouts.Is("so")} then so.id end as plan_only_order_id
                 from public.branded_subscription_purchases p
                 join public.customers c
                     on c.id = p.customer_id and c.organization_id = p.organization_id

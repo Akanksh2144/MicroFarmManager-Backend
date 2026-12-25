@@ -4,6 +4,7 @@ using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Planning;
 using MicroFarmManager.Domain.Common;
+using MicroFarmManager.Infrastructure.Persistence;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
 using NpgsqlTypes;
@@ -137,6 +138,7 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
               and l.line_kind = 'product'
               and {McpFarm.InScope("o.facility_id")}
               and o.status in ('draft', 'confirmed', 'in_preparation', 'packed')
+              and not o.subscription_delivery_hidden and not {PlanCheckouts.Is("o")}
               and o.target_delivery_date between @from and @to
             group by l.product_name
             having sum(greatest(l.quantity_ordered - l.quantity_fulfilled, 0)) > 0
