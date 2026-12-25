@@ -1,0 +1,46 @@
+name: Deploy check
+
+# AWS deploys main on its own, so a pipeline that never starts leaves no trace here.
+# This fails when the merged commit is not live. See "Backend deploys" in docs/operations.md.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-check
+  cancel-in-progress: true
+
+jobs:
+  live:
+    name: Merged commit is live
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Wait for /health to report this commit
+        env:
+          URL: https://api.microfarmmanager.com/health
+          WAIT_SECONDS: "1200"
+          POLL_SECONDS: "20"
+        run: |
+          deadline=$((SECONDS + WAIT_SECONDS))
+          matches=0
+          live="none"
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            live=$(curl -fsS --max-time 15 "$URL" | jq -r '.version // "none"') || live="unreachable"
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              # Old and new tasks both answer during a rollout, so ask for three in a row.
+              matches=$((matches + 1))
+              if [ "$matches" -ge 3 ]; then
+                echo "Live: $GITHUB_SHA"
+                exit 0
+              fi
+            else
+              matches=0
+            fi
+            sleep "$POLL_SECONDS"
+          done
+          echo "::error::$GITHUB_SHA is not live after $((WAIT_SECONDS / 60)) minutes (last answer: $live). See Backend deploys in docs/operations.md."
+          exit 1

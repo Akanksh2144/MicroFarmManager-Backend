@@ -1,4 +1,5 @@
 using System.Net;
+using Microsoft.AspNetCore.Hosting;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -16,6 +17,19 @@ public sealed class SmokeTests(ApiFactory factory)
 
         await response.AssertStatusAsync(HttpStatusCode.OK);
         Assert.Contains("\"connected\"", await response.Content.ReadAsStringAsync());
+    }
+
+    /// <summary>deploy-check.yml compares this with the merged commit.</summary>
+    [IntegrationFact]
+    public async Task HealthReportsTheDeployedCommit()
+    {
+        using var deployed = factory.WithWebHostBuilder(builder => builder.UseSetting("APP_VERSION", "abc123"));
+        using var client = deployed.CreateClient();
+
+        using var response = await client.GetAsync("/health");
+
+        await response.AssertStatusAsync(HttpStatusCode.OK);
+        Assert.Contains("\"version\":\"abc123\"", await response.Content.ReadAsStringAsync());
     }
 
     [IntegrationFact]

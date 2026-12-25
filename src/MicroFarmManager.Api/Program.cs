@@ -285,6 +285,8 @@ app.MapGet("/health", async (
             // Worker trouble is reported here and to Sentry, but does not fail the probe:
             // restarting the API would not fix a provider outage.
             workers = heartbeats.Failing().Count == 0 ? "ok" : "failing",
+            // The deployed commit; deploy-check.yml compares it with the merge. Null outside the image.
+            version = app.Configuration["APP_VERSION"] is { Length: > 0 } version ? version : null,
             timestampUtc = DateTimeOffset.UtcNow,
         });
     }
