@@ -1,0 +1,95 @@
+name: Deploy commerce API
+
+# Builds the commerce branch and updates only the commerce-api service. Sign-in to AWS is
+# keyless, and the role it uses cannot reach the live farm's service, images or settings.
+
+on:
+  push:
+    branches: [commerce]
+    paths-ignore: ["docs/**", "**/*.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-commerce-api
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/commerce'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ROLE_ARN: ${{ vars.COMMERCE_AWS_ROLE_ARN }}
+      AWS_REGION: ap-south-1
+    steps:
+      - name: Check the setup
+        id: target
+        run: |
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::warning::Nothing was deployed. Finish docs/commerce-setup.md, then add the COMMERCE_AWS_ROLE_ARN variable."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.target.outputs.ready == 'true'
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        if: steps.target.outputs.ready == 'true'
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+        if: steps.target.outputs.ready == 'true'
+        id: ecr
+
+      - name: Build and push the image
+        if: steps.target.outputs.ready == 'true'
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          uri="$REGISTRY/commerce-api:${GITHUB_SHA::12}"
+          docker build -t "$uri" .
+          docker push "$uri"
+          echo "uri=$uri" >> "$GITHUB_OUTPUT"
+
+      - name: Update the service
+        if: steps.target.outputs.ready == 'true'
+        env:
+          IMAGE: ${{ steps.image.outputs.uri }}
+        run: |
+          set -euo pipefail
+          aws ecs describe-task-definition --task-definition commerce-api --query taskDefinition > current.json
+          jq --arg image "$IMAGE" '
+            (.containerDefinitions[] | select(.name == "api") | .image) = $image
+            | {family, executionRoleArn, networkMode, containerDefinitions, requiresCompatibilities, cpu, memory}
+          ' current.json > next.json
+          arn=$(aws ecs register-task-definition --cli-input-json file://next.json --query taskDefinition.taskDefinitionArn --output text)
+          aws ecs update-service --cluster commerce --service commerce-api --task-definition "$arn" --desired-count 1 > /dev/null
+          aws ecs wait services-stable --cluster commerce --services commerce-api
+          running=$(aws ecs describe-services --cluster commerce --services commerce-api \
+            --query 'services[0].deployments[?status==`PRIMARY`].taskDefinition | [0]' --output text)
+          if [ "$running" != "$arn" ]; then
+            echo "::error::The new version did not start, and AWS went back to the previous one."
+            exit 1
+          fi
+
+      - name: Check the public address
+        if: steps.target.outputs.ready == 'true'
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsS --max-time 15 https://commerce-api.microfarmmanager.com/health | grep -q '"status":"healthy"'; then
+              echo "Healthy."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::commerce-api did not report healthy."
+          exit 1

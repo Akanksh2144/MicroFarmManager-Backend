@@ -1,0 +1,74 @@
+# Setting up the commerce copy
+
+The commerce OS runs apart from the live farm: its own database, server, web project and addresses. Do these steps once, in order. Keep keys in GitHub, Vercel, AWS and your password manager. **Never paste them into chat.**
+
+| | Address |
+|---|---|
+| Panel | `https://commerce.microfarmmanager.com` |
+| API | `https://commerce-api.microfarmmanager.com` |
+
+## 1. Database (Supabase)
+
+1. In Supabase, create a new **organization** on the Free plan, then a project in it named `commerce`, region **Mumbai (ap-south-1)**. Use a password made only of letters and digits, and save it.
+2. Open **Connect** and copy the **Session pooler** address (port 5432). Put your password in it.
+3. In GitHub, open the **MicroFarmManager-DB** repo: Settings, Secrets and variables, Actions, **New repository secret**. Name it `COMMERCE_SUPABASE_DB_URL` and paste the address. Leave `SUPABASE_DB_URL` alone: that is the live farm.
+4. Merge the database pull request into `commerce`. The **Deploy commerce migrations** run must turn green.
+5. In Supabase, open the **SQL Editor** and run this with a new password of 24 or more letters and digits. Save the password for step 3.
+
+   ```sql
+   alter role mfm_api with password 'YOUR_NEW_PASSWORD';
+   ```
+
+6. Under **Authentication, Hooks**, turn on **Customize Access Token** and choose the Postgres function `public.custom_access_token_hook`. Without it, sign-in works but the API can't tell which brand you belong to.
+7. Under **Authentication, URL Configuration**, set the Site URL to `https://commerce.microfarmmanager.com` and add the redirect URL `https://commerce.microfarmmanager.com/**`.
+
+The Free plan pauses after a week without use. Move it to a paid plan before a real brand starts.
+
+## 2. Address for the API (Cloudflare)
+
+1. In Cloudflare Zero Trust, open Networks, then Tunnels, and create a **new** tunnel named `commerce-api`. Don't edit the live farm's tunnel.
+2. Copy the token from the install command: the long text after `--token`. You don't need to install anything.
+3. Add a public hostname: subdomain `commerce-api`, domain `microfarmmanager.com`, service **HTTP**, URL `localhost:8080`.
+
+## 3. Server (AWS)
+
+1. Sign in to AWS, switch to **Asia Pacific (Mumbai)** and open **CloudShell**.
+2. Upload `infra/commerce/stack.yml` and `infra/commerce/setup.sh` from this repo (Actions, Upload file), then run:
+
+   ```bash
+   bash setup.sh
+   ```
+
+3. It shows what it will create and the expected cost, about 7 US dollars a month, and waits for you to type `yes`.
+4. In GitHub, open the **MicroFarmManager-Backend** repo: Settings, Secrets and variables, Actions, **Variables** tab. Add `COMMERCE_AWS_ROLE_ARN` with the value the script prints.
+5. Merge the backend pull request into `commerce`. **Deploy commerce API** must turn green, and `https://commerce-api.microfarmmanager.com/health` must say `healthy`.
+
+After changing `stack.yml`, run `setup.sh` again and then the **Deploy commerce API** workflow, because a stack change switches the server off until the next deploy.
+
+## 4. Panel (Vercel)
+
+1. Create a new, empty Vercel project named `microfarm-commerce` in the same team. Set **Root Directory** to `apps/web`, and don't connect it to GitHub: the workflow deploys it.
+2. Add these environment variables for Production and Preview:
+
+   | Name | Value |
+   |---|---|
+   | `NEXT_PUBLIC_SUPABASE_URL` | The commerce project address, `https://....supabase.co` |
+   | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | The commerce project's publishable key |
+   | `NEXT_PUBLIC_API_URL` | `https://commerce-api.microfarmmanager.com` |
+   | `NEXT_PUBLIC_SITE_URL` | `https://commerce.microfarmmanager.com` |
+
+3. Under Settings, Domains, add `commerce.microfarmmanager.com`, then add the DNS record Vercel shows in Cloudflare with the proxy **off** (grey cloud).
+4. Copy the **Project ID** from Settings, General. In GitHub, open the **MicroFarmManager** repo and add it as the variable `COMMERCE_VERCEL_PROJECT_ID`.
+5. Merge the web pull request into `commerce`. **Deploy commerce web** must turn green.
+
+Preview pages load, but the API only accepts calls from the main commerce address, so test anything that saves data there.
+
+## 5. Check the wall
+
+1. `https://www.microfarmmanager.com` and `https://api.microfarmmanager.com/health` still work.
+2. In GitHub, the live **Deploy migrations** and **Deploy web** workflows have no new runs on `main`.
+3. Your live farm login does **not** work on the commerce address. That is correct: create a new one.
+
+## Left empty on purpose
+
+WhatsApp login codes, Razorpay, Stripe, email and push have no keys here, so this copy can't message or charge anyone. Test keys are added when a piece needs them.

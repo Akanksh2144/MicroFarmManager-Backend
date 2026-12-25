@@ -1,0 +1,243 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Commerce API on Fargate Spot in Mumbai behind its own Cloudflare tunnel.
+  Shares nothing with the live farm service microfarm-api.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Public subnets. The task needs a public address to reach Supabase and Cloudflare.
+  SupabaseUrl:
+    Type: String
+    AllowedPattern: "https://[a-z0-9]{20}\\.supabase\\.co"
+    ConstraintDescription: The commerce project's own address, such as https://abcdefghijklmnopqrst.supabase.co
+  WebUrl:
+    Type: String
+    Default: https://commerce.microfarmmanager.com
+  ApiUrl:
+    Type: String
+    Default: https://commerce-api.microfarmmanager.com
+  GitHubSubject:
+    Type: String
+    Default: "repo:Akanksh2144@130879151/MicroFarmManager-Backend@1378354475:ref:refs/heads/commerce"
+    Description: GitHub's immutable subject for the commerce branch. No other branch or repository can deploy.
+  CreateGitHubProvider:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+    Description: false when the account already has the GitHub identity provider.
+
+Conditions:
+  MakeProvider: !Equals [!Ref CreateGitHubProvider, "true"]
+
+Rules:
+  NotTheLiveProject:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref SupabaseUrl, "https://dsoewwgokqzjlsvfgcei.supabase.co"]]
+        AssertDescription: This is the live farm's Supabase project. Use the commerce project.
+
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: commerce-api
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: >-
+          {"rules":[{"rulePriority":1,"description":"Keep the newest 10 images",
+          "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+          "action":{"type":"expire"}}]}
+
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/commerce-api
+      RetentionInDays: 14
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: commerce
+
+  ClusterCapacity:
+    Type: AWS::ECS::ClusterCapacityProviderAssociations
+    Properties:
+      Cluster: !Ref Cluster
+      CapacityProviders: [FARGATE_SPOT]
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE_SPOT
+          Weight: 1
+
+  # No inbound rules: Cloudflare is reached outwards through the tunnel.
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Commerce API, outbound only
+      VpcId: !Ref VpcId
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: commerce-api-execution
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: read-commerce-settings
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/commerce/api/*"
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: commerce-api
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "1024"
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: api
+          # The deploy workflow replaces this tag. The service starts at zero copies until then.
+          Image: !Sub "${Repository.RepositoryUri}:bootstrap"
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8080
+          Environment:
+            - { Name: ASPNETCORE_ENVIRONMENT, Value: Production }
+            - { Name: PORT, Value: "8080" }
+            - { Name: Supabase__Url, Value: !Ref SupabaseUrl }
+            # Without this the API also accepts the live farm's sign-in address.
+            - { Name: Supabase__AuthUrl, Value: !Ref SupabaseUrl }
+            - { Name: Cors__AllowedOrigins__0, Value: !Ref WebUrl }
+            # Links in invites and shares fall back to the live site when these are missing.
+            - { Name: App__PublicUrl, Value: !Ref WebUrl }
+            - { Name: App__WebUrl, Value: !Ref WebUrl }
+            - { Name: Integrations__PublicBaseUrl, Value: !Ref ApiUrl }
+            - { Name: Sentry__Environment, Value: commerce }
+          Secrets:
+            - Name: ConnectionStrings__Postgres
+              ValueFrom: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/commerce/api/ConnectionStrings__Postgres"
+            - Name: Integrations__EncryptionKey
+              ValueFrom: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/commerce/api/Integrations__EncryptionKey"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+        - Name: tunnel
+          Image: cloudflare/cloudflared:2026.12.2
+          Essential: true
+          Command: [tunnel, --no-autoupdate, run]
+          Secrets:
+            - Name: TUNNEL_TOKEN
+              ValueFrom: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/commerce/api/TunnelToken"
+          DependsOn:
+            - ContainerName: api
+              Condition: START
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref Logs
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: tunnel
+
+  # Starts at zero because no image exists yet. The deploy workflow raises it to one, so run
+  # that workflow again after any change to this template.
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: ClusterCapacity
+    Properties:
+      ServiceName: commerce-api
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: 0
+      CapacityProviderStrategy:
+        - CapacityProvider: FARGATE_SPOT
+          Weight: 1
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: { Enable: true, Rollback: true }
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref SecurityGroup]
+
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: MakeProvider
+    DeletionPolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: commerce-api-deploy
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - MakeProvider
+                - !Ref GitHubProvider
+                - !Sub "arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref GitHubSubject
+      Policies:
+        - PolicyName: deploy-commerce-api-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:CompleteLayerUpload
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:PutImage
+                  - ecr:UploadLayerPart
+                Resource: !GetAtt Repository.Arn
+              - Effect: Allow
+                Action: ecs:DescribeTaskDefinition
+                Resource: "*"
+              - Effect: Allow
+                Action: ecs:RegisterTaskDefinition
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/commerce-api:*"
+              - Effect: Allow
+                Action: ["ecs:UpdateService", "ecs:DescribeServices"]
+                Resource: !Ref Service
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt ExecutionRole.Arn
+                Condition:
+                  StringEquals: { "iam:PassedToService": ecs-tasks.amazonaws.com }
+
+Outputs:
+  DeployRoleArn:
+    Description: Save this as the COMMERCE_AWS_ROLE_ARN variable in the backend repository.
+    Value: !GetAtt DeployRole.Arn
