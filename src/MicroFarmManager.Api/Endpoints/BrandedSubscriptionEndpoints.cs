@@ -381,7 +381,11 @@ public static class BrandedSubscriptionEndpoints
                       when so.internal_notes like 'app-checkout method=online%' then 'online'
                       when so.internal_notes like 'app-checkout method=cod%' then 'cod'
                       else null
-                  end
+                  end,
+                  case when not exists (
+                      select 1 from public.sales_order_lines l
+                      where l.sales_order_id = so.id and l.organization_id = so.organization_id
+                        and l.line_kind = 'product' and l.product_id is not null) then so.id end
               from public.customer_subscription_purchases p
               join public.customers c
                   on c.id = p.customer_id and c.organization_id = p.organization_id
@@ -411,7 +415,8 @@ public static class BrandedSubscriptionEndpoints
                 paid_amount,
                 created_at,
                 coupon_code,
-                payment_method
+                payment_method,
+                plan_only_order_id
             from (
                 select
                     p.id,
@@ -433,7 +438,11 @@ public static class BrandedSubscriptionEndpoints
                         when so.internal_notes like 'app-checkout method=online%' then 'online'
                         when so.internal_notes like 'app-checkout method=cod%' then 'cod'
                         else null
-                    end as payment_method
+                    end as payment_method,
+                    case when not exists (
+                        select 1 from public.sales_order_lines l
+                        where l.sales_order_id = so.id and l.organization_id = so.organization_id
+                          and l.line_kind = 'product' and l.product_id is not null) then so.id end as plan_only_order_id
                 from public.branded_subscription_purchases p
                 join public.customers c
                     on c.id = p.customer_id and c.organization_id = p.organization_id
@@ -966,7 +975,8 @@ public static class BrandedSubscriptionEndpoints
         reader.GetDecimal(11),
         reader.GetFieldValue<DateTimeOffset>(12),
         reader.IsDBNull(13) ? null : reader.GetString(13),
-        reader.IsDBNull(14) ? null : reader.GetString(14));
+        reader.IsDBNull(14) ? null : reader.GetString(14),
+        reader.IsDBNull(15) ? null : reader.GetGuid(15));
 
     /// <summary>
     /// Coupon code and checkout payment mode for a purchase's sales order.
@@ -1767,6 +1777,10 @@ public sealed record BrandedSubscriptionPlanWrite(
     bool IsVisible,
     string[]? Bullets);
 
+/// <param name="PlanOnlyOrderId">
+/// The checkout order when it only paid for the plan, so it is not a delivery itself. Null when it also
+/// sold products or there is none. Filled in by the purchase list only.
+/// </param>
 public sealed record BrandedSubscriptionPurchaseDto(
     Guid Id,
     Guid CustomerId,
@@ -1782,7 +1796,8 @@ public sealed record BrandedSubscriptionPurchaseDto(
     decimal PaidAmount,
     DateTimeOffset CreatedAt,
     string? CouponCode,
-    string? PaymentMethod);
+    string? PaymentMethod,
+    Guid? PlanOnlyOrderId = null);
 
 public sealed record BrandedSubscriptionPurchaseWrite(
     Guid CustomerId,
