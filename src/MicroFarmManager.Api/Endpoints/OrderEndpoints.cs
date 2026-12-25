@@ -1450,6 +1450,9 @@ public sealed record OrderDetailResponse(
     /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>
     public string? ExternalOrderName { get; init; }
 
+    /// <inheritdoc cref="OrderSummaryResponse.IsPlanBox"/>
+    public bool IsPlanBox { get; init; }
+
     /// <summary>Photos and signatures captured at the door. Empty until a driver records one.</summary>
     public IReadOnlyList<DeliveryProofResponse> Proofs { get; init; } = [];
 
@@ -1490,7 +1493,10 @@ public sealed record OrderDetailResponse(
         lines.Where(l => l.LineKind == SalesOrderLineKinds.Product).Select(OrderLineResponse.From).ToList(),
         record.CreatedAt,
         record.UpdatedAt,
-        record.CustomerLocationId);
+        record.CustomerLocationId)
+    {
+        IsPlanBox = record.SubscriptionDeliveryPurchaseId is not null,
+    };
 }
 
 public sealed record DeliveryProofResponse(

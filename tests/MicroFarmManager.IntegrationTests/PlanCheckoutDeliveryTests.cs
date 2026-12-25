@@ -35,6 +35,7 @@ public sealed class PlanCheckoutDeliveryTests(ApiFactory factory)
         Assert.Equal(3, deliveries.Count);
         Assert.All(deliveries, o => Assert.True(o.GetProperty("isPlanBox").GetBoolean()));
         Assert.Equal(first.AddDays(7).ToString("yyyy-MM-dd"), deliveries[0].Text("targetDeliveryDate"));
+        Assert.True((await farm.Client.GetExpectingOkAsync($"/api/v1/orders/{deliveries[0].Id()}")).GetProperty("isPlanBox").GetBoolean());
         var sale = Assert.Single((await farm.Client.GetExpectingOkAsync("/api/v1/orders")).EnumerateArray());
         Assert.Equal(plan.CheckoutId, sale.Id());
 
