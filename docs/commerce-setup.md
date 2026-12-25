@@ -43,7 +43,7 @@ The Free plan pauses after a week without use. Move it to a paid plan before a r
 4. In GitHub, open the **MicroFarmManager-Backend** repo: Settings, Secrets and variables, Actions, **Variables** tab. Add `COMMERCE_AWS_ROLE_ARN` with the value the script prints.
 5. Merge the backend pull request into `commerce`. **Deploy commerce API** must turn green, and `https://commerce-api.microfarmmanager.com/health` must say `healthy`.
 
-After changing `stack.yml`, run `setup.sh` again and then the **Deploy commerce API** workflow, because a stack change switches the server off until the next deploy.
+After changing `stack.yml`, run `setup.sh` again, because a stack change switches the server off until the next deploy. Then, in GitHub, open Actions, **Deploy commerce API**, its latest run, and choose **Re-run all jobs**. There is no **Run workflow** button, because GitHub shows it only for workflows that are also on `main`.
 
 ## 4. Panel (Vercel)
 
@@ -67,7 +67,8 @@ Preview pages load, but the API only accepts calls from the main commerce addres
 
 1. `https://www.microfarmmanager.com` and `https://api.microfarmmanager.com/health` still work.
 2. In GitHub, the live **Deploy migrations** and **Deploy web** workflows have no new runs on `main`.
-3. Your live farm login does **not** work on the commerce address. That is correct: create a new one.
+3. Your live farm login does **not** work on the commerce address. That is correct: create a new one with email and password. Google and Apple sign-in aren't set up on this copy.
+4. Use an email address that belongs to someone in the new Supabase organization. Until this copy has its own email sender, Supabase delivers sign-up emails only to them, and at most two an hour.
 
 ## Left empty on purpose
 
