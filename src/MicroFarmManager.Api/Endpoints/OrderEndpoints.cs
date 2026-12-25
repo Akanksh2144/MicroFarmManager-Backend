@@ -24,7 +24,7 @@ public static partial class OrderEndpoints
     private const int MaxOrderNumberAttempts = 5;
 
     private static readonly string[] OrderListSorts = ["-targetDeliveryDate", "targetDeliveryDate", "-createdAt", "createdAt"];
-    private static readonly string[] OrderListViews = ["all", "open"];
+    private static readonly string[] OrderListViews = ["all", "open", "deliveries"];
 
     public static IEndpointRouteBuilder MapOrderEndpoints(this IEndpointRouteBuilder app)
     {
@@ -48,8 +48,7 @@ public static partial class OrderEndpoints
             CancellationToken cancellationToken) =>
         {
             var query = db.SalesOrders.AsNoTracking()
-                .Where(o => o.SubscriptionDeliveryPurchaseId == null
-                    && (o.InternalNotes == null || !o.InternalNotes.StartsWith(DeliveryImport.NotesPrefix)));
+                .Where(o => o.InternalNotes == null || !o.InternalNotes.StartsWith(DeliveryImport.NotesPrefix));
 
             var sortKey = string.IsNullOrWhiteSpace(sort) ? "-targetDeliveryDate" : sort.Trim();
             if (!OrderListSorts.Contains(sortKey))
@@ -61,6 +60,22 @@ public static partial class OrderEndpoints
             if (!OrderListViews.Contains(viewKey))
             {
                 return EndpointHelpers.Invalid(nameof(view), $"Unknown view. Expected one of: {string.Join(", ", OrderListViews)}.");
+            }
+
+            // Deliveries: every stop still to make. Plan boxes are in, and the checkouts that paid for them are out.
+            // The other views list sales, so they hold the checkouts and not the boxes.
+            if (viewKey == "deliveries")
+            {
+                var planCheckouts = PlanCheckouts.Ids(db);
+                query = query.Where(o => !o.SubscriptionDeliveryHidden
+                    && o.Status != SalesOrderStatus.Draft
+                    && o.Status != SalesOrderStatus.Delivered
+                    && o.Status != SalesOrderStatus.Cancelled
+                    && !planCheckouts.Contains(o.Id));
+            }
+            else
+            {
+                query = query.Where(o => o.SubscriptionDeliveryPurchaseId == null);
             }
 
             // Open: still to deliver, or delivered and still to be paid.
@@ -87,7 +102,7 @@ public static partial class OrderEndpoints
                 query = query.Where(o => allowed.Contains(o.FacilityId));
             }
 
-            var maxLimit = viewKey == "open" ? MaxOpenListLimit : MaxListLimit;
+            var maxLimit = viewKey is "open" or "deliveries" ? MaxOpenListLimit : MaxListLimit;
             if (limit is <= 0)
             {
                 return EndpointHelpers.Invalid(nameof(limit), $"Limit must be between 1 and {maxLimit}.");
@@ -1316,6 +1331,9 @@ public sealed record OrderSummaryResponse(
     /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>
     public string? ExternalOrderName { get; init; }
 
+    /// <summary>One box of a prepaid plan. It needs no packs set aside, and its total is 0 because the plan's checkout was paid.</summary>
+    public bool IsPlanBox { get; init; }
+
     public static OrderSummaryResponse From(
         SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m, int linesSetAside = 0) => new(
         record.Id,
@@ -1340,7 +1358,10 @@ public sealed record OrderSummaryResponse(
         record.CreatedAt,
         lineCount,
         deliveryFee,
-        linesSetAside);
+        linesSetAside)
+    {
+        IsPlanBox = record.SubscriptionDeliveryPurchaseId is not null,
+    };
 }
 
 /// <summary>
@@ -1429,6 +1450,9 @@ public sealed record OrderDetailResponse(
     /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>
     public string? ExternalOrderName { get; init; }
 
+    /// <inheritdoc cref="OrderSummaryResponse.IsPlanBox"/>
+    public bool IsPlanBox { get; init; }
+
     /// <summary>Photos and signatures captured at the door. Empty until a driver records one.</summary>
     public IReadOnlyList<DeliveryProofResponse> Proofs { get; init; } = [];
 
@@ -1469,7 +1493,10 @@ public sealed record OrderDetailResponse(
         lines.Where(l => l.LineKind == SalesOrderLineKinds.Product).Select(OrderLineResponse.From).ToList(),
         record.CreatedAt,
         record.UpdatedAt,
-        record.CustomerLocationId);
+        record.CustomerLocationId)
+    {
+        IsPlanBox = record.SubscriptionDeliveryPurchaseId is not null,
+    };
 }
 
 public sealed record DeliveryProofResponse(

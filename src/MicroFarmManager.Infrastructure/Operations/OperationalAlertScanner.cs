@@ -67,9 +67,11 @@ public static class OperationalAlertScanner
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
+        var planCheckouts = PlanCheckouts.Ids(db);
         var upcomingOrders = await orders
             .Where(o => o.TargetDeliveryDate <= widestToday.AddDays(1)
                 && !o.SubscriptionDeliveryHidden
+                && !planCheckouts.Contains(o.Id)
                 && o.Status != SalesOrderStatus.Draft
                 && o.Status != SalesOrderStatus.Delivered
                 && o.Status != SalesOrderStatus.Cancelled
