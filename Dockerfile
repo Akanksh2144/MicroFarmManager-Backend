@@ -25,6 +25,10 @@ WORKDIR /app
 COPY --from=build /app/publish .
 USER $APP_UID
 
+# The commit this image was built from. /health returns it as "version".
+ARG APP_VERSION=""
+ENV APP_VERSION=$APP_VERSION
+
 # ECS/Fargate and the tunnel use port 8080. $PORT overrides that if present. exec makes
 # dotnet PID 1 so SIGTERM on redeploy reaches it and in-flight requests drain.
 CMD ["sh", "-c", "exec env ASPNETCORE_URLS=http://+:${PORT:-8080} dotnet MicroFarmManager.Api.dll"]

@@ -102,6 +102,23 @@ Setting up the external monitor (once):
    lower-urgency alert.
 4. Add a monitor for `https://www.microfarmmanager.com` (any status below 500).
 
+## Backend deploys
+
+A push to `main` should start the AWS pipeline, which builds the image and updates
+`microfarm-api`. The `Deploy check` workflow then waits up to 20 minutes for `/health` to
+return the merged commit as `version`. A newer push cancels the older check.
+
+If `Deploy check` is red, production is still running the old code:
+
+1. In CodePipeline (`ap-south-1`), look for a run with the merged commit.
+2. No run: check that the source stage's GitHub connection is *Available*, points at
+   `main`, and starts on push. Then use **Release change**.
+3. Failed run: read the build log, or the Events tab of the ECS service.
+4. Re-run the workflow. It passes once the commit is live.
+
+When a web change needs a new API field, merge the backend first. Merge the web change only
+after `Deploy check` is green, because merging it deploys the web app straight away.
+
 ## Restoring the database
 
 The nightly `Database backup` workflow in the web repo stores

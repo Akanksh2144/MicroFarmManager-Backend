@@ -10,7 +10,7 @@ phases:
       - export IMAGE_URI="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/$IMAGE_REPO_NAME:$IMAGE_TAG"
   build:
     commands:
-      - docker build -t "$IMAGE_URI" .
+      - docker build --build-arg APP_VERSION="$CODEBUILD_RESOLVED_SOURCE_VERSION" -t "$IMAGE_URI" .
   post_build:
     commands:
       - |
