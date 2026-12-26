@@ -41,9 +41,12 @@ public sealed class McpFarm(
         }
     }
 
+    public Task<bool> HasModuleAsync(string moduleCode, CancellationToken cancellationToken) =>
+        permissions.IsModuleEnabledAsync(moduleCode, cancellationToken);
+
     public async Task RequireModuleAsync(string moduleCode, CancellationToken cancellationToken)
     {
-        if (!await permissions.IsModuleEnabledAsync(moduleCode, cancellationToken))
+        if (!await HasModuleAsync(moduleCode, cancellationToken))
         {
             throw new McpException("This part of the product is switched off for this brand.");
         }

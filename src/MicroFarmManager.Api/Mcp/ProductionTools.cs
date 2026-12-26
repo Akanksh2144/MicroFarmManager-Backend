@@ -221,6 +221,7 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
         CancellationToken cancellationToken = default)
     {
         await farm.RequireAsync("tasks", ReadAccess.Tasks, cancellationToken);
+        var farming = await farm.HasModuleAsync(Modules.Farm, cancellationToken);
         var today = await farm.TodayAsync(cancellationToken);
         var first = McpArgs.Date(from, "from") ?? today;
         var (start, end) = McpArgs.Range(from, to, first, first);
@@ -239,6 +240,7 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
               and (t.facility_id is null or {McpFarm.InScope("t.facility_id")})
               and (t.due_date between @from and @to or (@overdue and t.due_date < @from and t.status in {OpenTasks}))
               and (@done or t.status in {OpenTasks})
+              and (@farming or t.batch_id is null)
             order by t.due_date nulls last,
                      case t.priority when 'urgent' then 0 when 'critical' then 1 when 'high' then 2 when 'medium' then 3 else 4 end,
                      t.created_at
@@ -251,6 +253,7 @@ public sealed class ProductionTools(McpFarm farm, IProductionPlanningService pla
                 p.AddWithValue("to", NpgsqlDbType.Date, end);
                 p.AddWithValue("overdue", NpgsqlDbType.Boolean, includeOverdue);
                 p.AddWithValue("done", NpgsqlDbType.Boolean, includeDone);
+                p.AddWithValue("farming", NpgsqlDbType.Boolean, farming);
                 p.AddWithValue("take", NpgsqlDbType.Integer, take + 1);
             },
             r => new FarmTask(

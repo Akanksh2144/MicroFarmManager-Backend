@@ -91,6 +91,39 @@ public sealed class ModuleTests(ApiFactory factory)
         await found.AssertStatusAsync(HttpStatusCode.OK);
     }
 
+    /// <summary>A brand that stops growing isn't reminded of batches it can no longer open.</summary>
+    [IntegrationFact]
+    public async Task SwitchingFarmingOffHidesBatchTasksAndOverdueHarvests()
+    {
+        var farm = await factory.CreateFarmAsync("module-tasks");
+        var cropId = await farm.CreateCropAsync();
+        var planned = await farm.CreateBatchAsync(cropId, trayCount: 4);
+        var watering = await CreateTaskAsync(farm, "Water the trays", planned);
+        var phoneCall = await CreateTaskAsync(farm, "Call the courier", batchId: null);
+        await MakeOverdueAsync(await farm.CreateGrowingBatchAsync(cropId, trayCount: 4));
+
+        var tasks = await TasksAsync(farm.Client);
+        Assert.Contains(tasks, t => t.Id() == watering);
+        Assert.Contains(tasks, t => t.Id() == planned);
+        Assert.Contains(tasks, t => t.Id() == phoneCall);
+        Assert.Equal(1, await ScanAsync(farm.Client));
+        Assert.Contains("harvest_overdue", await AlertTypesAsync(farm.Client));
+
+        await SetFarmAsync(farm.Client, false);
+        tasks = await TasksAsync(farm.Client);
+        Assert.Contains(tasks, t => t.Id() == phoneCall);
+        Assert.DoesNotContain(tasks, t => t.TryGetProperty("batchId", out var batchId) && batchId.ValueKind != JsonValueKind.Null);
+        Assert.DoesNotContain("harvest_overdue", await AlertTypesAsync(farm.Client));
+
+        await MakeOverdueAsync(planned);
+        Assert.Equal(0, await ScanAsync(farm.Client));
+
+        await SetFarmAsync(farm.Client, true);
+        Assert.Contains(await TasksAsync(farm.Client), t => t.Id() == watering);
+        Assert.Contains("harvest_overdue", await AlertTypesAsync(farm.Client));
+        Assert.Equal(1, await ScanAsync(farm.Client));
+    }
+
     [IntegrationFact]
     public async Task OneBrandsChoiceDoesNotChangeAnother()
     {
@@ -115,6 +148,41 @@ public sealed class ModuleTests(ApiFactory factory)
         using var empty = await brand.Client.PutAsJsonAsync("/api/v1/organization/modules/farm", new { });
         await empty.AssertStatusAsync(HttpStatusCode.BadRequest);
     }
+
+    private static async Task<Guid> CreateTaskAsync(TestFarm farm, string title, Guid? batchId)
+    {
+        var task = await farm.Client.PostExpectingAsync("/api/v1/tasks", new
+        {
+            facilityId = farm.RequireFacility(),
+            batchId,
+            category = "watering",
+            priority = "medium",
+            title,
+            dueDate = DateOnly.FromDateTime(DateTime.UtcNow),
+        }, HttpStatusCode.Created);
+        return task.Id();
+    }
+
+    private static Task MakeOverdueAsync(Guid batchId) => IntegrationDatabase.ExecuteAsync(
+        """
+        update public.batches
+        set status = 'growing',
+            planned_soak_at = planned_soak_at - interval '20 days',
+            planned_sow_at = planned_sow_at - interval '20 days',
+            planned_light_at = planned_light_at - interval '20 days',
+            planned_harvest_at = planned_harvest_at - interval '20 days'
+        where id = @id
+        """,
+        ("id", batchId));
+
+    private static async Task<List<JsonElement>> TasksAsync(HttpClient client) =>
+        [.. (await client.GetExpectingOkAsync("/api/v1/tasks")).EnumerateArray()];
+
+    private static async Task<List<string>> AlertTypesAsync(HttpClient client) =>
+        [.. (await client.GetExpectingOkAsync("/api/v1/notifications")).GetProperty("alerts").EnumerateArray().Select(a => a.Text("alertType"))];
+
+    private static async Task<int> ScanAsync(HttpClient client) =>
+        (await client.PostExpectingAsync("/api/v1/notifications/scan", new { }, HttpStatusCode.OK)).GetProperty("newAlertsGenerated").GetInt32();
 
     private static async Task SetFarmAsync(HttpClient client, bool enabled)
     {
