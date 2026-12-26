@@ -69,6 +69,19 @@ jobs:
           } > ci-failure.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file ci-failure.md
 
+  # The setup files run by hand against a real AWS account, so mistakes must show up here first.
+  setup-files:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check the setup script
+        run: shellcheck infra/commerce/setup.sh
+
+      - name: Check the template against AWS's own rules
+        run: pipx run --spec cfn-lint==1.64.0 cfn-lint --template infra/commerce/stack.yml --regions ap-south-1
+
   # Runs the API against a database rebuilt from the schema repo's migrations,
   # so SQL that does not match the real schema fails here instead of in production.
   integration-tests:

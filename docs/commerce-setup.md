@@ -19,27 +19,28 @@ The commerce OS runs apart from the live farm: its own database, server, web pro
    alter role mfm_api with password 'YOUR_NEW_PASSWORD';
    ```
 
-6. Under **Authentication, Hooks**, turn on **Customize Access Token** and choose the Postgres function `public.custom_access_token_hook`. Without it, sign-in works but the API can't tell which brand you belong to.
+6. Under **Authentication, Hooks**, add the **Custom Access Token** hook. Choose the Postgres type and the function `public.custom_access_token_hook`. Without it, sign-in works but the API can't tell which brand you belong to.
 7. Under **Authentication, URL Configuration**, set the Site URL to `https://commerce.microfarmmanager.com` and add the redirect URL `https://commerce.microfarmmanager.com/**`.
 
 The Free plan pauses after a week without use. Move it to a paid plan before a real brand starts.
 
 ## 2. Address for the API (Cloudflare)
 
-1. In Cloudflare Zero Trust, open Networks, then Tunnels, and create a **new** tunnel named `commerce-api`. Don't edit the live farm's tunnel.
-2. Copy the token from the install command: the long text after `--token`. You don't need to install anything.
-3. Add a public hostname: subdomain `commerce-api`, domain `microfarmmanager.com`, service **HTTP**, URL `localhost:8080`.
+1. In the Cloudflare dashboard, open **Networking, Tunnels**, choose **Create a tunnel** and name it `commerce-api`. Don't edit the live farm's tunnel.
+2. The next page shows an install command and waits for a connection. Leave that page: the server connects by itself in step 3. Go back to the list and open `commerce-api`.
+3. Under **Overview**, copy the **Tunnel token**, a long text that starts with `eyJ`, and keep it for step 3.
+4. Under **Routes**, choose **Add route**, then **Published application**. Enter subdomain `commerce-api`, domain `microfarmmanager.com` and Service URL `http://localhost:8080`.
 
 ## 3. Server (AWS)
 
 1. Sign in to AWS, switch to **Asia Pacific (Mumbai)** and open **CloudShell**.
-2. Upload `infra/commerce/stack.yml` and `infra/commerce/setup.sh` from this repo (Actions, Upload file), then run:
+2. Download [stack.yml](../infra/commerce/stack.yml) and [setup.sh](../infra/commerce/setup.sh), upload both in CloudShell (Actions, Upload file), then run:
 
    ```bash
    bash setup.sh
    ```
 
-3. It shows what it will create and the expected cost, about 7 US dollars a month, and waits for you to type `yes`.
+3. It shows what it will create and the expected cost, about 7 US dollars a month, and waits for you to type `yes`. Then it asks for the pooler host and password from step 1 and the token from step 2. If it stops, it says why, and running it again is safe.
 4. In GitHub, open the **MicroFarmManager-Backend** repo: Settings, Secrets and variables, Actions, **Variables** tab. Add `COMMERCE_AWS_ROLE_ARN` with the value the script prints.
 5. Merge the backend pull requests that go into `commerce`, lowest number first. After each one, **Deploy commerce API** must turn green, and `https://commerce-api.microfarmmanager.com/health` must say `healthy`.
 
@@ -47,8 +48,14 @@ After changing `stack.yml`, run `setup.sh` again, because a stack change switche
 
 ## 4. Panel (Vercel)
 
-1. Create a new, empty Vercel project named `microfarm-commerce` in the same team. Set **Root Directory** to `apps/web`, and don't connect it to GitHub: the workflow deploys it.
-2. Add these environment variables for Production and Preview:
+1. Vercel's website can't create an empty project, so run this in the same CloudShell window. Open the link it shows and approve, then choose the team that has the live web app:
+
+   ```bash
+   npx --yes vercel@latest login && npx --yes vercel@latest switch && npx --yes vercel@latest project create microfarm-commerce && npx --yes vercel@latest project update microfarm-commerce --framework nextjs --root-directory apps/web
+   ```
+
+   Don't connect the project to GitHub: the workflow deploys it.
+2. In Vercel, open the project, then Settings, Environment Variables. Add these for Production and Preview:
 
    | Name | Value |
    |---|---|
@@ -58,7 +65,7 @@ After changing `stack.yml`, run `setup.sh` again, because a stack change switche
    | `NEXT_PUBLIC_SITE_URL` | `https://commerce.microfarmmanager.com` |
 
 3. Under Settings, Domains, add `commerce.microfarmmanager.com`, then add the DNS record Vercel shows in Cloudflare with the proxy **off** (grey cloud).
-4. Copy the **Project ID** from Settings, General. In GitHub, open the **MicroFarmManager** repo and add it as the variable `COMMERCE_VERCEL_PROJECT_ID`.
+4. Copy the **Project ID** from Settings, General. In GitHub, open the **MicroFarmManager** repo: Settings, Secrets and variables, Actions, **Variables** tab. Add it as `COMMERCE_VERCEL_PROJECT_ID`.
 5. Merge the web pull requests that go into `commerce`, lowest number first. After each one, **Deploy commerce web** must turn green.
 
 Preview pages load, but the API only accepts calls from the main commerce address, so test anything that saves data there.
