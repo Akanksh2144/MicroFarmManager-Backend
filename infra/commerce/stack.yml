@@ -181,7 +181,8 @@ Resources:
   GitHubProvider:
     Type: AWS::IAM::OIDCProvider
     Condition: MakeProvider
-    DeletionPolicy: Retain
+    # Kept when the stack is deleted, unless creating it failed.
+    DeletionPolicy: RetainExceptOnCreate
     Properties:
       Url: https://token.actions.githubusercontent.com
       ClientIdList: [sts.amazonaws.com]

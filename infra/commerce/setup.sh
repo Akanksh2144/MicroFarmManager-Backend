@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sets up the commerce API in AWS. Run it in AWS CloudShell, in the Mumbai region:
-#   bash infra/commerce/setup.sh
+#   bash setup.sh
 # It creates only commerce resources, asks before creating anything, and never prints a secret.
 # It is safe to run again.
 set -euo pipefail
@@ -19,12 +19,15 @@ ask_secret() { # prompt -> REPLY, not shown while typing
   [ -n "$REPLY" ] || stop "nothing was entered."
 }
 
-exists() {
-  [ -n "$(aws ssm describe-parameters --parameter-filters "Key=Name,Values=$PREFIX/$1" --query 'Parameters[].Name' --output text)" ]
+exists() { # stops when AWS doesn't answer, so a saved setting is never mistaken for a missing one
+  local found
+  found=$(aws ssm describe-parameters --parameter-filters "Key=Name,Values=$PREFIX/$1" --query 'Parameters[].Name' --output text) \
+    || stop "AWS didn't say whether $1 is saved. Try again."
+  [ -n "$found" ]
 }
 
-save() { # name, value
-  aws ssm put-parameter --name "$PREFIX/$1" --type SecureString --value "$2" --overwrite > /dev/null
+save() { # name, value, extra options
+  aws ssm put-parameter --name "$PREFIX/$1" --type SecureString --value "$2" "${@:3}" > /dev/null
   echo "Saved $PREFIX/$1"
 }
 
@@ -47,14 +50,6 @@ SUBNETS=$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC" Name=map-
   --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
 [ -n "$SUBNETS" ] || stop "the default network has no public subnets."
 
-# Leave the provider alone when something else made it; keep it when this stack did.
-PROVIDER=true
-if aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderList[].Arn' --output text | grep -q token.actions.githubusercontent.com; then
-  if ! aws cloudformation describe-stack-resource --stack-name "$STACK" --logical-resource-id GitHubProvider > /dev/null 2>&1; then
-    PROVIDER=false
-  fi
-fi
-
 cat <<TEXT
 
 This creates, for commerce only:
@@ -72,28 +67,61 @@ read -rp "Create it? Type yes: " answer
 
 if wants ConnectionStrings__Postgres; then
   read -rp "Session pooler host from Supabase (aws-...pooler.supabase.com): " DB_HOST
+  DB_HOST=${DB_HOST##*@}       # The whole address works too: keep only the host.
+  DB_HOST=${DB_HOST%%[:/]*}
   [[ $DB_HOST =~ ^[a-z0-9.-]+\.pooler\.supabase\.com$ ]] || stop "that isn't a Supabase pooler host."
   ask_secret "Password you set for mfm_api"
   [[ $REPLY =~ ^[A-Za-z0-9_-]{24,}$ ]] || stop "use a password of 24 or more letters, digits, - or _."
-  save ConnectionStrings__Postgres "Host=$DB_HOST;Port=5432;Database=postgres;Username=mfm_api.$REF;Password=$REPLY;SslMode=Require"
+  # A wrong password would otherwise only show up as a server that never starts.
+  if command -v psql > /dev/null; then
+    PGPASSWORD=$REPLY PGCONNECT_TIMEOUT=15 psql -Xqtc "select 1" \
+      "host=$DB_HOST port=5432 dbname=postgres user=mfm_api.$REF sslmode=require" > /dev/null \
+      || stop "the database refused that login. Check the pooler host and the mfm_api password."
+    echo "The database accepts this login."
+  fi
+  save ConnectionStrings__Postgres "Host=$DB_HOST;Port=5432;Database=postgres;Username=mfm_api.$REF;Password=$REPLY;SslMode=Require" --overwrite
 fi
 
-# Never replaced: saved brand keys could not be opened with a new one.
+# Never replaced: saved brand keys could not be opened with a new one. AWS refuses to save it twice.
 if exists Integrations__EncryptionKey; then
   echo "Keeping the existing encryption key."
 else
-  save Integrations__EncryptionKey "$(openssl rand -base64 32)"
+  save Integrations__EncryptionKey "$(head -c 32 /dev/urandom | base64)"
 fi
 
 if wants TunnelToken; then
   ask_secret "Cloudflare token for the commerce tunnel"
-  save TunnelToken "$REPLY"
+  REPLY=${REPLY##* }           # The whole install command works too: the token is its last word.
+  [[ $REPLY =~ ^eyJ[A-Za-z0-9+/=_-]{40,}$ ]] || stop "that isn't a tunnel token. It is a long text that starts with eyJ."
+  save TunnelToken "$REPLY" --overwrite
 fi
 unset REPLY
 
-aws cloudformation deploy --stack-name "$STACK" --template-file stack.yml \
+# When a first attempt fails, AWS keeps an empty stack that can only be deleted.
+STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK" --query 'Stacks[0].StackStatus' --output text 2> /dev/null || true)
+if [ "$STATUS" = ROLLBACK_COMPLETE ] || [ "$STATUS" = ROLLBACK_FAILED ]; then
+  echo "Clearing what the last failed attempt left behind."
+  aws cloudformation delete-stack --stack-name "$STACK"
+  aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+fi
+
+# Leave the provider alone when something else made it; keep it when this stack did.
+PROVIDER=true
+PROVIDERS=$(aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderList[].Arn' --output text)
+if [[ $PROVIDERS == *token.actions.githubusercontent.com* ]] &&
+  ! aws cloudformation describe-stack-resource --stack-name "$STACK" --logical-resource-id GitHubProvider > /dev/null 2>&1; then
+  PROVIDER=false
+fi
+
+if ! aws cloudformation deploy --stack-name "$STACK" --template-file stack.yml \
   --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
-  --parameter-overrides "VpcId=$VPC" "SubnetIds=$SUBNETS" "SupabaseUrl=$SUPABASE_URL" "CreateGitHubProvider=$PROVIDER"
+  --parameter-overrides "VpcId=$VPC" "SubnetIds=$SUBNETS" "SupabaseUrl=$SUPABASE_URL" "CreateGitHubProvider=$PROVIDER"; then
+  echo
+  echo "AWS gave these reasons, newest first:"
+  aws cloudformation describe-stack-events --stack-name "$STACK" --output text \
+    --query "StackEvents[?contains(ResourceStatus, 'FAILED')].[LogicalResourceId, ResourceStatusReason]" | head -n 20 || true
+  stop "send the lines above to Claude. They hold no passwords or keys."
+fi
 
 echo
 echo "Done. Save this in the backend repo on GitHub as the variable COMMERCE_AWS_ROLE_ARN:"
