@@ -183,6 +183,7 @@ Resources:
     Condition: MakeProvider
     # Kept when the stack is deleted, unless creating it failed.
     DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
     Properties:
       Url: https://token.actions.githubusercontent.com
       ClientIdList: [sts.amazonaws.com]
