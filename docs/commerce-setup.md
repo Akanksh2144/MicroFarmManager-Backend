@@ -1,6 +1,6 @@
 # Setting up the commerce copy
 
-The commerce OS runs apart from the live farm: its own database, server, web project and addresses. Do these steps once, in order. Keep keys in GitHub, Vercel, AWS and your password manager. **Never paste them into chat.**
+The commerce OS runs apart from the live farm: its own database, server, web project and addresses. Do these steps once, in order, and merge a pull request only at the step that asks for it. Keep keys in GitHub, Vercel, AWS and your password manager. **Never paste them into chat.**
 
 | | Address |
 |---|---|
@@ -12,7 +12,7 @@ The commerce OS runs apart from the live farm: its own database, server, web pro
 1. In Supabase, create a new **organization** on the Free plan, then a project in it named `commerce`, region **Mumbai (ap-south-1)**. Use a password made only of letters and digits, and save it.
 2. Open **Connect** and copy the **Session pooler** address (port 5432). Put your password in it.
 3. In GitHub, open the **MicroFarmManager-DB** repo: Settings, Secrets and variables, Actions, **New repository secret**. Name it `COMMERCE_SUPABASE_DB_URL` and paste the address. Leave `SUPABASE_DB_URL` alone: that is the live farm.
-4. Merge the database pull request into `commerce`. The **Deploy commerce migrations** run must turn green.
+4. Merge the database pull requests that go into `commerce`, lowest number first. After each one, the **Deploy commerce migrations** run must turn green.
 5. In Supabase, open the **SQL Editor** and run this with a new password of 24 or more letters and digits. Save the password for step 3.
 
    ```sql
@@ -41,7 +41,7 @@ The Free plan pauses after a week without use. Move it to a paid plan before a r
 
 3. It shows what it will create and the expected cost, about 7 US dollars a month, and waits for you to type `yes`.
 4. In GitHub, open the **MicroFarmManager-Backend** repo: Settings, Secrets and variables, Actions, **Variables** tab. Add `COMMERCE_AWS_ROLE_ARN` with the value the script prints.
-5. Merge the backend pull request into `commerce`. **Deploy commerce API** must turn green, and `https://commerce-api.microfarmmanager.com/health` must say `healthy`.
+5. Merge the backend pull requests that go into `commerce`, lowest number first. After each one, **Deploy commerce API** must turn green, and `https://commerce-api.microfarmmanager.com/health` must say `healthy`.
 
 After changing `stack.yml`, run `setup.sh` again, because a stack change switches the server off until the next deploy. Then, in GitHub, open Actions, **Deploy commerce API**, its latest run, and choose **Re-run all jobs**. There is no **Run workflow** button, because GitHub shows it only for workflows that are also on `main`.
 
@@ -59,7 +59,7 @@ After changing `stack.yml`, run `setup.sh` again, because a stack change switche
 
 3. Under Settings, Domains, add `commerce.microfarmmanager.com`, then add the DNS record Vercel shows in Cloudflare with the proxy **off** (grey cloud).
 4. Copy the **Project ID** from Settings, General. In GitHub, open the **MicroFarmManager** repo and add it as the variable `COMMERCE_VERCEL_PROJECT_ID`.
-5. Merge the web pull request into `commerce`. **Deploy commerce web** must turn green.
+5. Merge the web pull requests that go into `commerce`, lowest number first. After each one, **Deploy commerce web** must turn green.
 
 Preview pages load, but the API only accepts calls from the main commerce address, so test anything that saves data there.
 
