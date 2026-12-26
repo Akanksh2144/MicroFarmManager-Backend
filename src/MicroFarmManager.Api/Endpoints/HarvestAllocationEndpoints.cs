@@ -19,6 +19,8 @@ public static class HarvestAllocationEndpoints
 {
     public static IEndpointRouteBuilder MapHarvestAllocationEndpoints(this IEndpointRouteBuilder app)
     {
+        // Setting packs aside for an order lives here too, and every brand does that. So the
+        // farming module is asked for on the harvest routes, not on the whole group.
         var group = app.MapGroup("/api/v1/harvest").RequireAuthorization().RequireActiveMember();
 
         group.MapPost("/log", async (
@@ -69,6 +71,7 @@ public static class HarvestAllocationEndpoints
             return result;
         })
         .WithName("LogHarvest")
+        .RequireModule(Modules.Farm)
         .RequirePermission("production:yield_record", "production:batch_edit")
         .WithIdempotency();
 
@@ -140,6 +143,7 @@ public static class HarvestAllocationEndpoints
             return Results.Ok(responses);
         })
         .WithName("ListHarvestLogs")
+        .RequireModule(Modules.Farm)
         .RequirePermission("production:batch_view", "production:yield_record", "inventory:view");
 
         group.MapPost("/logs/{id:guid}/correct", async (
@@ -221,6 +225,7 @@ public static class HarvestAllocationEndpoints
             return result;
         })
         .WithName("CorrectHarvestLog")
+        .RequireModule(Modules.Farm)
         .WithDescription("Corrects a mistyped harvest weight. The log keeps its new weights; the old ones are kept in an append-only correction record with the reason. The batch's yield and waste totals move by the difference.")
         .RequirePermission("production:yield_record", "production:batch_edit");
 

@@ -161,11 +161,23 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
     }
 
     /// <summary>
-    /// Signs up a new user and onboards them as the owner of a new farm through
-    /// the real onboarding endpoint, then returns a client whose token carries
-    /// the claims the custom access token hook adds on refresh.
+    /// A new brand with the farm module switched on, for everything that grows.
     /// </summary>
     public async Task<TestFarm> CreateFarmAsync(string label = "farm")
+    {
+        var farm = await CreateBrandAsync(label);
+        await farm.Client.SendExpectingAsync(
+            HttpMethod.Put, "/api/v1/organization/modules/farm", new { enabled = true }, System.Net.HttpStatusCode.OK);
+        return farm;
+    }
+
+    /// <summary>
+    /// Signs up a new user and onboards them as the owner of a new brand through
+    /// the real onboarding endpoint, then returns a client whose token carries
+    /// the claims the custom access token hook adds on refresh. Its modules are
+    /// the defaults, so farming is off.
+    /// </summary>
+    public async Task<TestFarm> CreateBrandAsync(string label = "brand")
     {
         var suffix = Guid.NewGuid().ToString("N")[..12];
         var email = $"{label}-{suffix}@integration.test";

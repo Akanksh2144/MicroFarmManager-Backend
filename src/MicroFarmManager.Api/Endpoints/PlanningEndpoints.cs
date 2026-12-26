@@ -17,7 +17,7 @@ public static class PlanningEndpoints
 {
     public static IEndpointRouteBuilder MapPlanningEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/planning").RequireAuthorization().RequireActiveMember();
+        var group = app.MapGroup("/api/v1/planning").RequireAuthorization().RequireActiveMember().RequireModule(Modules.Farm);
 
         // Stateless what-if planning
         group.MapPost("/preview", (PlanPreviewRequest request) =>

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Claims;
 using System.Text;
 using MicroFarmManager.Api.Integrations;
 
@@ -8,6 +9,9 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <summary>
 /// A Monday demo stop was marked delivered on the phone. Mail the configured owner, and
 /// send the customer an Interakt template. The phone never chooses who receives the email.
+/// Only logins listed in <c>DeliveryTest:AllowedEmails</c> may send it, because it messages
+/// any number it is given. The app's own delivery_test flag can't decide this: people can
+/// edit their own profile data. An empty list means nobody.
 /// </summary>
 public static class DemoDeliveryNotice
 {
@@ -19,12 +23,21 @@ public static class DemoDeliveryNotice
 
     public static async Task<IResult> SendAsync(
         DemoDeliveryNoticeRequest request,
+        ClaimsPrincipal user,
         IEmailSender email,
         IInteraktWhatsApp whatsApp,
         IConfiguration configuration,
         ILoggerFactory logs,
         CancellationToken cancellationToken)
     {
+        if (!IsAllowed(configuration["DeliveryTest:AllowedEmails"], user.FindFirstValue("email")))
+        {
+            return Results.Problem(
+                title: "Permission denied",
+                detail: "This login can't send test delivery messages.",
+                statusCode: StatusCodes.Status403Forbidden);
+        }
+
         var logger = logs.CreateLogger("DemoDeliveryNotice");
         var name = Clip(request.CustomerName);
         if (name.Length == 0)
@@ -52,6 +65,13 @@ public static class DemoDeliveryNotice
 
         return Results.Ok(new { email = emailStatus, whatsapp = whatsAppStatus });
     }
+
+    /// <summary>True when the login's email is on the comma-separated list. An empty list allows nobody.</summary>
+    public static bool IsAllowed(string? allowed, string? email) =>
+        !string.IsNullOrWhiteSpace(email)
+        && (allowed ?? "")
+            .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Contains(email.Trim(), StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Hidden copies from <c>DeliveryTest:OwnerBcc</c>, split on commas. The recipient is left out.

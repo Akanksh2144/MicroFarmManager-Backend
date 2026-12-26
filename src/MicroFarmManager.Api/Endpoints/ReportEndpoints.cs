@@ -174,6 +174,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetYieldReport")
+        .RequireModule(Modules.Farm)
         .RequirePermission("analytics:production_view", "analytics:view");
 
         // 2. Loss & Cull Report
@@ -381,6 +382,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetLossReport")
+        .RequireModule(Modules.Farm)
         .RequirePermission("analytics:production_view", "analytics:view");
 
         // 3. Unit Economics Report
@@ -602,6 +604,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetEconomicsReport")
+        .RequireModule(Modules.Farm)
         .RequirePermission("analytics:financial_view", "analytics:view");
 
         // Packs delivered per product (Crops "Most sold"). Delivery-fee lines are skipped.
@@ -812,6 +815,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetCapacityReport")
+        .RequireModule(Modules.Farm)
         .RequirePermission("analytics:production_view", "analytics:view");
 
         // 5. Traceability: order -> packaged lot -> harvest -> batch -> seed lot
@@ -911,6 +915,7 @@ public static class ReportEndpoints
             });
         })
         .WithName("GetTraceabilityReport")
+        .RequireModule(Modules.Farm)
         .RequirePermission("audit:traceability_view");
 
         return app;

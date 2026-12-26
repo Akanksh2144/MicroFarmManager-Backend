@@ -19,7 +19,7 @@ public static class BatchEndpoints
 
     public static IEndpointRouteBuilder MapBatchEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/batches").RequireAuthorization().RequireActiveMember();
+        var group = app.MapGroup("/api/v1/batches").RequireAuthorization().RequireActiveMember().RequireModule(Modules.Farm);
 
         group.MapGet("/", async (
             HttpContext http,
