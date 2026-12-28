@@ -1,5 +1,7 @@
 # MicroFarmManager Backend
 
+> **The `commerce` branch** is a separate copy with its own database, server and address. Open its pull requests into `commerce`, never `main`. See [docs/commerce-setup.md](docs/commerce-setup.md).
+
 Production backend for **Microgreens OS** — the operating system for microgreens vertical farms.
 Orders drive crop plans, crop plans drive daily tasks, and harvest data drives pricing, inventory, and traceability.
 

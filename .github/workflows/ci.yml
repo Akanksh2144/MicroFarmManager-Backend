@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, commerce]
   pull_request:
 
 permissions:
@@ -69,6 +69,19 @@ jobs:
           } > ci-failure.md
           gh pr comment "${{ github.event.pull_request.number }}" --body-file ci-failure.md
 
+  # The setup files run by hand against a real AWS account, so mistakes must show up here first.
+  setup-files:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check the setup script
+        run: shellcheck infra/commerce/setup.sh
+
+      - name: Check the template against AWS's own rules
+        run: pipx run --spec cfn-lint==1.64.0 cfn-lint --template infra/commerce/stack.yml --regions ap-south-1
+
   # Runs the API against a database rebuilt from the schema repo's migrations,
   # so SQL that does not match the real schema fails here instead of in production.
   integration-tests:
@@ -78,10 +91,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # The database's port is one Linux also gives to outgoing connections, so an
+      # image download could take it first and the database then can't start.
+      - name: Reserve the database's ports
+        run: |
+          reserved=$(sysctl -n net.ipv4.ip_local_reserved_ports)
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports="${reserved:+$reserved,}54320-54329"
+
       - name: Checkout
         uses: actions/checkout@v7
 
-      # Prefer a same-named branch in the schema repo (paired PRs), else main.
+      # Prefer a same-named branch in the schema repo (paired PRs), else commerce.
+      # On this branch the fallback is never main: that is the live farm's schema.
       # Probe with the deploy key: github.token cannot see the private DB repo.
       - name: Resolve database schema ref
         id: db_ref
@@ -96,7 +117,7 @@ jobs:
           if [ -n "$branch" ] && git ls-remote --heads git@github.com:Akanksh2144/MicroFarmManager-DB.git "$branch" | grep -q .; then
             echo "ref=$branch" >> "$GITHUB_OUTPUT"
           else
-            echo "ref=main" >> "$GITHUB_OUTPUT"
+            echo "ref=commerce" >> "$GITHUB_OUTPUT"
           fi
           echo "Resolved schema ref to $(tail -n1 "$GITHUB_OUTPUT" | cut -d= -f2-)"
 

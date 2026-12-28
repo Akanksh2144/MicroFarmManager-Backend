@@ -1,53 +1,79 @@
-name: Uptime check
+name: Commerce server switch
 
-# Manual probe only. The every-10-minute schedule was removed because it spent the
-# GitHub-hosted minute quota. The primary monitor is the external /health check
-# described in docs/operations.md.
+# Turns the commerce test server on or off, because it costs money only while it runs.
+# GitHub offers "Run workflow" only for files that are also on main, so on this branch the
+# uptime check's file holds the switch. GitHub still lists it as "Uptime check".
+run-name: Commerce server ${{ inputs.power }}
+
 on:
   workflow_dispatch:
+    inputs:
+      power:
+        description: Turn the commerce test server
+        type: choice
+        options: ["on", "off"]
+        required: true
 
 permissions:
   contents: read
+  id-token: write
 
+# Shared with deploy-commerce.yml, so a switch never lands in the middle of a deploy.
 concurrency:
-  group: uptime
-  cancel-in-progress: false
+  group: deploy-commerce-api
+  queue: max
 
 jobs:
-  probe:
-    runs-on: [self-hosted, linux, microfarm]
-    timeout-minutes: 5
+  switch:
+    if: github.ref == 'refs/heads/commerce'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ROLE_ARN: ${{ secrets.COMMERCE_AWS_ROLE_ARN }}
+      AWS_REGION: ap-south-1
     steps:
-      - name: API health (/health)
-        env:
-          URL: https://api.microfarmmanager.com/health
+      - name: Check the setup
         run: |
-          for attempt in 1 2 3; do
-            if curl -fsS --max-time 20 "$URL"; then
-              echo
-              echo "API healthy on attempt $attempt."
-              exit 0
-            fi
-            echo "::warning::Attempt $attempt failed."
-            if [ "$attempt" -lt 3 ]; then sleep 20; fi
-          done
-          echo "::error::$URL failed 3 times."
-          exit 1
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::There is no commerce server yet. Finish docs/commerce-setup.md, then add the COMMERCE_AWS_ROLE_ARN secret."
+            exit 1
+          fi
 
-      - name: Web app (microfarmmanager.com)
-        if: always()
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Turn the server ${{ inputs.power }}
         env:
-          URL: https://microfarmmanager.com
+          POWER: ${{ inputs.power }}
         run: |
-          for attempt in 1 2 3; do
-            status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 -L "$URL") || true
-            status=${status:-000}
-            if [ "$status" -ne 0 ] && [ "$status" -lt 500 ]; then
-              echo "Web app returned HTTP $status on attempt $attempt."
-              exit 0
-            fi
-            echo "::warning::Attempt $attempt returned HTTP $status."
-            if [ "$attempt" -lt 3 ]; then sleep 20; fi
-          done
-          echo "::error::$URL did not return a status below 500 after 3 attempts."
+          set -euo pipefail
+          copies() { aws ecs update-service --cluster commerce --service commerce-api --desired-count "$1" > /dev/null; }
+          settled() { aws ecs wait services-stable --cluster commerce --services commerce-api; }
+          healthy() {
+            curl -fsS --max-time 15 --retry 6 --retry-delay 10 --retry-all-errors \
+              https://commerce-api.microfarmmanager.com/health | grep '"status":"healthy"'
+          }
+          say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          if [ "$POWER" = off ]; then
+            copies 0
+            settled
+            say "The commerce server is off."
+            exit 0
+          fi
+
+          copies 1
+          if settled && healthy; then
+            say "The commerce server is on. It goes off by itself at 1 am India time."
+            exit 0
+          fi
+
+          echo "What AWS reported, newest first:"
+          aws ecs describe-services --cluster commerce --services commerce-api \
+            --query 'services[0].events[:5].[message]' --output text || true
+          copies 0
+          echo "::error::The commerce server didn't answer, so it is off again. If Supabase paused the commerce database, open it there, click Resume project, then run this again."
           exit 1

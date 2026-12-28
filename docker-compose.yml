@@ -27,7 +27,7 @@ services:
       - PORT=8080
       - ASPNETCORE_ENVIRONMENT=Development
       - ConnectionStrings__Postgres=Host=postgres;Port=5432;Database=microfarm;Username=microfarm;Password=microfarm
-      - Supabase__Url=https://dsoewwgokqzjlsvfgcei.supabase.co
+      - Supabase__Url=${COMMERCE_SUPABASE_URL:?Set it to the commerce Supabase project address}
     depends_on:
       postgres:
         condition: service_healthy
