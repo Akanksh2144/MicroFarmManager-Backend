@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -19,6 +20,8 @@ public sealed class OnboardingHandleTests(ApiFactory factory)
         var taken = await other.Client.GetExpectingOkAsync($"/api/v1/onboarding/handle-availability?handle={ownSlug}");
         Assert.False(taken.GetProperty("available").GetBoolean());
         Assert.Equal("taken", taken.GetProperty("reason").GetString());
+        var suggestions = taken.GetProperty("suggestions").EnumerateArray().Select(s => s.GetString()!).ToArray();
+        Assert.Equal([$"{ownSlug}-shop", $"{ownSlug}-store", $"{ownSlug}-online"], suggestions);
 
         var own = await owner.Client.GetExpectingOkAsync($"/api/v1/onboarding/handle-availability?handle={ownSlug}");
         Assert.True(own.GetProperty("available").GetBoolean());
@@ -30,6 +33,7 @@ public sealed class OnboardingHandleTests(ApiFactory factory)
         var free = await owner.Client.GetExpectingOkAsync(
             $"/api/v1/onboarding/handle-availability?handle=free-{Guid.NewGuid():N}");
         Assert.True(free.GetProperty("available").GetBoolean());
+        Assert.Empty(free.GetProperty("suggestions").EnumerateArray());
     }
 
     [IntegrationFact]
@@ -61,12 +65,12 @@ public sealed class OnboardingHandleTests(ApiFactory factory)
         {
             profile = new { fullName = "Taken Owner", email, emailConfirmed = true, phone = "", role = "owner" },
             farm = new { name = "Taken Farm", handle = slug, timezone = "Asia/Kolkata", countryCode = "IN", units = "metric", city = "" },
-            crops = new { types = Array.Empty<string>(), selected = new Dictionary<string, string[]>(), custom = new Dictionary<string, string[]>() },
-            personalize = new { setup = (string?)null, weekly = new Dictionary<string, int>(), channels = Array.Empty<string>(), referral = (string?)null, skipped = true },
-            path = "create",
+            sells = new[] { "food" },
         });
 
         Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
-        Assert.Contains("farm handle is already taken", await response.Content.ReadAsStringAsync());
+        var problem = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("web_address_taken", problem.Text("code"));
+        Assert.Contains("web address is already taken", problem.Text("detail"), StringComparison.Ordinal);
     }
 }

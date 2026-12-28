@@ -1,5 +1,7 @@
 using System.Security.Claims;
+using System.Text.Json;
 using MicroFarmManager.Api.Errors;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
@@ -11,15 +13,17 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <summary>
 /// Pre-tenant endpoints for turning an authenticated Supabase user into the
 /// owner of a new organization. The database RPC is the atomic source of truth
-/// for organization, roles, membership, facility skeleton, invite consumption,
-/// trial provisioning, active-tenant selection, and retry safety.
+/// for organization, roles, membership, first location, invite consumption,
+/// plan, active-tenant selection, and retry safety.
 /// </summary>
 public static class OnboardingEndpoints
 {
     private const int MaxOwnedOrganizations = 5;
 
-    private const string HandleTakenMessage =
-        "That farm handle is already taken. Go back to Farm Basics and choose another.";
+    private const string HandleTakenMessage = "That web address is already taken. Choose another.";
+
+    /// <summary>Tells the panel to send the person back to the web address, not to show a general error.</summary>
+    public const string HandleTakenCode = "web_address_taken";
 
     private static readonly System.Text.RegularExpressions.Regex HandlePattern =
         new("^[a-z0-9]+(-[a-z0-9]+)*$", System.Text.RegularExpressions.RegexOptions.Compiled);
@@ -68,8 +72,9 @@ public static class OnboardingEndpoints
     }
 
     /// <summary>
-    /// Whether a farm handle (organization slug) is free. The caller's own farm's handle counts
-    /// as available so editing onboarding does not flag it.
+    /// Whether a web address (organization slug) is free, with up to three free ones to pick from when
+    /// it isn't. The caller's own brand's address counts as available, so trying again after a save
+    /// that did go through doesn't flag it.
     /// </summary>
     private static async Task<IResult> GetHandleAvailabilityAsync(
         [FromQuery] string? handle,
@@ -83,9 +88,9 @@ public static class OnboardingEndpoints
         }
 
         var normalized = (handle ?? string.Empty).Trim().ToLowerInvariant();
-        if (normalized.Length is < 3 or > 40 || !HandlePattern.IsMatch(normalized))
+        if (!IsValidHandle(normalized))
         {
-            return Results.Ok(new HandleAvailabilityResponse(normalized, false, "invalid"));
+            return Results.Ok(new HandleAvailabilityResponse(normalized, false, "invalid", []));
         }
 
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -101,7 +106,41 @@ public static class OnboardingEndpoints
         command.Parameters.AddWithValue("slug", NpgsqlDbType.Text, normalized);
         command.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
         var taken = (bool)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
-        return Results.Ok(new HandleAvailabilityResponse(normalized, !taken, taken ? "taken" : null));
+        return Results.Ok(taken
+            ? new HandleAvailabilityResponse(normalized, false, "taken", await FreeHandlesLikeAsync(connection, normalized, cancellationToken).ConfigureAwait(false))
+            : new HandleAvailabilityResponse(normalized, true, null, []));
+    }
+
+    public static bool IsValidHandle(string handle) => handle.Length is >= 3 and <= 40 && HandlePattern.IsMatch(handle);
+
+    /// <summary>Addresses to offer when the one asked for is taken, best first.</summary>
+    public static string[] HandlesLike(string handle) =>
+        [.. new[] { "-shop", "-store", "-online", "-co", "-2", "-3", "-4", "-5" }
+            .Select(ending => handle[..Math.Min(handle.Length, 40 - ending.Length)].TrimEnd('-') + ending)];
+
+    private static async Task<List<string>> FreeHandlesLikeAsync(
+        NpgsqlConnection connection,
+        string handle,
+        CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            select idea.slug
+            from unnest(@ideas) with ordinality as idea(slug, place)
+            where not exists (select 1 from public.organizations o where o.slug = idea.slug)
+            order by idea.place
+            limit 3
+            """;
+        command.Parameters.AddWithValue("ideas", NpgsqlDbType.Array | NpgsqlDbType.Text, HandlesLike(handle));
+
+        var free = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            free.Add(reader.GetString(0));
+        }
+
+        return free;
     }
 
     private static async Task<IResult> CreateOrganizationAsync(
@@ -282,6 +321,12 @@ public static class OnboardingEndpoints
         detail: "Guest sessions cannot set up an organization. Sign up with an email address first.",
         statusCode: StatusCodes.Status403Forbidden);
 
+    private static IResult HandleTaken() => Results.Problem(
+        title: "Onboarding conflict",
+        detail: HandleTakenMessage,
+        statusCode: StatusCodes.Status409Conflict,
+        extensions: new Dictionary<string, object?> { ["code"] = HandleTakenCode });
+
     private static IResult ToProblem(PostgresException exception)
     {
         var isRaise = exception.SqlState == PostgresErrorCodes.RaiseException;
@@ -291,22 +336,19 @@ public static class OnboardingEndpoints
         {
             PostgresProblems.LogRejected(EndpointHelpers.Logger, exception);
             var constraint = exception.ConstraintName ?? string.Empty;
-            return Results.Problem(
-                title: "Onboarding conflict",
-                detail: constraint.Contains("slug", StringComparison.OrdinalIgnoreCase)
-                    ? HandleTakenMessage
-                    : PostgresProblems.DescribeUnique(exception.ConstraintName),
-                statusCode: StatusCodes.Status409Conflict);
+            return constraint.Contains("slug", StringComparison.OrdinalIgnoreCase)
+                ? HandleTaken()
+                : Results.Problem(
+                    title: "Onboarding conflict",
+                    detail: PostgresProblems.DescribeUnique(exception.ConstraintName),
+                    statusCode: StatusCodes.Status409Conflict);
         }
 
         if (authored is not null
             && authored.StartsWith("Slug ", StringComparison.Ordinal)
             && authored.Contains("already taken", StringComparison.OrdinalIgnoreCase))
         {
-            return Results.Problem(
-                title: "Onboarding conflict",
-                detail: HandleTakenMessage,
-                statusCode: StatusCodes.Status409Conflict);
+            return HandleTaken();
         }
 
         if (authored is not null
@@ -360,213 +402,30 @@ public static class OnboardingEndpoints
             return Results.Problem("Invalid identity", statusCode: StatusCodes.Status401Unauthorized);
         }
 
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
-
-        string email = "";
-        string? rawMetadata = null;
-        string? phone = null;
-        bool emailConfirmed = false;
-
-        await using (var userCmd = connection.CreateCommand())
+        await using var command = dataSource.CreateCommand("""
+            select coalesce(u.email, ''),
+                   coalesce(nullif(btrim(u.raw_user_meta_data ->> 'full_name'), ''), nullif(btrim(u.raw_user_meta_data ->> 'name'), ''), ''),
+                   coalesce(nullif(u.phone, ''), u.raw_user_meta_data ->> 'phone', ''),
+                   u.email_confirmed_at is not null,
+                   coalesce(u.raw_user_meta_data ->> 'role', 'owner'),
+                   (select m.organization_id from public.organization_memberships m
+                    where m.user_id = u.id and m.status = 'active'
+                    order by m.created_at limit 1)
+            from auth.users u
+            where u.id = @id
+            """);
+        command.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, userId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
         {
-            userCmd.CommandText = "SELECT email, raw_user_meta_data::text, phone, email_confirmed_at IS NOT NULL FROM auth.users WHERE id = @id";
-            userCmd.Parameters.AddWithValue("id", userId);
-            await using var reader = await userCmd.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
-            {
-                email = reader.IsDBNull(0) ? "" : reader.GetString(0);
-                rawMetadata = reader.IsDBNull(1) ? null : reader.GetString(1);
-                phone = reader.IsDBNull(2) ? null : reader.GetString(2);
-                emailConfirmed = reader.GetBoolean(3);
-            }
+            return Results.Problem("Invalid identity", statusCode: StatusCodes.Status401Unauthorized);
         }
 
-        Guid? orgId = null;
-        string farmName = "";
-        string farmSlug = "";
-        string timezone = "UTC";
-        string units = "metric";
-        string countryCode = "IN";
-        string city = "";
-        string? onboardingDetailsJson = null;
-
-        await using (var orgCmd = connection.CreateCommand())
-        {
-            orgCmd.CommandText = """
-                SELECT o.id, o.name, o.slug, o.timezone, o.measurement_system, o.onboarding_details::text,
-                       f.city, f.country
-                FROM public.organization_memberships m
-                JOIN public.organizations o ON o.id = m.organization_id
-                LEFT JOIN public.facilities f ON f.organization_id = o.id AND f.is_primary = true
-                WHERE m.user_id = @id AND m.status = 'active'
-                ORDER BY m.created_at ASC
-                LIMIT 1;
-                """;
-            orgCmd.Parameters.AddWithValue("id", userId);
-            await using var reader = await orgCmd.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
-            {
-                orgId = reader.GetGuid(0);
-                farmName = reader.GetString(1);
-                farmSlug = reader.GetString(2);
-                timezone = reader.GetString(3);
-                units = reader.GetString(4);
-                onboardingDetailsJson = reader.IsDBNull(5) ? null : reader.GetString(5);
-                city = reader.IsDBNull(6) ? "" : reader.GetString(6);
-                countryCode = reader.IsDBNull(7) ? "IN" : reader.GetString(7).Trim();
-            }
-        }
-
-        var existingCrops = new List<(string name, string category)>();
-        if (orgId.HasValue)
-        {
-            await using var cropsCmd = connection.CreateCommand();
-            cropsCmd.CommandText = "SELECT name, crop_category::text FROM public.crops WHERE organization_id = @org_id AND is_active = true;";
-            cropsCmd.Parameters.AddWithValue("org_id", orgId.Value);
-            await using var reader = await cropsCmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                existingCrops.Add((reader.GetString(0), reader.GetString(1)));
-            }
-        }
-
-        string fullName = "";
-        string userRole = "owner";
-        var cropTypes = new List<string>();
-        var selectedCrops = new Dictionary<string, List<string>>
-        {
-            ["microgreens"] = new(),
-            ["herbs"] = new(),
-            ["flowers"] = new(),
-            ["mushrooms"] = new()
-        };
-        var customCrops = new Dictionary<string, List<string>>
-        {
-            ["microgreens"] = new(),
-            ["herbs"] = new(),
-            ["flowers"] = new(),
-            ["mushrooms"] = new()
-        };
-        string? farmSetup = null;
-        var channels = new List<string>();
-        string? referral = null;
-        var weekly = new Dictionary<string, int>
-        {
-            ["microgreens"] = 25,
-            ["herbs"] = 40,
-            ["flowers"] = 15,
-            ["mushrooms"] = 20
-        };
-
-        if (!string.IsNullOrWhiteSpace(rawMetadata))
-        {
-            try
-            {
-                using var doc = System.Text.Json.JsonDocument.Parse(rawMetadata);
-                var root = doc.RootElement;
-                if (root.TryGetProperty("full_name", out var fn)) fullName = fn.GetString() ?? "";
-                else if (root.TryGetProperty("name", out var n)) fullName = n.GetString() ?? "";
-                if (root.TryGetProperty("role", out var r)) userRole = r.GetString() ?? "owner";
-                if (root.TryGetProperty("phone", out var p) && string.IsNullOrEmpty(phone)) phone = p.GetString();
-                if (root.TryGetProperty("farm_setup", out var fs)) farmSetup = fs.GetString();
-                if (root.TryGetProperty("referral", out var refProp)) referral = refProp.GetString();
-            }
-            catch {}
-        }
-
-        foreach (var crop in existingCrops)
-        {
-            var key = crop.category == "edible_flowers" ? "flowers" : crop.category;
-            if (selectedCrops.ContainsKey(key))
-            {
-                var slug = crop.name.ToLowerInvariant().Replace(" ", "-");
-                if (!selectedCrops[key].Contains(slug)) selectedCrops[key].Add(slug);
-                if (!cropTypes.Contains(key)) cropTypes.Add(key);
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(onboardingDetailsJson))
-        {
-            try
-            {
-                using var doc = System.Text.Json.JsonDocument.Parse(onboardingDetailsJson);
-                var root = doc.RootElement;
-                if (root.TryGetProperty("crops", out var cObj))
-                {
-                    if (cObj.TryGetProperty("types", out var ctArr))
-                    {
-                        foreach (var el in ctArr.EnumerateArray())
-                        {
-                            var t = el.GetString();
-                            if (t != null && !cropTypes.Contains(t)) cropTypes.Add(t);
-                        }
-                    }
-                    if (cObj.TryGetProperty("selected", out var selObj))
-                    {
-                        foreach (var prop in selObj.EnumerateObject())
-                        {
-                            if (selectedCrops.ContainsKey(prop.Name))
-                            {
-                                foreach (var el in prop.Value.EnumerateArray())
-                                {
-                                    var item = el.GetString();
-                                    if (item != null && !selectedCrops[prop.Name].Contains(item))
-                                        selectedCrops[prop.Name].Add(item);
-                                }
-                            }
-                        }
-                    }
-                    if (cObj.TryGetProperty("custom", out var custObj))
-                    {
-                        foreach (var prop in custObj.EnumerateObject())
-                        {
-                            if (customCrops.ContainsKey(prop.Name))
-                            {
-                                foreach (var el in prop.Value.EnumerateArray())
-                                {
-                                    var item = el.GetString();
-                                    if (item != null && !customCrops[prop.Name].Contains(item))
-                                        customCrops[prop.Name].Add(item);
-                                }
-                            }
-                        }
-                    }
-                }
-                if (root.TryGetProperty("personalize", out var pObj))
-                {
-                    if (pObj.TryGetProperty("setup", out var s) && s.GetString() != null) farmSetup = s.GetString();
-                    if (pObj.TryGetProperty("referral", out var refProp) && refProp.GetString() != null) referral = refProp.GetString();
-                    if (pObj.TryGetProperty("channels", out var chArr))
-                    {
-                        channels.Clear();
-                        foreach (var ch in chArr.EnumerateArray())
-                        {
-                            var v = ch.GetString();
-                            if (v != null) channels.Add(v);
-                        }
-                    }
-                    if (pObj.TryGetProperty("weekly", out var wObj))
-                    {
-                        foreach (var prop in wObj.EnumerateObject())
-                        {
-                            if (prop.Value.TryGetInt32(out var val)) weekly[prop.Name] = val;
-                        }
-                    }
-                }
-            }
-            catch {}
-        }
-
-        var response = new OnboardingStateResponse(
-            IsCompleted: orgId.HasValue,
-            Profile: new OnboardingProfileDto(fullName, email, emailConfirmed, phone ?? "", userRole),
-            Farm: new OnboardingFarmDto(farmName, farmSlug, timezone, countryCode, units, city),
-            Crops: new OnboardingCropsDto(cropTypes, selectedCrops, customCrops),
-            Personalize: new OnboardingPersonalizeDto(farmSetup, weekly, channels, referral, false),
-            OrganizationId: orgId
-        );
-
-        return Results.Ok(response);
+        Guid? organizationId = reader.IsDBNull(5) ? null : reader.GetGuid(5);
+        return Results.Ok(new OnboardingStateResponse(
+            IsCompleted: organizationId.HasValue,
+            Profile: new OnboardingProfileDto(reader.GetString(1), reader.GetString(0), reader.GetBoolean(3), reader.GetString(2), reader.GetString(4)),
+            OrganizationId: organizationId));
     }
 
     private static async Task<IResult> CompleteOnboardingAsync(
@@ -593,7 +452,12 @@ public static class OnboardingEndpoints
         }
 
         var currency = OnboardingCompletionRules.NormalizeCurrency(request.Currency);
-        var jobTitle = EndpointHelpers.TrimOrNull(request.Profile.JobTitle);
+        var fullName = EndpointHelpers.TrimOrNull(request.Profile?.FullName);
+        var jobTitle = EndpointHelpers.TrimOrNull(request.Profile?.JobTitle);
+        var brandName = EndpointHelpers.TrimOrNull(request.Farm?.Name);
+        var handle = EndpointHelpers.TrimOrNull(request.Farm?.Handle)?.ToLowerInvariant();
+        var whatsappNumber = OnboardingCompletionRules.NormalizeWhatsappNumber(request.WhatsappNumber);
+        var grows = OnboardingCompletionRules.Grows(request);
 
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -626,25 +490,19 @@ public static class OnboardingEndpoints
                 if (val is Guid g) orgId = g;
             }
 
-            // Farm-level settings belong to members who can manage the
+            // Brand-level settings belong to members who can manage the
             // organization. Anyone else completing onboarding only updates
             // their own profile.
-            var canEditFarm = !orgId.HasValue
+            var canEditBrand = !orgId.HasValue
                 || (await TeamAuthorization.GetCallerPermissionsAsync(
                         connection, transaction, orgId.Value, userId, cancellationToken))
                     .Contains("organization:manage");
 
-            var farmName = string.IsNullOrWhiteSpace(request.Farm.Name) ? "My Micro Farm" : request.Farm.Name.Trim();
-            var farmSlug = string.IsNullOrWhiteSpace(request.Farm.Handle) 
-                ? "my-farm-" + Guid.NewGuid().ToString("N")[..6] 
-                : request.Farm.Handle.Trim().ToLowerInvariant();
-            var timezone = FarmCalendar.IsKnownTimeZone(request.Farm.Timezone) ? request.Farm.Timezone!.Trim() : "UTC";
-            var units = request.Farm.Units?.Trim().ToLowerInvariant() == "imperial" ? "imperial" : "metric";
-            var country = string.IsNullOrWhiteSpace(request.Farm.CountryCode) ? "IN" : request.Farm.CountryCode.Trim().ToUpperInvariant();
+            var timezone = FarmCalendar.IsKnownTimeZone(request.Farm?.Timezone) ? request.Farm!.Timezone.Trim() : "UTC";
+            var units = request.Farm?.Units?.Trim().ToLowerInvariant() == "imperial" ? "imperial" : "metric";
+            var country = EndpointHelpers.TrimOrNull(request.Farm?.CountryCode)?.ToUpperInvariant() ?? "IN";
             if (country.Length > 2) country = country[..2];
-            var city = request.Farm.City?.Trim() ?? "";
-
-            var detailsJson = System.Text.Json.JsonSerializer.Serialize(request);
+            var city = request.Farm?.City?.Trim() ?? "";
 
             if (!orgId.HasValue && OnboardingCompletionRules.IsJoinPath(request.Path))
             {
@@ -658,6 +516,16 @@ public static class OnboardingEndpoints
             string? referralStatus = null;
             if (!orgId.HasValue)
             {
+                if (brandName is null)
+                {
+                    return EndpointHelpers.Invalid("Farm.Name", "Enter your brand's name.");
+                }
+
+                if (handle is null || !IsValidHandle(handle))
+                {
+                    return EndpointHelpers.Invalid("Farm.Handle", "Use 3 to 40 lowercase letters, numbers and single hyphens.");
+                }
+
                 await using var rpcCmd = connection.CreateCommand();
                 rpcCmd.Transaction = transaction;
                 rpcCmd.CommandText = """
@@ -679,8 +547,8 @@ public static class OnboardingEndpoints
                     from result;
                     """;
                 rpcCmd.Parameters.AddWithValue("currency", NpgsqlDbType.Text, currency ?? OnboardingCompletionRules.DefaultCurrency);
-                rpcCmd.Parameters.AddWithValue("name", farmName);
-                rpcCmd.Parameters.AddWithValue("slug", farmSlug);
+                rpcCmd.Parameters.AddWithValue("name", brandName);
+                rpcCmd.Parameters.AddWithValue("slug", handle);
                 rpcCmd.Parameters.AddWithValue("timezone", timezone);
                 rpcCmd.Parameters.AddWithValue("measurement_system", units);
                 rpcCmd.Parameters.AddWithValue("country", country);
@@ -695,7 +563,7 @@ public static class OnboardingEndpoints
                 }
             }
 
-            if (orgId.HasValue && !string.IsNullOrWhiteSpace(request.Profile.FullName))
+            if (orgId.HasValue && fullName is not null)
             {
                 await using var updateMemCmd = connection.CreateCommand();
                 updateMemCmd.Transaction = transaction;
@@ -706,14 +574,14 @@ public static class OnboardingEndpoints
                         updated_at = now()
                     WHERE organization_id = @org_id AND user_id = @user_id;
                     """;
-                updateMemCmd.Parameters.AddWithValue("display_name", request.Profile.FullName.Trim());
+                updateMemCmd.Parameters.AddWithValue("display_name", fullName);
                 updateMemCmd.Parameters.AddWithValue("job_title", NpgsqlDbType.Varchar, (object?)jobTitle ?? DBNull.Value);
                 updateMemCmd.Parameters.AddWithValue("org_id", orgId.Value);
                 updateMemCmd.Parameters.AddWithValue("user_id", userId);
                 await updateMemCmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            if (orgId.HasValue && canEditFarm)
+            if (orgId.HasValue && canEditBrand)
             {
                 await using var updateOrgCmd = connection.CreateCommand();
                 updateOrgCmd.Transaction = transaction;
@@ -723,18 +591,24 @@ public static class OnboardingEndpoints
                         timezone = @timezone, 
                         measurement_system = @units, 
                         currency = coalesce(cast(@currency as character(3)), currency),
+                        contact_phone = coalesce(@contact_phone, contact_phone),
                         onboarding_details = @details::jsonb,
                         updated_at = now()
                     WHERE id = @org_id;
                     """;
                 updateOrgCmd.Parameters.AddWithValue("currency", NpgsqlDbType.Text, (object?)currency ?? DBNull.Value);
-                updateOrgCmd.Parameters.AddWithValue(
-                    "name",
-                    NpgsqlDbType.Varchar,
-                    string.IsNullOrWhiteSpace(request.Farm.Name) ? DBNull.Value : farmName);
+                updateOrgCmd.Parameters.AddTyped("name", NpgsqlDbType.Text, brandName);
+                updateOrgCmd.Parameters.AddTyped("contact_phone", NpgsqlDbType.Text, whatsappNumber);
                 updateOrgCmd.Parameters.AddWithValue("timezone", timezone);
                 updateOrgCmd.Parameters.AddWithValue("units", units);
-                updateOrgCmd.Parameters.AddWithValue("details", detailsJson);
+                updateOrgCmd.Parameters.AddWithValue("details", JsonSerializer.Serialize(
+                    new
+                    {
+                        sells = request.Sells?.Distinct(),
+                        sellsOn = request.SellsOn?.Distinct(),
+                        crops = grows ? request.Crops : null,
+                    },
+                    JsonSerializerOptions.Web));
                 updateOrgCmd.Parameters.AddWithValue("org_id", orgId.Value);
                 await updateOrgCmd.ExecuteNonQueryAsync(cancellationToken);
 
@@ -754,8 +628,22 @@ public static class OnboardingEndpoints
                 updateFacCmd.Parameters.AddWithValue("org_id", orgId.Value);
                 await updateFacCmd.ExecuteNonQueryAsync(cancellationToken);
 
+                // Switching farming on also adds the brand's first growing space, in the database.
+                if (grows)
+                {
+                    await using var moduleCmd = EndpointHelpers.Sql(connection, transaction, """
+                        insert into public.organization_modules (organization_id, module_code, is_enabled, updated_by_user_id)
+                        values (@org_id, 'farm', true, @user_id)
+                        on conflict (organization_id, module_code) do update
+                            set is_enabled = true, updated_by_user_id = excluded.updated_by_user_id
+                        """);
+                    moduleCmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, orgId.Value);
+                    moduleCmd.Parameters.AddWithValue("user_id", NpgsqlDbType.Uuid, userId);
+                    await moduleCmd.ExecuteNonQueryAsync(cancellationToken);
+                }
+
                 var cropsToInsert = new List<(string Name, string Category, string? Slug)>();
-                if (request.Crops?.Selected != null)
+                if (grows && request.Crops?.Selected != null)
                 {
                     foreach (var (cat, items) in request.Crops.Selected)
                     {
@@ -767,7 +655,7 @@ public static class OnboardingEndpoints
                         }
                     }
                 }
-                if (request.Crops?.Custom != null)
+                if (grows && request.Crops?.Custom != null)
                 {
                     foreach (var (cat, items) in request.Crops.Custom)
                     {
@@ -845,17 +733,15 @@ public static class OnboardingEndpoints
                 }
             }
 
-            var userMetaJson = System.Text.Json.JsonSerializer.Serialize(new
-            {
-                full_name = request.Profile.FullName,
-                name = request.Profile.FullName,
-                phone = request.Profile.Phone,
-                role = request.Profile.Role,
-                farm_setup = request.Personalize?.Setup,
-                referral = request.Personalize?.Referral,
-                order_channels = request.Personalize?.Channels,
-                crops = request.Crops
-            });
+            // Only what was sent, so finishing sign-up never blanks what the person already saved.
+            var userMetaJson = JsonSerializer.Serialize(
+                new Dictionary<string, string?>
+                {
+                    ["full_name"] = fullName,
+                    ["name"] = fullName,
+                    ["phone"] = EndpointHelpers.TrimOrNull(request.Profile?.Phone),
+                    ["role"] = EndpointHelpers.TrimOrNull(request.Profile?.Role),
+                }.Where(entry => entry.Value is not null).ToDictionary());
 
             await using (var updateMetaCmd = connection.CreateCommand())
             {
@@ -925,11 +811,40 @@ public static class OnboardingRequestValidator
 }
 
 /// <summary>Rules for POST /onboarding/complete that do not need the database.</summary>
-public static class OnboardingCompletionRules
+public static partial class OnboardingCompletionRules
 {
     public const string DefaultCurrency = "USD";
 
     public const int ProfileTextMaxLength = 100;
+
+    public const int BrandNameMaxLength = 100;
+
+    /// <summary>The answer that switches the farm module on.</summary>
+    public const string Growing = "growing";
+
+    /// <summary>Answers to "What do you sell?". The panel's cards use the same codes.</summary>
+    public static readonly string[] SellsCodes = ["food", "beauty", "fashion", "home", "other", Growing];
+
+    /// <summary>Answers to "Where do you sell today?".</summary>
+    public static readonly string[] SellsOnCodes =
+        ["website", "whatsapp", "instagram", "own_shop", "marketplaces", "other_shops", "not_yet"];
+
+    public static bool Grows(SaveOnboardingRequest request) => request.Sells?.Contains(Growing) == true;
+
+    /// <summary>
+    /// "+919876543210" from any usual way of typing it (spaces, a leading 0 or +91), or null when it
+    /// isn't a phone number. Another country's number needs its + and code, so an Indian number with
+    /// a digit missing isn't taken for one.
+    /// </summary>
+    public static string? NormalizeWhatsappNumber(string? number) =>
+        TatsoiWhatsApp.NormalizePhone(number) is { } phone
+        && (IndianMobile().IsMatch(phone)
+            || (number!.TrimStart().StartsWith('+') && !phone.StartsWith("+91", StringComparison.Ordinal)))
+            ? phone
+            : null;
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^\+91[6-9][0-9]{9}$")]
+    private static partial System.Text.RegularExpressions.Regex IndianMobile();
 
     public static bool IsJoinPath(string? path) =>
         string.Equals(path?.Trim(), "join", StringComparison.OrdinalIgnoreCase);
@@ -968,6 +883,30 @@ public static class OnboardingCompletionRules
         if (request.Profile?.JobTitle is { } jobTitle && jobTitle.Trim().Length > ProfileTextMaxLength)
         {
             errors["Profile.JobTitle"] = [$"Job title must be at most {ProfileTextMaxLength} characters."];
+        }
+
+        if (request.Farm?.Name is { } brandName && brandName.Trim().Length > BrandNameMaxLength)
+        {
+            errors["Farm.Name"] = [$"Your brand's name must be at most {BrandNameMaxLength} characters."];
+        }
+
+        if (request.Sells is { Count: 0 })
+        {
+            errors[nameof(request.Sells)] = ["Pick at least one."];
+        }
+        else if (request.Sells?.Except(SellsCodes).Any() == true)
+        {
+            errors[nameof(request.Sells)] = [$"Choose from {string.Join(", ", SellsCodes)}."];
+        }
+
+        if (request.SellsOn?.Except(SellsOnCodes).Any() == true)
+        {
+            errors[nameof(request.SellsOn)] = [$"Choose from {string.Join(", ", SellsOnCodes)}."];
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.WhatsappNumber) && NormalizeWhatsappNumber(request.WhatsappNumber) is null)
+        {
+            errors[nameof(request.WhatsappNumber)] = ["Enter a WhatsApp number like 98765 43210."];
         }
 
         return errors;
@@ -1010,9 +949,6 @@ public sealed record CreateOrganizationResponse(
 public sealed record OnboardingStateResponse(
     bool IsCompleted,
     OnboardingProfileDto Profile,
-    OnboardingFarmDto Farm,
-    OnboardingCropsDto Crops,
-    OnboardingPersonalizeDto Personalize,
     Guid? OrganizationId);
 
 public sealed record OnboardingProfileDto(
@@ -1031,28 +967,27 @@ public sealed record OnboardingFarmDto(
     string Units,
     string City);
 
+/// <summary>Crops picked during sign-up, by type: microgreens, herbs, flowers or mushrooms.</summary>
 public sealed record OnboardingCropsDto(
-    List<string> Types,
-    Dictionary<string, List<string>> Selected,
-    Dictionary<string, List<string>> Custom);
+    Dictionary<string, List<string>>? Selected,
+    Dictionary<string, List<string>>? Custom);
 
-public sealed record OnboardingPersonalizeDto(
-    string? Setup,
-    Dictionary<string, int> Weekly,
-    List<string> Channels,
-    string? Referral,
-    bool Skipped);
-
+/// <param name="Farm">The brand's name, web address, city, country, time zone and units.</param>
+/// <param name="Crops">Saved only when <paramref name="Sells"/> includes growing.</param>
+/// <param name="Sells">What the brand sells, from <see cref="OnboardingCompletionRules.SellsCodes"/>.</param>
+/// <param name="SellsOn">Where it sells today, from <see cref="OnboardingCompletionRules.SellsOnCodes"/>.</param>
+/// <param name="WhatsappNumber">Saved as the brand's contact phone.</param>
 public sealed record SaveOnboardingRequest(
-    OnboardingProfileDto Profile,
-    OnboardingFarmDto Farm,
-    OnboardingCropsDto Crops,
-    OnboardingPersonalizeDto Personalize,
+    OnboardingProfileDto? Profile,
+    OnboardingFarmDto? Farm,
+    OnboardingCropsDto? Crops = null,
     string? Path = null,
     string? Currency = null,
     string? ReferralCode = null,
-    string? ReferralSource = null);
+    string? ReferralSource = null,
+    List<string>? Sells = null,
+    List<string>? SellsOn = null,
+    string? WhatsappNumber = null);
 
-/// <summary><c>Reason</c> is "invalid" or "taken" when the handle cannot be used.</summary>
-public sealed record HandleAvailabilityResponse(string Handle, bool Available, string? Reason);
-
+/// <summary><c>Reason</c> is "invalid" or "taken" when the address can't be used. <c>Suggestions</c> are free ones like it.</summary>
+public sealed record HandleAvailabilityResponse(string Handle, bool Available, string? Reason, IReadOnlyList<string> Suggestions);

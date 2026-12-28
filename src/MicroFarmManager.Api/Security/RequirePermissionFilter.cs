@@ -91,8 +91,8 @@ public static class PermissionAuthorizationExtensions
         extensions: new Dictionary<string, object?> { ["code"] = "module_off", ["module"] = moduleCode });
 
     public static IResult NotAMember() => Results.Problem(
-        title: "Not a member of this farm",
-        detail: "Your access to this farm has been removed or suspended. Ask an owner to restore it, or switch farms.",
+        title: "Not a member of this brand",
+        detail: "Your access to this brand has been removed or paused. Ask an owner to restore it, or switch brands.",
         statusCode: StatusCodes.Status403Forbidden);
 
     /// <summary>

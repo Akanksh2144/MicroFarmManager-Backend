@@ -17,6 +17,8 @@ public sealed class ReadEndpointTests(ApiFactory factory)
         "/api/v1/me",
         "/api/v1/onboarding",
         "/api/v1/organization",
+        "/api/v1/organization/modules",
+        "/api/v1/organization/setup-list",
         "/api/v1/organization/members",
         "/api/v1/reference/enums",
         "/api/v1/facilities",

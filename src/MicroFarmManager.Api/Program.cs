@@ -310,6 +310,7 @@ app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
 app.MapModuleEndpoints();
+app.MapSetupListEndpoints();
 app.MapCatalogEndpoints();
 app.MapProductEndpoints();
 app.MapStorefrontPanelEndpoints();
