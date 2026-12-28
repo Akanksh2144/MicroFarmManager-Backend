@@ -9,6 +9,24 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class DeliveryDispatchTests(ApiFactory factory)
 {
     [IntegrationFact]
+    public async Task ConfirmedDirectOrderCanBeDeliveredWithoutSetAside()
+    {
+        var farm = await factory.CreateFarmAsync("ready-direct");
+        var day = MicroFarmManager.Application.Abstractions.FarmClock.TodayInZone("Asia/Kolkata", DateTimeOffset.UtcNow);
+        var orderId = await CreateConfirmedOrderAsync(farm, day);
+
+        var board = await farm.Client.GetExpectingOkAsync($"/api/v1/deliveries?date={day:yyyy-MM-dd}");
+        Assert.Equal("packed", board.EnumerateArray().Single(stop => stop.Id() == orderId).Text("status"));
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_order_allocations where sales_order_id = @id", orderId));
+
+        await farm.Client.PostExpectingAsync($"/api/v1/deliveries/{orderId}/deliver", new { }, HttpStatusCode.NoContent);
+        var delivered = await farm.Client.GetExpectingOkAsync($"/api/v1/orders/{orderId}");
+        Assert.Equal("delivered", delivered.Text("status"));
+        Assert.Equal("fulfilled", delivered.Text("fulfillmentStatus"));
+    }
+
+    [IntegrationFact]
     public async Task AssignSwitchLetsAMemberSeeEveryStopAndHandItToAnyDriver()
     {
         var farm = await factory.CreateFarmAsync("dispatch");
@@ -104,6 +122,7 @@ public sealed class DeliveryDispatchTests(ApiFactory factory)
             targetDeliveryDate = day,
             lines = new[] { new { productId, quantityOrdered = 4 } },
         }, HttpStatusCode.Created);
+        Assert.Equal("packed", order.Text("status"));
         return order.Id();
     }
 

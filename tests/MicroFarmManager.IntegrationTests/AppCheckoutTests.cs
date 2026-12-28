@@ -40,7 +40,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         var key = Guid.NewGuid();
         var placed = await client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, day, 4, "cod", key), HttpStatusCode.Created);
         Assert.Equal(460m, placed.GetProperty("total").GetDecimal());
-        Assert.Equal("confirmed", placed.Text("status"));
+        Assert.Equal("packed", placed.Text("status"));
         Assert.Equal("pending", placed.Text("paymentStatus"));
         Assert.Equal("cod", placed.Text("method"));
         Assert.Equal(JsonValueKind.Null, placed.GetProperty("payment").ValueKind);
@@ -125,7 +125,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         }, HttpStatusCode.BadRequest);
         var settled = await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", verify, HttpStatusCode.OK);
         Assert.Equal("paid", settled.Text("paymentStatus"));
-        Assert.Equal("confirmed", settled.Text("status"));
+        Assert.Equal("packed", settled.Text("status"));
         var open = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders?view=open");
         Assert.Contains(open.EnumerateArray(), row => row.GetProperty("id").GetGuid() == orderId);
         await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", verify, HttpStatusCode.OK);
@@ -271,7 +271,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
 
         Assert.Equal("awaiting_confirmation", await IntegrationDatabase.ScalarAsync<string>(
             "select status from public.customer_subscription_purchases where sales_order_id = @id", orderId));
-        Assert.Equal("confirmed", await IntegrationDatabase.ScalarAsync<string>(
+        Assert.Equal("packed", await IntegrationDatabase.ScalarAsync<string>(
             "select status::text from public.sales_orders where id = @id", orderId));
         var placeholderDay = await IntegrationDatabase.ScalarAsync<DateOnly>(
             "select target_delivery_date from public.sales_orders where id = @id", orderId);
@@ -359,10 +359,8 @@ public sealed class AppCheckoutTests(ApiFactory factory)
 
         foreach (var stopId in stopIds)
         {
-            await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{stopId}/status",
-                new { status = "in_preparation" }, HttpStatusCode.OK);
-            await shop.Farm.Client.PostExpectingAsync($"/api/v1/orders/{stopId}/status",
-                new { status = "packed" }, HttpStatusCode.OK);
+            Assert.Equal("packed", await IntegrationDatabase.ScalarAsync<string>(
+                "select status::text from public.sales_orders where id = @id", stopId));
             await shop.Farm.Client.PostExpectingAsync($"/api/v1/deliveries/{stopId}/deliver",
                 new { }, HttpStatusCode.NoContent);
         }
@@ -837,7 +835,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         await PostCapturedAsync(shop.Farm.OrganizationId, connected, razorpayOrderId, paid);
         Assert.Equal("awaiting_confirmation", await IntegrationDatabase.ScalarAsync<string>(
             "select status from public.branded_subscription_purchases where sales_order_id = @id", orderId));
-        Assert.Equal("confirmed", await IntegrationDatabase.ScalarAsync<string>(
+        Assert.Equal("packed", await IntegrationDatabase.ScalarAsync<string>(
             "select status::text from public.sales_orders where id = @id", orderId));
 
         var second = await client.PostExpectingAsync("/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid()), HttpStatusCode.Created);
