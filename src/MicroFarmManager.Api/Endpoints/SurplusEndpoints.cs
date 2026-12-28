@@ -31,7 +31,7 @@ public static class SurplusEndpoints
 
     public static IEndpointRouteBuilder MapSurplusEndpoints(this IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/surplus-lots").RequireAuthorization().RequireActiveMember();
+        var group = app.MapGroup("/api/v1/surplus-lots").RequireAuthorization().RequireActiveMember().RequireModule(Modules.Farm);
 
         group.MapGet("/", async (
             HttpContext http,

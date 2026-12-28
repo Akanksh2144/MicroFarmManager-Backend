@@ -32,6 +32,11 @@ public interface IPermissionChecker
     Task<bool> HasRoleAsync(string roleCode, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// True when the module (e.g. "farm") is on for the current tenant. False for non-members.
+    /// </summary>
+    Task<bool> IsModuleEnabledAsync(string moduleCode, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// The facilities the caller may work in, for filtering reads: every facility
     /// (all_facilities_access) or only the listed ones. Nothing for non-members.
     /// </summary>

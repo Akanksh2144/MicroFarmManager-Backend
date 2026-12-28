@@ -309,6 +309,7 @@ app.MapSupabaseSendSmsHookEndpoints();
 app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
+app.MapModuleEndpoints();
 app.MapCatalogEndpoints();
 app.MapProductEndpoints();
 app.MapStorefrontPanelEndpoints();

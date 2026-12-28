@@ -58,6 +58,14 @@ public static class OperationalAlertScanner
             stock = stock.Where(s => s.OrganizationId == org);
         }
 
+        // A brand that switched farming off can't open the batch an overdue harvest is about.
+        var farmingBrands = db.Database.SqlQuery<Guid>($"""
+            select o.id as "Value"
+            from public.organizations o
+            where 'farm' in (select private.organization_module_codes(o.id))
+            """);
+        batches = batches.Where(b => farmingBrands.Contains(b.OrganizationId));
+
         var overdueBatches = await batches
             .Where(b => (b.Status == BatchStatus.Growing || b.Status == BatchStatus.Harvesting)
                 && b.PlannedHarvestAt < harvestCutoff

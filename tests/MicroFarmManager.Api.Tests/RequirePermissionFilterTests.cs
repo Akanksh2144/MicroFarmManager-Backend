@@ -106,6 +106,40 @@ public sealed class RequirePermissionFilterTests
         Assert.True(nextCalled);
     }
 
+    [Fact]
+    public async Task ModuleFilterRefusesABrandWithTheModuleOff()
+    {
+        var filter = new RequireModuleFilter(Modules.Farm);
+        var (context, invocation) = CreateInvocation(new FakePermissionChecker());
+        var nextCalled = false;
+
+        var result = await filter.InvokeAsync(invocation, _ =>
+        {
+            nextCalled = true;
+            return ValueTask.FromResult<object?>(Results.Ok());
+        });
+
+        Assert.False(nextCalled);
+        await Assert.IsAssignableFrom<IResult>(result).ExecuteAsync(context);
+        Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
+    }
+
+    [Fact]
+    public async Task ModuleFilterPassesABrandWithTheModuleOn()
+    {
+        var filter = new RequireModuleFilter(Modules.Farm);
+        var (_, invocation) = CreateInvocation(new FakePermissionChecker { EnabledModules = [Modules.Farm] });
+        var nextCalled = false;
+
+        await filter.InvokeAsync(invocation, _ =>
+        {
+            nextCalled = true;
+            return ValueTask.FromResult<object?>(Results.Ok());
+        });
+
+        Assert.True(nextCalled);
+    }
+
     private static (DefaultHttpContext Context, EndpointFilterInvocationContext Invocation) CreateInvocation(
         IPermissionChecker checker)
     {
@@ -124,6 +158,11 @@ public sealed class RequirePermissionFilterTests
         public IReadOnlyCollection<string> RequestedCodes { get; private set; } = [];
 
         public bool IsMember { get; init; } = true;
+
+        public string[] EnabledModules { get; init; } = [];
+
+        public Task<bool> IsModuleEnabledAsync(string moduleCode, CancellationToken cancellationToken = default) =>
+            Task.FromResult(EnabledModules.Contains(moduleCode));
 
         public Task<bool> IsActiveMemberAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(IsMember);

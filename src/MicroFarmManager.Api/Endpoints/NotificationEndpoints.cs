@@ -13,9 +13,11 @@ public static class NotificationEndpoints
 {
     private const int ScanLimit = 200;
 
+    // An overdue harvest is about a batch, which nobody can open while farming is switched off.
     private const string ScopedAlerts = """
         a.organization_id = @org_id
         and (@all_facilities or a.facility_id is null or a.facility_id = any(@facility_ids))
+        and (a.alert_type <> 'harvest_overdue' or 'farm' in (select private.organization_module_codes(@org_id)))
         """;
 
     private const string RecentAlerts = "a.created_at >= now() - interval '30 days'";

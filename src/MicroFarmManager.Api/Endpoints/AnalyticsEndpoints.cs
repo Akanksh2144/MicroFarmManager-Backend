@@ -282,6 +282,7 @@ public static class AnalyticsEndpoints
             });
         })
         .WithName("GetProductionAnalytics")
+        .RequireModule(Modules.Farm)
         .RequirePermission("analytics:production_view", "analytics:view");
 
         group.MapGet("/financial", async (

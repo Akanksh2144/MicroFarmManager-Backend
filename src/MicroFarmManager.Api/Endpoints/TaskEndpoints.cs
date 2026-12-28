@@ -56,6 +56,13 @@ public static class TaskEndpoints
 
             var query = db.Tasks.AsNoTracking();
 
+            // With farming switched off nobody can open a batch, so its steps stay out of the list.
+            var farming = await permissions.IsModuleEnabledAsync(Modules.Farm, cancellationToken).ConfigureAwait(false);
+            if (!farming)
+            {
+                query = query.Where(t => t.BatchId == null);
+            }
+
             if (facilityId.HasValue)
             {
                 query = query.Where(t => t.FacilityId == facilityId.Value);
@@ -126,7 +133,7 @@ public static class TaskEndpoints
             }
 
             // Synthesized batch steps are unassigned, so only callers who see every task get them.
-            if (synthesizeFromBatches != false && canViewAll && statusFilter is null or OperationalTaskStatus.Pending
+            if (farming && synthesizeFromBatches != false && canViewAll && statusFilter is null or OperationalTaskStatus.Pending
                 && (categoryFilter is not { } onlyCategory || BatchAdvancingCategories.Contains(onlyCategory)))
             {
                 var batchQuery = db.Batches.AsNoTracking()
@@ -501,6 +508,7 @@ public static class TaskEndpoints
             return Results.Ok(grouped);
         })
         .WithName("GetSeedPrep")
+        .RequireModule(Modules.Farm)
         .RequirePermission("tasks:view", "production:batch_view");
 
         group.MapPost("/", async (

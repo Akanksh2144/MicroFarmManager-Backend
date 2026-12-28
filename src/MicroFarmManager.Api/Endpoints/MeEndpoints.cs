@@ -189,6 +189,7 @@ public static class MeEndpoints
         Guid? activeOrganizationId = null;
         Guid? activeMembershipId = null;
         List<string> permissions = [];
+        List<string> modules = [];
         await using (var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -202,6 +203,7 @@ public static class MeEndpoints
                 activeOrganizationId = reader.IsDBNull(0) ? null : reader.GetGuid(0);
                 activeMembershipId = reader.IsDBNull(1) ? null : reader.GetGuid(1);
                 permissions = [.. reader.GetFieldValue<string[]>(2)];
+                modules = [.. reader.GetFieldValue<string[]>(3)];
             }
         }
 
@@ -216,6 +218,7 @@ public static class MeEndpoints
             activeMembership?.MembershipId,
             activeMembership?.Roles ?? [],
             permissions,
+            modules,
             RequiresOnboarding: !memberships.Any(m => m.Status == "active"),
             TokenRefreshRequired: effectiveOrganizationId is not null && tokenFarmId != effectiveOrganizationId));
     }
@@ -263,7 +266,7 @@ public static class MeEndpoints
             where user_id = @user_id
         ),
         active as (
-            select m.id
+            select m.id, m.organization_id
             from public.organization_memberships m
             where m.user_id = @user_id and m.status = 'active'
             order by (m.id = (select membership_id from selection)) is true desc, m.created_at, m.id
@@ -274,6 +277,9 @@ public static class MeEndpoints
             a.id,
             case when a.id is null then '{}'::text[]
                  else array(select code::text from private.membership_permission_codes(a.id) as code order by 1)
+            end,
+            case when a.id is null then '{}'::text[]
+                 else array(select code from private.organization_module_codes(a.organization_id) as code order by 1)
             end
         from (select 1) as one
         left join active a on true;
@@ -402,6 +408,7 @@ public sealed record SessionResponse(
     Guid? ActiveMembershipId,
     IReadOnlyList<string> AppRoles,
     IReadOnlyList<string> Permissions,
+    IReadOnlyList<string> Modules,
     bool RequiresOnboarding,
     bool TokenRefreshRequired);
 

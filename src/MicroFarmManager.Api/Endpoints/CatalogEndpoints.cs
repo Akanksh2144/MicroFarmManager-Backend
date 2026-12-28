@@ -688,7 +688,7 @@ public static class CatalogEndpoints
 
     private static void MapCrops(IEndpointRouteBuilder app)
     {
-        var group = app.MapGroup("/api/v1/crops").RequireAuthorization().RequireActiveMember();
+        var group = app.MapGroup("/api/v1/crops").RequireAuthorization().RequireActiveMember().RequireModule(Modules.Farm);
 
         group.MapGet("/", async (
             [FromServices] MicroFarmDbContext db,

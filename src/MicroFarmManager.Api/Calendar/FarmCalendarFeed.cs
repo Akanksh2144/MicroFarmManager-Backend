@@ -41,11 +41,12 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
 
     public async Task<Sections> SectionsAsync(CancellationToken cancellationToken)
     {
-        var batches = await farm.CanAsync(ReadAccess.Batches, cancellationToken);
+        var farming = await farm.HasModuleAsync(Modules.Farm, cancellationToken);
+        var batches = farming && await farm.CanAsync(ReadAccess.Batches, cancellationToken);
         return new Sections(
             batches,
             batches,
-            await farm.CanAsync(SuggestionAccess, cancellationToken),
+            farming && await farm.CanAsync(SuggestionAccess, cancellationToken),
             await farm.CanAsync(ReadAccess.Tasks, cancellationToken),
             await farm.CanAsync(DeliveryStopAccess, cancellationToken),
             await farm.CanAsync(DeliverySummaryAccess, cancellationToken) && await farm.CanAsync(ReadAccess.Orders, cancellationToken));
@@ -210,6 +211,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
 
     private async Task<IEnumerable<CalendarEvent>> TasksAsync(Guid userId, DateOnly from, DateOnly to, CancellationToken cancellationToken)
     {
+        var farming = await farm.HasModuleAsync(Modules.Farm, cancellationToken);
         var rows = await farm.QueryAsync(
             $"""
             select t.id, t.task_number, t.title, t.description, t.priority::text, t.status::text, t.due_date,
@@ -219,6 +221,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
             left join public.batches b on b.id = t.batch_id
             where t.organization_id = @org
               and t.assigned_to_user_id = @me
+              and (@farming or t.batch_id is null)
               and (t.facility_id is null or {McpFarm.InScope("t.facility_id")})
               and t.status <> 'cancelled'
               and coalesce((t.scheduled_start_at at time zone coalesce(f.timezone, 'UTC'))::date, t.due_date) between @from and @to
@@ -228,6 +231,7 @@ public sealed class FarmCalendarFeed(McpFarm farm, IProductionPlanningService pl
             p =>
             {
                 p.AddWithValue("me", NpgsqlDbType.Uuid, userId);
+                p.AddWithValue("farming", NpgsqlDbType.Boolean, farming);
                 p.AddWithValue("from", NpgsqlDbType.Date, from);
                 p.AddWithValue("to", NpgsqlDbType.Date, to);
             },
