@@ -833,11 +833,13 @@ public static partial class OnboardingCompletionRules
 
     /// <summary>
     /// "+919876543210" from any usual way of typing it (spaces, a leading 0 or +91), or null when it
-    /// isn't a phone number. An Indian number needs all ten digits.
+    /// isn't a phone number. Another country's number needs its + and code, so an Indian number with
+    /// a digit missing isn't taken for one.
     /// </summary>
     public static string? NormalizeWhatsappNumber(string? number) =>
         TatsoiWhatsApp.NormalizePhone(number) is { } phone
-        && (!phone.StartsWith("+91", StringComparison.Ordinal) || IndianMobile().IsMatch(phone))
+        && (IndianMobile().IsMatch(phone)
+            || (number!.TrimStart().StartsWith('+') && !phone.StartsWith("+91", StringComparison.Ordinal)))
             ? phone
             : null;
 

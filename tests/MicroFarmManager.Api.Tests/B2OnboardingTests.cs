@@ -105,6 +105,8 @@ public sealed class B2OnboardingTests
     [InlineData("91 98765 43210", "+919876543210")]
     [InlineData("+44 7700 900461", "+447700900461")]
     [InlineData("+91 98765 4321", null)]
+    [InlineData("98765 4321", null)]
+    [InlineData("44 7700 900461", null)]
     [InlineData("+91 12345 67890", null)]
     [InlineData("call me", null)]
     [InlineData(" ", null)]
