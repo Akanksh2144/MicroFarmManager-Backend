@@ -2,6 +2,7 @@ name: Deploy commerce API
 
 # Builds the commerce branch and updates only the commerce-api service. Sign-in to AWS is
 # keyless, and the role it uses cannot reach the live farm's service, images or settings.
+# This repo's logs are public, so the AWS account number is hidden from them.
 # The server costs money while it runs, so one that was off is switched off again at the end.
 
 on:
@@ -25,14 +26,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      ROLE_ARN: ${{ vars.COMMERCE_AWS_ROLE_ARN }}
+      ROLE_ARN: ${{ secrets.COMMERCE_AWS_ROLE_ARN }}
       AWS_REGION: ap-south-1
     steps:
       - name: Check the setup
         id: target
         run: |
           if [ -z "$ROLE_ARN" ]; then
-            echo "::warning::Nothing was deployed. Finish docs/commerce-setup.md, then add the COMMERCE_AWS_ROLE_ARN variable."
+            echo "::warning::Nothing was deployed. Finish docs/commerce-setup.md, then add the COMMERCE_AWS_ROLE_ARN secret."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
@@ -46,6 +47,7 @@ jobs:
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
 
       - uses: aws-actions/amazon-ecr-login@v2
         if: steps.target.outputs.ready == 'true'

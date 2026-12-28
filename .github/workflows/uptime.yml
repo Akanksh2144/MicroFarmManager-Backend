@@ -29,13 +29,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      ROLE_ARN: ${{ vars.COMMERCE_AWS_ROLE_ARN }}
+      ROLE_ARN: ${{ secrets.COMMERCE_AWS_ROLE_ARN }}
       AWS_REGION: ap-south-1
     steps:
       - name: Check the setup
         run: |
           if [ -z "$ROLE_ARN" ]; then
-            echo "::error::There is no commerce server yet. Finish docs/commerce-setup.md, then add the COMMERCE_AWS_ROLE_ARN variable."
+            echo "::error::There is no commerce server yet. Finish docs/commerce-setup.md, then add the COMMERCE_AWS_ROLE_ARN secret."
             exit 1
           fi
 
@@ -43,6 +43,7 @@ jobs:
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
 
       - name: Turn the server ${{ inputs.power }}
         env:
