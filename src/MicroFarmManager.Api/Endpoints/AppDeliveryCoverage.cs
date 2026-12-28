@@ -28,6 +28,18 @@ internal static class AppDeliveryCoverage
     public const string NoDeliveryAreas = "no_delivery_areas";
     public const string DeliveryDayNotAvailable = "delivery_day_not_available";
 
+    /// <summary>A true or false expression: @org_id has an active delivery area that covers somewhere.</summary>
+    public const string HasAreaSql = """
+        exists (
+            select 1
+            from public.delivery_zones z
+            where z.organization_id = @org_id and z.is_active
+              and (exists (select 1 from public.delivery_zone_postal_codes p
+                           where p.zone_id = z.id and p.organization_id = z.organization_id)
+                or exists (select 1 from public.delivery_zone_cities c
+                           where c.zone_id = z.id and c.organization_id = z.organization_id)))
+        """;
+
     /// <param name="Zone">The covering area; null when the farm does not deliver there.</param>
     /// <param name="Reason">Why not, when <paramref name="Zone"/> is null.</param>
     public sealed record Result(CoveringZone? Zone, string? Reason);
@@ -83,16 +95,7 @@ internal static class AppDeliveryCoverage
             }
         }
 
-        await using var any = new NpgsqlCommand("""
-            select exists (
-                select 1
-                from public.delivery_zones z
-                where z.organization_id = @org_id and z.is_active
-                  and (exists (select 1 from public.delivery_zone_postal_codes p
-                               where p.zone_id = z.id and p.organization_id = z.organization_id)
-                    or exists (select 1 from public.delivery_zone_cities c
-                               where c.zone_id = z.id and c.organization_id = z.organization_id)))
-            """, conn, tx);
+        await using var any = new NpgsqlCommand($"select {HasAreaSql}", conn, tx);
         any.Parameters.AddWithValue("org_id", organizationId);
         return new Result(null, await any.ExecuteScalarAsync(cancellationToken) is true ? PincodeNotCovered : NoDeliveryAreas);
     }

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
 
@@ -8,21 +9,21 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class BillingSubscriptionTests(ApiFactory factory)
 {
     [IntegrationFact]
-    public async Task NewFarmGetsTheCommercialTrial()
+    public async Task NewBrandStartsOnTheCommercePlanWithoutATrial()
     {
-        var farm = await factory.CreateFarmAsync("billing-trial");
+        var brand = await factory.CreateBrandAsync("billing-new");
 
-        var billing = await farm.Client.GetExpectingOkAsync("/api/v1/billing/subscription");
+        var billing = await brand.Client.GetExpectingOkAsync("/api/v1/billing/subscription");
 
-        Assert.Equal("commercial", billing.Text("planCode"));
-        Assert.Equal("trialing", billing.Text("status"));
-        Assert.True(DateTimeOffset.Parse(billing.Text("trialEndsAt")) > DateTimeOffset.UtcNow.AddDays(20));
+        Assert.Equal("commerce", billing.Text("planCode"));
+        Assert.Equal("active", billing.Text("status"));
+        Assert.Equal(JsonValueKind.Null, billing.GetProperty("trialEndsAt").ValueKind);
     }
 
     [IntegrationFact]
     public async Task ExpiredTrialReadsAsFree()
     {
-        var farm = await factory.CreateFarmAsync("billing-expired");
+        var farm = await CreateTrialFarmAsync("billing-expired");
         await IntegrationDatabase.ExecuteAsync("""
             update public.subscriptions
             set trial_ends_at = now() - interval '1 day'
@@ -38,8 +39,8 @@ public sealed class BillingSubscriptionTests(ApiFactory factory)
     [IntegrationFact]
     public async Task OtherFarmsCannotReadThisSubscription()
     {
-        var farm = await factory.CreateFarmAsync("billing-home");
-        var other = await factory.CreateFarmAsync("billing-other");
+        var farm = await CreateTrialFarmAsync("billing-home");
+        var other = await CreateTrialFarmAsync("billing-other");
 
         var home = await farm.Client.GetExpectingOkAsync("/api/v1/billing/subscription");
         var theirs = await other.Client.GetExpectingOkAsync("/api/v1/billing/subscription");
@@ -74,7 +75,7 @@ public sealed class BillingSubscriptionTests(ApiFactory factory)
     [IntegrationFact]
     public async Task TrialFarmCanHoldACouponUntilTheyAddACard()
     {
-        var farm = await factory.CreateFarmAsync("billing-coupon");
+        var farm = await CreateTrialFarmAsync("billing-coupon");
 
         var applied = await farm.Client.PostExpectingAsync("/api/v1/billing/coupon", new { code = "PILOT-COMM-12" }, HttpStatusCode.OK);
 
@@ -87,7 +88,7 @@ public sealed class BillingSubscriptionTests(ApiFactory factory)
     [IntegrationFact]
     public async Task UnknownCouponIsRejected()
     {
-        var farm = await factory.CreateFarmAsync("billing-bad-coupon");
+        var farm = await CreateTrialFarmAsync("billing-bad-coupon");
 
         await farm.Client.PostExpectingAsync("/api/v1/billing/coupon", new { code = "INVALID" }, HttpStatusCode.BadRequest);
     }
@@ -95,7 +96,7 @@ public sealed class BillingSubscriptionTests(ApiFactory factory)
     [IntegrationFact]
     public async Task CancelingFarmCannotApplyACoupon()
     {
-        var farm = await factory.CreateFarmAsync("billing-coupon-cancel");
+        var farm = await CreateTrialFarmAsync("billing-coupon-cancel");
         await IntegrationDatabase.ExecuteAsync("""
             update public.subscriptions
             set cancel_at_period_end = true
@@ -108,7 +109,7 @@ public sealed class BillingSubscriptionTests(ApiFactory factory)
     [IntegrationFact]
     public async Task ExpiredTrialCannotApplyACoupon()
     {
-        var farm = await factory.CreateFarmAsync("billing-coupon-free");
+        var farm = await CreateTrialFarmAsync("billing-coupon-free");
         await IntegrationDatabase.ExecuteAsync("""
             update public.subscriptions
             set trial_ends_at = now() - interval '1 day'
@@ -116,5 +117,18 @@ public sealed class BillingSubscriptionTests(ApiFactory factory)
             """, ("id", farm.OrganizationId));
 
         await farm.Client.PostExpectingAsync("/api/v1/billing/coupon", new { code = "PILOT-COMM-12" }, HttpStatusCode.BadRequest);
+    }
+
+    /// <summary>A farm on a trial of the old monthly plan, which new brands no longer get.</summary>
+    private async Task<TestFarm> CreateTrialFarmAsync(string label)
+    {
+        var farm = await factory.CreateFarmAsync(label);
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.subscriptions s
+            set plan_id = p.id, status = 'trialing', trial_starts_at = now(), trial_ends_at = now() + interval '30 days'
+            from public.plans p
+            where p.code = 'commercial' and s.organization_id = @id
+            """, ("id", farm.OrganizationId));
+        return farm;
     }
 }

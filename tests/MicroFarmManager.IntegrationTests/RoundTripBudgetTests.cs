@@ -76,6 +76,7 @@ public sealed class RoundTripBudgetTests(ApiFactory factory, ITestOutputHelper o
             (farm.Client, "/api/v1/inventory/items", 3),
             (farm.Client, "/api/v1/me", 1),
             (preTenant, "/api/v1/me", 1),
+            (farm.Client, "/api/v1/organization/setup-list", 2),
             (farm.Client, "/api/v1/batches", 3),
             (farm.Client, "/api/v1/batches?status=growing", 3),
         ];

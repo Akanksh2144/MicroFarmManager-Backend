@@ -57,7 +57,7 @@ The server costs money only while it is on, so it stays off between tests. It al
 
 1. In GitHub, open the **MicroFarmManager-Backend** repo, then **Actions**, **Uptime check**. GitHub takes that name from `main`. On the `commerce` branch it is the switch.
 2. Click **Run workflow**, choose the branch `commerce`, choose **on** or **off**, and click the green **Run workflow**.
-3. Wait for the run to turn green, which takes a few minutes for **on**. `https://commerce-api.microfarmmanager.com/health` then says `healthy`.
+3. Wait for the run to turn green, which takes about 4 minutes for **on**. `https://commerce-api.microfarmmanager.com/health` then says `healthy`.
 
 Before a real brand starts, the server has to stay on, about 7 US dollars a month. Remove `NightlyOff` and `NightlyOffRole` from `stack.yml`, run `setup.sh` again, then turn the server on.
 
@@ -97,7 +97,7 @@ Turn the commerce server on first, as in step 3.
 1. `https://www.microfarmmanager.com` and `https://api.microfarmmanager.com/health` still work.
 2. In GitHub, the live **Deploy migrations** and **Deploy web** workflows have no new runs on `main`.
 3. Your live farm login does **not** work on the commerce address. That is correct: create a new one with email and password. Google and Apple sign-in aren't set up on this copy.
-4. Use an email address that belongs to someone in the new Supabase organization. Until this copy has its own email sender, Supabase delivers sign-up emails only to them, and at most two an hour.
+4. Use an email address that belongs to someone in the new Supabase organization. Until this copy has its own email sender, Supabase delivers sign-up emails only to them, and at most two an hour. To test with other addresses, turn **Confirm email** off under **Authentication, Sign In / Providers, Email**. Before a real brand signs up, set up an email sender and turn it back on.
 
 ## Left empty on purpose
 

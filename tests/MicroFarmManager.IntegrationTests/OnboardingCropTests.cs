@@ -18,11 +18,10 @@ public sealed class OnboardingCropTests(ApiFactory factory)
             farm = new { name = "Crop Farm", handle = "", timezone = "Asia/Kolkata", countryCode = "IN", units = "metric", city = "" },
             crops = new
             {
-                types = new[] { "microgreens", "herbs" },
                 selected = new Dictionary<string, string[]> { ["microgreens"] = ["amaranth"] },
                 custom = new Dictionary<string, string[]> { ["herbs"] = ["Lemon Balm"] },
             },
-            personalize = new { setup = (string?)null, weekly = new Dictionary<string, int>(), channels = Array.Empty<string>(), referral = (string?)null, skipped = true },
+            sells = new[] { "growing" },
         }, HttpStatusCode.OK);
 
         const string cropSql = """

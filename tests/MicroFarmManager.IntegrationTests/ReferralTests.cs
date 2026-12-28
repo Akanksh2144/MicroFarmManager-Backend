@@ -6,9 +6,20 @@ using Xunit;
 
 namespace MicroFarmManager.IntegrationTests;
 
+/// <summary>
+/// Referrals and trials are off for new brands, so these switch them on for each test and off again
+/// after it. BrandSignupTests covers a code sent while they're off.
+/// </summary>
 [Collection(ApiCollection.Name)]
-public sealed class ReferralTests(ApiFactory factory)
+public sealed class ReferralTests(ApiFactory factory) : IAsyncLifetime
 {
+    public Task InitializeAsync() => SwitchAsync(true);
+
+    public Task DisposeAsync() => SwitchAsync(false);
+
+    private static Task SwitchAsync(bool on) => IntegrationDatabase.ExecuteAsync(
+        "update public.platform_settings set referral_enabled = @on, trial_enabled = @on where id = 1", ("on", on));
+
     [IntegrationFact]
     public async Task SummaryReturnsAStableCodeAndShareLink()
     {
