@@ -39,11 +39,13 @@ The Free plan pauses after a week without use. Before a real brand starts, move 
 ## 3. Server (AWS)
 
 1. Sign in to AWS, switch to **Asia Pacific (Mumbai)** and open **CloudShell**.
-2. Download [stack.yml](../infra/commerce/stack.yml) and [setup.sh](../infra/commerce/setup.sh), upload both in CloudShell (Actions, Upload file), then run:
+2. Paste this in CloudShell and press Enter. It fetches [setup.sh](../infra/commerce/setup.sh) and [stack.yml](../infra/commerce/stack.yml) and starts the setup:
 
    ```bash
-   bash setup.sh
+   curl -fsSO "https://raw.githubusercontent.com/Akanksh2144/MicroFarmManager-Backend/commerce/infra/commerce/{setup.sh,stack.yml}" && bash setup.sh
    ```
+
+   Before the first backend pull request is merged, write `commerce-setup` instead of `commerce` in that address. If this repo is private, upload both files in CloudShell (Actions, Upload file) and run `bash setup.sh`.
 
 3. It shows what it will create and the expected cost, about 7 US dollars a month, and waits for you to type `yes`. Then it asks for the pooler host and password from step 1 and the token from step 2. If it stops, it says why, and running it again is safe.
 4. In GitHub, open the **MicroFarmManager-Backend** repo: Settings, Secrets and variables, Actions, **Variables** tab. Add `COMMERCE_AWS_ROLE_ARN` with the value the script prints.
@@ -71,7 +73,8 @@ After changing `stack.yml`, run `setup.sh` again, because a stack change switche
 
 3. Under Settings, Domains, add `commerce.microfarmmanager.com`, then add the DNS record Vercel shows in Cloudflare with the proxy **off** (grey cloud).
 4. Copy the **Project ID** from Settings, General. In GitHub, open the **MicroFarmManager** repo: Settings, Secrets and variables, Actions, **Variables** tab. Add it as `COMMERCE_VERCEL_PROJECT_ID`.
-5. Merge the web pull requests that go into `commerce`, lowest number first. After each one, **Deploy commerce web** must turn green.
+5. Give the deploys their own key. In Vercel, open **Account Settings, Tokens**, name it `commerce-deploy`, and under **Scope** choose your team, then `microfarm-commerce`. Create it and copy it at once, because Vercel shows it only then. In the **MicroFarmManager** repo, add it as the **secret** `COMMERCE_VERCEL_TOKEN`. Leave `VERCEL_TOKEN` alone: that is the live farm, and it can't reach this project.
+6. Merge the web pull requests that go into `commerce`, lowest number first. After each one, **Deploy commerce web** must turn green.
 
 Preview pages load, but the API only accepts calls from the main commerce address, so test anything that saves data there.
 
