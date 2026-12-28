@@ -53,12 +53,13 @@ SUBNETS=$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=$VPC" Name=map-
 cat <<TEXT
 
 This creates, for commerce only:
-  - one small server (0.25 CPU, 1 GB, Fargate Spot), starting switched off
-  - a private image store, a log, and two roles limited to commerce
+  - one small server (0.25 CPU, 1 GB, Fargate Spot), switched off until it is needed
+  - a switch-off at 1 am India time every night, in case the server was left on
+  - a private image store, a log, and three roles limited to commerce
   - three encrypted settings under $PREFIX/
 
-Expected cost once running: about 7 US dollars a month (roughly 3.50 for the server and
-3.65 for its internet address), plus a little for logs and image storage. Spot prices move.
+Expected cost: about 1 US cent (1 rupee) for each hour the server is on, and a few cents a
+month to store its files. Left on all month it would be about 7 US dollars. Prices move.
 The live farm's server, settings and images are not changed.
 
 TEXT

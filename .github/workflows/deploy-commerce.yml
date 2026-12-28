@@ -2,6 +2,7 @@ name: Deploy commerce API
 
 # Builds the commerce branch and updates only the commerce-api service. Sign-in to AWS is
 # keyless, and the role it uses cannot reach the live farm's service, images or settings.
+# The server costs money while it runs, so one that was off is switched off again at the end.
 
 on:
   push:
@@ -13,9 +14,10 @@ permissions:
   contents: read
   id-token: write
 
+# Shared with the on/off switch in uptime.yml. "max" lets both wait instead of replacing each other.
 concurrency:
   group: deploy-commerce-api
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   deploy:
@@ -60,6 +62,14 @@ jobs:
           docker push "$uri"
           echo "uri=$uri" >> "$GITHUB_OUTPUT"
 
+      - name: See whether the server is on
+        if: steps.target.outputs.ready == 'true'
+        id: before
+        run: |
+          copies=$(aws ecs describe-services --cluster commerce --services commerce-api \
+            --query 'services[0].desiredCount' --output text)
+          if [ "$copies" = 0 ]; then echo "was=off" >> "$GITHUB_OUTPUT"; fi
+
       - name: Update the service
         if: steps.target.outputs.ready == 'true'
         env:
@@ -93,3 +103,7 @@ jobs:
           done
           echo "::error::commerce-api did not report healthy."
           exit 1
+
+      - name: Switch the server off again
+        if: always() && steps.before.outputs.was == 'off'
+        run: aws ecs update-service --cluster commerce --service commerce-api --desired-count 0 > /dev/null
