@@ -70,6 +70,7 @@ if wants ConnectionStrings__Postgres; then
   DB_HOST=${DB_HOST##*@}       # The whole address works too: keep only the host.
   DB_HOST=${DB_HOST%%[:/]*}
   [[ $DB_HOST =~ ^[a-z0-9.-]+\.pooler\.supabase\.com$ ]] || stop "that isn't a Supabase pooler host."
+  [[ $DB_HOST == *"-$REGION.pooler.supabase.com" ]] || stop "that database isn't in Mumbai ($REGION), where this server runs. A region can't be changed later, so create the Supabase project again in South Asia (Mumbai)."
   ask_secret "Password you set for mfm_api"
   [[ $REPLY =~ ^[A-Za-z0-9_-]{24,}$ ]] || stop "use a password of 24 or more letters, digits, - or _."
   # A wrong password would otherwise only show up as a server that never starts.
