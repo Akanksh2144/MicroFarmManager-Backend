@@ -14,14 +14,18 @@ The commerce OS runs apart from the live farm: its own database, server, web pro
 3. Open **Connect** and copy the **Session pooler** address (port 5432). Replace `[YOUR-DATABASE-PASSWORD]`, brackets included, with your password.
 4. In GitHub, open the **MicroFarmManager-DB** repo: Settings, Secrets and variables, Actions, **New repository secret**. Name it `COMMERCE_SUPABASE_DB_URL` and paste the address. Leave `SUPABASE_DB_URL` alone: that is the live farm.
 5. Merge the database pull requests that go into `commerce`, lowest number first. After each one, the **Deploy commerce migrations** run must turn green. It is green with a "Nothing was deployed" warning if the address wasn't saved yet: save it, open that run and choose **Re-run all jobs**.
-6. In Supabase, open the **SQL Editor** and run this with a new password of 24 or more letters and digits. Save the password for step 3.
+6. In Supabase, open the **SQL Editor**, paste this and click **Run**. It gives the server its own password and shows it. Copy the password and save it for step 3. Running it again makes a new password and stops the old one.
 
    ```sql
-   alter role mfm_api with password 'YOUR_NEW_PASSWORD';
+   select set_config('setup.password', replace(gen_random_uuid()::text, '-', ''), true);
+   do $$ begin
+     execute format('alter role mfm_api with password %L', current_setting('setup.password'));
+   end $$;
+   select current_setting('setup.password') as password;
    ```
 
-7. Under **Authentication, Hooks**, add the **Custom Access Token** hook. Choose the Postgres type and the function `public.custom_access_token_hook`. Without it, sign-in works but the API can't tell which brand you belong to.
-8. Under **Authentication, URL Configuration**, set the Site URL to `https://commerce.microfarmmanager.com` and add the redirect URL `https://commerce.microfarmmanager.com/**`.
+7. Under **Authentication, Auth Hooks**, click **Add hook** and choose **Customize Access Token (JWT) Claims hook**. Keep the type **Postgres** and the schema `public`, choose the function `custom_access_token_hook`, and click **Create hook**. Without it, sign-in works but the API can't tell which brand you belong to.
+8. Under **Authentication, URL Configuration**, set the Site URL to `https://commerce.microfarmmanager.com` and save. Then click **Add URL**, enter `https://commerce.microfarmmanager.com/**` and save.
 
 The Free plan pauses after a week without use. Before a real brand starts, move this organization to the Pro plan, 25 US dollars a month.
 
@@ -56,7 +60,7 @@ After changing `stack.yml`, run `setup.sh` again, because a stack change switche
    ```
 
    Don't connect the project to GitHub: the workflow deploys it.
-2. In Vercel, open the project, then Settings, Environment Variables. Add these for Production and Preview:
+2. In Vercel, open the project, then Settings, Environment Variables. Add these for Production and Preview. Supabase shows the first two, ready to copy, under **Connect, Framework**:
 
    | Name | Value |
    |---|---|
