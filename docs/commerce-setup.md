@@ -10,8 +10,8 @@ The commerce OS runs apart from the live farm: its own database, server, web pro
 ## 1. Database (Supabase)
 
 1. Supabase lets one person run two free projects at a time, across all their organizations. If you already have two, first pause one you don't use: open it, then **Project Settings, General, Pause project**. Never pause the live farm.
-2. Create a new **organization** on the Free plan, then a project in it named `commerce`, region **Mumbai (ap-south-1)**. Use a password made only of letters and digits, and save it. A separate organization keeps this copy's usage from counting against the live farm.
-3. Open **Connect** and copy the **Session pooler** address (port 5432). Put your password in it.
+2. Create a new **organization** on the Free plan, then a project in it named `commerce`, region **Mumbai (ap-south-1)**. Use a password made only of letters and digits, and save it. Keep **Enable Data API** on and leave the other options as they are. A separate organization keeps this copy's usage from counting against the live farm.
+3. Open **Connect** and copy the **Session pooler** address (port 5432). Replace `[YOUR-DATABASE-PASSWORD]`, brackets included, with your password.
 4. In GitHub, open the **MicroFarmManager-DB** repo: Settings, Secrets and variables, Actions, **New repository secret**. Name it `COMMERCE_SUPABASE_DB_URL` and paste the address. Leave `SUPABASE_DB_URL` alone: that is the live farm.
 5. Merge the database pull requests that go into `commerce`, lowest number first. After each one, the **Deploy commerce migrations** run must turn green.
 6. In Supabase, open the **SQL Editor** and run this with a new password of 24 or more letters and digits. Save the password for step 3.
