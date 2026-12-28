@@ -280,5 +280,5 @@ Resources:
 
 Outputs:
   DeployRoleArn:
-    Description: Save this as the COMMERCE_AWS_ROLE_ARN variable in the backend repository.
+    Description: Save this as the COMMERCE_AWS_ROLE_ARN secret in the backend repository.
     Value: !GetAtt DeployRole.Arn

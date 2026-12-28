@@ -126,5 +126,5 @@ if ! aws cloudformation deploy --stack-name "$STACK" --template-file stack.yml \
 fi
 
 echo
-echo "Done. Save this in the backend repo on GitHub as the variable COMMERCE_AWS_ROLE_ARN:"
+echo "Done. Save this in the backend repo on GitHub as the secret COMMERCE_AWS_ROLE_ARN:"
 aws cloudformation describe-stacks --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='DeployRoleArn'].OutputValue" --output text
