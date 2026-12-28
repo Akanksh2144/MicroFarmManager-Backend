@@ -27,7 +27,7 @@ The commerce OS runs apart from the live farm: its own database, server, web pro
 7. Under **Authentication, Auth Hooks**, click **Add hook** and choose **Customize Access Token (JWT) Claims hook**. Keep the type **Postgres** and the schema `public`, choose the function `custom_access_token_hook`, and click **Create hook**. Without it, sign-in works but the API can't tell which brand you belong to.
 8. Under **Authentication, URL Configuration**, set the Site URL to `https://commerce.microfarmmanager.com` and save. Then click **Add URL**, enter `https://commerce.microfarmmanager.com/**` and save.
 
-The Free plan pauses after a week without use. Before a real brand starts, move this organization to the Pro plan, 25 US dollars a month.
+Supabase pauses a free database after about a week with little use, and emails you first. To bring it back, open the project and click **Resume project**. You have a year to do that. Before a real brand starts, move this organization to the Pro plan, 25 US dollars a month.
 
 ## 2. Address for the API (Cloudflare)
 
@@ -47,11 +47,23 @@ The Free plan pauses after a week without use. Before a real brand starts, move 
 
    Before the first backend pull request is merged, write `commerce-setup` instead of `commerce` in that address. If this repo is private, upload both files in CloudShell (Actions, Upload file) and run `bash setup.sh`.
 
-3. It shows what it will create and the expected cost, about 7 US dollars a month, and waits for you to type `yes`. Then it asks for the pooler host and password from step 1 and the token from step 2. If it stops, it says why, and running it again is safe.
+3. It shows what it will create and the expected cost, about 1 rupee for each hour the server is on, and waits for you to type `yes`. Then it asks for the pooler host and password from step 1 and the token from step 2. If it stops, it says why, and running it again is safe.
 4. In GitHub, open the **MicroFarmManager-Backend** repo: Settings, Secrets and variables, Actions, **Variables** tab. Add `COMMERCE_AWS_ROLE_ARN` with the value the script prints.
-5. Merge the backend pull requests that go into `commerce`, lowest number first. After each one, **Deploy commerce API** must turn green, and `https://commerce-api.microfarmmanager.com/health` must say `healthy`.
+5. Merge the backend pull requests that go into `commerce`, lowest number first. After each one, **Deploy commerce API** must turn green. It starts the new version, checks that it answers, then turns the server off again if it was off before.
 
-After changing `stack.yml`, run `setup.sh` again, because a stack change switches the server off until the next deploy. Then, in GitHub, open Actions, **Deploy commerce API**, its latest run, and choose **Re-run all jobs**. There is no **Run workflow** button, because GitHub shows it only for workflows that are also on `main`.
+### Turning the server on and off
+
+The server costs money only while it is on, so it stays off between tests. It also goes off by itself at 1 am India time every night. While it is off, the panel opens but can't load or save anything.
+
+1. In GitHub, open the **MicroFarmManager-Backend** repo, then **Actions**, **Uptime check**. GitHub takes that name from `main`. On the `commerce` branch it is the switch.
+2. Click **Run workflow**, choose the branch `commerce`, choose **on** or **off**, and click the green **Run workflow**.
+3. Wait for the run to turn green, about three minutes for **on**. `https://commerce-api.microfarmmanager.com/health` then says `healthy`.
+
+Before a real brand starts, the server has to stay on, about 7 US dollars a month. Remove `NightlyOff` and `NightlyOffRole` from `stack.yml`, run `setup.sh` again, then turn the server on.
+
+### After changing `stack.yml`
+
+Run `setup.sh` again. If the server's own settings changed, it also needs a new deploy: in GitHub, open Actions, **Deploy commerce API**, its latest run, and choose **Re-run all jobs**. There is no **Run workflow** button, because GitHub shows it only for workflows that are also on `main`.
 
 ## 4. Panel (Vercel)
 
@@ -79,6 +91,8 @@ After changing `stack.yml`, run `setup.sh` again, because a stack change switche
 Preview pages load, but the API only accepts calls from the main commerce address, so test anything that saves data there.
 
 ## 5. Check the wall
+
+Turn the commerce server on first, as in step 3.
 
 1. `https://www.microfarmmanager.com` and `https://api.microfarmmanager.com/health` still work.
 2. In GitHub, the live **Deploy migrations** and **Deploy web** workflows have no new runs on `main`.

@@ -155,8 +155,8 @@ Resources:
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: tunnel
 
-  # Starts at zero because no image exists yet. The deploy workflow raises it to one, so run
-  # that workflow again after any change to this template.
+  # Zero copies means switched off, which is how the server is kept between tests. A change to
+  # the task above puts back the empty starting image, so run the deploy workflow again after it.
   Service:
     Type: AWS::ECS::Service
     DependsOn: ClusterCapacity
@@ -177,6 +177,45 @@ Resources:
           AssignPublicIp: ENABLED
           Subnets: !Ref SubnetIds
           SecurityGroups: [!Ref SecurityGroup]
+
+  # The server costs money only while it runs. It is switched on by hand for testing, and
+  # this switches it off every night in case nobody did.
+  NightlyOffRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: commerce-api-nightly-off
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+      Policies:
+        - PolicyName: switch-commerce-api-off
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecs:UpdateService
+                Resource: !Sub "arn:aws:ecs:${AWS::Region}:${AWS::AccountId}:service/commerce/commerce-api"
+
+  # Made after the service: AWS refuses a schedule whose role is only seconds old.
+  NightlyOff:
+    Type: AWS::Scheduler::Schedule
+    DependsOn: Service
+    Properties:
+      Name: commerce-api-nightly-off
+      Description: Switches the commerce test server off at 1 am India time
+      ScheduleExpression: cron(0 1 * * ? *)
+      ScheduleExpressionTimezone: Asia/Kolkata
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:ecs:updateService
+        RoleArn: !GetAtt NightlyOffRole.Arn
+        Input: '{"Cluster":"commerce","Service":"commerce-api","DesiredCount":0}'
+        RetryPolicy: { MaximumRetryAttempts: 5, MaximumEventAgeInSeconds: 3600 }
 
   GitHubProvider:
     Type: AWS::IAM::OIDCProvider
