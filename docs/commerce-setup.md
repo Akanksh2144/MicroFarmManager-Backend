@@ -9,20 +9,21 @@ The commerce OS runs apart from the live farm: its own database, server, web pro
 
 ## 1. Database (Supabase)
 
-1. In Supabase, create a new **organization** on the Free plan, then a project in it named `commerce`, region **Mumbai (ap-south-1)**. Use a password made only of letters and digits, and save it.
-2. Open **Connect** and copy the **Session pooler** address (port 5432). Put your password in it.
-3. In GitHub, open the **MicroFarmManager-DB** repo: Settings, Secrets and variables, Actions, **New repository secret**. Name it `COMMERCE_SUPABASE_DB_URL` and paste the address. Leave `SUPABASE_DB_URL` alone: that is the live farm.
-4. Merge the database pull requests that go into `commerce`, lowest number first. After each one, the **Deploy commerce migrations** run must turn green.
-5. In Supabase, open the **SQL Editor** and run this with a new password of 24 or more letters and digits. Save the password for step 3.
+1. Supabase lets one person run two free projects at a time, across all their organizations. If you already have two, first pause one you don't use: open it, then **Project Settings, General, Pause project**. Never pause the live farm.
+2. Create a new **organization** on the Free plan, then a project in it named `commerce`, region **Mumbai (ap-south-1)**. Use a password made only of letters and digits, and save it. A separate organization keeps this copy's usage from counting against the live farm.
+3. Open **Connect** and copy the **Session pooler** address (port 5432). Put your password in it.
+4. In GitHub, open the **MicroFarmManager-DB** repo: Settings, Secrets and variables, Actions, **New repository secret**. Name it `COMMERCE_SUPABASE_DB_URL` and paste the address. Leave `SUPABASE_DB_URL` alone: that is the live farm.
+5. Merge the database pull requests that go into `commerce`, lowest number first. After each one, the **Deploy commerce migrations** run must turn green.
+6. In Supabase, open the **SQL Editor** and run this with a new password of 24 or more letters and digits. Save the password for step 3.
 
    ```sql
    alter role mfm_api with password 'YOUR_NEW_PASSWORD';
    ```
 
-6. Under **Authentication, Hooks**, add the **Custom Access Token** hook. Choose the Postgres type and the function `public.custom_access_token_hook`. Without it, sign-in works but the API can't tell which brand you belong to.
-7. Under **Authentication, URL Configuration**, set the Site URL to `https://commerce.microfarmmanager.com` and add the redirect URL `https://commerce.microfarmmanager.com/**`.
+7. Under **Authentication, Hooks**, add the **Custom Access Token** hook. Choose the Postgres type and the function `public.custom_access_token_hook`. Without it, sign-in works but the API can't tell which brand you belong to.
+8. Under **Authentication, URL Configuration**, set the Site URL to `https://commerce.microfarmmanager.com` and add the redirect URL `https://commerce.microfarmmanager.com/**`.
 
-The Free plan pauses after a week without use. Move it to a paid plan before a real brand starts.
+The Free plan pauses after a week without use. Before a real brand starts, move this organization to the Pro plan, 25 US dollars a month.
 
 ## 2. Address for the API (Cloudflare)
 
