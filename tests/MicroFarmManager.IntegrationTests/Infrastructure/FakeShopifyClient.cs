@@ -69,7 +69,8 @@ public sealed class FakeShopifyClient : IShopifyClient
         return new ShopifyOrderPage([.. orders.Skip(page * paging.PageSize).Take(paging.PageSize)], next);
     }
 
-    public Task<ShopifyProductPage> ListProductsAsync(string shopDomain, string accessToken, string? pageInfo, CancellationToken cancellationToken)
+    /// <summary>Hands out one product a page, as Shopify would write it.</summary>
+    public Task<ShopifyCatalogPage> ListProductsAsync(string shopDomain, string accessToken, string? cursor, CancellationToken cancellationToken)
     {
         if (accessToken != ValidToken)
         {
@@ -77,7 +78,17 @@ public sealed class FakeShopifyClient : IShopifyClient
         }
 
         var products = _products.TryGetValue(shopDomain, out var stored) ? stored : [];
-        return Task.FromResult(new ShopifyProductPage(products, null));
+        var at = cursor is null ? 0 : int.Parse(cursor, System.Globalization.CultureInfo.InvariantCulture);
+        return Task.FromResult(ShopifyCatalog.Parse(JsonSerializer.SerializeToElement(new
+        {
+            shop = new { currencyCode = "INR", taxesIncluded = true },
+            productsCount = new { count = products.Count },
+            products = new
+            {
+                pageInfo = new { hasNextPage = at + 1 < products.Count, endCursor = (at + 1).ToString(System.Globalization.CultureInfo.InvariantCulture) },
+                nodes = products.Skip(at).Take(1),
+            },
+        })));
     }
 
     public Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken) =>

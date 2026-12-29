@@ -552,6 +552,8 @@ public sealed record SizeDraft(
         $"{option1}\u001f{option2}\u001f{option3}".ToLowerInvariant();
 }
 
+public sealed record FullProductGroupListResponse(IReadOnlyList<ProductGroupResponse> Items, int Total, int Page, int PageSize);
+
 public sealed record ProductGroupImageResponse(
     Guid Id, string PublicUrl, string StoragePath, string? AltText, int SortOrder, short? OptionPosition, string? OptionValue);
 

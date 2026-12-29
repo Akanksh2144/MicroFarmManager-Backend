@@ -314,6 +314,7 @@ app.MapSetupListEndpoints();
 app.MapCatalogEndpoints();
 app.MapProductEndpoints();
 app.MapProductGroupEndpoints();
+app.MapProductImportEndpoints();
 app.MapStorefrontPanelEndpoints();
 app.MapBrandedBannerEndpoints();
 app.MapBrandedAppSettingsEndpoints();

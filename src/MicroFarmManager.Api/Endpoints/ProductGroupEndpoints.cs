@@ -17,6 +17,7 @@ public static class ProductGroupEndpoints
 {
     private const int DefaultPageSize = 25;
     private const int MaxPageSize = 100;
+    private const int MaxFullPageSize = 50;
     private const int MaxChangedProducts = 500;
 
     // Undoing one change can take an entry for each product, one for stock and one for a category.
@@ -31,6 +32,7 @@ public static class ProductGroupEndpoints
         var group = app.MapGroup("/api/v1/product-groups").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", ListAsync).WithName("ListProductGroups").RequirePermission(ViewPermissions);
+        group.MapGet("/full", ListFullAsync).WithName("ListFullProductGroups").RequirePermission(ViewPermissions);
         group.MapGet("/{id:guid}", GetAsync).WithName("GetProductGroup").RequirePermission(ViewPermissions);
         group.MapPost("/", CreateAsync).WithName("CreateProductGroup").RequirePermission("crops:manage").WithIdempotency();
         group.MapPut("/{id:guid}", UpdateAsync).WithName("UpdateProductGroup").RequirePermission("crops:manage");
@@ -151,6 +153,49 @@ public static class ProductGroupEndpoints
 
         var items = await ReadListItemsAsync(connection, null, orgId, ids, cancellationToken);
         return Results.Ok(new ProductGroupListResponse(items, total, number, take, counts));
+    }
+
+    /// <summary>
+    /// Every product with everything about it, for a spreadsheet of them all. Orders and stock are
+    /// left out, so the counts in each size are 0.
+    /// </summary>
+    private static async Task<IResult> ListFullAsync(
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        int? page,
+        int? pageSize,
+        CancellationToken cancellationToken)
+    {
+        var take = Math.Clamp(pageSize ?? MaxFullPageSize, 1, MaxFullPageSize);
+        var number = Math.Max(page ?? 1, 1);
+        var orgId = tenant.FarmId.Value;
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            select count(*)::int from public.product_groups g where g.organization_id = @org_id and g.removed_at is null;
+            select g.id from public.product_groups g
+            where g.organization_id = @org_id and g.removed_at is null
+            order by lower(g.name), g.id
+            limit @take offset @skip;
+            """, connection);
+        command.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("take", NpgsqlDbType.Integer, take)
+            .AddTyped("skip", NpgsqlDbType.Integer, (int)Math.Min((long)(number - 1) * take, int.MaxValue));
+        int total;
+        var ids = new List<Guid>();
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            await reader.ReadAsync(cancellationToken);
+            total = reader.GetInt32(0);
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                ids.Add(reader.GetGuid(0));
+            }
+        }
+
+        var items = await ReadManyAsync(connection, null, orgId, [.. ids], withUsage: false, cancellationToken);
+        return Results.Ok(new FullProductGroupListResponse(items, total, number, take));
     }
 
     private static async Task<IResult> GetAsync(
@@ -780,9 +825,19 @@ public static class ProductGroupEndpoints
     }
 
     internal static async Task<ProductGroupResponse?> ReadAsync(
-        NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid orgId, Guid id, CancellationToken cancellationToken)
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid orgId, Guid id, CancellationToken cancellationToken) =>
+        (await ReadManyAsync(connection, transaction, orgId, [id], withUsage: true, cancellationToken)).SingleOrDefault();
+
+    /// <summary>These products in the order asked for, without any that were removed.</summary>
+    private static async Task<List<ProductGroupResponse>> ReadManyAsync(
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid orgId, Guid[] ids, bool withUsage, CancellationToken cancellationToken)
     {
-        var sizes = (await ReadSizesAsync(connection, transaction, orgId, [id], withUsage: true, cancellationToken)).GetValueOrDefault(id) ?? [];
+        if (ids.Length == 0)
+        {
+            return [];
+        }
+
+        var sizes = await ReadSizesAsync(connection, transaction, orgId, ids, withUsage, cancellationToken);
         await using var command = new NpgsqlCommand($"""
             select g.name, g.description, g.status, g.option_names, g.publish_tatsoi, g.publish_shiso, g.publish_branded,
                    g.tax_rate_percent, o.default_tax_rate_percent, g.hsn_sac_code, g.origin_country::text, g.maker_name, g.maker_address,
@@ -816,7 +871,8 @@ public static class ProductGroupEndpoints
                                'saturatedFatG', d.saturated_fat_g, 'transFatG', d.trans_fat_g, 'cholesterolMg', d.cholesterol_mg,
                                'sodiumMg', d.sodium_mg, 'servingSize', d.serving_size, 'storageNote', d.storage_note)::text
                     from public.product_food_details d
-                    where d.group_id = g.id and d.organization_id = g.organization_id)
+                    where d.group_id = g.id and d.organization_id = g.organization_id),
+                   g.id
             from public.product_groups g
             join public.organizations o on o.id = g.organization_id
             left join lateral (
@@ -825,15 +881,25 @@ public static class ProductGroupEndpoints
                 where p.group_id = g.id and p.organization_id = g.organization_id
                 order by p.is_active desc, p.size_order, p.id
                 limit 1) as first_size on true
-            where g.id = @id and g.organization_id = @org_id and g.removed_at is null
+            where g.id = any(@ids) and g.organization_id = @org_id and g.removed_at is null
+            order by array_position(@ids, g.id)
             """, connection, transaction);
-        command.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        command.Parameters
+            .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        var products = new List<ProductGroupResponse>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
+        while (await reader.ReadAsync(cancellationToken))
         {
-            return null;
+            products.Add(ReadProduct(reader, sizes));
         }
 
+        return products;
+    }
+
+    private static ProductGroupResponse ReadProduct(NpgsqlDataReader reader, Dictionary<Guid, List<ProductSizeResponse>> sizes)
+    {
+        var id = reader.GetGuid(26);
         return new ProductGroupResponse(
             id,
             reader.GetString(0),
@@ -860,7 +926,7 @@ public static class ProductGroupEndpoints
             JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(23), Json) ?? [],
             JsonSerializer.Deserialize<List<ProductGroupCategory>>(reader.GetString(24), Json) ?? [],
             reader.IsDBNull(25) ? null : JsonSerializer.Deserialize<ProductFoodDetails>(reader.GetString(25), Json),
-            sizes,
+            sizes.GetValueOrDefault(id) ?? [],
             reader.GetFieldValue<DateTimeOffset>(14),
             reader.GetString(15));
     }

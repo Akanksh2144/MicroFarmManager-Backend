@@ -309,6 +309,9 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             HttpStatusCode.OK);
         var catalogCardId = catalogCard.Id();
 
+        var productImport = await farm.Client.PostExpectingAsync(
+            "/api/v1/product-imports", new { source = "spreadsheet", fileName = "products.xlsx" }, HttpStatusCode.Created);
+
         var productGroupId = await IntegrationDatabase.ScalarAsync<Guid>(
             "select group_id from public.products where id = @id", productId);
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
@@ -356,6 +359,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["products"] = productId,
             ["product"] = productId,
             ["product-groups"] = productGroupId,
+            ["product-imports"] = productImport.Id(),
             ["batches"] = batchId,
             ["batch"] = batchId,
             ["logs"] = harvestLogId,

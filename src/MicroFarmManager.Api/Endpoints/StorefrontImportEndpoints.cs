@@ -30,10 +30,12 @@ public static class StorefrontImportEndpoints
     {
         var label = StorefrontProviders.Label(provider);
 
-        // Bringing in a store's products is being rebuilt to keep sizes, colours and photos together.
+        // An old panel tab still asks for this. Products come in through /api/v1/product-imports now.
         group.MapPost("/catalog", () => Results.Problem(
-            title: "Not available yet",
-            detail: $"Bringing in products from {label} is off while we improve it. Your {label} orders still arrive.",
+            title: "This moved",
+            detail: provider == StorefrontProviders.Shopify
+                ? "Bringing in products is on the Products page now. Reload this page to see it."
+                : $"Bringing in products from {label} is off for now. Your {label} orders still arrive.",
             statusCode: StatusCodes.Status409Conflict)).RequirePermission("crops:manage");
 
         group.MapGet("/imports", async (
@@ -329,7 +331,7 @@ public static class StorefrontImportEndpoints
             : null;
     }
 
-    private static async Task<RetryResult> RetryImportsAsync(
+    internal static async Task<RetryResult> RetryImportsAsync(
         NpgsqlDataSource dataSource,
         StorefrontOrderImporter importer,
         StorefrontConnectionTarget connection,
