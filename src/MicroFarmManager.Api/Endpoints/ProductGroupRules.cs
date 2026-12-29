@@ -92,7 +92,7 @@ public static class ProductGroupRules
             Add(nameof(request.BlendItems), blendError);
         }
 
-        if (ProductEndpoints.ValidateImages(request.Images?.Select(i => new ProductImageInput(i.PublicUrl, i.StoragePath, i.AltText)).ToList(), MaxImages) is { } imageError)
+        if (ProductEndpoints.ValidateImages(request.Images?.Select(i => new ProductImageInput(i.PublicUrl, i.StoragePath, i.AltText)).ToList()) is { } imageError)
         {
             Add(nameof(request.Images), imageError);
         }
@@ -665,9 +665,21 @@ public sealed record ProductGroupChange
     /// <summary>Marks every size sold out, or all of them in stock.</summary>
     public bool? SoldOut { get; init; }
 
-    /// <summary>Marks exactly these sizes sold out and the rest in stock. Undo uses it.</summary>
-    public IReadOnlyList<Guid>? SoldOutSizeIds { get; init; }
+    /// <summary>Marks exactly these sizes sold out, each with the day it's back, and the rest in stock. Undo uses it.</summary>
+    public IReadOnlyList<SoldOutSize>? SoldOutSizes { get; init; }
+
+    /// <summary>Puts products back in a category, where they were. Undo uses it.</summary>
+    public CategoryPlaces? RestoreCategory { get; init; }
+
+    /// <summary>Set on what undoes a change. It only puts back what was there, so a missing price doesn't stop it.</summary>
+    public bool Undo { get; init; }
 }
+
+public sealed record SoldOutSize(Guid Id, DateOnly? BackOn);
+
+public sealed record CategoryPlaces(Guid CategoryId, IReadOnlyList<CategoryPlace>? Places);
+
+public sealed record CategoryPlace(Guid Id, int Position);
 
 public sealed record ProductGroupChangesRequest(IReadOnlyList<ProductGroupChange>? Changes);
 

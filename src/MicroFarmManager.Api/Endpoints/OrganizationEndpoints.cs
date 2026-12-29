@@ -1528,7 +1528,8 @@ public sealed record OrganizationResponse(
     string? HeroImageUrl = null,
     string BrandedAppStatus = "none",
     string? Fssai = null,
-    decimal DefaultTaxRatePercent = 0)
+    decimal DefaultTaxRatePercent = 0,
+    IReadOnlyList<string>? Sells = null)
 {
     public static OrganizationResponse From(OrganizationRecord record) => new(
         record.Id,
@@ -1550,7 +1551,24 @@ public sealed record OrganizationResponse(
         record.HeroImageUrl,
         record.BrandedAppStatus,
         record.Fssai,
-        record.DefaultTaxRatePercent);
+        record.DefaultTaxRatePercent,
+        SellsIn(record.OnboardingDetails));
+
+    /// <summary>What the brand said it sells, such as food or beauty. Empty when it never said.</summary>
+    internal static string[] SellsIn(string? details)
+    {
+        if (details is null)
+        {
+            return [];
+        }
+
+        using var json = JsonDocument.Parse(details);
+        return json.RootElement.ValueKind == JsonValueKind.Object
+            && json.RootElement.TryGetProperty("sells", out var sells)
+            && sells.ValueKind == JsonValueKind.Array
+            ? [.. sells.EnumerateArray().Where(code => code.ValueKind == JsonValueKind.String).Select(code => code.GetString()!)]
+            : [];
+    }
 }
 
 public sealed record OrgMemberResponse(

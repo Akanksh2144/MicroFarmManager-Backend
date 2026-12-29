@@ -17,8 +17,10 @@ public static class ProductGroupEndpoints
 {
     private const int DefaultPageSize = 25;
     private const int MaxPageSize = 100;
-    private const int MaxChanges = 200;
     private const int MaxChangedProducts = 500;
+
+    // Undoing one change can take an entry for each product, one for stock and one for a category.
+    private const int MaxChanges = MaxChangedProducts + 2;
 
     private static readonly string[] ViewPermissions = ["crops:view", "orders:view", "orders:create", "inventory:view"];
 
@@ -216,10 +218,17 @@ public static class ProductGroupEndpoints
                 return EndpointHelpers.NotFound("Product not found.");
             }
 
-            // Orders and stock keep the sizes they used, so a product that was ordered is only put away.
+            // Orders, stock, repeat orders and store links keep the sizes they use, so such a product is only put away.
+            var used = await ProductGroupWriter.InUseAsync(
+                connection, transaction, orgId, await ProductGroupWriter.SizeIdsAsync(connection, transaction, orgId, id, cancellationToken), cancellationToken);
             await transaction.SaveAsync("delete_product", cancellationToken);
             try
             {
+                if (used.Count > 0)
+                {
+                    return await PutAwayAsync();
+                }
+
                 await using var delete = EndpointHelpers.Sql(connection, transaction, """
                     delete from public.product_recipe_items
                     where organization_id = @org_id
@@ -235,11 +244,16 @@ public static class ProductGroupEndpoints
                 await transaction.RollbackAsync("delete_product", cancellationToken);
             }
 
-            await using var remove = EndpointHelpers.Sql(connection, transaction,
-                "update public.product_groups set removed_at = now() where id = @id and organization_id = @org_id");
-            remove.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-            await remove.ExecuteNonQueryAsync(cancellationToken);
-            return Results.Ok(new DeleteProductGroupResponse(id, "removed"));
+            return await PutAwayAsync();
+
+            async Task<IResult> PutAwayAsync()
+            {
+                await using var remove = EndpointHelpers.Sql(connection, transaction,
+                    "update public.product_groups set removed_at = now() where id = @id and organization_id = @org_id");
+                remove.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                await remove.ExecuteNonQueryAsync(cancellationToken);
+                return Results.Ok(new DeleteProductGroupResponse(id, "removed"));
+            }
         }, cancellationToken);
     }
 
@@ -259,6 +273,12 @@ public static class ProductGroupEndpoints
         var orgId = tenant.FarmId.Value;
         return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
         {
+            // The same order of locks as a save, so the two wait for each other instead of colliding.
+            if (await ProductGroupWriter.LockAsync(connection, transaction, orgId, id, cancellationToken) is null)
+            {
+                return EndpointHelpers.NotFound("Product not found.");
+            }
+
             await using (var update = EndpointHelpers.Sql(connection, transaction, """
                 update public.products p
                 set sold_out = @sold_out, back_on = case when @sold_out then @back_on end
@@ -286,7 +306,7 @@ public static class ProductGroupEndpoints
 
     private sealed record Before(
         Guid Id, string Name, string Status, bool Tatsoi, bool Shiso, bool Branded, decimal? Tax, string? Hsn,
-        bool HasPhoto, bool HasPrices, Guid[] Categories, Guid[] SoldOut, int Sizes);
+        bool HasPhoto, bool HasPrices, Dictionary<Guid, int> Categories, SoldOutSize[] SoldOut);
 
     /// <summary>
     /// Changes several products at once, and answers with the changes that would put them back.
@@ -385,7 +405,13 @@ public static class ProductGroupEndpoints
             return (nameof(change.HsnSacCode), "An HSN code has 4 to 8 digits.");
         }
 
-        return change is { SoldOut: not null, SoldOutSizeIds: not null }
+        if (change.RestoreCategory is { } restore
+            && (restore.Places is not { Count: > 0 and <= MaxChangedProducts } || restore.Places.Any(p => p.Position < 1)))
+        {
+            return (nameof(change.RestoreCategory), "Say where each product goes in the category.");
+        }
+
+        return change is { SoldOut: not null, SoldOutSizes: not null }
             ? (nameof(change.SoldOut), "Mark all of them, or name the sizes, not both.")
             : null;
     }
@@ -398,7 +424,7 @@ public static class ProductGroupEndpoints
             return null;
         }
 
-        if (change.Status == "on_sale" && product.Status != "on_sale" && !product.HasPrices)
+        if (change.Status == "on_sale" && product.Status != "on_sale" && !product.HasPrices && !change.Undo)
         {
             return "Add a price first.";
         }
@@ -417,10 +443,11 @@ public static class ProductGroupEndpoints
                    not exists (
                        select 1 from public.products p
                        where p.group_id = g.id and p.organization_id = g.organization_id and p.is_active and p.unit_price = 0),
-                   array(select c.category_id from public.product_group_categories c where c.group_id = g.id and c.organization_id = g.organization_id),
-                   array(select p.id from public.products p
-                         where p.group_id = g.id and p.organization_id = g.organization_id and p.is_active and p.sold_out),
-                   (select count(*)::int from public.products p where p.group_id = g.id and p.organization_id = g.organization_id and p.is_active)
+                   (select coalesce(jsonb_object_agg(c.category_id, c.sort_order), '{}')::text
+                    from public.product_group_categories c where c.group_id = g.id and c.organization_id = g.organization_id),
+                   (select coalesce(jsonb_agg(jsonb_build_object('id', p.id, 'backOn', p.back_on)), '[]')::text
+                    from public.products p
+                    where p.group_id = g.id and p.organization_id = g.organization_id and p.is_active and p.sold_out)
             from public.product_groups g
             where g.organization_id = @org_id and g.id = any(@ids) and g.removed_at is null
             order by g.id
@@ -436,7 +463,8 @@ public static class ProductGroupEndpoints
             products.Add(new Before(
                 reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetBoolean(3), reader.GetBoolean(4), reader.GetBoolean(5),
                 reader.IsDBNull(6) ? null : reader.GetDecimal(6), Text(reader, 7), reader.GetBoolean(8), reader.GetBoolean(9),
-                reader.GetFieldValue<Guid[]>(10), reader.GetFieldValue<Guid[]>(11), reader.GetInt32(12)));
+                JsonSerializer.Deserialize<Dictionary<Guid, int>>(reader.GetString(10), Json) ?? [],
+                JsonSerializer.Deserialize<SoldOutSize[]>(reader.GetString(11), Json) ?? []));
         }
 
         return products;
@@ -488,20 +516,38 @@ public static class ProductGroupEndpoints
             await sizes.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        if (change.SoldOut is not null || change.SoldOutSizeIds is not null)
+        if (change.SoldOut is not null)
         {
             await using var stock = EndpointHelpers.Sql(connection, transaction, """
                 update public.products
-                set sold_out = coalesce(@sold_out, id = any(@sizes)),
-                    back_on = case when coalesce(@sold_out, id = any(@sizes)) then back_on end
-                where organization_id = @org_id and group_id = any(@ids) and is_active
-                  and sold_out is distinct from coalesce(@sold_out, id = any(@sizes))
+                set sold_out = @sold_out, back_on = null
+                where organization_id = @org_id and group_id = any(@ids) and is_active and sold_out <> @sold_out
                 """);
             stock.Parameters
                 .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                 .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids)
-                .AddTyped("sold_out", NpgsqlDbType.Boolean, change.SoldOut)
-                .AddTyped("sizes", NpgsqlDbType.Array | NpgsqlDbType.Uuid, change.SoldOutSizeIds?.ToArray() ?? []);
+                .AddTyped("sold_out", NpgsqlDbType.Boolean, change.SoldOut);
+            await stock.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (change.SoldOutSizes is { } soldOut)
+        {
+            await using var stock = EndpointHelpers.Sql(connection, transaction, """
+                update public.products p
+                set sold_out = was.sold_out, back_on = was.back_on
+                from (
+                    select q.id, s.id is not null as sold_out, s.back_on
+                    from public.products q
+                    left join unnest(@sizes, @back_on) as s(id, back_on) on s.id = q.id
+                    where q.organization_id = @org_id and q.group_id = any(@ids) and q.is_active) as was
+                where p.id = was.id and p.organization_id = @org_id
+                  and (p.sold_out, p.back_on) is distinct from (was.sold_out, was.back_on)
+                """);
+            stock.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids)
+                .AddTyped("sizes", NpgsqlDbType.Array | NpgsqlDbType.Uuid, soldOut.Select(s => s.Id).ToArray())
+                .AddTyped("back_on", NpgsqlDbType.Array | NpgsqlDbType.Date, soldOut.Select(s => s.BackOn).ToArray());
             await stock.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -516,6 +562,28 @@ public static class ProductGroupEndpoints
                 .AddTyped("category_id", NpgsqlDbType.Uuid, removeFrom)
                 .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids);
             await remove.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (change.RestoreCategory is { } restore)
+        {
+            var places = restore.Places!.Where(p => ids.Contains(p.Id)).ToArray();
+            await using var put = EndpointHelpers.Sql(connection, transaction, """
+                insert into public.product_group_categories (category_id, organization_id, group_id, sort_order)
+                select c.id, @org_id, place.id, place.position
+                from unnest(@ids, @positions) as place(id, position)
+                join public.storefront_categories c on c.id = @category_id and c.organization_id = @org_id
+                on conflict (category_id, group_id) do nothing
+                """);
+            put.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("category_id", NpgsqlDbType.Uuid, restore.CategoryId)
+                .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, places.Select(p => p.Id).ToArray())
+                .AddTyped("positions", NpgsqlDbType.Array | NpgsqlDbType.Integer, places.Select(p => p.Position).ToArray());
+            if (await put.ExecuteNonQueryAsync(cancellationToken) == 0 && places.Length > 0
+                && !await ProductGroupWriter.CategoryExistsAsync(connection, transaction, orgId, restore.CategoryId, cancellationToken))
+            {
+                return false;
+            }
         }
 
         return change.AddCategoryId is not { } addTo
@@ -535,23 +603,33 @@ public static class ProductGroupEndpoints
                 TaxRatePercent = change.TaxRatePercent is not null || change.UseDefaultTaxRate ? p.Tax : null,
                 UseDefaultTaxRate = change.TaxRatePercent is not null && p.Tax is null,
                 HsnSacCode = change.HsnSacCode is null ? null : p.Hsn ?? string.Empty,
-                AddCategoryId = change.RemoveCategoryId is { } removed && p.Categories.Contains(removed) ? removed : null,
-                RemoveCategoryId = change.AddCategoryId is { } added && !p.Categories.Contains(added) ? added : null,
+                RemoveCategoryId = change.AddCategoryId is { } added && !p.Categories.ContainsKey(added) ? added : null,
             }))
             .GroupBy(e => e.Change)
             .Where(g => g.Key != new ProductGroupChange())
-            .Select(g => g.Key with { Ids = g.Select(e => e.Id).ToArray() });
+            .Select(g => g.Key with { Ids = g.Select(e => e.Id).ToArray(), Undo = true });
         foreach (var entry in entries)
         {
             yield return entry;
         }
 
-        if (change.SoldOut is not null || change.SoldOutSizeIds is not null)
+        if (change.RemoveCategoryId is { } removed && products.Where(p => p.Categories.ContainsKey(removed)).ToArray() is { Length: > 0 } inIt)
+        {
+            yield return new ProductGroupChange
+            {
+                Ids = inIt.Select(p => p.Id).ToArray(),
+                RestoreCategory = new CategoryPlaces(removed, inIt.Select(p => new CategoryPlace(p.Id, p.Categories[removed])).ToArray()),
+                Undo = true,
+            };
+        }
+
+        if (change.SoldOut is not null || change.SoldOutSizes is not null)
         {
             yield return new ProductGroupChange
             {
                 Ids = products.Select(p => p.Id).ToArray(),
-                SoldOutSizeIds = products.SelectMany(p => p.SoldOut).ToArray(),
+                SoldOutSizes = products.SelectMany(p => p.SoldOut).ToArray(),
+                Undo = true,
             };
         }
     }

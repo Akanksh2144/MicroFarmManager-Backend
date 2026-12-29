@@ -39,6 +39,9 @@ public sealed class OrganizationRecord
     /// <summary>GST rate for products without their own. 0 for a brand that isn't registered for GST.</summary>
     public decimal DefaultTaxRatePercent { get; set; }
 
+    /// <summary>What the brand answered when it signed up, as JSON. Null for one that never answered.</summary>
+    public string? OnboardingDetails { get; set; }
+
     /// <summary>Short farm code that starts invoice numbers, e.g. mdm; the database picks one for a new farm.</summary>
     public string? OrderCode { get; set; }
 

@@ -49,7 +49,7 @@ public static class ProductEndpoints
                 null,
                 tenant.FarmId.Value,
                 """
-                (@include_inactive or p.is_active)
+                (@include_inactive or p.is_active and g.status = 'on_sale')
                 and (@type::text is null or p.product_type::text = @type)
                 and (@search::text is null or p.name ilike @search or p.sku ilike @search or p.barcode ilike @search)
                 """,
@@ -117,7 +117,7 @@ public static class ProductEndpoints
                 {
                     insert.Parameters
                         .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                        .AddTyped("name", NpgsqlDbType.Varchar, request.Name.Trim())
+                        .AddTyped("name", NpgsqlDbType.Varchar, TidyName(request.Name))
                         .AddTyped("sku", NpgsqlDbType.Varchar, sku)
                         .AddTyped("product_type", NpgsqlDbType.Text, productType)
                         .AddTyped("variety_id", NpgsqlDbType.Uuid, productType == "blend_mix_cut" ? null : request.CropId)
@@ -136,6 +136,24 @@ public static class ProductEndpoints
                         .AddTyped("publish_shiso", NpgsqlDbType.Boolean, request.PublishShiso)
                         .AddTyped("publish_branded", NpgsqlDbType.Boolean, request.PublishBranded);
                     productId = (Guid)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+                }
+
+                // A size that joins a product is priced the way its other sizes are, with GST inside or on top.
+                await using (var pricing = EndpointHelpers.Sql(connection, transaction, """
+                    update public.products p
+                    set price_includes_tax = other.price_includes_tax
+                    from (
+                        select s.price_includes_tax
+                        from public.products me
+                        join public.products s on s.group_id = me.group_id and s.organization_id = me.organization_id and s.id <> me.id
+                        where me.id = @id and me.organization_id = @org_id
+                        order by s.is_active desc, s.size_order, s.id
+                        limit 1) as other
+                    where p.id = @id and p.organization_id = @org_id and p.price_includes_tax <> other.price_includes_tax
+                    """))
+                {
+                    pricing.Parameters.AddTyped("id", NpgsqlDbType.Uuid, productId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    await pricing.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
 
                 if (productType == "blend_mix_cut")
@@ -184,7 +202,8 @@ public static class ProductEndpoints
                 decimal? weight;
                 bool wasActive;
                 await using (var lookup = EndpointHelpers.Sql(connection, transaction, """
-                    select p.product_type::text, p.name, array_remove(array[p.option1, p.option2, p.option3], null), p.target_net_weight_grams, p.is_active
+                    select p.product_type::text, p.name, array_remove(array[p.option1, p.option2, p.option3], null), p.target_net_weight_grams,
+                           p.is_active and g.status = 'on_sale'
                     from public.product_groups g
                     join public.products p on p.group_id = g.id and p.organization_id = g.organization_id
                     where p.id = @id and p.organization_id = @org_id
@@ -204,6 +223,9 @@ public static class ProductEndpoints
                     weight = reader.IsDBNull(3) ? null : reader.GetDecimal(3);
                     wasActive = reader.GetBoolean(4);
                 }
+
+                // Every save sends this. A hidden product's sizes stay on until someone switches one off.
+                bool? switched = request.IsActive is { } wanted && wanted != wasActive ? wanted : null;
 
                 // A size named after its weight follows it, so 100 g never stays on a 90 g pack.
                 var newWeight = request.TargetNetWeightGrams is 0 ? null : request.TargetNetWeightGrams ?? weight;
@@ -248,7 +270,7 @@ public static class ProductEndpoints
                         .AddTyped("clear_net_weight", NpgsqlDbType.Boolean, request.TargetNetWeightGrams is 0)
                         .AddTyped("net_weight", NpgsqlDbType.Numeric, request.TargetNetWeightGrams is > 0 ? request.TargetNetWeightGrams : null)
                         .AddTyped("shelf_life", NpgsqlDbType.Smallint, request.ExpectedShelfLifeDays is { } days ? (short)days : null)
-                        .AddTyped("is_active", NpgsqlDbType.Boolean, request.IsActive)
+                        .AddTyped("is_active", NpgsqlDbType.Boolean, switched)
                         .AddTyped("clear_sale", NpgsqlDbType.Boolean, request.ClearSalePrice)
                         .AddTyped("sale_price", NpgsqlDbType.Numeric, request.SalePrice)
                         .AddTyped("set_sale_window", NpgsqlDbType.Boolean, request.SetSaleWindow)
@@ -261,11 +283,16 @@ public static class ProductEndpoints
                     await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 }
 
+                if (newOption != option1)
+                {
+                    await MovePhotosAsync(connection, transaction, orgId, id, option1!, newOption!, cancellationToken).ConfigureAwait(false);
+                }
+
                 await SaveSharedAsync(connection, transaction, orgId, id, new SharedFields(
                     ProductNameFrom(EndpointHelpers.TrimOrNull(request.Name), name, options), request.Description?.Trim(), request.HsnSacCode is not null, hsn,
                     request.PublishTatsoi, request.PublishShiso, request.PublishBranded,
                     request.Images, request.Facts, request.DetailSections), cancellationToken).ConfigureAwait(false);
-                if (request.IsActive is { } active && active != wasActive)
+                if (switched is { } active)
                 {
                     await FollowSizesAsync(connection, transaction, orgId, id, active, cancellationToken).ConfigureAwait(false);
                 }
@@ -326,10 +353,16 @@ public static class ProductEndpoints
 
                 // Products referenced by stock, orders, price lists or
                 // subscriptions must stay for history, so a foreign-key
-                // failure falls back to deactivating the product.
+                // failure falls back to deactivating the product. So does one a repeat order or a store link uses.
+                var used = await ProductGroupWriter.InUseAsync(connection, transaction, orgId, [id], cancellationToken).ConfigureAwait(false);
                 await transaction.SaveAsync("delete_product", cancellationToken).ConfigureAwait(false);
                 try
                 {
+                    if (used.Count > 0)
+                    {
+                        return await DeactivateAsync().ConfigureAwait(false);
+                    }
+
                     await using var delete = EndpointHelpers.Sql(connection, transaction, """
                         delete from public.product_recipe_items where product_id = @id and organization_id = @org_id;
                         delete from public.products where id = @id and organization_id = @org_id;
@@ -351,12 +384,17 @@ public static class ProductEndpoints
                     await transaction.RollbackAsync("delete_product", cancellationToken).ConfigureAwait(false);
                 }
 
-                await using var deactivate = EndpointHelpers.Sql(connection, transaction,
-                    "update public.products set is_active = false where id = @id and organization_id = @org_id");
-                deactivate.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-                await deactivate.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                await PutAwayAsync(connection, transaction, orgId, groupId, cancellationToken).ConfigureAwait(false);
-                return Results.Ok(new DeleteProductResponse(id, "deactivated"));
+                return await DeactivateAsync().ConfigureAwait(false);
+
+                async Task<IResult> DeactivateAsync()
+                {
+                    await using var deactivate = EndpointHelpers.Sql(connection, transaction,
+                        "update public.products set is_active = false where id = @id and organization_id = @org_id");
+                    deactivate.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    await deactivate.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    await PutAwayAsync(connection, transaction, orgId, groupId, cancellationToken).ConfigureAwait(false);
+                    return Results.Ok(new DeleteProductResponse(id, "deactivated"));
+                }
             }, cancellationToken).ConfigureAwait(false);
         })
         .WithName("DeleteProduct")
@@ -575,16 +613,16 @@ public static class ProductEndpoints
         }
     }
 
-    public static string? ValidateImages(IReadOnlyList<ProductImageInput>? images, int limit = 6)
+    public static string? ValidateImages(IReadOnlyList<ProductImageInput>? images)
     {
         if (images is null)
         {
             return null;
         }
 
-        if (images.Count > limit)
+        if (images.Count > ProductGroupRules.MaxImages)
         {
-            return $"A product can have at most {limit} photos.";
+            return $"A product can have at most {ProductGroupRules.MaxImages} photos.";
         }
 
         foreach (var image in images)
@@ -868,10 +906,40 @@ public static class ProductEndpoints
             return null;
         }
 
+        var name = TidyName(typed);
         var size = string.Concat(options.Where(o => o is not null).Select(o => $", {o}"));
-        return size.Length > 0 && typed.Length > size.Length && typed.EndsWith(size, StringComparison.OrdinalIgnoreCase)
-            ? typed[..^size.Length].TrimEnd()
-            : typed;
+        return size.Length > 0 && name.Length > size.Length && name.EndsWith(size, StringComparison.OrdinalIgnoreCase)
+            ? TidyName(name[..^size.Length])
+            : name;
+    }
+
+    /// <summary>"Forest honey, 500 g" without its size leaves "Forest honey,". The comma isn't part of the name.</summary>
+    private static string TidyName(string name)
+    {
+        var tidy = name.Trim().TrimEnd(',', ' ');
+        return tidy.Length > 0 ? tidy : name.Trim();
+    }
+
+    /// <summary>A photo of the 100 g pack stays its photo when the pack becomes 90 g.</summary>
+    private static async Task MovePhotosAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid productId, string from, string to, CancellationToken cancellationToken)
+    {
+        await using var move = EndpointHelpers.Sql(connection, transaction, """
+            update public.product_group_images i
+            set option_value = @to
+            from public.products p
+            where p.id = @id and p.organization_id = @org_id and i.group_id = p.group_id and i.organization_id = p.organization_id
+              and i.option_position = 1 and i.option_value = @from
+              and not exists (
+                  select 1 from public.products other
+                  where other.group_id = p.group_id and other.organization_id = p.organization_id and other.id <> p.id and other.option1 = @from)
+            """);
+        move.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, productId)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("from", NpgsqlDbType.Text, from)
+            .AddTyped("to", NpgsqlDbType.Text, to);
+        await move.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Switching the last size off hides its product. Switching one on brings the product back.</summary>
@@ -945,7 +1013,7 @@ public static class ProductEndpoints
         await using var command = new NpgsqlCommand($"""
             select p.id, p.name, p.sku, p.product_type::text, p.crop_id, v.name,
                    p.target_net_weight_grams, p.unit_price, p.currency::text, p.expected_shelf_life_days,
-                   p.description, p.is_active,
+                   p.description, p.is_active and g.status = 'on_sale',
                    coalesce((
                        select jsonb_agg(jsonb_build_object(
                                   'cropId', i.crop_id,
@@ -955,7 +1023,7 @@ public static class ProductEndpoints
                        where i.product_id = p.id and i.organization_id = p.organization_id), '[]'),
                    p.tax_rate_percent, p.hsn_sac_code,
                    p.sale_price, p.sale_starts_on, p.sale_ends_on, p.sold_out, p.back_on,
-                   p.publish_tatsoi, p.publish_shiso, p.publish_branded,
+                   g.publish_tatsoi, g.publish_shiso, g.publish_branded,
                    coalesce((
                        select jsonb_agg(jsonb_build_object(
                                   'publicUrl', img.public_url,
@@ -986,7 +1054,7 @@ public static class ProductEndpoints
                                   'unitPrice', sib.unit_price,
                                   'salePrice', sib.sale_price,
                                   'soldOut', sib.sold_out,
-                                  'publishShiso', sib.publish_shiso) order by sib.size_order, sib.name)::text
+                                  'publishShiso', g.publish_shiso) order by sib.size_order, sib.name)::text
                        from public.products sib
                        where sib.organization_id = p.organization_id
                          and sib.is_active

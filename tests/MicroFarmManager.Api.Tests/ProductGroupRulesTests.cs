@@ -193,6 +193,8 @@ public sealed class ProductGroupRulesTests
     [InlineData("Wild honey, 500 g", "Wild honey")]
     [InlineData("Wild honey", "Wild honey")]
     [InlineData("Honey, raw", "Honey, raw")]
+    [InlineData("Forest honey,", "Forest honey")]
+    [InlineData("Forest honey,, 500 g", "Forest honey")]
     [InlineData(null, null)]
     public void A_name_typed_on_one_size_renames_the_product(string? typed, string? expected) =>
         Assert.Equal(expected, ProductEndpoints.ProductNameFrom(typed, "Forest honey, 500 g", "500 g"));

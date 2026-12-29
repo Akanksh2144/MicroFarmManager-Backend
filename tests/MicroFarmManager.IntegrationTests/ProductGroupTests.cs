@@ -252,6 +252,62 @@ public sealed class ProductGroupTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ANewSizeCanTakeTheNameAndCodesOfOneThatIsRenamed()
+    {
+        var brand = await factory.CreateFarmAsync("take-over");
+        var saved = await HoneyAsync(brand, "Forest honey", Size("500 g", 549m, sku: "honey-500", barcode: "111"));
+        var old = SizeOf(saved, "500 g").Id();
+
+        var changed = await brand.Client.SendExpectingAsync(HttpMethod.Put, $"{Path}/{saved.Id()}", new
+        {
+            name = "Forest honey",
+            optionNames = new[] { "Pack size" },
+            version = saved.Text("version"),
+            sizes = new[] { Size("500 g", 499m, sku: "honey-500", barcode: "111"), Size("1 kg", 999m, id: old) },
+        }, HttpStatusCode.OK);
+
+        var (half, whole) = (SizeOf(changed, "500 g"), SizeOf(changed, "1 kg"));
+        Assert.Equal((old, "forest-honey-1-kg"), (whole.Id(), whole.Text("sku")));
+        Assert.NotEqual(old, half.Id());
+        Assert.Equal(("honey-500", "111"), (half.Text("sku"), half.Text("barcode")));
+    }
+
+    [IntegrationFact]
+    public async Task AProductCanGoFromOneUnnamedSizeToSeveralAndBack()
+    {
+        var brand = await factory.CreateFarmAsync("one-size");
+        var single = await brand.Client.PostExpectingAsync(
+            Path, new { name = "Forest honey", sizes = new[] { new { unitPrice = 299m } } }, HttpStatusCode.Created);
+        var first = single.GetProperty("sizes")[0].Id();
+        await brand.Client.PostExpectingAsync("/api/v1/orders", new
+        {
+            customerId = await brand.CreateCustomerAsync(),
+            facilityId = brand.RequireFacility(),
+            targetDeliveryDate = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(3)),
+            lines = new[] { new { productId = first, quantityOrdered = 1 } },
+        }, HttpStatusCode.Created);
+
+        // The ordered one had no name, and stays behind for its order.
+        var replaced = await brand.Client.SendExpectingAsync(HttpMethod.Put, $"{Path}/{single.Id()}", new
+        {
+            name = "Forest honey",
+            optionNames = new[] { "Pack size" },
+            version = single.Text("version"),
+            sizes = new[] { Size("250 g", 299m), Size("500 g", 549m) },
+        }, HttpStatusCode.OK);
+        Assert.Equal(2, replaced.GetProperty("sizes").GetArrayLength());
+
+        var back = await brand.Client.SendExpectingAsync(HttpMethod.Put, $"{Path}/{single.Id()}", new
+        {
+            name = "Forest honey",
+            version = replaced.Text("version"),
+            sizes = new[] { new { id = SizeOf(replaced, "250 g").Id(), unitPrice = 310m } },
+        }, HttpStatusCode.OK);
+        Assert.Equal(SizeOf(replaced, "250 g").Id(), Assert.Single(back.GetProperty("sizes").EnumerateArray()).Id());
+        Assert.Equal("Forest honey", back.GetProperty("sizes")[0].Text("name"));
+    }
+
+    [IntegrationFact]
     public async Task ASizeThatWasOrderedKeepsItsOrdersAndComesBackAsItself()
     {
         var brand = await factory.CreateFarmAsync("ordered-size");
@@ -290,7 +346,11 @@ public sealed class ProductGroupTests(ApiFactory factory)
         Assert.Equal("removed", deleted.Text("outcome"));
         Assert.Equal(0, (await brand.Client.GetExpectingOkAsync(Path)).GetProperty("total").GetInt32());
         Assert.Empty((await brand.Client.GetExpectingOkAsync("/api/v1/products")).EnumerateArray());
-        // Its name, SKU and barcode are free again.
+        // Its name, SKU and barcode are free again, and so are those of a size that was only removed.
+        var other = await HoneyAsync(brand, "Neem honey", Size("250 g", 299m, sku: "honey-250"), Size("500 g", 549m, sku: "neem-500"));
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.products set is_active = false where id = @id", ("id", SizeOf(other, "250 g").Id()));
+        await HoneyAsync(brand, "Acacia honey", Size("250 g", 299m, sku: "honey-250"));
         await HoneyAsync(brand, "Forest honey", Size("500 g", 549m, sku: "honey-500"));
     }
 
@@ -336,6 +396,39 @@ public sealed class ProductGroupTests(ApiFactory factory)
             $"{Path}/changes", new { changes = new[] { new { ids, publishShiso = true } } }, HttpStatusCode.OK);
         Assert.Equal(1, sold.GetProperty("changed").GetInt32());
         Assert.Equal("Forest honey", Assert.Single(sold.GetProperty("skipped").EnumerateArray()).Text("name"));
+    }
+
+    [IntegrationFact]
+    public async Task UndoBringsBackReturnDaysCategoryPlacesAndProductsWithoutAPrice()
+    {
+        var brand = await factory.CreateFarmAsync("exact-undo");
+        var first = await HoneyAsync(brand, "Forest honey", Size("250 g", 299m));
+        var second = await HoneyAsync(brand, "Neem honey", Size("250 g", 399m));
+        var category = (await brand.Client.PostExpectingAsync(
+            "/api/v1/storefront/categories", new { name = "Honey", groupIds = new[] { first.Id(), second.Id() } }, HttpStatusCode.OK)).Id();
+        var backOn = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(9)).ToString("yyyy-MM-dd");
+        await brand.Client.SendExpectingAsync(HttpMethod.Put, $"{Path}/{first.Id()}/stock", new { soldOut = true, backOn }, HttpStatusCode.OK);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.products set unit_price = 0 where group_id = @id", ("id", first.Id()));
+
+        Task<string> PlacesAsync() => IntegrationDatabase.ScalarAsync<string>(
+            "select string_agg(group_id::text || sort_order, ',' order by sort_order) from public.product_group_categories where category_id = @id", category);
+        var places = await PlacesAsync();
+
+        var changed = await brand.Client.PostExpectingAsync($"{Path}/changes", new
+        {
+            changes = new object[] { new { ids = new[] { first.Id() }, status = "hidden", soldOut = false, removeCategoryId = category } },
+        }, HttpStatusCode.OK);
+        Assert.NotEqual(places, await PlacesAsync());
+
+        var undone = await brand.Client.PostExpectingAsync(
+            $"{Path}/changes", new { changes = changed.GetProperty("undo") }, HttpStatusCode.OK);
+        Assert.Empty(undone.GetProperty("skipped").EnumerateArray());
+        Assert.Equal(places, await PlacesAsync());
+        var now = await brand.Client.GetExpectingOkAsync($"{Path}/{first.Id()}");
+        Assert.Equal("on_sale", now.Text("status"));
+        Assert.True(now.GetProperty("sizes")[0].GetProperty("soldOut").GetBoolean());
+        Assert.Equal(backOn, now.GetProperty("sizes")[0].Text("backOn"));
     }
 
     [IntegrationFact]
@@ -464,6 +557,68 @@ public sealed class ProductGroupTests(ApiFactory factory)
         await brand.Client.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/products/{small.Id()}", null, HttpStatusCode.OK);
         await brand.Client.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/products/{large.Id()}", null, HttpStatusCode.OK);
         Assert.Equal(0L, await CountAsync(brand));
+    }
+
+    [IntegrationFact]
+    public async Task OlderScreensKeepTheNameChannelsPhotosAndWayOfPricing()
+    {
+        var brand = await factory.CreateFarmAsync("older-saves");
+        var saved = await brand.Client.PostExpectingAsync(Path, new
+        {
+            name = "Forest honey",
+            optionNames = new[] { "Pack size" },
+            priceIncludesTax = false,
+            taxRatePercent = 5m,
+            publishTatsoi = true,
+            publishShiso = true,
+            images = new[] { Photo("jar", 1, "500 g") }.Concat(Enumerable.Range(1, 7).Select(n => Photo($"extra-{n}"))),
+            sizes = new[] { Size("250 g", 299m), Size("500 g", 549m) },
+        }, HttpStatusCode.Created);
+        var half = SizeOf(saved, "500 g").Id();
+
+        // They take the size off the name and leave the comma, then send back all they read.
+        async Task<JsonElement> SaveAsync(bool isActive)
+        {
+            var read = await brand.Client.GetExpectingOkAsync($"/api/v1/products/{half}");
+            return await brand.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/products/{half}", new
+            {
+                name = "Forest honey,",
+                isActive,
+                publishTatsoi = read.GetProperty("publishTatsoi").GetBoolean(),
+                publishShiso = read.GetProperty("publishShiso").GetBoolean(),
+                images = read.GetProperty("images"),
+            }, HttpStatusCode.OK);
+        }
+
+        await brand.Client.PostExpectingAsync(
+            $"{Path}/changes", new { changes = new[] { new { ids = new[] { saved.Id() }, status = "hidden" } } }, HttpStatusCode.OK);
+        Assert.False((await SaveAsync(isActive: false)).GetProperty("isActive").GetBoolean());
+        Assert.Empty((await brand.Client.GetExpectingOkAsync("/api/v1/products")).EnumerateArray());
+        Assert.True((await SaveAsync(isActive: true)).GetProperty("isActive").GetBoolean());
+
+        var now = await brand.Client.GetExpectingOkAsync($"{Path}/{saved.Id()}");
+        Assert.Equal(("Forest honey", "on_sale"), (now.Text("name"), now.Text("status")));
+        Assert.True(now.GetProperty("publishTatsoi").GetBoolean());
+        Assert.True(now.GetProperty("publishShiso").GetBoolean());
+        Assert.Equal(8, now.GetProperty("images").GetArrayLength());
+        Assert.Equal(2, now.GetProperty("sizes").GetArrayLength());
+
+        // A new weight renames the size, and its photo stays its photo.
+        await brand.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/products/{half}", new { targetNetWeightGrams = 450m }, HttpStatusCode.OK);
+        now = await brand.Client.GetExpectingOkAsync($"{Path}/{saved.Id()}");
+        Assert.Equal("450 g", now.GetProperty("images")[0].Text("optionValue"));
+
+        // A size added there joins the same product, with GST on top like the others.
+        var added = await brand.Client.PostExpectingAsync("/api/v1/products", new
+        {
+            name = "Forest honey,",
+            sku = "honey-1kg",
+            productType = "other",
+            targetNetWeightGrams = 1000m,
+            unitPrice = 999m,
+        }, HttpStatusCode.Created);
+        Assert.Equal(saved.Id(), added.GetProperty("groupId").GetGuid());
+        Assert.False(added.GetProperty("priceIncludesTax").GetBoolean());
     }
 
     [IntegrationFact]

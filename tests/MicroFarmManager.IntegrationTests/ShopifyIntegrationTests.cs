@@ -382,10 +382,44 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
 
         Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(shopify, await ConnectionIdAsync(farm), domain, Order(7001, "HONEY-500"), ApiSecret));
 
-        Assert.Equal("Forest honey, 500 g", await IntegrationDatabase.ScalarAsync<string>("""
-            select l.product_name from public.sales_order_lines l
+        Assert.Equal("honey-500", await IntegrationDatabase.ScalarAsync<string>("""
+            select p.sku from public.sales_order_lines l
+            join public.products p on p.id = l.product_id
             where l.organization_id = @id and l.line_kind = 'product'
             """, farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task RemovingASizeKeepsItsStoreLink()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-link");
+        await ConnectAsync(farm, NewDomain(), autoConfirm: true);
+        var product = await farm.Client.PostExpectingAsync("/api/v1/product-groups", new
+        {
+            name = "Forest honey",
+            optionNames = new[] { "Pack size" },
+            sizes = new[] { new { options = new[] { "250 g" }, unitPrice = 299m }, new { options = new[] { "500 g" }, unitPrice = 549m } },
+        }, HttpStatusCode.Created);
+        var linked = product.GetProperty("sizes")[1].Id();
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.integration_product_mappings (connection_id, organization_id, external_key, product_id)
+            values (@connection, @id, 'variant:1', @product)
+            """, ("connection", await ConnectionIdAsync(farm)), ("id", farm.OrganizationId), ("product", linked));
+
+        await farm.Client.SendExpectingAsync(HttpMethod.Put, $"/api/v1/product-groups/{product.Id()}", new
+        {
+            name = "Forest honey",
+            optionNames = new[] { "Pack size" },
+            version = product.Text("version"),
+            sizes = new[] { new { id = product.GetProperty("sizes")[0].Id(), options = new[] { "250 g" }, unitPrice = 299m } },
+        }, HttpStatusCode.OK);
+
+        Assert.False(await IntegrationDatabase.ScalarAsync<bool>("select is_active from public.products where id = @id", linked));
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.integration_product_mappings where product_id = @id", linked));
+
+        var deleted = await farm.Client.SendExpectingAsync(HttpMethod.Delete, $"/api/v1/product-groups/{product.Id()}", null, HttpStatusCode.OK);
+        Assert.Equal("removed", deleted.Text("outcome"));
     }
 
     private const int MaxSyncPages = 10;

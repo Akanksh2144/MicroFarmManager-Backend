@@ -12,7 +12,7 @@ namespace MicroFarmManager.Api.Endpoints;
 internal static class ProductGroupWriter
 {
     private sealed record ExistingSize(
-        Guid Id, string? Option1, string? Option2, string? Option3, string Sku, string? Barcode, bool IsActive)
+        Guid Id, string? Option1, string? Option2, string? Option3, string Sku, string? Barcode, bool IsActive, bool IncludesTax)
     {
         public string Key => SizeDraft.KeyOf(Option1, Option2, Option3);
     }
@@ -222,10 +222,10 @@ internal static class ProductGroupWriter
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, CancellationToken cancellationToken)
     {
         await using var command = EndpointHelpers.Sql(connection, transaction, """
-            select id, option1, option2, option3, sku, barcode, is_active
+            select id, option1, option2, option3, sku, barcode, is_active, price_includes_tax
             from public.products
             where group_id = @id and organization_id = @org_id
-            order by size_order, id
+            order by is_active desc, size_order, id
             """);
         command.Parameters.AddTyped("id", NpgsqlDbType.Uuid, groupId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         var sizes = new List<ExistingSize>();
@@ -233,7 +233,7 @@ internal static class ProductGroupWriter
         while (await reader.ReadAsync(cancellationToken))
         {
             sizes.Add(new ExistingSize(
-                reader.GetGuid(0), Text(reader, 1), Text(reader, 2), Text(reader, 3), reader.GetString(4), Text(reader, 5), reader.GetBoolean(6)));
+                reader.GetGuid(0), Text(reader, 1), Text(reader, 2), Text(reader, 3), reader.GetString(4), Text(reader, 5), reader.GetBoolean(6), reader.GetBoolean(7)));
         }
 
         return sizes;
@@ -270,7 +270,7 @@ internal static class ProductGroupWriter
         return null;
     }
 
-    /// <summary>A removed product keeps its orders, but not its SKUs and barcodes, so they can be used again.</summary>
+    /// <summary>A removed product or size keeps its orders, but not its SKUs and barcodes, so they can be used again.</summary>
     private static async Task FreeRemovedCodesAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, ProductDraft draft, CancellationToken cancellationToken)
     {
@@ -290,7 +290,9 @@ internal static class ProductGroupWriter
             where g.id = p.group_id and g.organization_id = p.organization_id
               and p.organization_id = @org_id
               and (p.sku = any(@skus) or p.barcode = any(@barcodes))
-              and (g.removed_at is not null or g.id = @group_id and not p.is_active)
+              and (g.removed_at is not null or not p.is_active and (g.id = @group_id or exists (
+                  select 1 from public.products other
+                  where other.group_id = g.id and other.organization_id = g.organization_id and other.is_active)))
               and p.id <> all(@kept)
             """);
         command.Parameters
@@ -390,7 +392,8 @@ internal static class ProductGroupWriter
         await RemoveSizesAsync(connection, transaction, orgId, removed, cancellationToken);
         await FreeRemovedCodesAsync(connection, transaction, orgId, groupId, draft, cancellationToken);
         await MakeWayAsync(connection, transaction, orgId, draft, existing, kept, cancellationToken);
-        var skus = await MakeSkusAsync(connection, transaction, orgId, draft, cancellationToken);
+        var skus = await MakeSkusAsync(connection, transaction, orgId, draft, existing, cancellationToken);
+        var newIncludesTax = request.PriceIncludesTax ?? existing.FirstOrDefault()?.IncludesTax ?? true;
 
         await using var batch = new NpgsqlBatch(connection, transaction);
         var added = new List<Guid>();
@@ -411,7 +414,7 @@ internal static class ProductGroupWriter
                       unit_price, currency, mrp, price_includes_tax, sale_price, sale_starts_on, sale_ends_on, sold_out, back_on,
                       net_amount, net_unit, pack_count, parcel_weight_grams, expected_shelf_life_days)
                   select @id, @org_id, @group_id, @name, @sku, @barcode, @product_type::public.product_type, @crop_id, @option1, @option2, @option3, @order,
-                         @price, o.currency, @mrp, coalesce(@includes_tax, true), @sale_price,
+                         @price, o.currency, @mrp, @includes_tax, @sale_price,
                          case when @sale_price is not null then coalesce(@starts, (now() at time zone coalesce(nullif(o.timezone, ''), 'UTC'))::date) end,
                          @ends, @sold_out, @back_on, @amount, @unit, @packs, @parcel,
                          coalesce(@shelf_life, case when @product_type <> 'other' then 10 end)
@@ -448,7 +451,7 @@ internal static class ProductGroupWriter
                 .AddTyped("order", NpgsqlDbType.Smallint, (short)(i + 1))
                 .AddTyped("price", NpgsqlDbType.Numeric, size.UnitPrice)
                 .AddTyped("mrp", NpgsqlDbType.Numeric, size.Mrp)
-                .AddTyped("includes_tax", NpgsqlDbType.Boolean, request.PriceIncludesTax)
+                .AddTyped("includes_tax", NpgsqlDbType.Boolean, isNew ? newIncludesTax : request.PriceIncludesTax)
                 .AddTyped("sale_price", NpgsqlDbType.Numeric, size.SalePrice)
                 .AddTyped("starts", NpgsqlDbType.Date, size.SaleStartsOn)
                 .AddTyped("ends", NpgsqlDbType.Date, size.SaleEndsOn)
@@ -473,22 +476,61 @@ internal static class ProductGroupWriter
         }
     }
 
-    /// <summary>Deletes sizes nobody has ordered or packed. The rest are switched off, so their orders keep them.</summary>
+    /// <summary>
+    /// Which of these sizes a repeat order or a connected store still points at. Deleting one would
+    /// quietly take it out of a customer's repeat order, so it's switched off instead.
+    /// </summary>
+    public static async Task<HashSet<Guid>> InUseAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid[] sizeIds, CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction, """
+            select p.id from public.products p
+            where p.organization_id = @org_id and p.id = any(@ids)
+              and (exists (select 1 from public.buyer_standing_order_lines l where l.product_id = p.id)
+                or exists (select 1 from public.integration_product_mappings m where m.product_id = p.id))
+            """);
+        command.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, sizeIds);
+        var used = new HashSet<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            used.Add(reader.GetGuid(0));
+        }
+
+        return used;
+    }
+
+    public static async Task<Guid[]> SizeIdsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, CancellationToken cancellationToken) =>
+        [.. (await ReadSizesAsync(connection, transaction, orgId, groupId, cancellationToken)).Select(s => s.Id)];
+
+    /// <summary>Deletes sizes nothing has used. The rest are switched off, so their orders keep them.</summary>
     private static async Task RemoveSizesAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid[] sizeIds, CancellationToken cancellationToken)
     {
-        if (sizeIds.Length == 0 || await TryDeleteSizesAsync(connection, transaction, orgId, sizeIds, cancellationToken))
+        if (sizeIds.Length == 0)
         {
             return;
         }
 
-        var used = new List<Guid>();
-        foreach (var sizeId in sizeIds)
+        var used = await InUseAsync(connection, transaction, orgId, sizeIds, cancellationToken);
+        var free = sizeIds.Where(id => !used.Contains(id)).ToArray();
+        if (free.Length > 0 && !await TryDeleteSizesAsync(connection, transaction, orgId, free, cancellationToken))
         {
-            if (sizeIds.Length == 1 || !await TryDeleteSizesAsync(connection, transaction, orgId, [sizeId], cancellationToken))
+            foreach (var sizeId in free)
             {
-                used.Add(sizeId);
+                if (free.Length == 1 || !await TryDeleteSizesAsync(connection, transaction, orgId, [sizeId], cancellationToken))
+                {
+                    used.Add(sizeId);
+                }
             }
+        }
+
+        if (used.Count == 0)
+        {
+            return;
         }
 
         await using var hide = EndpointHelpers.Sql(connection, transaction,
@@ -524,7 +566,7 @@ internal static class ProductGroupWriter
     }
 
     /// <summary>
-    /// Two sizes can swap names or SKUs, and a new one can take the name of a removed one.
+    /// Two sizes can swap names or SKUs, and a new one can take the name of a removed or renamed one.
     /// Each row has to be unique at every moment, so the ones in the way step aside first.
     /// </summary>
     private static async Task MakeWayAsync(
@@ -537,7 +579,7 @@ internal static class ProductGroupWriter
         {
             await using var rename = EndpointHelpers.Sql(connection, transaction, """
                 update public.products
-                set option1 = left(option1, 26) || ' (old ' || left(id::text, 6) || ')'
+                set option1 = btrim(left(coalesce(option1, ''), 26) || ' (old ' || left(id::text, 6) || ')')
                 where organization_id = @org_id and id = any(@ids)
                 """);
             rename.Parameters
@@ -548,11 +590,7 @@ internal static class ProductGroupWriter
 
         var before = existing.Where(s => kept.Contains(s.Id)).ToDictionary(s => s.Id);
         var moving = draft.Sizes.Where(s => s.Id is not null).Select(s => (New: s, Old: before[s.Id!.Value])).ToList();
-        var options = moving.Where(m => m.New.Key != m.Old.Key && moving.Any(o => o.Old.Id != m.Old.Id && o.Old.Key == m.New.Key)).ToList();
-        var codes = moving.Where(m =>
-            m.New.Sku is not null && m.New.Sku != m.Old.Sku && moving.Any(o => o.Old.Id != m.Old.Id && o.Old.Sku == m.New.Sku)
-            || m.New.Barcode is not null && m.New.Barcode != m.Old.Barcode && moving.Any(o => o.Old.Id != m.Old.Id && o.Old.Barcode == m.New.Barcode)).ToList();
-        if (options.Count > 0)
+        if (moving.Any(m => m.New.Key != m.Old.Key && draft.Sizes.Any(o => o.Id != m.Old.Id && o.Key == m.Old.Key)))
         {
             await using var aside = EndpointHelpers.Sql(connection, transaction,
                 "update public.products set option1 = id::text where organization_id = @org_id and id = any(@ids) and option1 is not null");
@@ -562,9 +600,14 @@ internal static class ProductGroupWriter
             await aside.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        if (codes.Count > 0)
+        // A size lets go of its SKU or barcode only when another one wants it.
+        var skus = moving.Where(m => m.New.Sku != m.Old.Sku && draft.Sizes.Any(o => o.Id != m.Old.Id && o.Sku == m.Old.Sku)).Select(m => m.Old.Id).ToArray();
+        var barcodes = moving
+            .Where(m => m.Old.Barcode is not null && m.New.Barcode != m.Old.Barcode && draft.Sizes.Any(o => o.Id != m.Old.Id && o.Barcode == m.Old.Barcode))
+            .Select(m => m.Old.Id)
+            .ToArray();
+        if (skus.Length > 0 || barcodes.Length > 0)
         {
-            // Only sizes that are being given another SKU let go of theirs.
             await using var aside = EndpointHelpers.Sql(connection, transaction, """
                 update public.products
                 set sku = case when id = any(@skus) then id::text else sku end,
@@ -573,22 +616,25 @@ internal static class ProductGroupWriter
                 """);
             aside.Parameters
                 .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                .AddTyped("skus", NpgsqlDbType.Array | NpgsqlDbType.Uuid,
-                    moving.Where(m => m.New.Sku is not null && m.New.Sku != m.Old.Sku).Select(m => m.Old.Id).ToArray())
-                .AddTyped("barcodes", NpgsqlDbType.Array | NpgsqlDbType.Uuid,
-                    moving.Where(m => m.New.Barcode != m.Old.Barcode).Select(m => m.Old.Id).ToArray());
+                .AddTyped("skus", NpgsqlDbType.Array | NpgsqlDbType.Uuid, skus)
+                .AddTyped("barcodes", NpgsqlDbType.Array | NpgsqlDbType.Uuid, barcodes);
             await aside.ExecuteNonQueryAsync(cancellationToken);
         }
     }
 
-    /// <summary>Makes a SKU for each new size that has none: its name and options, with a number if that is taken.</summary>
+    /// <summary>
+    /// Makes a SKU for each new size that has none: its name and options, with a number if that is taken.
+    /// So does a size whose SKU was emptied and given to another one.
+    /// </summary>
     private static async Task<Dictionary<int, string>> MakeSkusAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, ProductDraft draft, CancellationToken cancellationToken)
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, ProductDraft draft, List<ExistingSize> existing, CancellationToken cancellationToken)
     {
+        var before = existing.ToDictionary(s => s.Id, s => s.Sku);
         var bases = new Dictionary<int, string>();
         for (var i = 0; i < draft.Sizes.Count; i++)
         {
-            if (draft.Sizes[i] is { Id: null, Sku: null } size)
+            var size = draft.Sizes[i];
+            if (size.Sku is null && (size.Id is not { } id || draft.Sizes.Any(o => o.Id != id && o.Sku == before[id])))
             {
                 bases[i] = SkuFor(draft.Name, size.Option1, size.Option2, size.Option3);
             }
@@ -851,14 +897,9 @@ internal static class ProductGroupWriter
     public static async Task<bool> AddToCategoryAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid[] groupIds, Guid categoryId, CancellationToken cancellationToken)
     {
-        await using (var category = EndpointHelpers.Sql(connection, transaction,
-            "select 1 from public.storefront_categories where id = @id and organization_id = @org_id for share"))
+        if (!await CategoryExistsAsync(connection, transaction, orgId, categoryId, cancellationToken))
         {
-            category.Parameters.AddTyped("id", NpgsqlDbType.Uuid, categoryId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-            if (await category.ExecuteScalarAsync(cancellationToken) is null)
-            {
-                return false;
-            }
+            return false;
         }
 
         await using var insert = EndpointHelpers.Sql(connection, transaction, """
@@ -875,6 +916,15 @@ internal static class ProductGroupWriter
             .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, groupIds);
         await insert.ExecuteNonQueryAsync(cancellationToken);
         return true;
+    }
+
+    public static async Task<bool> CategoryExistsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid categoryId, CancellationToken cancellationToken)
+    {
+        await using var category = EndpointHelpers.Sql(connection, transaction,
+            "select 1 from public.storefront_categories where id = @id and organization_id = @org_id for share");
+        category.Parameters.AddTyped("id", NpgsqlDbType.Uuid, categoryId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return await category.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
     private static async Task SaveFoodAsync(
