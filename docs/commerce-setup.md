@@ -47,7 +47,7 @@ Supabase pauses a free database after about a week with little use, and emails y
 
    Before the first backend pull request is merged, write `commerce-setup` instead of `commerce` in that address. If this repo is private, upload both files in CloudShell (Actions, Upload file) and run `bash setup.sh`.
 
-3. It shows what it will create and the expected cost, about 1 rupee for each hour the server is on, and waits for you to type `yes`. Then it asks for the pooler host and password from step 1 and the token from step 2. If it stops, it says why, and running it again is safe.
+3. It shows what it will create and the expected cost, about 1.2 rupees for each hour the server is on, and waits for you to type `yes`. Then it asks for the pooler host and password from step 1 and the token from step 2. If it stops, it says why, and running it again is safe.
 4. In GitHub, open the **MicroFarmManager-Backend** repo: Settings, Secrets and variables, Actions, **New repository secret**. Name it `COMMERCE_AWS_ROLE_ARN` and paste the value the script prints. It isn't a password, but this repo's logs are public and a secret stays out of them.
 5. Merge the backend pull requests that go into `commerce`, lowest number first. After each one, **Deploy commerce API** must turn green. It starts the new version, checks that it answers, then turns the server off again if it was off before.
 
@@ -59,7 +59,7 @@ The server costs money only while it is on, so it stays off between tests. It al
 2. Click **Run workflow**, choose the branch `commerce`, choose **on** or **off**, and click the green **Run workflow**.
 3. Wait for the run to turn green, which takes about 4 minutes for **on**. `https://commerce-api.microfarmmanager.com/health` then says `healthy`.
 
-Before a real brand starts, the server has to stay on, about 7 US dollars a month. Remove `NightlyOff` and `NightlyOffRole` from `stack.yml`, run `setup.sh` again, then turn the server on.
+Before a real brand starts, the server has to stay on, about 10 US dollars a month. Remove `NightlyOff` and `NightlyOffRole` from `stack.yml`, run `setup.sh` again, then turn the server on.
 
 ### After changing `stack.yml`
 
