@@ -18,13 +18,13 @@ public sealed class OrganizationRecord
     /// <summary>Public URL of the wide photo shown with the farm. Null hides it.</summary>
     public string? HeroImageUrl { get; set; }
 
-    /// <summary>UPI ID buyers can pay directly and then report in the buyer app.</summary>
+    /// <summary>UPI ID customers can pay directly.</summary>
     public string? UpiId { get; set; }
 
-    /// <summary>Short line under the farm name on invoices and the buyer catalog.</summary>
+    /// <summary>Short line under the farm name on invoices.</summary>
     public string? Tagline { get; set; }
 
-    /// <summary>Farm contact phone buyers and drivers can call.</summary>
+    /// <summary>Farm contact phone customers and drivers can call.</summary>
     public string? ContactPhone { get; set; }
 
     /// <summary>Farm contact email for invoices; separate from any member's sign-in email.</summary>

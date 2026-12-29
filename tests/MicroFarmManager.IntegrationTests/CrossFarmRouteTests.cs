@@ -479,12 +479,9 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
     private static readonly string[] StandInPrefixes =
     [
         "/api/v1/integrations/",
-        "/api/v1/buyer",
         "/api/v1/admin/",
         "/api/v1/me/",
-        "/api/v1/credit-requests",
         "/api/v1/notifications",
-        "/api/v1/payment-reports",
         "/api/v1/mcp-tokens",
     ];
 

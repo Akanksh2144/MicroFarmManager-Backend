@@ -81,14 +81,13 @@ public sealed class TenantResolutionMiddleware
     /// organization, complete), reading the session bootstrap, choosing the
     /// active organization, and listing or accepting invitations. The database RPCs and queries behind these routes
     /// scope everything to the verified sub claim instead of a tenant. Checking a referral code on the
-    /// signup screen and the platform-admin referral review are not farm-scoped either, and neither is
-    /// a buyer looking up which farm a connect code belongs to or asking to buy from it.
+    /// signup screen and the platform-admin referral review are not farm-scoped either.
     /// Shiso and branded-app checkout is the same kind of call: a household token, not a farm member.
     /// Device register is the same: the body carries appScope (shiso or branded:org), not a staff farm_id.
     /// </summary>
     public static bool IsPreTenantRequest(HttpRequest request) =>
         IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request) || IsReferralPlatformRequest(request)
-        || IsBuyerConnectLookupRequest(request) || IsBuyerRequest(request) || IsAppCheckoutRequest(request)
+        || IsAppCheckoutRequest(request)
         || IsDeliveryPathRequest(request)
         || IsDeliveryStopOrderRequest(request) || IsDemoDeliveryNoticeRequest(request);
 
@@ -107,16 +106,9 @@ public sealed class TenantResolutionMiddleware
         HttpMethods.IsPost(request.Method)
         && request.Path.Equals(DemoDeliveryNotice.Path, StringComparison.OrdinalIgnoreCase);
 
-    public static bool IsBuyerRequest(HttpRequest request) =>
-        request.Path.StartsWithSegments("/api/v1/buyer", StringComparison.OrdinalIgnoreCase);
-
     /// <summary>Shiso and branded-app checkout. The caller is a household, not a farm member.</summary>
     public static bool IsAppCheckoutRequest(HttpRequest request) =>
         request.Path.StartsWithSegments("/api/v1/app", StringComparison.OrdinalIgnoreCase);
-
-    public static bool IsBuyerConnectLookupRequest(HttpRequest request) =>
-        HttpMethods.IsGet(request.Method)
-        && request.Path.StartsWithSegments("/api/v1/buyer-connect/lookup", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsReferralPlatformRequest(HttpRequest request) =>
         (HttpMethods.IsGet(request.Method)

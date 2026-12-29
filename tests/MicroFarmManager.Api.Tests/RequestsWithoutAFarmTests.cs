@@ -9,45 +9,16 @@ using Xunit;
 
 namespace MicroFarmManager.Api.Tests;
 
-public sealed class BuyerConnectTests
+public sealed class RequestsWithoutAFarmTests
 {
     [Theory]
-    [InlineData("PA2ZSTM3", "PA2Z-STM3")]
-    [InlineData("ABC", "ABC")]
-    public void DisplaySplitsEightCharacterCodes(string code, string expected) =>
-        Assert.Equal(expected, BuyerConnectEndpoints.Display(code));
-
-    [Fact]
-    public void ShareUrlUsesTheFarmPathOnThePublicUrl()
-    {
-        var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["App:PublicUrl"] = "https://www.microfarmmanager.com/" })
-            .Build();
-
-        Assert.Equal("https://www.microfarmmanager.com/f/PA2ZSTM3", BuyerConnectEndpoints.ShareUrl(configuration, "PA2ZSTM3"));
-    }
-
-    [Fact]
-    public void ShareUrlFallsBackToTheAppUrl() =>
-        Assert.Equal(
-            $"{ReferralEndpoints.DefaultAppUrl}/f/PA2ZSTM3",
-            BuyerConnectEndpoints.ShareUrl(new ConfigurationBuilder().Build(), "PA2ZSTM3"));
-
-    [Theory]
-    [InlineData("GET", "/api/v1/buyer-connect/lookup/PA2ZSTM3", true)]
-    [InlineData("GET", "/api/v1/buyer-connect", false)]
-    [InlineData("POST", "/api/v1/buyer-connect/rotate", false)]
-    [InlineData("POST", "/api/v1/buyer-connect/lookup/PA2ZSTM3", false)]
-    [InlineData("GET", "/api/v1/buyer-connect/requests", false)]
-    [InlineData("GET", "/api/v1/buyer/connections", true)]
-    [InlineData("POST", "/api/v1/buyer/connections", true)]
-    [InlineData("DELETE", "/api/v1/buyer/connections/5f0c2a59-7d7a-4d43-a5a4-0f8f1b4a9e10", true)]
-    [InlineData("GET", "/api/v1/buyers", false)]
-    public void OnlyBuyerRoutesAndTheLookupRunWithoutAFarm(string method, string path, bool expected)
+    [InlineData("GET", "/api/v1/buyer/connections")]
+    [InlineData("GET", "/api/v1/products")]
+    public void OtherRoutesNeedAFarm(string method, string path)
     {
         var request = new DefaultHttpContext { Request = { Method = method, Path = path } }.Request;
 
-        Assert.Equal(expected, TenantResolutionMiddleware.IsPreTenantRequest(request));
+        Assert.False(TenantResolutionMiddleware.IsPreTenantRequest(request));
     }
 
     [Fact]
@@ -254,14 +225,4 @@ public sealed class BuyerConnectTests
         Assert.True(TenantResolutionMiddleware.IsSelfContextRequest(request));
         Assert.True(TenantResolutionMiddleware.IsPreTenantRequest(request));
     }
-
-    [Theory]
-    [InlineData("Restaurant", "restaurant")]
-    [InlineData("Café", "restaurant")]
-    [InlineData("Cloud kitchen", "restaurant")]
-    [InlineData("Retail or grocery", "grocery_retail")]
-    [InlineData("Hotel", "caterer_institutional")]
-    [InlineData(null, "restaurant")]
-    public void TatsoiBusinessTypesMapToCustomerTypes(string? businessType, string expected) =>
-        Assert.Equal(expected, BuyerRequestEndpoints.CustomerTypeFor(businessType));
 }

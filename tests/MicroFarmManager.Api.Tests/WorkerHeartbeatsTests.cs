@@ -30,14 +30,14 @@ public sealed class WorkerHeartbeatsTests
     {
         var heartbeats = new WorkerHeartbeats(new ManualClock());
 
-        heartbeats.Failed("BuyerPush");
-        heartbeats.Failed("BuyerPush");
+        heartbeats.Failed("OrderPush");
+        heartbeats.Failed("OrderPush");
         Assert.Empty(heartbeats.Failing());
 
-        heartbeats.Failed("BuyerPush");
-        Assert.Equal(["BuyerPush"], heartbeats.Failing());
+        heartbeats.Failed("OrderPush");
+        Assert.Equal(["OrderPush"], heartbeats.Failing());
 
-        heartbeats.Succeeded("BuyerPush");
+        heartbeats.Succeeded("OrderPush");
         Assert.Empty(heartbeats.Failing());
     }
 

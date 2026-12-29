@@ -22,12 +22,9 @@ public sealed class TenantForeignKeyTests(ApiFactory factory)
             customerId = mine.CustomerId,
             lines = new[] { new { productId = await ProductAsync(mine.Farm), quantityOrdered = 1, unitPrice = 100m, taxRatePercent = 0m } },
         }, HttpStatusCode.Created)).Id();
-        var creditRequestId = await CreditRequestAsync(mine);
 
         foreach (var (sql, id, mineValue, theirValue) in new (string, Guid, Guid, Guid)[]
         {
-            ("update public.buyer_credit_requests set customer_location_id = @value where id = @id", creditRequestId, mine.OutletId, theirs.OutletId),
-            ("update public.buyer_credit_requests set customer_id = @value where id = @id", creditRequestId, mine.CustomerId, theirs.CustomerId),
             ("update public.customer_locations set customer_id = @value where id = @id", mine.SpareOutletId, mine.CustomerId, theirs.CustomerId),
             ("update public.customer_locations set delivery_zone_id = @value where id = @id", mine.OutletId, mine.ZoneId, theirs.ZoneId),
             ("update public.sales_orders set customer_location_id = @value where id = @id", orderId, mine.OutletId, theirs.OutletId),
@@ -71,7 +68,6 @@ public sealed class TenantForeignKeyTests(ApiFactory factory)
         var theirs = await FarmAsync("fk-more-theirs");
         var orderId = await OrderAsync(mine);
         var theirOrderId = await OrderAsync(theirs);
-        var (requestId, requestLocationId) = await ConnectionRequestAsync(mine);
         var invoiceId = await InvoiceAsync(mine);
         var proofId = await ProofAsync(mine, orderId);
         var mineMembership = await MembershipAsync(mine);
@@ -85,9 +81,6 @@ public sealed class TenantForeignKeyTests(ApiFactory factory)
 
         foreach (var (sql, id, mineValue, theirValue) in new (string, Guid, Guid, Guid)[]
         {
-            ("update public.buyer_connection_requests set customer_id = @value where id = @id", requestId, mine.CustomerId, theirs.CustomerId),
-            ("update public.buyer_connection_request_locations set customer_location_id = @value where id = @id", requestLocationId, mine.OutletId, theirs.OutletId),
-            ("update public.buyer_connection_request_locations set matched_zone_id = @value where id = @id", requestLocationId, mine.ZoneId, theirs.ZoneId),
             ("update public.invoices set customer_location_id = @value where id = @id", invoiceId, mine.OutletId, theirs.OutletId),
             ("update public.delivery_proofs set sales_order_id = @value, storage_path = organization_id::text || '/' || @value::text || '/proof.jpg' where id = @id", proofId, orderId, theirOrderId),
             ($"update public.membership_permissions set membership_id = @value where permission_id = @id and organization_id = '{mine.Farm.OrganizationId}'", permissionId, mineMembership, theirMembership),
@@ -112,18 +105,7 @@ public sealed class TenantForeignKeyTests(ApiFactory factory)
     public async Task DeletingTheParentKeepsTheOldEffects()
     {
         var mine = await FarmAsync("fk-more-delete");
-        var (_, requestLocationId) = await ConnectionRequestAsync(mine);
         var invoiceId = await InvoiceAsync(mine);
-        var otherZoneId = (await mine.Farm.Client.PostExpectingAsync("/api/v1/delivery-zones", new
-        {
-            name = "Outskirts",
-            deliveryDays = new[] { 2 },
-            minimumOrderAmount = 0m,
-            postalCodes = new[] { "560099" },
-        }, HttpStatusCode.Created)).Id();
-        await IntegrationDatabase.ExecuteAsync(
-            "update public.buyer_connection_request_locations set customer_location_id = @outlet, matched_zone_id = @zone where id = @id",
-            ("outlet", mine.SpareOutletId), ("zone", otherZoneId), ("id", requestLocationId));
         await IntegrationDatabase.ExecuteAsync(
             "update public.invoices set customer_location_id = @outlet where id = @id", ("outlet", mine.SpareOutletId), ("id", invoiceId));
 
@@ -132,13 +114,6 @@ public sealed class TenantForeignKeyTests(ApiFactory factory)
         var org = mine.Farm.OrganizationId;
         Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
             $"select customer_location_id is null and organization_id = '{org}' from public.invoices where id = @id", invoiceId));
-        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
-            $"select customer_location_id is null and matched_zone_id = '{otherZoneId}' and organization_id = '{org}' from public.buyer_connection_request_locations where id = @id", requestLocationId));
-
-        await IntegrationDatabase.ExecuteAsync("delete from public.delivery_zones where id = @id", ("id", otherZoneId));
-        Assert.True(await IntegrationDatabase.ScalarAsync<bool>(
-            $"select matched_zone_id is null and organization_id = '{org}' from public.buyer_connection_request_locations where id = @id", requestLocationId));
-
         var orderId = await OrderAsync(mine);
         await ProofAsync(mine, orderId);
         await IntegrationDatabase.ExecuteAsync("delete from public.sales_orders where id = @id", ("id", orderId));
@@ -200,27 +175,6 @@ public sealed class TenantForeignKeyTests(ApiFactory factory)
             customerId = tenant.CustomerId,
             lines = new[] { new { productId = await ProductAsync(tenant.Farm), quantityOrdered = 1, unitPrice = 100m, taxRatePercent = 0m } },
         }, HttpStatusCode.Created)).Id();
-
-    private static async Task<(Guid RequestId, Guid RequestLocationId)> ConnectionRequestAsync(Tenant tenant)
-    {
-        var userId = await IntegrationDatabase.CreateAuthUserAsync($"buyer-fk-{Guid.NewGuid().ToString("N")[..12]}@integration.test");
-        var businessId = await IntegrationDatabase.ScalarAsync<Guid>(
-            "insert into public.buyer_businesses (name, created_by) values ('FK request test', @id) returning id", userId);
-        var requestId = Guid.NewGuid();
-        var requestLocationId = Guid.NewGuid();
-        await IntegrationDatabase.ExecuteAsync("""
-            insert into public.buyer_connection_requests (id, organization_id, buyer_user_id, business_name, buyer_business_id)
-            values (@id, @org_id, @user_id, 'FK request test', @business_id);
-            insert into public.buyer_connection_request_locations (id, request_id, organization_id, name)
-            values (@location_id, @id, @org_id, 'FK outlet');
-            """,
-            ("id", requestId),
-            ("location_id", requestLocationId),
-            ("org_id", tenant.Farm.OrganizationId),
-            ("user_id", userId),
-            ("business_id", businessId));
-        return (requestId, requestLocationId);
-    }
 
     private static async Task<Guid> InvoiceAsync(Tenant tenant)
     {
@@ -296,22 +250,4 @@ public sealed class TenantForeignKeyTests(ApiFactory factory)
 
     private static async Task<Guid> ProductAsync(TestFarm farm) =>
         await farm.CreateProductAsync(await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: 100m);
-
-    private static async Task<Guid> CreditRequestAsync(Tenant tenant)
-    {
-        var userId = await IntegrationDatabase.CreateAuthUserAsync($"buyer-fk-{Guid.NewGuid().ToString("N")[..12]}@integration.test");
-        var businessId = await IntegrationDatabase.ScalarAsync<Guid>(
-            "insert into public.buyer_businesses (name, created_by) values ('FK test', @id) returning id", userId);
-        var requestId = Guid.NewGuid();
-        await IntegrationDatabase.ExecuteAsync("""
-            insert into public.buyer_credit_requests (id, organization_id, customer_id, customer_location_id, buyer_business_id, requested_days)
-            values (@id, @org_id, @customer_id, @outlet_id, @business_id, 15)
-            """,
-            ("id", requestId),
-            ("org_id", tenant.Farm.OrganizationId),
-            ("customer_id", tenant.CustomerId),
-            ("outlet_id", tenant.OutletId),
-            ("business_id", businessId));
-        return requestId;
-    }
 }

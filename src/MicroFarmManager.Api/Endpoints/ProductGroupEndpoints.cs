@@ -63,9 +63,9 @@ public static class ProductGroupEndpoints
         }
 
         soldIn = EndpointHelpers.TrimOrNull(soldIn)?.ToLowerInvariant();
-        if (soldIn is not (null or "tatsoi" or "shiso" or "branded"))
+        if (soldIn is not (null or "shiso" or "branded"))
         {
-            return EndpointHelpers.Invalid(nameof(soldIn), "Choose tatsoi, shiso or branded.");
+            return EndpointHelpers.Invalid(nameof(soldIn), "Choose shiso or branded.");
         }
 
         var newest = string.Equals(sort?.Trim(), "newest", StringComparison.OrdinalIgnoreCase);
@@ -78,7 +78,7 @@ public static class ProductGroupEndpoints
             g.organization_id = @org_id and g.removed_at is null
             and (@status::text is null or g.status = @status)
             and (@sold_in::text is null
-                 or case @sold_in when 'tatsoi' then g.publish_tatsoi when 'shiso' then g.publish_shiso else g.publish_branded end)
+                 or case @sold_in when 'shiso' then g.publish_shiso else g.publish_branded end)
             and (@category_id::uuid is null or exists (
                  select 1 from public.product_group_categories c
                  where c.group_id = g.id and c.organization_id = g.organization_id and c.category_id = @category_id))
@@ -350,7 +350,7 @@ public static class ProductGroupEndpoints
     }
 
     private sealed record Before(
-        Guid Id, string Name, string Status, bool Tatsoi, bool Shiso, bool Branded, decimal? Tax, string? Hsn,
+        Guid Id, string Name, string Status, bool Shiso, bool Branded, decimal? Tax, string? Hsn,
         bool HasPhoto, bool HasPrices, Dictionary<Guid, int> Categories, SoldOutSize[] SoldOut);
 
     /// <summary>
@@ -483,7 +483,7 @@ public static class ProductGroupEndpoints
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid[] ids, CancellationToken cancellationToken)
     {
         await using var command = EndpointHelpers.Sql(connection, transaction, """
-            select g.id, g.name, g.status, g.publish_tatsoi, g.publish_shiso, g.publish_branded, g.tax_rate_percent, g.hsn_sac_code,
+            select g.id, g.name, g.status, g.publish_shiso, g.publish_branded, g.tax_rate_percent, g.hsn_sac_code,
                    exists (select 1 from public.product_group_images i where i.group_id = g.id and i.organization_id = g.organization_id),
                    not exists (
                        select 1 from public.products p
@@ -506,10 +506,10 @@ public static class ProductGroupEndpoints
         while (await reader.ReadAsync(cancellationToken))
         {
             products.Add(new Before(
-                reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetBoolean(3), reader.GetBoolean(4), reader.GetBoolean(5),
-                reader.IsDBNull(6) ? null : reader.GetDecimal(6), Text(reader, 7), reader.GetBoolean(8), reader.GetBoolean(9),
-                JsonSerializer.Deserialize<Dictionary<Guid, int>>(reader.GetString(10), Json) ?? [],
-                JsonSerializer.Deserialize<SoldOutSize[]>(reader.GetString(11), Json) ?? []));
+                reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetBoolean(3), reader.GetBoolean(4),
+                reader.IsDBNull(5) ? null : reader.GetDecimal(5), Text(reader, 6), reader.GetBoolean(7), reader.GetBoolean(8),
+                JsonSerializer.Deserialize<Dictionary<Guid, int>>(reader.GetString(9), Json) ?? [],
+                JsonSerializer.Deserialize<SoldOutSize[]>(reader.GetString(10), Json) ?? []));
         }
 
         return products;
@@ -522,7 +522,6 @@ public static class ProductGroupEndpoints
         await using (var update = EndpointHelpers.Sql(connection, transaction, """
             update public.product_groups
             set status = coalesce(@status, status),
-                publish_tatsoi = coalesce(@tatsoi, publish_tatsoi),
                 publish_shiso = coalesce(@shiso, publish_shiso),
                 publish_branded = coalesce(@branded, publish_branded),
                 tax_rate_percent = case when @default_tax then null else coalesce(@tax, tax_rate_percent) end,
@@ -534,7 +533,6 @@ public static class ProductGroupEndpoints
                 .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                 .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids)
                 .AddTyped("status", NpgsqlDbType.Text, change.Status)
-                .AddTyped("tatsoi", NpgsqlDbType.Boolean, change.PublishTatsoi)
                 .AddTyped("shiso", NpgsqlDbType.Boolean, change.PublishShiso)
                 .AddTyped("branded", NpgsqlDbType.Boolean, change.PublishBranded)
                 .AddTyped("default_tax", NpgsqlDbType.Boolean, change.UseDefaultTaxRate)
@@ -642,7 +640,6 @@ public static class ProductGroupEndpoints
             .Select(p => (p.Id, Change: new ProductGroupChange
             {
                 Status = change.Status is null || change.Status == p.Status ? null : p.Status,
-                PublishTatsoi = change.PublishTatsoi is null || change.PublishTatsoi == p.Tatsoi ? null : p.Tatsoi,
                 PublishShiso = change.PublishShiso is null || change.PublishShiso == p.Shiso ? null : p.Shiso,
                 PublishBranded = change.PublishBranded is null || change.PublishBranded == p.Branded ? null : p.Branded,
                 TaxRatePercent = change.TaxRatePercent is not null || change.UseDefaultTaxRate ? p.Tax : null,
@@ -689,7 +686,7 @@ public static class ProductGroupEndpoints
 
         var sizes = await ReadSizesAsync(connection, transaction, orgId, ids.ToArray(), withUsage: false, cancellationToken);
         await using var command = new NpgsqlCommand($"""
-            select g.id, g.name, g.status, g.option_names, g.publish_tatsoi, g.publish_shiso, g.publish_branded,
+            select g.id, g.name, g.status, g.option_names, g.publish_shiso, g.publish_branded,
                    g.tax_rate_percent, g.hsn_sac_code, o.currency::text, g.updated_at,
                    (select i.public_url from public.product_group_images i
                     where i.group_id = g.id and i.organization_id = g.organization_id
@@ -713,20 +710,19 @@ public static class ProductGroupEndpoints
                 id,
                 reader.GetString(1),
                 reader.GetString(2),
-                Text(reader, 11),
+                Text(reader, 10),
                 reader.GetFieldValue<string[]>(3),
                 reader.GetBoolean(4),
                 reader.GetBoolean(5),
-                reader.GetBoolean(6),
-                reader.IsDBNull(7) ? null : reader.GetDecimal(7),
-                Text(reader, 8),
-                reader.GetString(9).Trim(),
+                reader.IsDBNull(6) ? null : reader.GetDecimal(6),
+                Text(reader, 7),
+                reader.GetString(8).Trim(),
                 mine.Count == 0 ? 0 : mine.Min(s => s.PriceToday),
                 mine.Count == 0 ? 0 : mine.Max(s => s.PriceToday),
                 mine.Count > 0 && mine.All(s => s.SoldOut),
-                JsonSerializer.Deserialize<List<ProductGroupCategory>>(reader.GetString(12), Json) ?? [],
+                JsonSerializer.Deserialize<List<ProductGroupCategory>>(reader.GetString(11), Json) ?? [],
                 mine,
-                reader.GetFieldValue<DateTimeOffset>(10)));
+                reader.GetFieldValue<DateTimeOffset>(9)));
         }
 
         return items;
@@ -755,10 +751,10 @@ public static class ProductGroupEndpoints
                join public.sales_orders so on so.id = l.sales_order_id and so.organization_id = l.organization_id
                where l.product_id = p.id and l.organization_id = p.organization_id
                  and so.status in ('draft', 'confirmed', 'in_preparation', 'packed')),
-              (select count(*)::int
-               from public.buyer_standing_order_lines l
-               join public.buyer_standing_orders so on so.id = l.standing_order_id
-               where l.product_id = p.id and l.organization_id = p.organization_id and not so.paused),
+              (select count(distinct l.standing_order_id)::int
+               from public.customer_standing_order_lines l
+               join public.customer_standing_orders so on so.id = l.standing_order_id and so.organization_id = l.organization_id
+               where l.product_id = p.id and l.organization_id = p.organization_id and so.status = 'active'),
               (select coalesce(sum(s.units_on_hand - s.units_reserved), 0)::int
                from public.packaged_stock s
                where s.product_id = p.id and s.organization_id = p.organization_id and s.status in ('available', 'allocated'))
@@ -839,7 +835,7 @@ public static class ProductGroupEndpoints
 
         var sizes = await ReadSizesAsync(connection, transaction, orgId, ids, withUsage, cancellationToken);
         await using var command = new NpgsqlCommand($"""
-            select g.name, g.description, g.status, g.option_names, g.publish_tatsoi, g.publish_shiso, g.publish_branded,
+            select g.name, g.description, g.status, g.option_names, g.publish_shiso, g.publish_branded,
                    g.tax_rate_percent, o.default_tax_rate_percent, g.hsn_sac_code, g.origin_country::text, g.maker_name, g.maker_address,
                    o.currency::text, g.updated_at, {ProductGroupWriter.VersionSql},
                    first_size.product_type::text, first_size.crop_id, coalesce(first_size.price_includes_tax, true), first_size.expected_shelf_life_days,
@@ -899,7 +895,7 @@ public static class ProductGroupEndpoints
 
     private static ProductGroupResponse ReadProduct(NpgsqlDataReader reader, Dictionary<Guid, List<ProductSizeResponse>> sizes)
     {
-        var id = reader.GetGuid(26);
+        var id = reader.GetGuid(25);
         return new ProductGroupResponse(
             id,
             reader.GetString(0),
@@ -908,27 +904,26 @@ public static class ProductGroupEndpoints
             reader.GetFieldValue<string[]>(3),
             reader.GetBoolean(4),
             reader.GetBoolean(5),
-            reader.GetBoolean(6),
-            reader.IsDBNull(7) ? null : reader.GetDecimal(7),
-            reader.GetDecimal(8),
+            reader.IsDBNull(6) ? null : reader.GetDecimal(6),
+            reader.GetDecimal(7),
+            Text(reader, 8),
+            reader.GetBoolean(17),
             Text(reader, 9),
-            reader.GetBoolean(18),
             Text(reader, 10),
             Text(reader, 11),
-            Text(reader, 12),
-            reader.IsDBNull(19) ? null : reader.GetInt16(19),
-            Text(reader, 16) ?? "other",
-            reader.IsDBNull(17) ? null : reader.GetGuid(17),
-            JsonSerializer.Deserialize<List<ProductBlendItem>>(reader.GetString(20), Json) ?? [],
-            reader.GetString(13).Trim(),
-            JsonSerializer.Deserialize<List<ProductGroupImageResponse>>(reader.GetString(21), Json) ?? [],
-            JsonSerializer.Deserialize<List<ProductFactResponse>>(reader.GetString(22), Json) ?? [],
-            JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(23), Json) ?? [],
-            JsonSerializer.Deserialize<List<ProductGroupCategory>>(reader.GetString(24), Json) ?? [],
-            reader.IsDBNull(25) ? null : JsonSerializer.Deserialize<ProductFoodDetails>(reader.GetString(25), Json),
+            reader.IsDBNull(18) ? null : reader.GetInt16(18),
+            Text(reader, 15) ?? "other",
+            reader.IsDBNull(16) ? null : reader.GetGuid(16),
+            JsonSerializer.Deserialize<List<ProductBlendItem>>(reader.GetString(19), Json) ?? [],
+            reader.GetString(12).Trim(),
+            JsonSerializer.Deserialize<List<ProductGroupImageResponse>>(reader.GetString(20), Json) ?? [],
+            JsonSerializer.Deserialize<List<ProductFactResponse>>(reader.GetString(21), Json) ?? [],
+            JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(22), Json) ?? [],
+            JsonSerializer.Deserialize<List<ProductGroupCategory>>(reader.GetString(23), Json) ?? [],
+            reader.IsDBNull(24) ? null : JsonSerializer.Deserialize<ProductFoodDetails>(reader.GetString(24), Json),
             sizes.GetValueOrDefault(id) ?? [],
-            reader.GetFieldValue<DateTimeOffset>(14),
-            reader.GetString(15));
+            reader.GetFieldValue<DateTimeOffset>(13),
+            reader.GetString(14));
     }
 
     private static string? Text(NpgsqlDataReader reader, int column) => reader.IsDBNull(column) ? null : reader.GetString(column);

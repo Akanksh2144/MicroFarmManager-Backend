@@ -44,6 +44,18 @@ public static class SetupListEndpoints
         return app;
     }
 
+    /// <summary>
+    /// A select expression: the payment gateways a brand can charge through, as a sorted text[].
+    /// Connected Razorpay or Stripe keys are enough; webhook delivery is confirmed separately in Settings.
+    /// </summary>
+    private static string PaymentProvidersSql(string organizationIdColumn) => $"""
+        array(select ic.provider::text from public.integration_connections ic
+              where ic.organization_id = {organizationIdColumn}
+                and ((ic.provider = 'razorpay' and ic.credential_type = 'razorpay_keys')
+                     or (ic.provider = 'stripe' and ic.credential_type = 'stripe_keys'))
+              order by ic.provider)
+        """;
+
     private static async Task<IResult> GetAsync(
         [FromServices] ITenantContext tenant,
         [FromServices] NpgsqlDataSource dataSource,
@@ -54,7 +66,7 @@ public static class SetupListEndpoints
                    exists (select 1 from public.products p where p.organization_id = o.id),
                    coalesce(btrim(o.logo_url), '') <> '',
                    {AppDeliveryCoverage.HasAreaSql},
-                   cardinality({BuyerCatalogEndpoints.PaymentProvidersSql("o.id")}) > 0,
+                   cardinality({PaymentProvidersSql("o.id")}) > 0,
                    (select count(*) from public.organization_memberships m
                     where m.organization_id = o.id and m.status in ('active', 'pending_invite')) > 1
             from public.organizations o

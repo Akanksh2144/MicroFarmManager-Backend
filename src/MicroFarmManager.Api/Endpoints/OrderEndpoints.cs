@@ -1359,7 +1359,7 @@ public sealed record OrderSummaryResponse(
     decimal DeliveryFee,
     int LinesSetAside)
 {
-    /// <summary>farm, tatsoi, shopify or woocommerce.</summary>
+    /// <summary>farm, shopify or woocommerce.</summary>
     public string Channel { get; init; } = "farm";
 
     /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>
@@ -1474,7 +1474,7 @@ public sealed record OrderDetailResponse(
     /// <summary>Set when an order is created: delivery day, minimum or credit concerns. None of them blocked the order.</summary>
     public IReadOnlyList<string>? Warnings { get; init; }
 
-    /// <summary>farm, tatsoi, shiso, shopify or woocommerce.</summary>
+    /// <summary>farm, shiso, shopify or woocommerce.</summary>
     public string Channel { get; init; } = "farm";
 
     /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>

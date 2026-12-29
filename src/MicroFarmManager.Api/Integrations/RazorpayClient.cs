@@ -59,7 +59,7 @@ public interface IRazorpayClient
 
     Task<RazorpayPaymentLink> CancelPaymentLinkAsync(RazorpayCredentials credentials, string linkId, CancellationToken cancellationToken);
 
-    /// <summary>A Razorpay order for in-app Checkout; the buyer's app pays it with the farm's Key ID.</summary>
+    /// <summary>A Razorpay order for in-app Checkout; the shopper's app pays it with the farm's Key ID.</summary>
     Task<RazorpayOrder> CreateOrderAsync(
         RazorpayCredentials credentials,
         decimal amount,

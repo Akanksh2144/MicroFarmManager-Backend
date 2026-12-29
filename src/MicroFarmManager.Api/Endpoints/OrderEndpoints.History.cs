@@ -194,17 +194,16 @@ public static partial class OrderEndpoints
 /// <summary>One page of order history and how many orders match in all.</summary>
 public sealed record OrderHistoryResponse(IReadOnlyList<OrderSummaryResponse> Items, int Total);
 
-/// <summary>Where an order came from: taken by the farm, placed in the buyer app, or imported from a storefront.</summary>
+/// <summary>Where an order came from: taken by the farm, placed in Shiso or its own app, or imported from a storefront.</summary>
 internal static class OrderChannels
 {
     public const string Farm = "farm";
-    public const string Tatsoi = "tatsoi";
     public const string Shiso = "shiso";
     public const string App = "app";
     public const string Shopify = "shopify";
     public const string WooCommerce = "woocommerce";
 
-    public static readonly string[] All = [Farm, Tatsoi, Shiso, App, Shopify, WooCommerce];
+    public static readonly string[] All = [Farm, Shiso, App, Shopify, WooCommerce];
 
     /// <summary>Joins the storefront import, if any, as <c>imp</c> for an order aliased <c>so</c>.</summary>
     public const string ImportJoin = """
@@ -221,17 +220,14 @@ internal static class OrderChannels
     /// <summary>
     /// The channel of an order aliased <c>so</c> with <see cref="ImportJoin"/> joined. App scope wins
     /// before the number guess: Shiso stays Shiso, and a branded checkout is the Farm app. Orders
-    /// without a scope, a buyer-app row, or a storefront link fall back to what their number says.
+    /// without a scope or a storefront link fall back to what their number says.
     /// No braces: EF reads them as format placeholders in raw SQL.
     /// </summary>
     public const string ChannelSql = """
         (case when so.app_scope = 'shiso' then 'shiso'
               when so.app_scope = 'branded' then 'app'
               when so.subscription_delivery_source = 'branded' then 'app'
-              when exists (select 1 from public.buyer_orders bo
-                            where bo.sales_order_id = so.id and bo.organization_id = so.organization_id) then 'tatsoi'
               when imp.provider in ('shopify', 'woocommerce') then imp.provider
-              when so.order_number ~ '^(ts-|t[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'tatsoi'
               when so.order_number ~ '^(h[0-9][0-9][0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'shiso'
               when so.order_number ~ '^(shopify-|shpf-|s[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'shopify'
               when so.order_number ~ '^(woo-|w[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'woocommerce'

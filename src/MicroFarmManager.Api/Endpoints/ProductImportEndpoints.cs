@@ -383,7 +383,7 @@ public static class ProductImportEndpoints
                         select 1 from public.packaged_stock s join public.products p on p.id = s.product_id
                         where p.group_id = g.id and s.organization_id = g.organization_id) then 'in_stock'
                     when exists (
-                        select 1 from public.buyer_standing_order_lines l join public.products p on p.id = l.product_id
+                        select 1 from public.customer_standing_order_lines l join public.products p on p.id = l.product_id
                         where p.group_id = g.id and l.organization_id = g.organization_id) then 'repeat_order'
                     end
                 from public.product_groups g
