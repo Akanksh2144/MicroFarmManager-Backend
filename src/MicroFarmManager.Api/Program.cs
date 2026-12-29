@@ -313,6 +313,7 @@ app.MapModuleEndpoints();
 app.MapSetupListEndpoints();
 app.MapCatalogEndpoints();
 app.MapProductEndpoints();
+app.MapProductGroupEndpoints();
 app.MapStorefrontPanelEndpoints();
 app.MapBrandedBannerEndpoints();
 app.MapBrandedAppSettingsEndpoints();

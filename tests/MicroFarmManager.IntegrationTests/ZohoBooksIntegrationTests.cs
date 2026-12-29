@@ -528,6 +528,8 @@ public sealed class ZohoBooksIntegrationTests(ApiFactory factory)
         var variety = await farm.CreateVarietyAsync(await farm.CreateCropAsync());
         var shoots = await farm.CreateProductAsync(variety, "Pea shoots 100g", 99m);
         var mix = await farm.CreateProductAsync(variety, "Salad mix 200g", 149m);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.products set price_includes_tax = false where organization_id = @id", ("id", farm.OrganizationId));
         var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
         {
             customerId,

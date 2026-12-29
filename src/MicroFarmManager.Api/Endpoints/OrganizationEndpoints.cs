@@ -205,6 +205,11 @@ public static partial class OrganizationEndpoints
             organization.Fssai = EndpointHelpers.TrimOrNull(request.Fssai);
         }
 
+        if (request.DefaultTaxRatePercent is { } taxRate)
+        {
+            organization.DefaultTaxRatePercent = taxRate;
+        }
+
         if (request.OrderCode is not null)
         {
             organization.OrderCode = request.OrderCode.Trim().ToLowerInvariant();
@@ -1422,6 +1427,11 @@ public static partial class OrganizationSettingsValidator
             }
         }
 
+        if (request.DefaultTaxRatePercent is { } taxRate && !ProductGroupRules.IsRate(taxRate))
+        {
+            errors[nameof(request.DefaultTaxRatePercent)] = ["Enter a GST rate from 0 to 100."];
+        }
+
         if (request.OrderCode is not null && !OrderCodePattern().IsMatch(request.OrderCode.Trim().ToLowerInvariant()))
         {
             errors[nameof(request.OrderCode)] = ["Use 2 to 4 letters or digits, starting with a letter, like GRN."];
@@ -1485,6 +1495,9 @@ public sealed record UpdateOrganizationRequest
     /// <summary>GSTIN, PAN or local tax number; stored upper-case; an empty string removes it.</summary>
     public string? TaxId { get; init; }
 
+    /// <summary>GST rate for every product without its own. 0 for a brand that isn't registered for GST.</summary>
+    public decimal? DefaultTaxRatePercent { get; init; }
+
     /// <summary>FSSAI licence number for storefronts; an empty string removes it.</summary>
     public string? Fssai { get; init; }
 
@@ -1514,7 +1527,9 @@ public sealed record OrganizationResponse(
     string? OrderCode = null,
     string? HeroImageUrl = null,
     string BrandedAppStatus = "none",
-    string? Fssai = null)
+    string? Fssai = null,
+    decimal DefaultTaxRatePercent = 0,
+    IReadOnlyList<string>? Sells = null)
 {
     public static OrganizationResponse From(OrganizationRecord record) => new(
         record.Id,
@@ -1535,7 +1550,25 @@ public sealed record OrganizationResponse(
         record.OrderCode,
         record.HeroImageUrl,
         record.BrandedAppStatus,
-        record.Fssai);
+        record.Fssai,
+        record.DefaultTaxRatePercent,
+        SellsIn(record.OnboardingDetails));
+
+    /// <summary>What the brand said it sells, such as food or beauty. Empty when it never said.</summary>
+    internal static string[] SellsIn(string? details)
+    {
+        if (details is null)
+        {
+            return [];
+        }
+
+        using var json = JsonDocument.Parse(details);
+        return json.RootElement.ValueKind == JsonValueKind.Object
+            && json.RootElement.TryGetProperty("sells", out var sells)
+            && sells.ValueKind == JsonValueKind.Array
+            ? [.. sells.EnumerateArray().Where(code => code.ValueKind == JsonValueKind.String).Select(code => code.GetString()!)]
+            : [];
+    }
 }
 
 public sealed record OrgMemberResponse(

@@ -30,6 +30,9 @@ internal static class PostgresProblems
         ["uq_products_org_sku"] = "A product with this SKU already exists.",
         ["uq_products_org_name"] = "A product with this name already exists.",
         ["uq_products_org_name_weight"] = "A product with this name and weight already exists.",
+        ["uq_products_group_options"] = "This product already has that size. Change the size or edit the one it has.",
+        ["uq_products_org_barcode"] = "Another product already has this barcode.",
+        ["uq_product_groups_org_name"] = "A product with this name already exists.",
         ["uq_crops_org_sku"] = "A crop with this SKU already exists.",
         ["uq_crops_org_name"] = "A crop with this name already exists.",
         ["uq_consumables_org_sku"] = "A consumable with this SKU already exists.",
@@ -68,6 +71,13 @@ internal static class PostgresProblems
         ["uq_order_alloc_line_stock"] = "This stock is already allocated to the order line.",
     };
 
+    private static readonly Dictionary<string, string> CheckMessages = new(StringComparer.Ordinal)
+    {
+        ["chk_products_mrp"] = "The price can't be above the MRP.",
+        ["chk_products_sale_price"] = "The offer price has to be below the price.",
+        ["chk_products_sale_window"] = "The offer ends before it starts.",
+    };
+
     /// <param name="logger">Receives the raw database detail, which is never returned to the client.</param>
     public static bool TryMap(PostgresException postgres, out IResult result, ILogger? logger = null)
     {
@@ -75,7 +85,7 @@ internal static class PostgresProblems
         {
             PostgresErrorCodes.UniqueViolation => Problem("Duplicate value", DescribeUnique(postgres.ConstraintName), StatusCodes.Status409Conflict),
             PostgresErrorCodes.ForeignKeyViolation => Problem("Related record not found", ForeignKeyMessage, StatusCodes.Status400BadRequest),
-            PostgresErrorCodes.CheckViolation => Problem("Constraint violated", CheckMessage, StatusCodes.Status400BadRequest),
+            PostgresErrorCodes.CheckViolation => Problem("Constraint violated", CheckMessages.GetValueOrDefault(postgres.ConstraintName ?? string.Empty, CheckMessage), StatusCodes.Status400BadRequest),
             PostgresErrorCodes.NotNullViolation => Problem("Missing required value", "A required value is missing.", StatusCodes.Status400BadRequest),
             PostgresErrorCodes.StringDataRightTruncation => Problem("Value too long", "A value is longer than allowed.", StatusCodes.Status400BadRequest),
             PostgresErrorCodes.NumericValueOutOfRange => Problem("Number out of range", "A number is outside the allowed range.", StatusCodes.Status400BadRequest),

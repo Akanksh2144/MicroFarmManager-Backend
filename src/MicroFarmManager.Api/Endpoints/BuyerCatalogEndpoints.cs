@@ -102,7 +102,7 @@ public static class BuyerCatalogEndpoints
         public const string Credit = "credit";
     }
 
-    private const int MaxProducts = 500;
+    private const int MaxProducts = 2000;
 
     public static IEndpointRouteBuilder MapBuyerCatalogEndpoints(this IEndpointRouteBuilder app)
     {
@@ -342,24 +342,23 @@ public static class BuyerCatalogEndpoints
         await using var cmd = new NpgsqlCommand($"""
             select p.id, p.name, p.sku, p.product_type::text, p.target_net_weight_grams, p.unit_price, p.tax_rate_percent,
                    p.description, p.expected_shelf_life_days, p.sold_out, p.back_on,
-                   case
-                       when p.sale_price is not null
-                        and (p.sale_starts_on is null or @today between p.sale_starts_on and p.sale_ends_on)
-                       then p.sale_price
-                   end,
+                   nullif(private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, @today), p.unit_price),
                    coalesce((
-                       select jsonb_agg(img.public_url order by img.sort_order)::text
-                       from public.product_images img
-                       where img.product_id = p.id and img.organization_id = p.organization_id), '[]'),
+                       select jsonb_agg(img.public_url
+                                        order by private.size_photo_rank(img.option_position, img.option_value, p.option1, p.option2, p.option3),
+                                                 img.sort_order)::text
+                       from public.product_group_images img
+                       where img.group_id = p.group_id and img.organization_id = p.organization_id), '[]'),
                    coalesce((
                        select jsonb_agg(jsonb_build_object('label', f.label, 'value', f.value) order by f.position)::text
-                       from public.product_facts f
-                       where f.product_id = p.id and f.organization_id = p.organization_id), '[]')
+                       from public.product_group_facts f
+                       where f.group_id = p.group_id and f.organization_id = p.organization_id), '[]'),
+                   p.price_includes_tax, p.mrp, p.group_id, p.net_amount, p.net_unit, p.pack_count
             from public.products p
             where p.organization_id = @org_id and p.is_active and p.currency = @currency
               and p.{publishColumn}
               and (@only::uuid[] is null or p.id = any(@only))
-            order by p.name
+            order by p.name, p.size_order
             limit {MaxProducts}
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", outlet.OrganizationId);
@@ -380,7 +379,8 @@ public static class BuyerCatalogEndpoints
                 reader.GetString(2),
                 CategoryFor(type),
                 type == "live_tray" ? "live_tray" : "fresh_cut",
-                reader.IsDBNull(4) ? "Each" : $"{reader.GetDecimal(4).ToString("0.##", CultureInfo.InvariantCulture)} g",
+                ProductAmounts.Label(
+                    reader.IsDBNull(17) ? null : reader.GetDecimal(17), reader.IsDBNull(18) ? null : reader.GetString(18), reader.GetInt16(19)) ?? "Each",
                 OrderAmounts.Money(selling * (1 - OrderAmounts.Money(outlet.Discount) / 100m)),
                 listPrice,
                 reader.GetDecimal(6),
@@ -390,7 +390,10 @@ public static class BuyerCatalogEndpoints
                 reader.IsDBNull(10) ? null : reader.GetFieldValue<DateOnly>(10),
                 SalePrice: sale,
                 Images: JsonSerializer.Deserialize<List<string>>(reader.GetString(12)) ?? [],
-                Facts: JsonSerializer.Deserialize<List<BuyerProductFact>>(reader.GetString(13), BuyerJson) ?? []);
+                Facts: JsonSerializer.Deserialize<List<BuyerProductFact>>(reader.GetString(13), BuyerJson) ?? [],
+                PriceIncludesTax: reader.GetBoolean(14),
+                Mrp: reader.IsDBNull(15) ? null : reader.GetDecimal(15),
+                GroupId: reader.GetGuid(16));
         }
 
         return products;
@@ -463,7 +466,10 @@ public sealed record BuyerProductResponse(
     bool Watching = false,
     decimal? SalePrice = null,
     IReadOnlyList<string>? Images = null,
-    IReadOnlyList<BuyerProductFact>? Facts = null)
+    IReadOnlyList<BuyerProductFact>? Facts = null,
+    bool PriceIncludesTax = false,
+    decimal? Mrp = null,
+    Guid? GroupId = null)
 {
     /// <summary>What an order charges before the outlet discount: the sale price while it is on, otherwise the list price.</summary>
     public decimal SellingPrice => SalePrice ?? ListPrice;

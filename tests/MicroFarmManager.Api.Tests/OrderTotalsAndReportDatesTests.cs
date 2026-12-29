@@ -52,6 +52,34 @@ public sealed class OrderTotalsAndReportDatesTests
     }
 
     [Fact]
+    public void Gst_inside_the_price_is_taken_out_of_it_not_added()
+    {
+        var inside = OrderAmounts.Line(3, 499m, 5m, 10m, priceIncludesTax: true);
+        Assert.Equal((1347.30m, 64.16m, 1283.14m), (inside.Total, inside.Tax, inside.Subtotal));
+
+        var onTop = OrderAmounts.Line(3, 499m, 5m, 10m);
+        Assert.Equal((1414.67m, 67.37m, 1347.30m), (onTop.Total, onTop.Tax, onTop.Subtotal));
+    }
+
+    [Fact]
+    public void A_shopper_sees_prices_that_add_up_whichever_way_gst_works()
+    {
+        var header = OrderAmounts.Header(
+        [
+            OrderAmounts.Line(3, 499m, 5m, 10m, priceIncludesTax: true),
+            OrderAmounts.Line(2, 100m, 18m, 0m),
+            OrderAmounts.DeliveryFee(40m),
+        ]);
+
+        Assert.Equal(1737m, header.Shown);
+        Assert.Equal(64.16m, header.TaxIncluded);
+        Assert.Equal(36m, header.TaxOnTop);
+        Assert.Equal(header.Total, header.Shown - header.Discount + header.TaxOnTop);
+        Assert.Equal(header.Total, header.Subtotal - header.Discount + header.Tax);
+        Assert.Equal(1623.30m, header.Total);
+    }
+
+    [Fact]
     public void Inputs_are_rounded_to_their_column_scale_first()
     {
         var line = OrderAmounts.Line(2, 1.005m, 7.125m, 0.005m);

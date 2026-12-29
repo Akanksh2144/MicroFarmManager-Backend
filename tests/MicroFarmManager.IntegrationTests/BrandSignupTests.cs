@@ -33,6 +33,7 @@ public sealed class BrandSignupTests(ApiFactory factory)
         var organization = await brand.Client.GetExpectingOkAsync("/api/v1/organization");
         Assert.Equal("+919876543210", organization.Text("contactPhone"));
         Assert.Equal("INR", organization.Text("currency"));
+        Assert.Equal("beauty", Assert.Single(organization.GetProperty("sells").EnumerateArray()).GetString());
         var location = Assert.Single((await brand.Client.GetExpectingOkAsync("/api/v1/facilities")).EnumerateArray());
         Assert.Equal("Main location", location.Text("name"));
         Assert.Equal("Hyderabad", location.Text("city"));

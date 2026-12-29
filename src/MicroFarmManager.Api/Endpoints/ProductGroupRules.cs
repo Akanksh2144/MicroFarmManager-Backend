@@ -1,0 +1,692 @@
+using System.Text.Json;
+using MicroFarmManager.Api.Integrations;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// What a product may look like, checked before anything is written. Every message says how
+/// to fix the field it sits beside, because the panel shows it there.
+/// </summary>
+public static class ProductGroupRules
+{
+    public const int MaxSizes = 100;
+    public const int MaxImages = 20;
+    public const int MaxOptions = 3;
+    private const int MaxCategories = 20;
+    private const int MaxOptionLength = 40;
+    private const decimal MaxPrice = 9_999_999.99m;
+
+    public static readonly string[] Allergens = ["gluten", "crustaceans", "milk", "egg", "fish", "nuts", "soy", "sulphites"];
+
+    private static readonly string[] VegMarks = ["veg", "non_veg", "vegan"];
+
+    /// <summary>Checks a product and tidies what was typed. Keys are field names, such as <c>Sizes[1].UnitPrice</c>.</summary>
+    public static Dictionary<string, string[]> Check(ProductGroupWrite request, out ProductDraft draft)
+    {
+        var errors = new Dictionary<string, string[]>();
+        void Add(string field, string message) => errors.TryAdd(field, [message]);
+
+        var name = EndpointHelpers.TrimOrNull(request.Name);
+        if (name is null)
+        {
+            Add(nameof(request.Name), "Add a name.");
+        }
+        else if (name.Length > 150)
+        {
+            Add(nameof(request.Name), "Keep the name to 150 characters.");
+        }
+
+        var description = EndpointHelpers.TrimOrNull(request.Description);
+        if (description?.Length > 10_000)
+        {
+            Add(nameof(request.Description), "Keep the description to 10,000 characters.");
+        }
+
+        var status = EndpointHelpers.TrimOrNull(request.Status)?.ToLowerInvariant();
+        if (status is not (null or "on_sale" or "hidden"))
+        {
+            Add(nameof(request.Status), "Choose on sale or hidden.");
+        }
+
+        if (request.TaxRatePercent is { } rate && !IsRate(rate))
+        {
+            Add(nameof(request.TaxRatePercent), "Enter a GST rate from 0 to 100.");
+        }
+
+        if (!ZohoBooksSync.TryHsn(request.HsnSacCode, out var hsn))
+        {
+            Add(nameof(request.HsnSacCode), "An HSN code has 4 to 8 digits.");
+        }
+
+        var origin = EndpointHelpers.TrimOrNull(request.OriginCountry)?.ToUpperInvariant();
+        if (origin is not null && !(origin.Length == 2 && origin.All(char.IsAsciiLetterUpper)))
+        {
+            Add(nameof(request.OriginCountry), "Choose a country.");
+        }
+
+        var makerName = EndpointHelpers.TrimOrNull(request.MakerName);
+        if (makerName?.Length > 150)
+        {
+            Add(nameof(request.MakerName), "Keep the maker's name to 150 characters.");
+        }
+
+        var makerAddress = EndpointHelpers.TrimOrNull(request.MakerAddress);
+        if (makerAddress?.Length > 300)
+        {
+            Add(nameof(request.MakerAddress), "Keep the address to 300 characters.");
+        }
+
+        if (request.ShelfLifeDays is <= 0 or > short.MaxValue)
+        {
+            Add(nameof(request.ShelfLifeDays), "Enter the shelf life in days, 1 or more.");
+        }
+
+        var productType = EndpointHelpers.TrimOrNull(request.ProductType)?.ToLowerInvariant();
+        if (productType is not null && !ProductEndpoints.ProductTypes.Contains(productType))
+        {
+            Add(nameof(request.ProductType), "Choose what this product is.");
+        }
+
+        if (request.BlendItems is { Count: > 0 } blend && ProductEndpoints.ValidateBlend(blend) is { } blendError)
+        {
+            Add(nameof(request.BlendItems), blendError);
+        }
+
+        if (ProductEndpoints.ValidateImages(request.Images?.Select(i => new ProductImageInput(i.PublicUrl, i.StoragePath, i.AltText)).ToList()) is { } imageError)
+        {
+            Add(nameof(request.Images), imageError);
+        }
+
+        if (ProductEndpoints.ValidateFacts(request.Facts) is { } factError)
+        {
+            Add(nameof(request.Facts), factError);
+        }
+
+        if (ProductEndpoints.ValidateDetailSections(request.DetailSections) is { } sectionError)
+        {
+            Add(nameof(request.DetailSections), sectionError);
+        }
+
+        var categories = request.CategoryIds?.Distinct().ToArray();
+        if (categories?.Length > MaxCategories)
+        {
+            Add(nameof(request.CategoryIds), $"A product can be in {MaxCategories} categories at most.");
+        }
+
+        var optionNames = CheckOptionNames(request.OptionNames, Add);
+        var sizes = CheckSizes(request.Sizes, optionNames.Length, status != "hidden", request.PriceIncludesTax ?? true, Add);
+        var food = CheckFood(request.Food, sizes, Add);
+
+        draft = new ProductDraft(name ?? string.Empty, description, status, optionNames, hsn, origin, makerName, makerAddress, productType, categories, food, sizes);
+        return errors;
+    }
+
+    public static bool IsRate(decimal rate) => rate is >= 0 and <= 100 && decimal.Round(rate, 2) == rate;
+
+    private static string[] CheckOptionNames(IReadOnlyList<string>? names, Action<string, string> add)
+    {
+        var tidy = names?.Select(n => n?.Trim() ?? string.Empty).ToArray() ?? [];
+        if (tidy.Length > MaxOptions)
+        {
+            add("OptionNames", "A product can differ in 3 ways at most, such as size and colour.");
+            return tidy[..MaxOptions];
+        }
+
+        for (var i = 0; i < tidy.Length; i++)
+        {
+            if (tidy[i].Length == 0)
+            {
+                add($"OptionNames[{i}]", "Name this option, such as Pack size or Colour.");
+            }
+            else if (tidy[i].Length > MaxOptionLength)
+            {
+                add($"OptionNames[{i}]", $"Keep it to {MaxOptionLength} characters.");
+            }
+            else if (tidy.Take(i).Contains(tidy[i], StringComparer.OrdinalIgnoreCase))
+            {
+                add($"OptionNames[{i}]", $"{tidy[i]} is already an option. Pick another name.");
+            }
+        }
+
+        return tidy;
+    }
+
+    private static List<SizeDraft> CheckSizes(
+        IReadOnlyList<ProductSizeWrite>? sizes, int optionCount, bool needsPrice, bool includesTax, Action<string, string> add)
+    {
+        var drafts = new List<SizeDraft>();
+        if (sizes is not { Count: > 0 })
+        {
+            add("Sizes", "Add a price.");
+            return drafts;
+        }
+
+        if (sizes.Count > MaxSizes)
+        {
+            add("Sizes", $"A product can have {MaxSizes} sizes and colours at most.");
+            return drafts;
+        }
+
+        if (optionCount == 0 && sizes.Count > 1)
+        {
+            add("OptionNames", "Say what the sizes differ by, such as Pack size.");
+            return drafts;
+        }
+
+        var combinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var skus = new HashSet<string>(StringComparer.Ordinal);
+        var barcodes = new HashSet<string>(StringComparer.Ordinal);
+        var ids = new HashSet<Guid>();
+        for (var i = 0; i < sizes.Count; i++)
+        {
+            var size = sizes[i];
+            void Add(string field, string message) => add($"Sizes[{i}].{field}", message);
+
+            var options = size.Options?.Select(o => o?.Trim() ?? string.Empty).ToArray() ?? [];
+            if (options.Length != optionCount || options.Any(o => o.Length == 0))
+            {
+                Add(nameof(size.Options), "Fill in every option for this size.");
+                options = new string[optionCount];
+            }
+            else if (options.Any(o => o.Length > MaxOptionLength))
+            {
+                Add(nameof(size.Options), $"Keep each option to {MaxOptionLength} characters.");
+            }
+            else if (!combinations.Add(string.Join('\u001f', options)))
+            {
+                Add(nameof(size.Options), $"{string.Join(", ", options)} is here twice. Remove one.");
+            }
+
+            if (size.Id is { } id && !ids.Add(id))
+            {
+                Add(nameof(size.Id), "This size was sent twice.");
+            }
+
+            var sku = EndpointHelpers.TrimOrNull(size.Sku);
+            if (sku is not null)
+            {
+                sku = EndpointHelpers.ToCode(sku);
+                if (!EndpointHelpers.IsValidCode(sku))
+                {
+                    Add(nameof(size.Sku), "Use 2 to 50 letters, numbers, hyphens or underscores.");
+                }
+                else if (!skus.Add(sku))
+                {
+                    Add(nameof(size.Sku), "Another size here has the same SKU.");
+                }
+            }
+
+            var barcode = EndpointHelpers.TrimOrNull(size.Barcode)?.Replace(" ", "", StringComparison.Ordinal);
+            if (barcode?.Length > 100)
+            {
+                Add(nameof(size.Barcode), "Keep the barcode to 100 characters.");
+            }
+            else if (barcode is not null && !barcodes.Add(barcode))
+            {
+                Add(nameof(size.Barcode), "Another size here has the same barcode.");
+            }
+
+            var price = size.UnitPrice ?? 0;
+            var mrp = size.Mrp;
+            if (price < 0 || price > MaxPrice)
+            {
+                Add(nameof(size.UnitPrice), "Enter a price in rupees, such as 299.");
+            }
+            else if (price == 0 && needsPrice)
+            {
+                Add(nameof(size.UnitPrice), "Add a price.");
+            }
+
+            if (mrp is <= 0 or > MaxPrice)
+            {
+                Add(nameof(size.Mrp), "Enter the MRP printed on the pack, or leave it empty.");
+            }
+            else if (includesTax && mrp is not null && price > mrp)
+            {
+                Add(nameof(size.UnitPrice), "The price can't be above the MRP.");
+            }
+
+            var offer = size.SalePrice;
+            if (offer is not null && offer <= 0)
+            {
+                Add(nameof(size.SalePrice), "Enter an offer price above 0.");
+            }
+            else if (offer is not null && offer >= price)
+            {
+                Add(nameof(size.SalePrice), "The offer price has to be below the price.");
+            }
+
+            if (offer is null && (size.SaleStartsOn is not null || size.SaleEndsOn is not null))
+            {
+                Add(nameof(size.SalePrice), "Add the offer price.");
+            }
+            else if (size.SaleStartsOn is { } starts && size.SaleEndsOn is { } ends && ends < starts)
+            {
+                Add(nameof(size.SaleEndsOn), "The offer ends before it starts.");
+            }
+
+            var (amount, unit, packs) = (size.NetAmount, EndpointHelpers.TrimOrNull(size.NetUnit)?.ToLowerInvariant(), size.PackCount ?? 1);
+            if (amount is null && unit is null)
+            {
+                // "500 g" already says how much is in it, so nobody has to type it again.
+                foreach (var option in options)
+                {
+                    if (ProductAmounts.TryRead(option, out var readAmount, out var readUnit, out var readPacks))
+                    {
+                        (amount, unit, packs) = (readAmount, readUnit, readPacks);
+                        break;
+                    }
+                }
+            }
+
+            if (amount is <= 0 or >= 10_000_000)
+            {
+                Add(nameof(size.NetAmount), "Enter how much is in one pack, such as 500.");
+            }
+            else if (amount is not null && !ProductAmounts.Units.Contains(unit))
+            {
+                Add(nameof(size.NetUnit), "Choose g, kg, ml, litres or pieces.");
+            }
+            else if (amount is null && unit is not null)
+            {
+                unit = null;
+            }
+
+            if (packs is < 1 or > 999)
+            {
+                Add(nameof(size.PackCount), "Enter 1 to 999 packs.");
+            }
+
+            if (size.ParcelWeightGrams is <= 0 or > 1_000_000)
+            {
+                Add(nameof(size.ParcelWeightGrams), "Enter the parcel weight in grams, such as 600.");
+            }
+
+            drafts.Add(new SizeDraft(
+                size.Id,
+                options.ElementAtOrDefault(0),
+                options.ElementAtOrDefault(1),
+                options.ElementAtOrDefault(2),
+                sku,
+                barcode,
+                OrderAmounts.Money(price),
+                mrp is { } m ? OrderAmounts.Money(m) : null,
+                offer is { } o ? OrderAmounts.Money(o) : null,
+                size.SaleStartsOn,
+                size.SaleEndsOn,
+                size.SoldOut ?? false,
+                size.SoldOut == true ? size.BackOn : null,
+                amount,
+                amount is null ? null : unit,
+                (short)Math.Clamp(packs, 1, 999),
+                size.ParcelWeightGrams));
+        }
+
+        return drafts;
+    }
+
+    private static ProductFoodDetails? CheckFood(ProductFoodDetails? food, List<SizeDraft> sizes, Action<string, string> add)
+    {
+        if (food is null)
+        {
+            return null;
+        }
+
+        void Add(string field, string message) => add($"Food.{field}", message);
+
+        var veg = EndpointHelpers.TrimOrNull(food.VegMark)?.ToLowerInvariant();
+        if (veg is not null && !VegMarks.Contains(veg))
+        {
+            Add(nameof(food.VegMark), "Choose veg, non-veg or vegan.");
+        }
+
+        var ingredients = EndpointHelpers.TrimOrNull(food.Ingredients);
+        if (ingredients?.Length > 4000)
+        {
+            Add(nameof(food.Ingredients), "Keep the ingredients to 4,000 characters.");
+        }
+
+        var storage = EndpointHelpers.TrimOrNull(food.StorageNote);
+        if (storage?.Length > 200)
+        {
+            Add(nameof(food.StorageNote), "Keep this to 200 characters.");
+        }
+
+        if (food.Allergens?.Any(a => !Allergens.Contains(a)) == true)
+        {
+            Add(nameof(food.Allergens), "Pick allergens from the list.");
+        }
+
+        if (food.MayContain?.Any(a => !Allergens.Contains(a)) == true)
+        {
+            Add(nameof(food.MayContain), "Pick allergens from the list.");
+        }
+
+        if (food.EnergyKcal is < 0 or > 900)
+        {
+            Add(nameof(food.EnergyKcal), "Enter 0 to 900 kcal for each 100.");
+        }
+
+        foreach (var (field, grams) in new[]
+        {
+            (nameof(food.ProteinG), food.ProteinG), (nameof(food.CarbohydrateG), food.CarbohydrateG),
+            (nameof(food.TotalSugarsG), food.TotalSugarsG), (nameof(food.AddedSugarsG), food.AddedSugarsG),
+            (nameof(food.TotalFatG), food.TotalFatG), (nameof(food.SaturatedFatG), food.SaturatedFatG),
+            (nameof(food.TransFatG), food.TransFatG),
+        })
+        {
+            if (grams is < 0 or > 100)
+            {
+                Add(field, "Enter 0 to 100 g for each 100.");
+            }
+        }
+
+        foreach (var (field, milligrams) in new[] { (nameof(food.CholesterolMg), food.CholesterolMg), (nameof(food.SodiumMg), food.SodiumMg) })
+        {
+            if (milligrams is < 0 or > 100_000)
+            {
+                Add(field, "Enter 0 to 100,000 mg for each 100.");
+            }
+        }
+
+        if (food.ServingSize is <= 0 or > 99_999)
+        {
+            Add(nameof(food.ServingSize), "Enter the serving size, such as 20.");
+        }
+
+        var basis = EndpointHelpers.TrimOrNull(food.NutritionBasis)?.ToLowerInvariant();
+        if (basis is not (null or "100g" or "100ml"))
+        {
+            Add(nameof(food.NutritionBasis), "Choose 100 g or 100 ml.");
+        }
+
+        return food with
+        {
+            VegMark = veg,
+            Ingredients = ingredients,
+            StorageNote = storage,
+            Allergens = food.Allergens?.Distinct().ToArray(),
+            MayContain = food.MayContain?.Distinct().ToArray(),
+            // A drink's label counts for each 100 ml, everything else for each 100 g.
+            NutritionBasis = basis ?? (sizes.FirstOrDefault()?.NetUnit is "ml" or "l" ? "100ml" : "100g"),
+        };
+    }
+}
+
+/// <summary>
+/// One whole product, saved together or not at all. Leaving out Images, Facts, DetailSections,
+/// CategoryIds, Food or BlendItems keeps what is there. Everything else left out is emptied.
+/// </summary>
+public sealed record ProductGroupWrite
+{
+    public string? Name { get; init; }
+    public string? Description { get; init; }
+
+    /// <summary>on_sale or hidden. Left out: on sale for a new product, unchanged for an old one.</summary>
+    public string? Status { get; init; }
+
+    /// <summary>What its sizes differ by, in order. Empty when it has only one.</summary>
+    public IReadOnlyList<string>? OptionNames { get; init; }
+    public bool? PublishTatsoi { get; init; }
+    public bool? PublishShiso { get; init; }
+    public bool? PublishBranded { get; init; }
+
+    /// <summary>Its own GST rate. Null uses the brand's.</summary>
+    public decimal? TaxRatePercent { get; init; }
+    public string? HsnSacCode { get; init; }
+
+    /// <summary>Whether GST is inside the prices. True unless told otherwise.</summary>
+    public bool? PriceIncludesTax { get; init; }
+    public string? OriginCountry { get; init; }
+    public string? MakerName { get; init; }
+    public string? MakerAddress { get; init; }
+    public int? ShelfLifeDays { get; init; }
+
+    /// <summary>For growers. Everyone else leaves it out. It can't change later.</summary>
+    public string? ProductType { get; init; }
+    public Guid? CropId { get; init; }
+    public IReadOnlyList<ProductBlendItem>? BlendItems { get; init; }
+    public IReadOnlyList<ProductGroupImageWrite>? Images { get; init; }
+    public IReadOnlyList<ProductFactInput>? Facts { get; init; }
+    public IReadOnlyList<ProductDetailSectionInput>? DetailSections { get; init; }
+    public IReadOnlyList<Guid>? CategoryIds { get; init; }
+    public ProductFoodDetails? Food { get; init; }
+    public IReadOnlyList<ProductSizeWrite>? Sizes { get; init; }
+
+    /// <summary>The version that was read. A save over a newer one is refused.</summary>
+    public string? Version { get; init; }
+}
+
+public sealed record ProductSizeWrite
+{
+    public Guid? Id { get; init; }
+    public IReadOnlyList<string>? Options { get; init; }
+
+    /// <summary>Left out: made from the name for a new size, unchanged for an old one.</summary>
+    public string? Sku { get; init; }
+    public string? Barcode { get; init; }
+    public decimal? UnitPrice { get; init; }
+    public decimal? Mrp { get; init; }
+    public decimal? SalePrice { get; init; }
+    public DateOnly? SaleStartsOn { get; init; }
+    public DateOnly? SaleEndsOn { get; init; }
+    public bool? SoldOut { get; init; }
+    public DateOnly? BackOn { get; init; }
+    public decimal? NetAmount { get; init; }
+    public string? NetUnit { get; init; }
+    public int? PackCount { get; init; }
+    public int? ParcelWeightGrams { get; init; }
+}
+
+/// <summary>A photo. One with an option belongs to that colour or size, the rest to the whole product.</summary>
+public sealed record ProductGroupImageWrite(
+    Guid? Id, string PublicUrl, string StoragePath, string? AltText = null, short? OptionPosition = null, string? OptionValue = null);
+
+/// <summary>What a food label has to say. Null allergens means not filled in yet, and empty means none.</summary>
+public sealed record ProductFoodDetails
+{
+    public bool NotNeeded { get; init; }
+    public string? VegMark { get; init; }
+    public string? Ingredients { get; init; }
+    public string[]? Allergens { get; init; }
+    public string[]? MayContain { get; init; }
+    public string? NutritionBasis { get; init; }
+    public decimal? EnergyKcal { get; init; }
+    public decimal? ProteinG { get; init; }
+    public decimal? CarbohydrateG { get; init; }
+    public decimal? TotalSugarsG { get; init; }
+    public decimal? AddedSugarsG { get; init; }
+    public decimal? TotalFatG { get; init; }
+    public decimal? SaturatedFatG { get; init; }
+    public decimal? TransFatG { get; init; }
+    public decimal? CholesterolMg { get; init; }
+    public decimal? SodiumMg { get; init; }
+    public decimal? ServingSize { get; init; }
+    public string? StorageNote { get; init; }
+
+    internal bool HasNutrition() =>
+        (EnergyKcal ?? ProteinG ?? CarbohydrateG ?? TotalSugarsG ?? AddedSugarsG ?? TotalFatG ?? SaturatedFatG ?? TransFatG ?? CholesterolMg ?? SodiumMg) is not null;
+
+    internal bool IsEmpty() =>
+        !NotNeeded && !HasNutrition() && VegMark is null && Ingredients is null && Allergens is null && MayContain is null
+        && ServingSize is null && StorageNote is null;
+}
+
+/// <summary>A checked product, ready to write.</summary>
+public sealed record ProductDraft(
+    string Name,
+    string? Description,
+    string? Status,
+    string[] OptionNames,
+    string? HsnSacCode,
+    string? OriginCountry,
+    string? MakerName,
+    string? MakerAddress,
+    string? ProductType,
+    Guid[]? CategoryIds,
+    ProductFoodDetails? Food,
+    List<SizeDraft> Sizes);
+
+public sealed record SizeDraft(
+    Guid? Id,
+    string? Option1,
+    string? Option2,
+    string? Option3,
+    string? Sku,
+    string? Barcode,
+    decimal UnitPrice,
+    decimal? Mrp,
+    decimal? SalePrice,
+    DateOnly? SaleStartsOn,
+    DateOnly? SaleEndsOn,
+    bool SoldOut,
+    DateOnly? BackOn,
+    decimal? NetAmount,
+    string? NetUnit,
+    short PackCount,
+    int? ParcelWeightGrams)
+{
+    public string Key => KeyOf(Option1, Option2, Option3);
+
+    public static string KeyOf(string? option1, string? option2, string? option3) =>
+        $"{option1}\u001f{option2}\u001f{option3}".ToLowerInvariant();
+}
+
+public sealed record ProductGroupImageResponse(
+    Guid Id, string PublicUrl, string StoragePath, string? AltText, int SortOrder, short? OptionPosition, string? OptionValue);
+
+public sealed record ProductGroupCategory(Guid Id, string Name);
+
+/// <summary>One size as the panel reads it. The three counts say what hiding or removing it would touch.</summary>
+public sealed record ProductSizeResponse(
+    Guid Id,
+    string Name,
+    IReadOnlyList<string> Options,
+    string Sku,
+    string? Barcode,
+    decimal UnitPrice,
+    decimal PriceToday,
+    decimal? Mrp,
+    decimal? SalePrice,
+    DateOnly? SaleStartsOn,
+    DateOnly? SaleEndsOn,
+    bool SoldOut,
+    DateOnly? BackOn,
+    decimal? NetAmount,
+    string? NetUnit,
+    short PackCount,
+    string? AmountLabel,
+    int? ParcelWeightGrams)
+{
+    /// <summary>The lowest price of the 30 days before its offer, or before today without one. Null when it had none.</summary>
+    public decimal? LowestPrice30Days { get; init; }
+    public int OpenOrders { get; init; }
+    public int RepeatOrders { get; init; }
+    public int UnitsInStock { get; init; }
+}
+
+public sealed record ProductGroupResponse(
+    Guid Id,
+    string Name,
+    string? Description,
+    string Status,
+    IReadOnlyList<string> OptionNames,
+    bool PublishTatsoi,
+    bool PublishShiso,
+    bool PublishBranded,
+    decimal? TaxRatePercent,
+    decimal DefaultTaxRatePercent,
+    string? HsnSacCode,
+    bool PriceIncludesTax,
+    string? OriginCountry,
+    string? MakerName,
+    string? MakerAddress,
+    int? ShelfLifeDays,
+    string ProductType,
+    Guid? CropId,
+    IReadOnlyList<ProductBlendItem> BlendItems,
+    string Currency,
+    IReadOnlyList<ProductGroupImageResponse> Images,
+    IReadOnlyList<ProductFactResponse> Facts,
+    IReadOnlyList<ProductDetailSectionResponse> DetailSections,
+    IReadOnlyList<ProductGroupCategory> Categories,
+    ProductFoodDetails? Food,
+    IReadOnlyList<ProductSizeResponse> Sizes,
+    DateTimeOffset UpdatedAt,
+    string Version);
+
+/// <summary>One row of the product list, with its sizes for when it is opened.</summary>
+public sealed record ProductGroupListItem(
+    Guid Id,
+    string Name,
+    string Status,
+    string? CoverUrl,
+    IReadOnlyList<string> OptionNames,
+    bool PublishTatsoi,
+    bool PublishShiso,
+    bool PublishBranded,
+    decimal? TaxRatePercent,
+    string? HsnSacCode,
+    string Currency,
+    decimal PriceFrom,
+    decimal PriceTo,
+    bool SoldOut,
+    IReadOnlyList<ProductGroupCategory> Categories,
+    IReadOnlyList<ProductSizeResponse> Sizes,
+    DateTimeOffset UpdatedAt);
+
+/// <summary>How many products the whole brand has, whatever the filters say.</summary>
+public sealed record ProductGroupCounts(int All, int OnSale, int Hidden, int NeedsPhoto, int SoldOut);
+
+public sealed record ProductGroupListResponse(
+    IReadOnlyList<ProductGroupListItem> Items, int Total, int Page, int PageSize, ProductGroupCounts Counts);
+
+/// <summary>Marks a product, or some of its sizes, sold out or back in stock.</summary>
+public sealed record ProductStockWrite(bool? SoldOut, IReadOnlyList<Guid>? SizeIds = null, DateOnly? BackOn = null);
+
+/// <summary>One change to several products. Only what is filled in changes.</summary>
+public sealed record ProductGroupChange
+{
+    public IReadOnlyList<Guid>? Ids { get; init; }
+    public string? Status { get; init; }
+    public bool? PublishTatsoi { get; init; }
+    public bool? PublishShiso { get; init; }
+    public bool? PublishBranded { get; init; }
+    public decimal? TaxRatePercent { get; init; }
+
+    /// <summary>Goes back to the brand's GST rate.</summary>
+    public bool UseDefaultTaxRate { get; init; }
+
+    /// <summary>Null leaves the code as it is; an empty string clears it.</summary>
+    public string? HsnSacCode { get; init; }
+    public Guid? AddCategoryId { get; init; }
+    public Guid? RemoveCategoryId { get; init; }
+
+    /// <summary>Marks every size sold out, or all of them in stock.</summary>
+    public bool? SoldOut { get; init; }
+
+    /// <summary>Marks exactly these sizes sold out, each with the day it's back, and the rest in stock. Undo uses it.</summary>
+    public IReadOnlyList<SoldOutSize>? SoldOutSizes { get; init; }
+
+    /// <summary>Puts products back in a category, where they were. Undo uses it.</summary>
+    public CategoryPlaces? RestoreCategory { get; init; }
+
+    /// <summary>Set on what undoes a change. It only puts back what was there, so a missing price doesn't stop it.</summary>
+    public bool Undo { get; init; }
+}
+
+public sealed record SoldOutSize(Guid Id, DateOnly? BackOn);
+
+public sealed record CategoryPlaces(Guid CategoryId, IReadOnlyList<CategoryPlace>? Places);
+
+public sealed record CategoryPlace(Guid Id, int Position);
+
+public sealed record ProductGroupChangesRequest(IReadOnlyList<ProductGroupChange>? Changes);
+
+public sealed record ProductGroupSkipped(Guid Id, string Name, string Reason);
+
+/// <summary>Send Undo back as Changes to put everything as it was.</summary>
+public sealed record ProductGroupChangesResponse(
+    int Changed, IReadOnlyList<ProductGroupSkipped> Skipped, IReadOnlyList<ProductGroupChange> Undo);
+
+public sealed record DeleteProductGroupResponse(Guid Id, string Outcome);

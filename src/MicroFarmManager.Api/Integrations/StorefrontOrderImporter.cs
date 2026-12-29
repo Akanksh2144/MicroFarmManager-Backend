@@ -375,7 +375,7 @@ public sealed partial class StorefrontOrderImporter(
         CancellationToken cancellationToken)
     {
         var amounts = order.Lines
-            .Select(l => OrderAmounts.Line(l.Quantity, l.UnitPrice, l.TaxRatePercent, l.DiscountPercent))
+            .Select(l => OrderAmounts.Line(l.Quantity, l.UnitPrice, l.TaxRatePercent, l.DiscountPercent, l.PriceIncludesTax))
             .ToList();
         var header = OrderAmounts.Header(amounts);
         var address = DeliveryAddress(order, facility);
@@ -442,8 +442,8 @@ public sealed partial class StorefrontOrderImporter(
             await using var insertLine = EndpointHelpers.Sql(conn, tx, """
                 insert into public.sales_order_lines (
                     organization_id, sales_order_id, product_id, line_number, product_name, product_sku,
-                    quantity_ordered, unit_price, tax_rate_percent, discount_percent)
-                values (@org_id, @order_id, @product_id, @line_number, @name, @sku, @quantity, @price, @tax, @discount)
+                    quantity_ordered, unit_price, tax_rate_percent, price_includes_tax, discount_percent)
+                values (@org_id, @order_id, @product_id, @line_number, @name, @sku, @quantity, @price, @tax, @tax_inside, @discount)
                 """);
             insertLine.Parameters.AddWithValue("org_id", connection.OrganizationId);
             insertLine.Parameters.AddWithValue("order_id", salesOrderId);
@@ -454,6 +454,7 @@ public sealed partial class StorefrontOrderImporter(
             insertLine.Parameters.AddWithValue("quantity", line.Quantity);
             insertLine.Parameters.AddWithValue("price", amounts[i].UnitPrice);
             insertLine.Parameters.AddWithValue("tax", amounts[i].TaxRatePercent);
+            insertLine.Parameters.AddWithValue("tax_inside", amounts[i].PriceIncludesTax);
             insertLine.Parameters.AddWithValue("discount", amounts[i].DiscountPercent);
             await insertLine.ExecuteNonQueryAsync(cancellationToken);
         }

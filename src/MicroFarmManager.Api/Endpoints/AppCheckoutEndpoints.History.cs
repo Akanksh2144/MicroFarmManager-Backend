@@ -76,17 +76,22 @@ public static partial class AppCheckoutEndpoints
             select so.id, so.organization_id, o.name, so.order_number, so.status::text, so.payment_status::text,
                    btrim(so.currency), so.target_delivery_date, so.created_at,
                    so.total_amount, so.internal_notes, so.app_scope,
-                   coalesce((select sum(l.line_subtotal) from public.sales_order_lines l
+                   coalesce((select sum(case when l.price_includes_tax then l.line_total else l.line_subtotal end)
+                             from public.sales_order_lines l
                              where l.sales_order_id = so.id and l.organization_id = so.organization_id
                                and l.line_kind = 'product'), 0),
                    coalesce((select sum(l.line_tax) from public.sales_order_lines l
-                             where l.sales_order_id = so.id and l.organization_id = so.organization_id), 0),
+                             where l.sales_order_id = so.id and l.organization_id = so.organization_id
+                               and not l.price_includes_tax), 0),
                    coalesce((select sum(l.line_total) from public.sales_order_lines l
                              where l.sales_order_id = so.id and l.organization_id = so.organization_id
                                and l.line_kind = 'delivery_fee'), 0),
                    coalesce((select count(*)::int from public.sales_order_lines l
                              where l.sales_order_id = so.id and l.organization_id = so.organization_id
-                               and l.line_kind = 'product'), 0)
+                               and l.line_kind = 'product'), 0),
+                   coalesce((select sum(l.line_tax) from public.sales_order_lines l
+                             where l.sales_order_id = so.id and l.organization_id = so.organization_id
+                               and l.price_includes_tax), 0)
             from public.sales_orders so
             join public.organizations o on o.id = so.organization_id
             where so.consumer_user_id = @user_id
@@ -129,7 +134,8 @@ public static partial class AppCheckoutEndpoints
                     reader.GetDecimal(9),
                     method ?? "online",
                     kind ?? "basket",
-                    reader.GetInt32(15)));
+                    reader.GetInt32(15),
+                    reader.GetDecimal(16)));
             }
         }
 
@@ -168,11 +174,13 @@ public static partial class AppCheckoutEndpoints
             select so.id, so.organization_id, o.name, so.order_number, so.status::text, so.payment_status::text,
                    btrim(so.currency), so.target_delivery_date, so.created_at,
                    so.total_amount, so.internal_notes, so.app_scope,
-                   coalesce((select sum(l.line_subtotal) from public.sales_order_lines l
+                   coalesce((select sum(case when l.price_includes_tax then l.line_total else l.line_subtotal end)
+                             from public.sales_order_lines l
                              where l.sales_order_id = so.id and l.organization_id = so.organization_id
                                and l.line_kind = 'product'), 0),
                    coalesce((select sum(l.line_tax) from public.sales_order_lines l
-                             where l.sales_order_id = so.id and l.organization_id = so.organization_id), 0),
+                             where l.sales_order_id = so.id and l.organization_id = so.organization_id
+                               and not l.price_includes_tax), 0),
                    coalesce((select sum(l.line_total) from public.sales_order_lines l
                              where l.sales_order_id = so.id and l.organization_id = so.organization_id
                                and l.line_kind = 'delivery_fee'), 0),
@@ -181,7 +189,10 @@ public static partial class AppCheckoutEndpoints
                                and l.line_kind = 'product'), 0),
                    so.delivery_address_line1, so.delivery_address_line2, so.delivery_city,
                    so.delivery_postal_code, so.delivery_country,
-                   nullif(btrim(o.fssai), ''), nullif(btrim(o.tax_id), '')
+                   nullif(btrim(o.fssai), ''), nullif(btrim(o.tax_id), ''),
+                   coalesce((select sum(l.line_tax) from public.sales_order_lines l
+                             where l.sales_order_id = so.id and l.organization_id = so.organization_id
+                               and l.price_includes_tax), 0)
             from public.sales_orders so
             join public.organizations o on o.id = so.organization_id
             where so.id = @id
@@ -215,7 +226,8 @@ public static partial class AppCheckoutEndpoints
                 reader.GetDecimal(9),
                 method ?? "online",
                 kind ?? "basket",
-                reader.GetInt32(15));
+                reader.GetInt32(15),
+                reader.GetDecimal(23));
             address = new AppOrderAddress(
                 reader.IsDBNull(16) ? "" : reader.GetString(16),
                 reader.IsDBNull(17) ? null : reader.GetString(17),
@@ -265,7 +277,8 @@ public static partial class AppCheckoutEndpoints
             lines,
             address,
             fssai,
-            gstin));
+            gstin,
+            header.TaxIncluded));
     }
 
     [GeneratedRegex("^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$")]
@@ -301,10 +314,12 @@ public static partial class AppCheckoutEndpoints
                        row_number() over (partition by l.sales_order_id order by l.line_number) as rn
                 from public.sales_order_lines l
                 left join lateral (
-                    select public_url
-                    from public.product_images
-                    where product_id = l.product_id and organization_id = l.organization_id
-                    order by sort_order
+                    select img.public_url
+                    from public.products p
+                    join public.product_group_images img on img.group_id = p.group_id and img.organization_id = p.organization_id
+                    where p.id = l.product_id and p.organization_id = l.organization_id
+                    order by private.size_photo_rank(img.option_position, img.option_value, p.option1, p.option2, p.option3),
+                             img.sort_order
                     limit 1
                 ) img on true
                 where l.sales_order_id = any(@ids)
@@ -343,10 +358,12 @@ public static partial class AppCheckoutEndpoints
                    l.line_total, img.public_url
             from public.sales_order_lines l
             left join lateral (
-                select public_url
-                from public.product_images
-                where product_id = l.product_id and organization_id = l.organization_id
-                order by sort_order
+                select img.public_url
+                from public.products p
+                join public.product_group_images img on img.group_id = p.group_id and img.organization_id = p.organization_id
+                where p.id = l.product_id and p.organization_id = l.organization_id
+                order by private.size_photo_rank(img.option_position, img.option_value, p.option1, p.option2, p.option3),
+                         img.sort_order
                 limit 1
             ) img on true
             where l.sales_order_id = @id
@@ -472,7 +489,8 @@ public static partial class AppCheckoutEndpoints
         preview,
         prepaid?.VariantId,
         prepaid?.Weekday,
-        prepaid?.Varieties ?? []);
+        prepaid?.Varieties ?? [],
+        header.TaxIncluded);
 
     private sealed record HistoryHeader(
         Guid OrderId,
@@ -490,7 +508,8 @@ public static partial class AppCheckoutEndpoints
         decimal Total,
         string Method,
         string Kind,
-        int ItemCount);
+        int ItemCount,
+        decimal TaxIncluded);
 
     private sealed record PrepaidExtras(Guid VariantId, short? Weekday, string[] Varieties);
 }
@@ -537,7 +556,8 @@ public sealed record AppOrderSummary(
     IReadOnlyList<AppOrderItemPreview> ItemsPreview,
     Guid? VariantId = null,
     short? Weekday = null,
-    IReadOnlyList<string>? Varieties = null);
+    IReadOnlyList<string>? Varieties = null,
+    decimal TaxIncluded = 0m);
 
 public sealed record AppOrderDetail(
     Guid OrderId,
@@ -563,4 +583,5 @@ public sealed record AppOrderDetail(
     IReadOnlyList<AppOrderLine> Lines,
     AppOrderAddress Address,
     string? Fssai = null,
-    string? Gstin = null);
+    string? Gstin = null,
+    decimal TaxIncluded = 0m);

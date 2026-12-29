@@ -479,7 +479,8 @@ public static class BuyerInvoiceEndpoints
 
         var lines = invoices.ToDictionary(i => i.Id, _ => new List<BuyerInvoiceLineResponse>());
         await using (var cmd = new NpgsqlCommand("""
-            select invoice_id, product_id, description, quantity, round(unit_price * (1 - discount_percent / 100), 2), line_total
+            select invoice_id, product_id, description, quantity, round(unit_price * (1 - discount_percent / 100), 2), line_total,
+                   price_includes_tax
             from public.invoice_lines
             where invoice_id = any(@ids)
             order by invoice_id, line_number
@@ -494,7 +495,8 @@ public static class BuyerInvoiceEndpoints
                     reader.GetString(2),
                     reader.GetDecimal(3),
                     reader.GetDecimal(4),
-                    reader.GetDecimal(5)));
+                    reader.GetDecimal(5),
+                    reader.GetBoolean(6)));
             }
         }
 
@@ -598,9 +600,9 @@ public static class BuyerInvoiceEndpoints
 }
 
 /// <param name="Quantity">What the farm delivered and billed.</param>
-/// <param name="UnitPrice">After the outlet's discount, before tax.</param>
+/// <param name="UnitPrice">After the outlet's discount, as it was priced: with GST inside it or not.</param>
 /// <param name="Total">Including tax.</param>
-public sealed record BuyerInvoiceLineResponse(Guid? ProductId, string Name, decimal Quantity, decimal UnitPrice, decimal Total);
+public sealed record BuyerInvoiceLineResponse(Guid? ProductId, string Name, decimal Quantity, decimal UnitPrice, decimal Total, bool PriceIncludesTax);
 
 /// <param name="Status">pending (the farm has not checked yet) or rejected (the farm could not find it).</param>
 public sealed record BuyerPaymentReportResponse(string Status, decimal Amount, string? Reference, DateTimeOffset ReportedAt, string? Reason);

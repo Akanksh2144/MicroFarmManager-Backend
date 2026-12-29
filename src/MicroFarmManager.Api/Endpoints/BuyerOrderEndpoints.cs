@@ -792,7 +792,7 @@ public static partial class BuyerOrderEndpoints
         return Results.Ok(await LoadOneAsync(conn, tx, member, orderId, cancellationToken));
     }
 
-    /// <param name="ProductSubtotal">The products before discount, without the delivery fee.</param>
+    /// <param name="ProductSubtotal">The products before discount, at the prices the buyer sees, without the delivery fee.</param>
     private sealed record PricedOrder(
         Dictionary<Guid, BuyerProductResponse> Products,
         List<OrderLineAmounts> Amounts,
@@ -822,10 +822,15 @@ public static partial class BuyerOrderEndpoints
         }
 
         var amounts = lines
-            .Select(l => OrderAmounts.Line(l.Quantity, products[l.ProductId].SellingPrice, products[l.ProductId].TaxRatePercent, outlet.Discount))
+            .Select(l => OrderAmounts.Line(
+                l.Quantity,
+                products[l.ProductId].SellingPrice,
+                products[l.ProductId].TaxRatePercent,
+                outlet.Discount,
+                products[l.ProductId].PriceIncludesTax))
             .ToList();
         var productTotals = OrderAmounts.Header(amounts);
-        var netSubtotal = productTotals.Subtotal - productTotals.Discount;
+        var netSubtotal = productTotals.Shown - productTotals.Discount;
         if (outlet.Zone is { MinimumOrder: > 0 } zone && netSubtotal < zone.MinimumOrder)
         {
             return (Results.Problem(
@@ -837,7 +842,7 @@ public static partial class BuyerOrderEndpoints
         var deliveryFee = outlet.DeliveryFeeFor(netSubtotal);
         var feeLine = deliveryFee > 0 ? OrderAmounts.DeliveryFee(deliveryFee) : null;
         var header = OrderAmounts.Header(feeLine is null ? amounts : [.. amounts, feeLine]);
-        return (null, new PricedOrder(products, amounts, productTotals.Subtotal, header, deliveryFee, feeLine));
+        return (null, new PricedOrder(products, amounts, productTotals.Shown, header, deliveryFee, feeLine));
     }
 
     /// <summary>
@@ -901,8 +906,8 @@ public static partial class BuyerOrderEndpoints
             await using var insertLine = EndpointHelpers.Sql(conn, tx, """
                 insert into public.sales_order_lines (
                     organization_id, sales_order_id, product_id, line_number, product_name, product_sku,
-                    quantity_ordered, unit_price, tax_rate_percent, discount_percent, updated_by_user_id)
-                values (@org_id, @order_id, @product_id, @line_number, @name, @sku, @quantity, @price, @tax, @discount, @user_id)
+                    quantity_ordered, unit_price, tax_rate_percent, price_includes_tax, discount_percent, updated_by_user_id)
+                values (@org_id, @order_id, @product_id, @line_number, @name, @sku, @quantity, @price, @tax, @tax_inside, @discount, @user_id)
                 """);
             var product = priced.Products[lines[i].ProductId];
             var amount = priced.Amounts[i];
@@ -915,6 +920,7 @@ public static partial class BuyerOrderEndpoints
             insertLine.Parameters.AddWithValue("quantity", lines[i].Quantity);
             insertLine.Parameters.AddWithValue("price", amount.UnitPrice);
             insertLine.Parameters.AddWithValue("tax", amount.TaxRatePercent);
+            insertLine.Parameters.AddWithValue("tax_inside", amount.PriceIncludesTax);
             insertLine.Parameters.AddWithValue("discount", amount.DiscountPercent);
             insertLine.Parameters.AddWithValue("user_id", userId);
             await insertLine.ExecuteNonQueryAsync(cancellationToken);
@@ -1094,16 +1100,14 @@ public static partial class BuyerOrderEndpoints
                    coalesce(cl.payment_terms, c.payment_terms)::text, coalesce(cl.payment_terms_days, c.payment_terms_days)::int,
                    {BuyerCatalogEndpoints.PaymentProvidersSql("so.organization_id")},
                    so.target_delivery_date, bo.created_at, bo.placed_by_name, so.currency,
-                   so.subtotal_amount - coalesce((select sum(fl.line_subtotal) from public.sales_order_lines fl
-                                                  where fl.sales_order_id = so.id and fl.organization_id = so.organization_id
-                                                    and fl.line_kind = 'delivery_fee'), 0),
+                   so.subtotal_amount - tax.fee + tax.inside,
                    so.discount_amount,
-                   so.tax_amount, bo.delivery_fee, so.total_amount, so.customer_notes, bo.po_number, bo.allow_substitutes,
+                   so.tax_amount - tax.inside, bo.delivery_fee, so.total_amount, so.customer_notes, bo.po_number, bo.allow_substitutes,
                    so.confirmed_at, so.in_preparation_at, so.packed_at, so.delivery_started_at, so.delivered_at,
                    bo.pay_on_delivery, inv.id, inv.balance_due,
                    boa.decided_by_name, boa.decided_at, boa.threshold, boa.expires_at,
                    coalesce(so.delivered_at, so.updated_at), bo.standing_order_id,
-                   coalesce(tm.dropped, 0), coalesce(tm.collected, 0)
+                   coalesce(tm.dropped, 0), coalesce(tm.collected, 0), tax.inside
             from public.buyer_orders bo
             join public.sales_orders so on so.id = bo.sales_order_id and so.organization_id = bo.organization_id
             left join public.customer_tray_movements tm on tm.sales_order_id = so.id
@@ -1112,6 +1116,12 @@ public static partial class BuyerOrderEndpoints
             join public.customers c on c.id = so.customer_id
             left join public.customer_locations cl on cl.id = so.customer_location_id
             left join public.buyer_locations bl on bl.id = bo.buyer_location_id
+            cross join lateral (
+                select coalesce(sum(l.line_subtotal) filter (where l.line_kind = 'delivery_fee'), 0) as fee,
+                       coalesce(sum(l.line_tax) filter (where l.price_includes_tax), 0) as inside
+                from public.sales_order_lines l
+                where l.sales_order_id = so.id and l.organization_id = so.organization_id
+            ) tax
             left join lateral (
                 select i.id, i.balance_due from public.invoices i
                 where i.sales_order_id = so.id and i.organization_id = so.organization_id
@@ -1195,7 +1205,8 @@ public static partial class BuyerOrderEndpoints
                     StandingOrderId: reader.IsDBNull(38) ? null : reader.GetGuid(38),
                     CanEdit: status == "draft" && paid == 0 && member.Role != BuyerAccess.Roles.Accounts,
                     TraysDropped: reader.GetInt32(39),
-                    TraysCollected: reader.GetInt32(40)));
+                    TraysCollected: reader.GetInt32(40),
+                    TaxIncluded: reader.GetDecimal(41)));
             }
         }
 
@@ -1375,7 +1386,8 @@ public sealed record BuyerOrderResponse(
     Guid? StandingOrderId = null,
     bool CanEdit = false,
     int TraysDropped = 0,
-    int TraysCollected = 0);
+    int TraysCollected = 0,
+    decimal TaxIncluded = 0);
 
 /// <param name="Status">pending, approved, declined (by an admin), withdrawn (by whoever placed it) or expired (the cutoff passed first).</param>
 /// <param name="Threshold">The outlet's approval threshold the order was over (before tax, with the delivery fee).</param>

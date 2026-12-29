@@ -262,9 +262,9 @@ public static class BuyerIssueEndpoints
 
             await using (var line = EndpointHelpers.Sql(conn, tx, """
                 insert into public.credit_note_lines
-                    (organization_id, credit_note_id, product_id, line_number, description, quantity, unit_price, tax_rate_percent)
+                    (organization_id, credit_note_id, product_id, line_number, description, quantity, unit_price, tax_rate_percent, price_includes_tax)
                 select @org_id, @credit_note_id, l.product_id, 1, left(l.product_name, 255), r.quantity,
-                       round(l.unit_price * (1 - l.discount_percent / 100), 2), l.tax_rate_percent
+                       round(l.unit_price * (1 - l.discount_percent / 100), 2), l.tax_rate_percent, l.price_includes_tax
                 from public.buyer_problem_reports r
                 join public.sales_order_lines l on l.id = r.sales_order_line_id
                 where r.id = @id
@@ -335,7 +335,10 @@ public static class BuyerIssueEndpoints
     }
 
     /// <summary>The reported units at the order line's price after discount, with tax, as the credit note line computes it.</summary>
-    private const string CreditSql = "round(r.quantity * round(l.unit_price * (1 - l.discount_percent / 100), 2) * (1 + l.tax_rate_percent / 100), 2)";
+    private const string CreditSql = """
+        round(r.quantity * round(l.unit_price * (1 - l.discount_percent / 100), 2)
+              * (case when l.price_includes_tax then 1 else 1 + l.tax_rate_percent / 100 end), 2)
+        """;
 
     private const string CustomerName = "coalesce(nullif(btrim(c.company_name), ''), c.name)";
 

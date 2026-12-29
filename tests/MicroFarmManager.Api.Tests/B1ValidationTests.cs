@@ -259,12 +259,13 @@ public sealed class B1ValidationTests
     }
 
     [Fact]
-    public void AProductKeepsAtMostSixPhotosAndUniqueFacts()
+    public void AProductKeepsAtMostTwentyPhotosAndUniqueFacts()
     {
-        var images = Enumerable.Range(0, 7)
+        var images = Enumerable.Range(0, 21)
             .Select(i => new ProductImageInput($"https://cdn.example/{i}.jpg", $"{i}.jpg", null))
             .ToList();
         Assert.NotNull(ProductEndpoints.ValidateImages(images));
+        Assert.Null(ProductEndpoints.ValidateImages(images[..20]));
 
         var facts = new List<ProductFactInput> { new("Protein", "2 g"), new("protein", "3 g") };
         Assert.NotNull(ProductEndpoints.ValidateFacts(facts));

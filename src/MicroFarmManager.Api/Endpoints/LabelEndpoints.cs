@@ -429,12 +429,21 @@ public static class LabelEndpoints
                         lines.Add($"Harvest lot {harvestLot}");
                         break;
                     case "farm":
-                        lines.Add($"Grown by {farm.Name}");
+                        // Only something made from a crop was grown.
+                        lines.Add(product is { ProductType: ProductType.Other, CropId: null } ? $"Packed by {farm.Name}" : $"Grown by {farm.Name}");
                         break;
                 }
             }
 
-            var content = new LabelContent(product?.Name ?? "Microgreens", lines, item.PackageLotNumber);
+            // "Net wt 500 g" already says the size, so the title leaves it out.
+            var title = product?.Name ?? "Product";
+            var size = $", {ProductAmounts.WeightLabel(product?.TargetNetWeightGrams)}";
+            if (layout.Fields.Contains("weight") && title.EndsWith(size, StringComparison.Ordinal))
+            {
+                title = title[..^size.Length];
+            }
+
+            var content = new LabelContent(title, lines, item.PackageLotNumber);
             return (LabelFactory)((_, _) => content);
         });
     }

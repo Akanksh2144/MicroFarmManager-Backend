@@ -13,6 +13,37 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class AppCheckoutTests(ApiFactory factory)
 {
     [IntegrationFact]
+    public async Task AShopOf300SizesArrivesWholeWithEachSizesOwnPhotoAndOffer()
+    {
+        var shop = await ShopAsync("app-300", "shiso");
+        await IntegrationDatabase.ExecuteAsync("""
+            with made as (
+                insert into public.product_groups (organization_id, name, option_names, publish_shiso)
+                select @id, 'Tee ' || lpad(n::text, 3, '0'), array['Colour'], true from generate_series(1, 100) n
+                returning id, name),
+            photos as (
+                insert into public.product_group_images (organization_id, group_id, storage_path, public_url, sort_order, option_position, option_value)
+                select @id, made.id, 'x', 'https://cdn.example/' || photo.name || '.jpg', photo.place, photo.position, photo.value
+                from made cross join (values (1, 'front', null::smallint, null), (2, 'blue', 1::smallint, 'Blue')) as photo(place, name, position, value))
+            insert into public.products (organization_id, group_id, name, sku, product_type, option1, size_order, unit_price, sale_price, currency)
+            select @id, made.id, made.name, 't' || right(made.name, 3) || '-' || size.place, 'other', size.label, size.place, 499,
+                   case when size.label = 'Blue' then 449 end, (select currency from public.organizations where id = @id)
+            from made cross join (values (1, 'Red'), (2, 'Blue'), (3, 'Green')) as size(place, label)
+            """, ("id", shop.Farm.OrganizationId));
+        using var client = shop.Client;
+
+        var products = (await client.GetExpectingOkAsync($"/api/v1/app/{shop.Farm.OrganizationId}/shop?scope=shiso"))
+            .GetProperty("products").EnumerateArray().ToList();
+
+        Assert.Equal(301, products.Count);
+        var blue = products.Single(p => p.Text("name") == "Tee 007, Blue");
+        Assert.Equal("https://cdn.example/blue.jpg", blue.Text("imageUrl"));
+        // An offer without dates runs until it is taken off, for shoppers as well as business buyers.
+        Assert.Equal(449m, blue.GetProperty("price").GetDecimal());
+        Assert.Equal("https://cdn.example/front.jpg", products.Single(p => p.Text("name") == "Tee 007, Red").Text("imageUrl"));
+    }
+
+    [IntegrationFact]
     public async Task QuoteAndCashOnDeliveryArePricedAndARepeatedTapReturnsTheSameOrder()
     {
         var shop = await ShopAsync("app-cod", "shiso");
@@ -944,7 +975,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         var productId = await farm.CreateProductAsync(cropId, "Amaranth", 100m);
         await IntegrationDatabase.ExecuteAsync("""
             update public.products
-            set publish_shiso = true, publish_branded = true, tax_rate_percent = 5
+            set publish_shiso = true, publish_branded = true, tax_rate_percent = 5, price_includes_tax = false
             where id = @id
             """, ("id", productId));
         await IntegrationDatabase.ExecuteAsync("""

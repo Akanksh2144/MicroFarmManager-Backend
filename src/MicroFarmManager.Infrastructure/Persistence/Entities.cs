@@ -36,6 +36,12 @@ public sealed class OrganizationRecord
     /// <summary>FSSAI licence number for storefront store-information; null until the farm sets it.</summary>
     public string? Fssai { get; set; }
 
+    /// <summary>GST rate for products without their own. 0 for a brand that isn't registered for GST.</summary>
+    public decimal DefaultTaxRatePercent { get; set; }
+
+    /// <summary>What the brand answered when it signed up, as JSON. Null for one that never answered.</summary>
+    public string? OnboardingDetails { get; set; }
+
     /// <summary>Short farm code that starts invoice numbers, e.g. mdm; the database picks one for a new farm.</summary>
     public string? OrderCode { get; set; }
 
@@ -409,6 +415,9 @@ public sealed class SalesOrderLineRecord
     public decimal UnitPrice { get; set; }
 
     public decimal TaxRatePercent { get; set; }
+
+    /// <summary>GST is already inside <see cref="UnitPrice"/>, so the line's total is the price itself.</summary>
+    public bool PriceIncludesTax { get; set; }
 
     public decimal DiscountPercent { get; set; }
 
@@ -791,8 +800,11 @@ public sealed class ProductRecord
 
     public decimal? TargetNetWeightGrams { get; set; }
 
-    /// <summary>Matches the schema default (expected_shelf_life_days smallint default 10).</summary>
-    public short ExpectedShelfLifeDays { get; set; } = 10;
+    /// <summary>
+    /// Matches the schema default (expected_shelf_life_days smallint default 10). Null on something
+    /// that isn't grown and doesn't go off, such as a T-shirt.
+    /// </summary>
+    public short? ExpectedShelfLifeDays { get; set; } = 10;
 
     public decimal UnitPrice { get; set; }
 
