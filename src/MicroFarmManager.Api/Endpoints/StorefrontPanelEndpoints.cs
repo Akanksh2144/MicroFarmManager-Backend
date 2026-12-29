@@ -537,25 +537,25 @@ public static class StorefrontPanelEndpoints
     private static async Task<IResult> ListCouponsAsync(NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             select c.id, c.code, c.percent, c.amount, c.publish_shiso, c.publish_branded, c.ends_on,
                    c.description, c.customer_eligibility, c.min_amount, c.payment_method, c.max_discount, c.max_uses,
                    c.max_uses_per_user,
                    c.created_at,
                    (select count(*)::int
                     from public.storefront_coupon_redemptions r
-                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as used_count,
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id and {StorefrontCouponPricing.UsedSql}) as used_count,
                    (select coalesce(sum(r.discount_amount), 0)
                     from public.storefront_coupon_redemptions r
-                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as total_discount,
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id and {StorefrontCouponPricing.UsedSql}) as total_discount,
                    (select coalesce(sum(so.total_amount), 0)
                     from public.storefront_coupon_redemptions r
                     join public.sales_orders so
                         on so.id = r.sales_order_id and so.organization_id = r.organization_id
-                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as total_sales,
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id and {StorefrontCouponPricing.UsedSql}) as total_sales,
                    (select count(distinct r.consumer_user_id)::int
                     from public.storefront_coupon_redemptions r
-                    where r.coupon_id = c.id and r.organization_id = c.organization_id) as client_count
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id and {StorefrontCouponPricing.UsedSql}) as client_count
             from public.storefront_coupons c
             where c.organization_id = @org_id
             order by c.code, c.created_at desc, c.id desc
@@ -608,12 +608,12 @@ public static class StorefrontPanelEndpoints
             }
         }
 
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             select r.id, so.order_number, so.delivery_recipient_name, r.discount_amount, r.created_at
             from public.storefront_coupon_redemptions r
             join public.sales_orders so
                 on so.id = r.sales_order_id and so.organization_id = r.organization_id
-            where r.coupon_id = @id and r.organization_id = @org_id
+            where r.coupon_id = @id and r.organization_id = @org_id and {StorefrontCouponPricing.UsedSql}
             order by r.created_at desc
             limit 200
             """, connection);
@@ -714,10 +714,10 @@ public static class StorefrontPanelEndpoints
             var savingActive = request.EndsOn is null || request.EndsOn >= today;
             if (savingActive && id is { } existingId && request.MaxUses is { } maxUses)
             {
-                await using var usedCmd = EndpointHelpers.Sql(connection, transaction, """
+                await using var usedCmd = EndpointHelpers.Sql(connection, transaction, $"""
                     select count(*)::int
-                    from public.storefront_coupon_redemptions
-                    where coupon_id = @id and organization_id = @org_id
+                    from public.storefront_coupon_redemptions r
+                    where r.coupon_id = @id and r.organization_id = @org_id and {StorefrontCouponPricing.UsedSql}
                     """);
                 usedCmd.Parameters.AddTyped("id", NpgsqlDbType.Uuid, existingId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
                 if (Convert.ToInt32(await usedCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) >= maxUses)
@@ -840,7 +840,7 @@ public static class StorefrontPanelEndpoints
         Guid? excludeId,
         CancellationToken cancellationToken)
     {
-        await using var command = EndpointHelpers.Sql(connection, transaction, """
+        await using var command = EndpointHelpers.Sql(connection, transaction, $"""
             select exists(
                 select 1
                 from public.storefront_coupons c
@@ -854,6 +854,7 @@ public static class StorefrontPanelEndpoints
                           select count(*)
                           from public.storefront_coupon_redemptions r
                           where r.coupon_id = c.id and r.organization_id = c.organization_id
+                            and {StorefrontCouponPricing.UsedSql}
                       ) < c.max_uses
                   )
             )

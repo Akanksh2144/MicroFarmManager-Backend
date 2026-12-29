@@ -812,6 +812,9 @@ public sealed class ProductRecord
 
     public bool IsActive { get; set; } = true;
 
+    /// <summary>The brand counts this size. Only the stock functions in the database change it.</summary>
+    public bool CountsStock { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }
@@ -888,7 +891,8 @@ public sealed class PackagedStockRecord
 
     public DateOnly PackDate { get; set; }
 
-    public DateOnly BestByDate { get; set; }
+    /// <summary>Null when it doesn't go off, or the brand left the expiry date out.</summary>
+    public DateOnly? BestByDate { get; set; }
 
     public string? Notes { get; set; }
 

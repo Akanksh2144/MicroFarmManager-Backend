@@ -56,6 +56,7 @@ public static partial class AppCheckoutEndpoints
     /// <summary>
     /// A paid prepaid card leaves awaiting_payment. The webhook and the app verify call
     /// both land here, through the order's payment status. No-op until the table exists.
+    /// An order that was cancelled because nobody paid in time comes back when the money does.
     /// </summary>
     internal static async Task PromotePaidPurchaseAsync(
         NpgsqlConnection conn,
@@ -71,11 +72,12 @@ public static partial class AppCheckoutEndpoints
 
         await using (var confirm = new NpgsqlCommand("""
             update public.sales_orders
-            set status = 'confirmed'
+            set status = 'confirmed', unpaid_cancelled_at = null,
+                fulfillment_status = case when status = 'cancelled' then 'unfulfilled' else fulfillment_status end
             where id = @order_id
               and organization_id = @org_id
               and app_scope in ('shiso', 'branded')
-              and status = 'draft'
+              and (status = 'draft' or (status = 'cancelled' and unpaid_cancelled_at is not null))
               and payment_status = 'paid'
             """, conn, tx))
         {
@@ -329,11 +331,13 @@ public static partial class AppCheckoutEndpoints
 
         var gateway = await GatewayReadyAsync(dataSource, secrets, organizationId, cancellationToken);
         var products = new List<AppShopProduct>();
-        await using (var cmd = new NpgsqlCommand("""
+        await using (var cmd = new NpgsqlCommand($"""
             select p.id, p.name, p.sku,
                    private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, @today),
-                   p.tax_rate_percent, p.sold_out, img.public_url, p.price_includes_tax, p.mrp, p.group_id
+                   p.tax_rate_percent, p.sold_out or coalesce(stock.left_to_sell <= 0, false),
+                   img.public_url, p.price_includes_tax, p.mrp, p.group_id
             from public.products p
+            left join ({LeftToSellSql}) stock on stock.product_id = p.id
             left join lateral (
                 select public_url
                 from public.product_group_images
@@ -350,6 +354,7 @@ public static partial class AppCheckoutEndpoints
             """, conn))
         {
             cmd.Parameters.AddWithValue("today", farm.Today);
+            cmd.Parameters.AddWithValue("user_id", userId);
             cmd.Parameters.AddWithValue("org_id", organizationId);
             cmd.Parameters.AddWithValue("currency", farm.Currency);
             cmd.Parameters.AddWithValue("scope", appScope);
@@ -439,6 +444,13 @@ public static partial class AppCheckoutEndpoints
         if (priced.Error is not null)
         {
             return priced.Error;
+        }
+
+        // Only the quote looks at the count. At checkout the items are kept as the order is saved, and a
+        // repeated tap must find the order it already placed, not "sold out" because of it.
+        if (await NotEnoughAsync(conn, farm.Id, userId, request.Lines!, cancellationToken) is { } notEnough)
+        {
+            return Conflict(notEnough);
         }
 
         // Quote still returns amounts when under the minimum so the cart can
@@ -931,7 +943,7 @@ public static partial class AppCheckoutEndpoints
 
         if (preview.Status == "cancelled")
         {
-            return Conflict("This order is cancelled, so there is nothing to pay.");
+            return Conflict(preview.NotPaidInTime ? NotPaidInTimeMessage : "This order is cancelled, so there is nothing to pay.");
         }
 
         if (preview.Method != "online")
@@ -947,6 +959,11 @@ public static partial class AppCheckoutEndpoints
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
         await LockAsync(conn, tx, $"app_pay:{id}", cancellationToken);
         var placed = await LoadPlacedAsync(conn, tx, userId, id, null, null, cancellationToken) ?? preview;
+        if (placed.Status == "cancelled")
+        {
+            return Conflict(placed.NotPaidInTime ? NotPaidInTimeMessage : "This order is cancelled, so there is nothing to pay.");
+        }
+
         var payment = await EnsurePaymentAsync(
             conn, tx, placed, person, requested, http, configuration, dataSource, secrets, razorpay, stripe, userId, cancellationToken);
         if (payment.Error is not null)
@@ -1095,12 +1112,22 @@ public static partial class AppCheckoutEndpoints
         var created = false;
         Guid orderId = Guid.Empty;
         CheckoutPaymentResponse? payment = null;
+        // Keeping items locks them, so the gateway is only called once a basket is saved. Otherwise a slow
+        // gateway would hold up every shopper of the same product. Prepaid cards keep no items.
+        var prepaid = intent.Purchases is { Count: > 0 };
         await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
         {
             try
             {
                 await LockAsync(conn, tx, $"app_checkout:{userId}:{clientRequestId}", cancellationToken);
                 var existing = await LoadPlacedAsync(conn, tx, userId, null, clientRequestId, farm.Id, cancellationToken);
+                if (existing is { Status: "cancelled", NotPaidInTime: true })
+                {
+                    // Their time ran out and they tapped again: this is a new order.
+                    await ForgetRequestAsync(conn, tx, farm.Id, existing.Id, cancellationToken);
+                    existing = null;
+                }
+
                 if (existing is not null)
                 {
                     if (!Matches(existing, intent))
@@ -1120,7 +1147,8 @@ public static partial class AppCheckoutEndpoints
                     }
 
                     orderId = existing.Id;
-                    if (IsPayable(basket)
+                    if (prepaid
+                        && IsPayable(basket)
                         && intent.Method == "online"
                         && existing.PaymentStatus is "pending" or "partially_paid")
                     {
@@ -1184,11 +1212,17 @@ public static partial class AppCheckoutEndpoints
                         }
                     }
 
+                    if (!prepaid
+                        && await KeepItemsAsync(conn, tx, userId, farm.Id, orderId, cancellationToken) is { } notEnough)
+                    {
+                        return Conflict(notEnough);
+                    }
+
                     if (!IsPayable(basket))
                     {
                         await PromotePaidPurchaseAsync(conn, tx, farm.Id, orderId, cancellationToken);
                     }
-                    else if (intent.Method == "online")
+                    else if (prepaid && intent.Method == "online")
                     {
                         await LockAsync(conn, tx, $"app_pay:{orderId}", cancellationToken);
                         var fresh = await LoadPlacedAsync(conn, tx, userId, orderId, null, farm.Id, cancellationToken)
@@ -1218,6 +1252,24 @@ public static partial class AppCheckoutEndpoints
         {
             return await FinishReplayAsync(
                 conn, userId, person, farm, intent, clientRequestId, http, configuration, dataSource, secrets, razorpay, stripe, cancellationToken);
+        }
+
+        if (!prepaid && IsPayable(basket) && intent.Method == "online")
+        {
+            var opened = await OpenPaymentAsync(
+                conn, userId, person, farm.Id, orderId, http, configuration, dataSource, secrets, razorpay, stripe, cancellationToken);
+            if (opened.Error is not null)
+            {
+                if (created)
+                {
+                    // Nobody can pay for it, so it goes away as if it was never placed.
+                    await DropUnplacedAsync(conn, farm.Id, orderId);
+                }
+
+                return opened.Error;
+            }
+
+            payment = opened.Payment;
         }
 
         var placed = await LoadPlacedAsync(conn, null, userId, orderId, null, farm.Id, cancellationToken)
@@ -1259,6 +1311,11 @@ public static partial class AppCheckoutEndpoints
             return Mismatch();
         }
 
+        if (placed.Status == "cancelled")
+        {
+            return Conflict(placed.NotPaidInTime ? NotPaidInTimeMessage : "This order is cancelled, so there is nothing to pay.");
+        }
+
         CheckoutPaymentResponse? payment = null;
         if (placed.Total >= 1m
             && intent.Method == "online"
@@ -1280,6 +1337,176 @@ public static partial class AppCheckoutEndpoints
     }
 
     private static bool IsPayable(PricedBasket basket) => basket.Total >= 1m;
+
+    /// <summary>Starts, or picks up again, the online payment of a saved order. Paid orders have nothing to open.</summary>
+    private static async Task<(IResult? Error, CheckoutPaymentResponse? Payment)> OpenPaymentAsync(
+        NpgsqlConnection conn,
+        Guid userId,
+        Person person,
+        Guid organizationId,
+        Guid orderId,
+        HttpContext http,
+        IConfiguration configuration,
+        NpgsqlDataSource dataSource,
+        SecretBox secrets,
+        IRazorpayClient razorpay,
+        IStripeClient stripe,
+        CancellationToken cancellationToken)
+    {
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+        await LockAsync(conn, tx, $"app_pay:{orderId}", cancellationToken);
+        var placed = await LoadPlacedAsync(conn, tx, userId, orderId, null, organizationId, cancellationToken)
+            ?? throw new InvalidOperationException("The placed order could not be read back.");
+        if (placed.PaymentStatus is not ("pending" or "partially_paid"))
+        {
+            return (null, null);
+        }
+
+        if (placed.Status == "cancelled")
+        {
+            return (Conflict(placed.NotPaidInTime ? NotPaidInTimeMessage : "This order is cancelled, so there is nothing to pay."), null);
+        }
+
+        var opened = await EnsurePaymentAsync(
+            conn, tx, placed, person, null, http, configuration, dataSource, secrets, razorpay, stripe, userId, cancellationToken);
+        if (opened.Error is null)
+        {
+            await tx.CommitAsync(cancellationToken);
+        }
+
+        return opened;
+    }
+
+    /// <summary>
+    /// What each counted size has left, plus what this shopper's own unpaid order keeps. That order is
+    /// replaced when they check out again, so it never stands in their way. Needs @org_id and @user_id.
+    /// </summary>
+    private const string LeftToSellSql = """
+        select n.product_id, n.to_sell + coalesce((
+                   select sum(l.quantity_allocated)
+                   from public.sales_orders so
+                   join public.sales_order_lines l on l.sales_order_id = so.id and l.organization_id = so.organization_id
+                   where so.organization_id = @org_id and so.consumer_user_id = @user_id
+                     and so.status = 'draft' and so.pay_by is not null and so.payment_status = 'pending'
+                     and l.product_id = n.product_id), 0) as left_to_sell
+        from private.stock_numbers(@org_id) n
+        """;
+
+    private static async Task<string?> NotEnoughAsync(
+        NpgsqlConnection conn, Guid organizationId, Guid userId, List<AppLineRequest> lines, CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand($"""
+            select p.name, stock.left_to_sell::int
+            from (select product_id, sum(quantity) as wanted
+                  from unnest(@ids, @quantities) as w(product_id, quantity) group by product_id) wanted
+            join ({LeftToSellSql}) stock on stock.product_id = wanted.product_id
+            join public.products p on p.id = wanted.product_id and p.organization_id = @org_id
+            where stock.left_to_sell < wanted.wanted
+            order by p.name
+            """, conn);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.Parameters.AddWithValue("user_id", userId);
+        cmd.Parameters.AddWithValue("ids", lines.Select(l => l.ProductId).ToArray());
+        cmd.Parameters.AddWithValue("quantities", lines.Select(l => l.Quantity).ToArray());
+        return await ReadNotEnoughAsync(cmd, cancellationToken);
+    }
+
+    /// <summary>
+    /// Keeps everything a new basket needs, or returns what there isn't enough of. An earlier order
+    /// this shopper never paid for is replaced by this one, so its items count as theirs.
+    /// </summary>
+    private static async Task<string?> KeepItemsAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid userId, Guid organizationId, Guid orderId, CancellationToken cancellationToken)
+    {
+        // Orders first and then their sizes, all at once: the order every other change takes its locks in.
+        await using (var replace = EndpointHelpers.Sql(conn, tx, """
+            with earlier as materialized (
+                select id from public.sales_orders
+                where organization_id = @org_id and consumer_user_id = @user_id and id <> @order_id
+                  and status = 'draft' and pay_by is not null and payment_status = 'pending'
+                order by id
+                for update),
+            locked as materialized (
+                select private.lock_order_stock((select array_agg(id) from earlier) || @order_id)
+                where exists (select 1 from earlier))
+            update public.sales_orders so
+            set status = 'cancelled', fulfillment_status = 'cancelled', unpaid_cancelled_at = now()
+            from earlier, (select count(*) from locked) as after_locks
+            where so.id = earlier.id
+            """))
+        {
+            replace.Parameters.AddWithValue("org_id", organizationId);
+            replace.Parameters.AddWithValue("user_id", userId);
+            replace.Parameters.AddWithValue("order_id", orderId);
+            await replace.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var keep = EndpointHelpers.Sql(conn, tx, """
+            select product_name, left_to_sell from private.keep_checkout_stock(@order_id)
+            """);
+        keep.Parameters.AddWithValue("order_id", orderId);
+        return await ReadNotEnoughAsync(keep, cancellationToken);
+    }
+
+    /// <summary>Reads rows of name and how many are left. Null when there are none.</summary>
+    private static async Task<string?> ReadNotEnoughAsync(NpgsqlCommand cmd, CancellationToken cancellationToken)
+    {
+        var messages = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var name = reader.GetString(0).Trim();
+            messages.Add(reader.GetInt32(1) switch
+            {
+                <= 0 => $"{name} is sold out.",
+                1 => $"Only 1 of {name} is left.",
+                var left => $"Only {left} of {name} are left.",
+            });
+        }
+
+        return messages.Count == 0 ? null : string.Join(" ", messages);
+    }
+
+    /// <summary>Lets the shopper's app use the same checkout again, for a new order.</summary>
+    private static async Task ForgetRequestAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid orderId, CancellationToken cancellationToken)
+    {
+        await using var forget = EndpointHelpers.Sql(conn, tx, """
+            update public.sales_orders set client_request_id = null where id = @id and organization_id = @org_id
+            """);
+        forget.Parameters.AddWithValue("id", orderId);
+        forget.Parameters.AddWithValue("org_id", organizationId);
+        await forget.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>Cancelling first puts the items back on sale. Not tied to the request, so it finishes even if the shopper left.</summary>
+    private static async Task DropUnplacedAsync(NpgsqlConnection conn, Guid organizationId, Guid orderId)
+    {
+        await using var tx = await conn.BeginTransactionAsync(CancellationToken.None);
+        await using (var cancel = EndpointHelpers.Sql(conn, tx, """
+            update public.sales_orders set status = 'cancelled'
+            where id = @id and organization_id = @org_id and status = 'draft' and payment_status = 'pending'
+            """))
+        {
+            cancel.Parameters.AddWithValue("id", orderId);
+            cancel.Parameters.AddWithValue("org_id", organizationId);
+            if (await cancel.ExecuteNonQueryAsync(CancellationToken.None) == 0)
+            {
+                return;
+            }
+        }
+
+        await using (var delete = EndpointHelpers.Sql(conn, tx, """
+            delete from public.sales_orders where id = @id and organization_id = @org_id
+            """))
+        {
+            delete.Parameters.AddWithValue("id", orderId);
+            delete.Parameters.AddWithValue("org_id", organizationId);
+            await delete.ExecuteNonQueryAsync(CancellationToken.None);
+        }
+
+        await tx.CommitAsync(CancellationToken.None);
+    }
 
     private static async Task<(IResult? Error, CheckoutPaymentResponse? Payment)> EnsurePaymentAsync(
         NpgsqlConnection conn,
@@ -1465,7 +1692,7 @@ public static partial class AppCheckoutEndpoints
                         delivery_recipient_name, delivery_phone, delivery_email,
                         delivery_address_line1, delivery_address_line2, delivery_city, delivery_postal_code, delivery_country,
                         delivery_instructions, delivery_latitude, delivery_longitude,
-                        consumer_user_id, app_scope, client_request_id, internal_notes, updated_by_user_id)
+                        consumer_user_id, app_scope, client_request_id, internal_notes, updated_by_user_id, pay_by)
                     values (
                         @id, @org_id, @facility_id, @customer_id, @order_number,
                         @status::public.sales_order_status, @payment_status::public.order_payment_status,
@@ -1474,9 +1701,13 @@ public static partial class AppCheckoutEndpoints
                         @recipient, @phone, @email,
                         @line1, @line2, @city, @postal, 'IN',
                         @instructions, @lat, @lng,
-                        @user_id, @scope, @request_id, @notes, @user_id)
+                        @user_id, @scope, @request_id, @notes, @user_id,
+                        case when @keeps_items and 'farm' not in (select private.organization_module_codes(@org_id))
+                             then now() + interval '15 minutes' end)
                     """);
                 insert.Parameters.AddWithValue("id", orderId);
+                insert.Parameters.AddWithValue(
+                    "keeps_items", !free && intent.Method == "online" && intent.Purchases is not { Count: > 0 });
                 insert.Parameters.AddWithValue(
                     "status",
                     free || intent.Method != "online" ? "confirmed" : "draft");
@@ -1699,7 +1930,8 @@ public static partial class AppCheckoutEndpoints
                    coalesce((select sum(l.line_total) from public.sales_order_lines l
                              where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.line_kind = 'delivery_fee'), 0),
                    coalesce((select sum(l.line_tax) from public.sales_order_lines l
-                             where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.price_includes_tax), 0)
+                             where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.price_includes_tax), 0),
+                   so.unpaid_cancelled_at is not null
             from public.sales_orders so
             where so.consumer_user_id = @user_id
               and (@org_id::uuid is null or so.organization_id = @org_id)
@@ -1748,7 +1980,8 @@ public static partial class AppCheckoutEndpoints
                 [],
                 couponCode,
                 Discount: 0m,
-                TaxIncluded: reader.GetDecimal(13));
+                TaxIncluded: reader.GetDecimal(13),
+                NotPaidInTime: reader.GetBoolean(14));
         }
 
         var lines = new List<(Guid? ProductId, int Quantity)>();
@@ -2930,6 +3163,8 @@ public static partial class AppCheckoutEndpoints
             statusCode: StatusCodes.Status422UnprocessableEntity,
             title: "Checkout already placed");
 
+    private const string NotPaidInTimeMessage = "This order wasn't paid in time, so it was cancelled. Order again.";
+
     private static IResult MissingFarm() => EndpointHelpers.NotFound("No farm with that id.");
 
     private static IResult NotInApp() => EndpointHelpers.NotFound("This farm is not in the app.");
@@ -3029,7 +3264,8 @@ public static partial class AppCheckoutEndpoints
         string? CouponCode,
         decimal Discount,
         IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null,
-        decimal TaxIncluded = 0m);
+        decimal TaxIncluded = 0m,
+        bool NotPaidInTime = false);
 }
 
 public sealed record AppLineRequest(Guid ProductId, int Quantity);

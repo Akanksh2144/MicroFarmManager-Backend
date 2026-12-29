@@ -23,6 +23,26 @@ internal static class StorefrontCouponPricing
 
     internal sealed record AppliedCoupon(Guid CouponId, string Code, decimal DiscountAmount);
 
+    /// <summary>
+    /// Whether redemption <c>r</c> counts as a use. An order cancelled because nobody paid gives its use
+    /// back, and takes it again if the money still comes.
+    /// </summary>
+    internal const string UsedSql = """
+        not exists (
+            select 1 from public.sales_orders unpaid
+            where unpaid.id = r.sales_order_id and unpaid.organization_id = r.organization_id
+              and unpaid.status = 'cancelled' and unpaid.unpaid_cancelled_at is not null)
+        """;
+
+    /// <summary>Leaves out @user_id's own unpaid order, because checking out again replaces it.</summary>
+    private const string NotReplacedSql = """
+        not exists (
+            select 1 from public.sales_orders own
+            where own.id = r.sales_order_id and own.organization_id = r.organization_id
+              and own.consumer_user_id = @user_id and own.status = 'draft' and own.pay_by is not null
+              and own.payment_status = 'pending')
+        """;
+
     internal static string? NormalizeCode(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
@@ -88,7 +108,7 @@ internal static class StorefrontCouponPricing
 
         if (coupon.MaxUses is { } maxUses && hasRedemptions)
         {
-            var used = await CountUsesAsync(conn, tx, organizationId, coupon.Id, cancellationToken);
+            var used = await CountUsesAsync(conn, tx, organizationId, coupon.Id, userId, cancellationToken);
             if (used >= maxUses)
             {
                 return (EndpointHelpers.Invalid("couponCode", "max_uses"), null, 0m);
@@ -203,7 +223,7 @@ internal static class StorefrontCouponPricing
         CancellationToken cancellationToken)
     {
         var activePredicate = hasRedemptions
-            ? """
+            ? $"""
               (c.ends_on is null or c.ends_on >= @today)
               and (
                   c.max_uses is null
@@ -211,6 +231,7 @@ internal static class StorefrontCouponPricing
                       select count(*)
                       from public.storefront_coupon_redemptions r
                       where r.coupon_id = c.id and r.organization_id = c.organization_id
+                        and {UsedSql}
                   ) < c.max_uses
               )
               """
@@ -255,13 +276,15 @@ internal static class StorefrontCouponPricing
         NpgsqlTransaction? tx,
         Guid organizationId,
         Guid couponId,
+        Guid userId,
         CancellationToken cancellationToken)
     {
-        await using var cmd = new NpgsqlCommand("""
+        await using var cmd = new NpgsqlCommand($"""
             select count(*)::bigint
-            from public.storefront_coupon_redemptions
-            where organization_id = @org_id and coupon_id = @coupon_id
+            from public.storefront_coupon_redemptions r
+            where r.organization_id = @org_id and r.coupon_id = @coupon_id and {UsedSql} and {NotReplacedSql}
             """, conn, tx);
+        cmd.Parameters.AddWithValue("user_id", userId);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("coupon_id", couponId);
         return await cmd.ExecuteScalarAsync(cancellationToken) is long count ? count : 0L;
@@ -275,12 +298,14 @@ internal static class StorefrontCouponPricing
         Guid userId,
         CancellationToken cancellationToken)
     {
-        await using var cmd = new NpgsqlCommand("""
+        await using var cmd = new NpgsqlCommand($"""
             select count(*)::bigint
-            from public.storefront_coupon_redemptions
-            where organization_id = @org_id
-              and coupon_id = @coupon_id
-              and consumer_user_id = @user_id
+            from public.storefront_coupon_redemptions r
+            where r.organization_id = @org_id
+              and r.coupon_id = @coupon_id
+              and r.consumer_user_id = @user_id
+              and {UsedSql}
+              and {NotReplacedSql}
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("coupon_id", couponId);
@@ -411,7 +436,7 @@ internal static class StorefrontCouponPricing
             if (hasRedemptions)
             {
                 if (coupon.MaxUses is { } maxUses
-                    && await CountUsesAsync(conn, null, organizationId, coupon.Id, cancellationToken) >= maxUses)
+                    && await CountUsesAsync(conn, null, organizationId, coupon.Id, userId, cancellationToken) >= maxUses)
                 {
                     continue;
                 }
