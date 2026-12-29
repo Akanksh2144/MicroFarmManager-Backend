@@ -134,6 +134,8 @@ builder.Services.AddSingleton<ShopifyOAuth>();
 builder.Services.AddHttpClient<IWooCommerceClient, WooCommerceClient>(client => client.Timeout = TimeSpan.FromSeconds(20))
     .ConfigurePrimaryHttpMessageHandler(() => PublicNetworkGuard.CreateHandler());
 builder.Services.AddSingleton<WooCommerceAuth>();
+builder.Services.AddHttpClient<IPhotoLinks, PhotoLinks>(client => client.Timeout = TimeSpan.FromSeconds(20))
+    .ConfigurePrimaryHttpMessageHandler(() => PublicNetworkGuard.CreateHandler());
 builder.Services.AddHttpClient<IRazorpayClient, RazorpayClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddHttpClient<IPlatformRazorpayClient, PlatformRazorpayClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddHttpClient<IDodoPaymentsClient, DodoPaymentsClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
