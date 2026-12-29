@@ -38,7 +38,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         Assert.Equal(301, products.Count);
         var blue = products.Single(p => p.Text("name") == "Tee 007, Blue");
         Assert.Equal("https://cdn.example/blue.jpg", blue.Text("imageUrl"));
-        // An offer without dates runs until it is taken off, for shoppers as well as business buyers.
+        // An offer without dates runs until it is taken off.
         Assert.Equal(449m, blue.GetProperty("price").GetDecimal());
         Assert.Equal("https://cdn.example/front.jpg", products.Single(p => p.Text("name") == "Tee 007, Red").Text("imageUrl"));
     }

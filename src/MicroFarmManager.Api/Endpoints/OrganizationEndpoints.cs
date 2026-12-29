@@ -1480,7 +1480,7 @@ public sealed record UpdateOrganizationRequest
     /// <summary>Absolute http(s) URL of the wide farm photo; an empty string clears it.</summary>
     public string? HeroImageUrl { get; init; }
 
-    /// <summary>The UPI ID buyers pay directly, e.g. greens@okicici; an empty string removes it.</summary>
+    /// <summary>The UPI ID customers can pay directly, e.g. mybrand@okicici; an empty string removes it.</summary>
     public string? UpiId { get; init; }
 
     /// <summary>Up to 120 characters; an empty string removes it.</summary>

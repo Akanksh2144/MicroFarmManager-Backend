@@ -8,7 +8,7 @@ using Microsoft.EntityFrameworkCore;
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// A buyer's repeating order. Dispatch of a sales order happens in the web app
+/// A customer's repeating order. Dispatch of a sales order happens in the web app
 /// through the normal order endpoint, then the next date is moved forward here.
 /// Sowing batches from auto_generate_batches is intentionally not done.
 /// </summary>

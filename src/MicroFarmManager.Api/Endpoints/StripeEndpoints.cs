@@ -17,7 +17,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <summary>
 /// Stripe connection for one farm. The farm pastes its own secret key (or a restricted
 /// key); we check it, then create the webhook endpoint in the farm's Stripe account
-/// ourselves, so there is nothing to paste back into Stripe. Payment links and buyer-app
+/// ourselves, so there is nothing to paste back into Stripe. Payment links and in-app
 /// checkouts are Stripe Checkout Sessions made with the farm's key, and Stripe's signed
 /// webhooks record the payments against the farm's sales orders.
 /// </summary>
@@ -357,14 +357,12 @@ public static partial class StripeEndpoints
                 : "No money was taken. You can try again from the same link while it is open.";
             var scheme = client switch
             {
-                "tatsoi" => "tatsoi",
                 "shiso" => "shiso",
                 _ => null,
             };
             var redirect = scheme is null ? null : $"{scheme}://payment?result={(paid ? "paid" : "cancelled")}";
             var appName = scheme switch
             {
-                "tatsoi" => "Tatsoi",
                 "shiso" => "Shiso",
                 _ => null,
             };
@@ -451,11 +449,10 @@ public static partial class StripeEndpoints
     }
 
     /// <summary>The URLs Stripe Checkout returns the payer to.</summary>
-    public static (string Success, string Cancel) ReturnUrls(HttpContext http, IConfiguration configuration, bool tatsoi, string? app = null)
+    public static (string Success, string Cancel) ReturnUrls(HttpContext http, IConfiguration configuration, string? app = null)
     {
         var baseUrl = $"{StorefrontImportEndpoints.PublicBaseUrl(http, configuration)}{ReturnPath}";
-        var client = app ?? (tatsoi ? "tatsoi" : null);
-        var suffix = client is null ? "" : "&app=" + Uri.EscapeDataString(client);
+        var suffix = app is null ? "" : "&app=" + Uri.EscapeDataString(app);
         return ($"{baseUrl}?result=paid{suffix}", $"{baseUrl}?result=cancelled{suffix}");
     }
 

@@ -110,7 +110,7 @@ public static class CustomerLocationEndpoints
             return EndpointHelpers.Invalid("deliveryZoneId", "Pick one of your delivery areas.");
         }
 
-        var zoneId = request.DeliveryZoneId ?? await BuyerAccess.MatchZoneAsync(conn, tx, orgId, request.PostalCode, cancellationToken);
+        var zoneId = request.DeliveryZoneId ?? await DeliveryAreas.MatchZoneAsync(conn, tx, orgId, request.PostalCode, cancellationToken);
         await using var insert = EndpointHelpers.Sql(conn, tx, """
             insert into public.customer_locations
                 (organization_id, customer_id, name, address_line1, address_line2, city, state_province, postal_code, country,
@@ -190,12 +190,12 @@ public static class CustomerLocationEndpoints
         }
 
         var postalChanged = request.PostalCode is not null
-            && BuyerAccess.NormalizePostalCode(request.PostalCode) != BuyerAccess.NormalizePostalCode(current.Value.PostalCode);
+            && DeliveryAreas.NormalizePostalCode(request.PostalCode) != DeliveryAreas.NormalizePostalCode(current.Value.PostalCode);
         Guid? zoneId = request.DeliveryZoneId;
         var setZone = zoneId is not null;
         if (!setZone && postalChanged)
         {
-            zoneId = await BuyerAccess.MatchZoneAsync(conn, tx, orgId, request.PostalCode, cancellationToken);
+            zoneId = await DeliveryAreas.MatchZoneAsync(conn, tx, orgId, request.PostalCode, cancellationToken);
             setZone = zoneId is not null || current.Value.Status == "active";
         }
 
@@ -276,7 +276,7 @@ public static class CustomerLocationEndpoints
 
         var zoneId = request?.ZoneId
             ?? current.Value.ZoneId
-            ?? await BuyerAccess.MatchZoneAsync(conn, tx, orgId, current.Value.PostalCode, cancellationToken);
+            ?? await DeliveryAreas.MatchZoneAsync(conn, tx, orgId, current.Value.PostalCode, cancellationToken);
         await using (var update = EndpointHelpers.Sql(conn, tx, """
             update public.customer_locations set status = 'active', decline_reason = null, delivery_zone_id = @zone_id
             where id = @id and organization_id = @org_id
@@ -288,8 +288,6 @@ public static class CustomerLocationEndpoints
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        await DecideRequestRowsAsync(conn, tx, orgId, locationId, current.Value.BuyerLocationId, "approved", null,
-            OrganizationAuthorization.CallerId(http.User), cancellationToken);
         var approved = (await LoadAsync(conn, tx, orgId, customerId, locationId, true, cancellationToken)).Single();
         await tx.CommitAsync(cancellationToken);
         return Results.Ok(approved);
@@ -333,8 +331,6 @@ public static class CustomerLocationEndpoints
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        await DecideRequestRowsAsync(conn, tx, orgId, locationId, current.Value.BuyerLocationId, "declined", reason,
-            OrganizationAuthorization.CallerId(http.User), cancellationToken);
         var declined = (await LoadAsync(conn, tx, orgId, customerId, locationId, true, cancellationToken)).Single();
         await tx.CommitAsync(cancellationToken);
         return Results.Ok(declined);
@@ -369,62 +365,8 @@ public static class CustomerLocationEndpoints
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        await using (var withdraw = EndpointHelpers.Sql(conn, tx, """
-            update public.buyer_connection_request_locations
-            set decision = 'withdrawn', decided_at = now()
-            where organization_id = @org_id and decision in ('pending', 'approved')
-              and (customer_location_id = @id or (@buyer_location_id::uuid is not null and buyer_location_id = @buyer_location_id))
-            """))
-        {
-            withdraw.Parameters.AddWithValue("org_id", orgId);
-            withdraw.Parameters.AddWithValue("id", locationId);
-            withdraw.Parameters.AddTyped("buyer_location_id", NpgsqlDbType.Uuid, current.Value.BuyerLocationId);
-            await withdraw.ExecuteNonQueryAsync(cancellationToken);
-        }
-
         await tx.CommitAsync(cancellationToken);
         return Results.NoContent();
-    }
-
-    /// <summary>Carries a farm-side decision on an outlet back to the buyer's open request for it.</summary>
-    private static async Task DecideRequestRowsAsync(
-        NpgsqlConnection conn, NpgsqlTransaction tx, Guid orgId, Guid locationId, Guid? buyerLocationId, string decision, string? reason,
-        Guid? callerId, CancellationToken cancellationToken)
-    {
-        var requestIds = new List<Guid>();
-        await using (var cmd = EndpointHelpers.Sql(conn, tx, """
-            update public.buyer_connection_request_locations
-            set decision = @decision, decline_reason = @reason, customer_location_id = @location_id,
-                decided_by = @caller, decided_at = now()
-            where organization_id = @org_id and decision = 'pending'
-              and (customer_location_id = @location_id or (@buyer_location_id::uuid is not null and buyer_location_id = @buyer_location_id))
-            returning request_id
-            """))
-        {
-            cmd.Parameters.AddWithValue("decision", decision);
-            cmd.Parameters.AddText("reason", reason);
-            cmd.Parameters.AddWithValue("location_id", locationId);
-            cmd.Parameters.AddTyped("caller", NpgsqlDbType.Uuid, callerId);
-            cmd.Parameters.AddWithValue("org_id", orgId);
-            cmd.Parameters.AddTyped("buyer_location_id", NpgsqlDbType.Uuid, buyerLocationId);
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                requestIds.Add(reader.GetGuid(0));
-            }
-        }
-
-        foreach (var requestId in requestIds.Distinct())
-        {
-            await using var open = EndpointHelpers.Sql(conn, tx, """
-                select exists (select 1 from public.buyer_connection_request_locations where request_id = @id and decision = 'pending')
-                """);
-            open.Parameters.AddWithValue("id", requestId);
-            if (await open.ExecuteScalarAsync(cancellationToken) is false)
-            {
-                await BuyerRequestEndpoints.DismissAlertAsync(conn, tx, orgId, requestId, cancellationToken);
-            }
-        }
     }
 
     private static async Task<IResult> UpdateAccountAsync(
@@ -797,11 +739,11 @@ public static class CustomerLocationEndpoints
         return await cmd.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
-    private static async Task<(string Status, string PostalCode, Guid? ZoneId, Guid? BuyerLocationId, bool IsPrimary)?> FindAsync(
+    private static async Task<(string Status, string PostalCode, Guid? ZoneId, bool IsPrimary)?> FindAsync(
         NpgsqlConnection conn, NpgsqlTransaction tx, Guid orgId, Guid customerId, Guid locationId, CancellationToken cancellationToken)
     {
         await using var cmd = EndpointHelpers.Sql(conn, tx, """
-            select status, postal_code, delivery_zone_id, buyer_location_id, is_primary
+            select status, postal_code, delivery_zone_id, is_primary
             from public.customer_locations
             where id = @id and customer_id = @customer_id and organization_id = @org_id
             for update
@@ -816,7 +758,7 @@ public static class CustomerLocationEndpoints
         }
 
         return (reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetGuid(2),
-            reader.IsDBNull(3) ? null : reader.GetGuid(3), reader.GetBoolean(4));
+            reader.GetBoolean(3));
     }
 
     public static async Task<List<CustomerLocationResponse>> LoadAsync(
@@ -825,7 +767,7 @@ public static class CustomerLocationEndpoints
         await using var cmd = new NpgsqlCommand("""
             select l.id, l.name, l.address_line1, l.address_line2, l.city, l.state_province, l.postal_code, l.country,
                    l.contact_name, l.phone, l.gstin, l.receiving_hours, l.instructions,
-                   l.delivery_zone_id, z.name, l.status, l.decline_reason, l.buyer_location_id, l.is_primary,
+                   l.delivery_zone_id, z.name, l.status, l.decline_reason, l.is_primary,
                    l.payment_terms::text, l.payment_terms_days, l.credit_limit, l.standard_discount_percent,
                    l.delivery_zone_id is not null and not exists (
                        select 1 from public.delivery_zone_postal_codes p
@@ -865,14 +807,13 @@ public static class CustomerLocationEndpoints
                 Text(14),
                 reader.GetString(15),
                 Text(16),
-                reader.IsDBNull(17) ? null : reader.GetGuid(17),
-                reader.GetBoolean(18),
-                Text(19),
-                reader.IsDBNull(20) ? null : reader.GetInt32(20),
+                reader.GetBoolean(17),
+                Text(18),
+                reader.IsDBNull(19) ? null : reader.GetInt32(19),
+                reader.IsDBNull(20) ? null : reader.GetDecimal(20),
                 reader.IsDBNull(21) ? null : reader.GetDecimal(21),
-                reader.IsDBNull(22) ? null : reader.GetDecimal(22),
-                reader.GetBoolean(23),
-                reader.GetFieldValue<DateTimeOffset>(24)));
+                reader.GetBoolean(22),
+                reader.GetFieldValue<DateTimeOffset>(23)));
         }
 
         return rows;
@@ -899,7 +840,6 @@ public sealed record CustomerLocationResponse(
     string? DeliveryZoneName,
     string Status,
     string? DeclineReason,
-    Guid? BuyerLocationId,
     bool IsPrimary,
     string? PaymentTerms,
     int? PaymentTermsDays,

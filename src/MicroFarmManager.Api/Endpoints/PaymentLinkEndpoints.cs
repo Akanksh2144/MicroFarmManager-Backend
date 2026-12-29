@@ -185,7 +185,7 @@ public static class PaymentLinkEndpoints
             {
                 var stripeAccount = stripeKeys!.Value;
                 expiresAt = DateTimeOffset.UtcNow.Add(StripeLinkLifetime);
-                var (success, cancel) = StripeEndpoints.ReturnUrls(http, configuration, tatsoi: false);
+                var (success, cancel) = StripeEndpoints.ReturnUrls(http, configuration);
                 StripeCheckoutSession created;
                 try
                 {

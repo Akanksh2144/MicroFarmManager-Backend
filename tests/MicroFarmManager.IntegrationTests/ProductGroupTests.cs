@@ -569,7 +569,6 @@ public sealed class ProductGroupTests(ApiFactory factory)
             optionNames = new[] { "Pack size" },
             priceIncludesTax = false,
             taxRatePercent = 5m,
-            publishTatsoi = true,
             publishShiso = true,
             images = new[] { Photo("jar", 1, "500 g") }.Concat(Enumerable.Range(1, 7).Select(n => Photo($"extra-{n}"))),
             sizes = new[] { Size("250 g", 299m), Size("500 g", 549m) },
@@ -584,7 +583,6 @@ public sealed class ProductGroupTests(ApiFactory factory)
             {
                 name = "Forest honey,",
                 isActive,
-                publishTatsoi = read.GetProperty("publishTatsoi").GetBoolean(),
                 publishShiso = read.GetProperty("publishShiso").GetBoolean(),
                 images = read.GetProperty("images"),
             }, HttpStatusCode.OK);
@@ -598,7 +596,6 @@ public sealed class ProductGroupTests(ApiFactory factory)
 
         var now = await brand.Client.GetExpectingOkAsync($"{Path}/{saved.Id()}");
         Assert.Equal(("Forest honey", "on_sale"), (now.Text("name"), now.Text("status")));
-        Assert.True(now.GetProperty("publishTatsoi").GetBoolean());
         Assert.True(now.GetProperty("publishShiso").GetBoolean());
         Assert.Equal(8, now.GetProperty("images").GetArrayLength());
         Assert.Equal(2, now.GetProperty("sizes").GetArrayLength());

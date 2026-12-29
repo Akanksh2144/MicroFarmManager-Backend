@@ -151,14 +151,10 @@ builder.Services.AddSingleton<ZohoBooksOAuth>();
 builder.Services.AddHttpClient<IZohoBooksClient, ZohoBooksClient>(client => client.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddScoped<ZohoBooksSync>();
 builder.Services.AddHostedService<ZohoBooksSyncWorker>();
-builder.Services.AddHostedService<StandingOrderWorker>();
-builder.Services.AddHttpClient<ITatsoiWhatsApp, TatsoiWhatsApp>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddHttpClient<IEmailSender, ResendEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHttpClient<IInteraktWhatsApp, InteraktWhatsApp>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHttpClient<IInteraktOtpClient, InteraktOtpClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddSingleton(new OtpSendLimiter(TimeProvider.System));
-builder.Services.AddHostedService<BuyerWhatsAppWorker>();
-builder.Services.AddHostedService<BuyerStatementWorker>();
 if (!builder.Services.Any(d => d.ServiceType == typeof(MicroFarmManager.Infrastructure.Push.IPushSender)))
 {
     builder.Services.AddSingleton<MicroFarmManager.Infrastructure.Push.IPushSender, MicroFarmManager.Api.Messaging.NullPushSender>();
@@ -214,7 +210,7 @@ app.Lifetime.ApplicationStopping.Register(() =>
 var startupLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("MicroFarmManager.Api.Startup");
 if (app.Services.GetService<FcmSender>() is not null)
 {
-    startupLogger.LogInformation("Staff and buyer push notifications are enabled.");
+    startupLogger.LogInformation("Staff push notifications are enabled.");
 }
 else if (app.Environment.IsDevelopment())
 {
@@ -354,25 +350,12 @@ app.MapMessagingDeviceEndpoints();
 app.MapMessagingWhatsAppTemplateEndpoints();
 app.MapMessagingApnsEndpoints();
 app.MapReferralEndpoints();
-app.MapBuyerConnectEndpoints();
-app.MapBuyerRequestEndpoints();
-app.MapBuyerBusinessEndpoints();
-app.MapBuyerCatalogEndpoints();
-app.MapBuyerOrderEndpoints();
 app.MapAppCheckoutEndpoints();
-app.MapBuyerCreditEndpoints();
-app.MapBuyerInvoiceEndpoints();
-app.MapBuyerLedgerEndpoints();
-app.MapBuyerNotificationEndpoints();
-app.MapBuyerIssueEndpoints();
-app.MapBuyerStandingOrderEndpoints();
 app.MapMcpTokenEndpoints();
 app.MapCalendarFeedEndpoints();
 app.MapQuickBooksEndpoints();
 app.MapZohoBooksEndpoints();
 app.MapMicroFarmMcp();
-app.MapBuyerDeviceEndpoints();
-app.MapBuyerAccountEndpoints();
 app.MapDeliveryZoneEndpoints();
 app.MapCustomerLocationEndpoints();
 

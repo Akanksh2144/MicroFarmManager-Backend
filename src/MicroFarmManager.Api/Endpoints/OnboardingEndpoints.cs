@@ -837,7 +837,7 @@ public static partial class OnboardingCompletionRules
     /// a digit missing isn't taken for one.
     /// </summary>
     public static string? NormalizeWhatsappNumber(string? number) =>
-        TatsoiWhatsApp.NormalizePhone(number) is { } phone
+        WhatsAppNumbers.Normalize(number) is { } phone
         && (IndianMobile().IsMatch(phone)
             || (number!.TrimStart().StartsWith('+') && !phone.StartsWith("+91", StringComparison.Ordinal)))
             ? phone

@@ -63,8 +63,9 @@ public sealed class OrderHistoryTests(ApiFactory factory)
         var byNumber = await farm.Client.GetExpectingOkAsync($"{History}?q={Uri.EscapeDataString(shortNumber)}");
         Assert.Equal(cafeDelivered.Id(), Assert.Single(byNumber.GetProperty("items").EnumerateArray()).Id());
 
-        var tatsoi = await farm.Client.GetExpectingOkAsync($"{History}?channel=tatsoi");
-        Assert.Equal(0, tatsoi.GetProperty("total").GetInt32());
+        var shiso = await farm.Client.GetExpectingOkAsync($"{History}?channel=shiso");
+        Assert.Equal(0, shiso.GetProperty("total").GetInt32());
+        await farm.Client.SendExpectingAsync(HttpMethod.Get, $"{History}?channel=tatsoi", null, HttpStatusCode.BadRequest);
         await farm.Client.SendExpectingAsync(HttpMethod.Get, $"{History}?channel=fax", null, HttpStatusCode.BadRequest);
         await farm.Client.SendExpectingAsync(HttpMethod.Get, $"{History}?status=draft", null, HttpStatusCode.BadRequest);
         await farm.Client.SendExpectingAsync(HttpMethod.Get, $"{History}?limit=101", null, HttpStatusCode.BadRequest);

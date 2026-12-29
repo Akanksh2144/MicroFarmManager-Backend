@@ -61,7 +61,7 @@ internal static class AppDeliveryCoverage
             return new Result(null, FarmNotInShiso);
         }
 
-        if (BuyerAccess.NormalizePostalCode(pincode) is { } postal)
+        if (DeliveryAreas.NormalizePostalCode(pincode) is { } postal)
         {
             await using var match = new NpgsqlCommand("""
                 select id, name, delivery_days, cutoff_days_before, cutoff_time from (

@@ -427,7 +427,6 @@ public sealed record ProductGroupWrite
 
     /// <summary>What its sizes differ by, in order. Empty when it has only one.</summary>
     public IReadOnlyList<string>? OptionNames { get; init; }
-    public bool? PublishTatsoi { get; init; }
     public bool? PublishShiso { get; init; }
     public bool? PublishBranded { get; init; }
 
@@ -593,7 +592,6 @@ public sealed record ProductGroupResponse(
     string? Description,
     string Status,
     IReadOnlyList<string> OptionNames,
-    bool PublishTatsoi,
     bool PublishShiso,
     bool PublishBranded,
     decimal? TaxRatePercent,
@@ -624,7 +622,6 @@ public sealed record ProductGroupListItem(
     string Status,
     string? CoverUrl,
     IReadOnlyList<string> OptionNames,
-    bool PublishTatsoi,
     bool PublishShiso,
     bool PublishBranded,
     decimal? TaxRatePercent,
@@ -651,7 +648,6 @@ public sealed record ProductGroupChange
 {
     public IReadOnlyList<Guid>? Ids { get; init; }
     public string? Status { get; init; }
-    public bool? PublishTatsoi { get; init; }
     public bool? PublishShiso { get; init; }
     public bool? PublishBranded { get; init; }
     public decimal? TaxRatePercent { get; init; }

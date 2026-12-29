@@ -346,16 +346,16 @@ internal static class ProductGroupWriter
         await using var command = EndpointHelpers.Sql(connection, transaction, isNew
             ? """
               insert into public.product_groups (
-                  id, organization_id, name, description, status, option_names, publish_tatsoi, publish_shiso, publish_branded,
+                  id, organization_id, name, description, status, option_names, publish_shiso, publish_branded,
                   tax_rate_percent, hsn_sac_code, origin_country, maker_name, maker_address)
               values (
-                  @id, @org_id, @name, @description, coalesce(@status, 'on_sale'), @options, coalesce(@tatsoi, true), coalesce(@shiso, false),
+                  @id, @org_id, @name, @description, coalesce(@status, 'on_sale'), @options, coalesce(@shiso, false),
                   coalesce(@branded, false), @tax, @hsn, @origin, @maker_name, @maker_address)
               """
             : """
               update public.product_groups
               set name = @name, description = @description, status = coalesce(@status, status), option_names = @options,
-                  publish_tatsoi = coalesce(@tatsoi, publish_tatsoi), publish_shiso = coalesce(@shiso, publish_shiso),
+                  publish_shiso = coalesce(@shiso, publish_shiso),
                   publish_branded = coalesce(@branded, publish_branded), tax_rate_percent = @tax, hsn_sac_code = @hsn,
                   origin_country = @origin, maker_name = @maker_name, maker_address = @maker_address
               where id = @id and organization_id = @org_id
@@ -367,7 +367,6 @@ internal static class ProductGroupWriter
             .AddTyped("description", NpgsqlDbType.Text, draft.Description)
             .AddTyped("status", NpgsqlDbType.Text, draft.Status)
             .AddTyped("options", NpgsqlDbType.Array | NpgsqlDbType.Text, draft.OptionNames)
-            .AddTyped("tatsoi", NpgsqlDbType.Boolean, request.PublishTatsoi)
             .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
             .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded)
             .AddTyped("tax", NpgsqlDbType.Numeric, request.TaxRatePercent)
@@ -486,7 +485,7 @@ internal static class ProductGroupWriter
         await using var command = EndpointHelpers.Sql(connection, transaction, """
             select p.id from public.products p
             where p.organization_id = @org_id and p.id = any(@ids)
-              and (exists (select 1 from public.buyer_standing_order_lines l where l.product_id = p.id)
+              and (exists (select 1 from public.customer_standing_order_lines l where l.product_id = p.id and l.organization_id = p.organization_id)
                 or exists (select 1 from public.integration_product_mappings m where m.product_id = p.id))
             """);
         command.Parameters

@@ -897,7 +897,7 @@ public static partial class AppCheckoutEndpoints
 
     private static async Task<IResult> StartPaymentAsync(
         Guid id,
-        BuyerOrderEndpoints.StartPaymentRequest? request,
+        StartCheckoutRequest? request,
         ClaimsPrincipal user,
         HttpContext http,
         [FromServices] IConfiguration configuration,
@@ -960,7 +960,7 @@ public static partial class AppCheckoutEndpoints
 
     private static async Task<IResult> VerifyPaymentAsync(
         Guid id,
-        BuyerOrderEndpoints.VerifyPaymentRequest request,
+        VerifyCheckoutRequest request,
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] SecretBox secrets,
@@ -1094,7 +1094,7 @@ public static partial class AppCheckoutEndpoints
         var replay = false;
         var created = false;
         Guid orderId = Guid.Empty;
-        BuyerCheckoutResponse? payment = null;
+        CheckoutPaymentResponse? payment = null;
         await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
         {
             try
@@ -1259,7 +1259,7 @@ public static partial class AppCheckoutEndpoints
             return Mismatch();
         }
 
-        BuyerCheckoutResponse? payment = null;
+        CheckoutPaymentResponse? payment = null;
         if (placed.Total >= 1m
             && intent.Method == "online"
             && placed.PaymentStatus is "pending" or "partially_paid")
@@ -1281,7 +1281,7 @@ public static partial class AppCheckoutEndpoints
 
     private static bool IsPayable(PricedBasket basket) => basket.Total >= 1m;
 
-    private static async Task<(IResult? Error, BuyerCheckoutResponse? Payment)> EnsurePaymentAsync(
+    private static async Task<(IResult? Error, CheckoutPaymentResponse? Payment)> EnsurePaymentAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         PlacedOrder order,
@@ -1358,7 +1358,7 @@ public static partial class AppCheckoutEndpoints
                     GatewayMode.IsLiveKeyId(keys.Connection.KeyId), cancellationToken);
             }
 
-            return (null, new BuyerCheckoutResponse(
+            return (null, new CheckoutPaymentResponse(
                 GatewayPayments.Razorpay,
                 link.Amount,
                 RazorpayAmounts.ToMinor(link.Amount),
@@ -1375,7 +1375,7 @@ public static partial class AppCheckoutEndpoints
         var stripeAccount = stripeKeys!.Value;
         if (link is null)
         {
-            var (success, cancel) = StripeEndpoints.ReturnUrls(http, configuration, tatsoi: false, app: order.AppScope == "shiso" ? "shiso" : null);
+            var (success, cancel) = StripeEndpoints.ReturnUrls(http, configuration, app: order.AppScope == "shiso" ? "shiso" : null);
             StripeCheckoutSession created;
             try
             {
@@ -1401,7 +1401,7 @@ public static partial class AppCheckoutEndpoints
                 GatewayMode.IsLiveStripeSecret(stripeAccount.Credentials.SecretKey), cancellationToken);
         }
 
-        return (null, new BuyerCheckoutResponse(
+        return (null, new CheckoutPaymentResponse(
             GatewayPayments.Stripe,
             link.Amount,
             StripeAmounts.ToMinor(link.Amount, link.Currency),
@@ -2904,7 +2904,7 @@ public static partial class AppCheckoutEndpoints
         basket.Coupon?.Code,
         basket.Header.TaxIncluded);
 
-    private static AppOrderResponse ToResponse(PlacedOrder order, BuyerCheckoutResponse? payment) => new(
+    private static AppOrderResponse ToResponse(PlacedOrder order, CheckoutPaymentResponse? payment) => new(
         order.Id,
         order.Number,
         order.Status,
@@ -3136,7 +3136,7 @@ public sealed record AppOrderResponse(
     decimal Total,
     string Currency,
     string Method,
-    BuyerCheckoutResponse? Payment,
+    CheckoutPaymentResponse? Payment,
     string? AppliedCouponCode = null,
     IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null,
     decimal TaxIncluded = 0m);

@@ -79,13 +79,13 @@ public static class DeliveryZoneEndpoints
         [FromServices] NpgsqlDataSource dataSource,
         CancellationToken cancellationToken)
     {
-        if (BuyerAccess.NormalizePostalCode(postalCode) is null)
+        if (DeliveryAreas.NormalizePostalCode(postalCode) is null)
         {
             return EndpointHelpers.Invalid(nameof(postalCode), "Enter a pincode.");
         }
 
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-        var zoneId = await BuyerAccess.MatchZoneAsync(conn, null, tenant.FarmId.Value, postalCode, cancellationToken);
+        var zoneId = await DeliveryAreas.MatchZoneAsync(conn, null, tenant.FarmId.Value, postalCode, cancellationToken);
         if (zoneId is null)
         {
             return Results.Ok(new { zoneId = (Guid?)null, name = (string?)null });
@@ -401,7 +401,7 @@ public static class DeliveryZoneEndpoints
         string[]? codes = null;
         if (request.PostalCodes is { } rawCodes)
         {
-            codes = rawCodes.Select(BuyerAccess.NormalizePostalCode).OfType<string>().Distinct().Order(StringComparer.Ordinal).ToArray();
+            codes = rawCodes.Select(DeliveryAreas.NormalizePostalCode).OfType<string>().Distinct().Order(StringComparer.Ordinal).ToArray();
             if (codes.Length > MaxPostalCodes)
             {
                 return (EndpointHelpers.Invalid("postalCodes", $"An area can have up to {MaxPostalCodes} pincodes."), null);

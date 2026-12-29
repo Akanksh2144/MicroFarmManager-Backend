@@ -106,12 +106,12 @@ public static class ProductEndpoints
                         (organization_id, name, sku, product_type, crop_id, target_net_weight_grams,
                          unit_price, currency, expected_shelf_life_days, description, hsn_sac_code,
                          sale_price, sale_starts_on, sale_ends_on, sold_out, back_on,
-                         publish_tatsoi, publish_shiso, publish_branded)
+                         publish_shiso, publish_branded)
                     values (@org_id, @name, @sku, @product_type::product_type, @variety_id, @net_weight,
                             @unit_price, coalesce(@currency, (select currency from public.organizations where id = @org_id)),
                             coalesce(@shelf_life, case when @product_type <> 'other' then 10 end), @description, @hsn,
                             @sale_price, @sale_starts, @sale_ends, @sold_out, case when @sold_out then @back_on else null end,
-                            coalesce(@publish_tatsoi, true), coalesce(@publish_shiso, false), coalesce(@publish_branded, false))
+                            coalesce(@publish_shiso, false), coalesce(@publish_branded, false))
                     returning id
                     """))
                 {
@@ -132,7 +132,6 @@ public static class ProductEndpoints
                         .AddTyped("sale_ends", NpgsqlDbType.Date, request.SaleEndsOn)
                         .AddTyped("sold_out", NpgsqlDbType.Boolean, request.SoldOut == true)
                         .AddTyped("back_on", NpgsqlDbType.Date, request.BackOn)
-                        .AddTyped("publish_tatsoi", NpgsqlDbType.Boolean, request.PublishTatsoi)
                         .AddTyped("publish_shiso", NpgsqlDbType.Boolean, request.PublishShiso)
                         .AddTyped("publish_branded", NpgsqlDbType.Boolean, request.PublishBranded);
                     productId = (Guid)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
@@ -163,7 +162,7 @@ public static class ProductEndpoints
 
                 await SaveSharedAsync(connection, transaction, orgId, productId, new SharedFields(
                     null, EndpointHelpers.TrimOrNull(request.Description), hsn is not null, hsn,
-                    request.PublishTatsoi, request.PublishShiso, request.PublishBranded,
+                    request.PublishShiso, request.PublishBranded,
                     request.Images, request.Facts, request.DetailSections), cancellationToken).ConfigureAwait(false);
 
                 if (request.PublishShiso == true
@@ -290,7 +289,7 @@ public static class ProductEndpoints
 
                 await SaveSharedAsync(connection, transaction, orgId, id, new SharedFields(
                     ProductNameFrom(EndpointHelpers.TrimOrNull(request.Name), name, options), request.Description?.Trim(), request.HsnSacCode is not null, hsn,
-                    request.PublishTatsoi, request.PublishShiso, request.PublishBranded,
+                    request.PublishShiso, request.PublishBranded,
                     request.Images, request.Facts, request.DetailSections), cancellationToken).ConfigureAwait(false);
                 if (switched is { } active)
                 {
@@ -814,7 +813,7 @@ public static class ProductEndpoints
 
     /// <summary>What a product's sizes share. A null field stays as it is.</summary>
     private sealed record SharedFields(
-        string? Name, string? Description, bool SetHsn, string? Hsn, bool? Tatsoi, bool? Shiso, bool? Branded,
+        string? Name, string? Description, bool SetHsn, string? Hsn, bool? Shiso, bool? Branded,
         IReadOnlyList<ProductImageInput>? Images, IReadOnlyList<ProductFactInput>? Facts, IReadOnlyList<ProductDetailSectionInput>? Sections);
 
     /// <summary>
@@ -830,7 +829,6 @@ public static class ProductEndpoints
             set name = coalesce(@name, g.name),
                 description = case when @description is null then g.description else nullif(@description, '') end,
                 hsn_sac_code = case when @set_hsn then @hsn else g.hsn_sac_code end,
-                publish_tatsoi = coalesce(@tatsoi, g.publish_tatsoi),
                 publish_shiso = coalesce(@shiso, g.publish_shiso),
                 publish_branded = coalesce(@branded, g.publish_branded)
             from public.products p
@@ -845,7 +843,6 @@ public static class ProductEndpoints
                 .AddTyped("description", NpgsqlDbType.Text, shared.Description)
                 .AddTyped("set_hsn", NpgsqlDbType.Boolean, shared.SetHsn)
                 .AddTyped("hsn", NpgsqlDbType.Text, shared.Hsn)
-                .AddTyped("tatsoi", NpgsqlDbType.Boolean, shared.Tatsoi)
                 .AddTyped("shiso", NpgsqlDbType.Boolean, shared.Shiso)
                 .AddTyped("branded", NpgsqlDbType.Boolean, shared.Branded);
             groupId = (Guid)(await update.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
@@ -1023,7 +1020,7 @@ public static class ProductEndpoints
                        where i.product_id = p.id and i.organization_id = p.organization_id), '[]'),
                    p.tax_rate_percent, p.hsn_sac_code,
                    p.sale_price, p.sale_starts_on, p.sale_ends_on, p.sold_out, p.back_on,
-                   g.publish_tatsoi, g.publish_shiso, g.publish_branded,
+                   g.publish_shiso, g.publish_branded,
                    coalesce((
                        select jsonb_agg(jsonb_build_object(
                                   'publicUrl', img.public_url,
@@ -1101,20 +1098,19 @@ public static class ProductEndpoints
                 reader.IsDBNull(19) ? null : reader.GetFieldValue<DateOnly>(19),
                 reader.GetBoolean(20),
                 reader.GetBoolean(21),
-                reader.GetBoolean(22),
-                JsonSerializer.Deserialize<List<ProductImageResponse>>(reader.GetString(23), BlendJson) ?? [],
-                JsonSerializer.Deserialize<List<ProductFactResponse>>(reader.GetString(24), BlendJson) ?? [],
-                JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(25), BlendJson) ?? [],
-                JsonSerializer.Deserialize<List<ProductPackSiblingResponse>>(reader.GetString(26), BlendJson) ?? [])
+                JsonSerializer.Deserialize<List<ProductImageResponse>>(reader.GetString(22), BlendJson) ?? [],
+                JsonSerializer.Deserialize<List<ProductFactResponse>>(reader.GetString(23), BlendJson) ?? [],
+                JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(24), BlendJson) ?? [],
+                JsonSerializer.Deserialize<List<ProductPackSiblingResponse>>(reader.GetString(25), BlendJson) ?? [])
             {
-                GroupId = reader.GetGuid(27),
-                Hidden = reader.GetBoolean(28),
-                Mrp = reader.IsDBNull(29) ? null : reader.GetDecimal(29),
-                PriceIncludesTax = reader.GetBoolean(30),
-                Barcode = reader.IsDBNull(31) ? null : reader.GetString(31),
-                PriceToday = reader.GetDecimal(32),
+                GroupId = reader.GetGuid(26),
+                Hidden = reader.GetBoolean(27),
+                Mrp = reader.IsDBNull(28) ? null : reader.GetDecimal(28),
+                PriceIncludesTax = reader.GetBoolean(29),
+                Barcode = reader.IsDBNull(30) ? null : reader.GetString(30),
+                PriceToday = reader.GetDecimal(31),
                 AmountLabel = ProductAmounts.Label(
-                    reader.IsDBNull(33) ? null : reader.GetDecimal(33), reader.IsDBNull(34) ? null : reader.GetString(34), reader.GetInt16(35)),
+                    reader.IsDBNull(32) ? null : reader.GetDecimal(32), reader.IsDBNull(33) ? null : reader.GetString(33), reader.GetInt16(34)),
             });
         }
 
@@ -1147,7 +1143,6 @@ public sealed record ProductResponse(
     DateOnly? SaleEndsOn = null,
     bool SoldOut = false,
     DateOnly? BackOn = null,
-    bool PublishTatsoi = true,
     bool PublishShiso = false,
     bool PublishBranded = false,
     IReadOnlyList<ProductImageResponse>? Images = null,
@@ -1189,7 +1184,6 @@ public sealed record CreateProductRequest
     public DateOnly? SaleEndsOn { get; init; }
     public bool? SoldOut { get; init; }
     public DateOnly? BackOn { get; init; }
-    public bool? PublishTatsoi { get; init; }
     public bool? PublishShiso { get; init; }
     public bool? PublishBranded { get; init; }
     public IReadOnlyList<ProductImageInput>? Images { get; init; }
@@ -1217,7 +1211,6 @@ public sealed record UpdateProductRequest
     public DateOnly? SaleEndsOn { get; init; }
     public bool? SoldOut { get; init; }
     public DateOnly? BackOn { get; init; }
-    public bool? PublishTatsoi { get; init; }
     public bool? PublishShiso { get; init; }
     public bool? PublishBranded { get; init; }
     public IReadOnlyList<ProductImageInput>? Images { get; init; }
