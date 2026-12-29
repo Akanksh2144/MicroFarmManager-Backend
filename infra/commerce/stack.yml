@@ -105,7 +105,8 @@ Resources:
       Family: commerce-api
       RequiresCompatibilities: [FARGATE]
       NetworkMode: awsvpc
-      Cpu: "256"
+      # Same size as in deploy-commerce.yml.
+      Cpu: "512"
       Memory: "1024"
       ExecutionRoleArn: !GetAtt ExecutionRole.Arn
       ContainerDefinitions:

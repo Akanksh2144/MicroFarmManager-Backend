@@ -13,11 +13,13 @@ COPY src/MicroFarmManager.Application/MicroFarmManager.Application.csproj src/Mi
 COPY src/MicroFarmManager.Domain/MicroFarmManager.Domain.csproj src/MicroFarmManager.Domain/
 COPY src/MicroFarmManager.Infrastructure/MicroFarmManager.Infrastructure.csproj src/MicroFarmManager.Infrastructure/
 
-RUN dotnet restore src/MicroFarmManager.Api/MicroFarmManager.Api.csproj
+# ReadyToRun compiles the code here instead of on first use, so pages open faster after a restart.
+RUN dotnet restore src/MicroFarmManager.Api/MicroFarmManager.Api.csproj -r linux-x64 -p:PublishReadyToRun=true
 
 # Copy the rest of the source and publish
 COPY src/ ./src/
-RUN dotnet publish src/MicroFarmManager.Api/MicroFarmManager.Api.csproj -c Release -o /app/publish --no-restore
+RUN dotnet publish src/MicroFarmManager.Api/MicroFarmManager.Api.csproj -c Release -r linux-x64 --self-contained false \
+    -p:PublishReadyToRun=true -o /app/publish --no-restore
 
 # ---------- Runtime ----------
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime

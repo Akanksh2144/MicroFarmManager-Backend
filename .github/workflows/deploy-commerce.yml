@@ -78,10 +78,12 @@ jobs:
           IMAGE: ${{ steps.image.outputs.uri }}
         run: |
           set -euo pipefail
+          # The size is set here too, so a change to it goes live without running setup.sh again.
           aws ecs describe-task-definition --task-definition commerce-api --query taskDefinition > current.json
           jq --arg image "$IMAGE" '
             (.containerDefinitions[] | select(.name == "api") | .image) = $image
-            | {family, executionRoleArn, networkMode, containerDefinitions, requiresCompatibilities, cpu, memory}
+            | {family, executionRoleArn, networkMode, containerDefinitions, requiresCompatibilities,
+               cpu: "512", memory: "1024"}
           ' current.json > next.json
           arn=$(aws ecs register-task-definition --cli-input-json file://next.json --query taskDefinition.taskDefinitionArn --output text)
           aws ecs update-service --cluster commerce --service commerce-api --task-definition "$arn" --desired-count 1 > /dev/null
