@@ -57,6 +57,7 @@ public static class ProductImportEndpoints
         var group = app.MapGroup("/api/v1/product-imports").RequireAuthorization().RequireActiveMember();
 
         group.MapGet("/", ListAsync).WithName("ListProductImports").RequirePermission("crops:manage");
+        group.MapGet("/photo", ReadPhotoAsync).WithName("ReadImportPhoto").RequirePermission("crops:manage");
         group.MapPost("/", StartAsync).WithName("StartProductImport").RequirePermission("crops:manage").WithIdempotency();
         group.MapPost("/{id:guid}/products", SaveProductAsync).WithName("SaveImportedProduct").RequirePermission("crops:manage").WithIdempotency();
         group.MapPost("/{id:guid}/finish", FinishAsync).WithName("FinishProductImport").RequirePermission("crops:manage");
@@ -94,6 +95,30 @@ public static class ProductImportEndpoints
         }
 
         return Results.Ok(imports);
+    }
+
+    /// <summary>
+    /// The photo behind a link in a sheet, for the panel to shrink and store. A read, because it changes
+    /// nothing here. A link with no photo is a 422, so the panel can tell it from our own server failing.
+    /// </summary>
+    private static async Task<IResult> ReadPhotoAsync(
+        [FromQuery] string? url, HttpContext context, [FromServices] IPhotoLinks photos, CancellationToken cancellationToken)
+    {
+        if (!PhotoLinks.TryParse(url, out var link))
+        {
+            return EndpointHelpers.Invalid("url", "Use a photo link that starts with https://.");
+        }
+
+        if (await photos.ReadAsync(link, cancellationToken) is not { } photo)
+        {
+            return Results.Problem(
+                title: "No photo there",
+                detail: "This link doesn't open a photo we can use.",
+                statusCode: StatusCodes.Status422UnprocessableEntity);
+        }
+
+        context.Response.Headers.CacheControl = "no-store";
+        return Results.Bytes(photo.Bytes, photo.ContentType);
     }
 
     private static async Task<IResult> StartAsync(

@@ -23,6 +23,21 @@ public sealed class ProductImportTests(ApiFactory factory)
         brand.Client.PostExpectingAsync($"{Path}/{import}/products", body, expected);
 
     [IntegrationFact]
+    public async Task APhotoLinkOnlyEverReachesAPublicHttpsAddress()
+    {
+        var brand = await factory.CreateFarmAsync("photo-link");
+        foreach (var link in new[] { "", "photo.jpg", "http://example.com/a.jpg", "https://example.com:8080/a.jpg", "file:///etc/passwd" })
+        {
+            await brand.Client.SendExpectingAsync(HttpMethod.Get, $"{Path}/photo?url={Uri.EscapeDataString(link)}", null, HttpStatusCode.BadRequest);
+        }
+
+        foreach (var link in new[] { "https://127.0.0.1/a.jpg", "https://localhost/a.jpg", "https://169.254.169.254/latest/meta-data", "https://[::1]/a.jpg" })
+        {
+            await brand.Client.SendExpectingAsync(HttpMethod.Get, $"{Path}/photo?url={Uri.EscapeDataString(link)}", null, HttpStatusCode.UnprocessableEntity);
+        }
+    }
+
+    [IntegrationFact]
     public async Task AnImportCountsWhatItAddedAndChangedAndUndoTakesOutOnlyWhatItAdded()
     {
         var brand = await factory.CreateFarmAsync("import");
