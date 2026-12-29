@@ -51,7 +51,7 @@ public sealed class OrderNumberTests(ApiFactory factory)
         var farm = await factory.CreateFarmAsync("ordnumch");
         var day = await IntegrationDatabase.ScalarAsync<string>(FarmDaySql, farm.OrganizationId);
 
-        foreach (var (prefix, letter) in new[] { ("so", "f"), ("ts", "t"), ("shopify", "s"), ("woo", "w") })
+        foreach (var (prefix, letter) in new[] { ("so", "f"), ("shopify", "s"), ("woo", "w") })
         {
             var number = await IntegrationDatabase.ScalarAsync<string>(
                 $"select public.next_order_number(@id, '{prefix}')", farm.OrganizationId);

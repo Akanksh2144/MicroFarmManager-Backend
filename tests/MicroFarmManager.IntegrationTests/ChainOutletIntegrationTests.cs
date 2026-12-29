@@ -172,7 +172,7 @@ public sealed class ChainOutletIntegrationTests(ApiFactory factory)
     private static object Outlet(string name, string postalCode) => new
     {
         name,
-        address = $"{name} road",
+        addressLine1 = $"{name} road",
         city = "Hyderabad",
         postalCode,
         contactName = "Asha Rao",
