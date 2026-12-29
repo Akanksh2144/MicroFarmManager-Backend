@@ -17,7 +17,8 @@ public sealed record RazorpayPayment(
     string Status,
     string? Method,
     decimal Fee,
-    string? OrderId);
+    string? OrderId,
+    DateTimeOffset? CreatedAt = null);
 
 public sealed record RazorpayPaymentLink(
     string Id,
@@ -289,7 +290,8 @@ public static class RazorpayJson
         Text(payment, "status") ?? "created",
         Text(payment, "method"),
         RazorpayAmounts.FromMinor(Long(payment, "fee")),
-        Text(payment, "order_id"));
+        Text(payment, "order_id"),
+        Long(payment, "created_at") is > 0 and var at ? DateTimeOffset.FromUnixTimeSeconds(at) : null);
 
     public static RazorpayOrder ParseOrder(JsonElement order) => new(
         Text(order, "id") ?? throw new JsonException("Order has no id."),

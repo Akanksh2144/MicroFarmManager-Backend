@@ -316,8 +316,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             "select group_id from public.products where id = @id", productId);
         // A farm can't use the Stock pages, so its change comes from the database. StockTests has two brands try each other's.
         var stockChangeId = await IntegrationDatabase.ScalarAsync<Guid>(
-            "select private.receive_stock(@org_id, @facility_id, jsonb_build_array(jsonb_build_object('product_id', @product_id::uuid, 'units', 1)))",
-            ("org_id", farm.OrganizationId), ("facility_id", farm.RequireFacility()), ("product_id", productId));
+            "insert into public.stock_changes (organization_id, kind) values (@org_id, 'counted') returning id",
+            ("org_id", farm.OrganizationId));
 
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {

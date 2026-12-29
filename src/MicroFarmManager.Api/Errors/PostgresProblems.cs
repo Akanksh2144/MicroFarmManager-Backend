@@ -131,6 +131,7 @@ internal static class PostgresProblems
         "ST002" => "already_sold",
         "ST003" => "not_that_many",
         "ST004" => "not_counted",
+        "ST006" => "counts_stock",
         _ => "cannot_undo",
     };
 

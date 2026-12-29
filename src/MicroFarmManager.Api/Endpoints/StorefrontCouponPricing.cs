@@ -34,7 +34,7 @@ internal static class StorefrontCouponPricing
               and unpaid.status = 'cancelled' and unpaid.unpaid_cancelled_at is not null)
         """;
 
-    /// <summary>Leaves out @user_id's own unpaid order, because checking out again replaces it.</summary>
+    /// <summary>Leaves out @user_id's own unpaid order, because a new basket replaces it. A prepaid card doesn't.</summary>
     private const string NotReplacedSql = """
         not exists (
             select 1 from public.sales_orders own
@@ -64,7 +64,8 @@ internal static class StorefrontCouponPricing
         string? couponCode,
         decimal productGross,
         string? paymentMethod,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool replacesUnpaid)
     {
         var normalized = NormalizeCode(couponCode);
         if (normalized is null)
@@ -108,7 +109,7 @@ internal static class StorefrontCouponPricing
 
         if (coupon.MaxUses is { } maxUses && hasRedemptions)
         {
-            var used = await CountUsesAsync(conn, tx, organizationId, coupon.Id, userId, cancellationToken);
+            var used = await CountUsesAsync(conn, tx, organizationId, coupon.Id, userId, replacesUnpaid, cancellationToken);
             if (used >= maxUses)
             {
                 return (EndpointHelpers.Invalid("couponCode", "max_uses"), null, 0m);
@@ -118,7 +119,7 @@ internal static class StorefrontCouponPricing
         if (coupon.MaxUsesPerUser is { } maxUsesPerUser && hasRedemptions)
         {
             var usedByUser = await CountUsesByUserAsync(
-                conn, tx, organizationId, coupon.Id, userId, cancellationToken);
+                conn, tx, organizationId, coupon.Id, userId, replacesUnpaid, cancellationToken);
             if (usedByUser >= maxUsesPerUser)
             {
                 return (EndpointHelpers.Invalid("couponCode", "max_uses_per_user"), null, 0m);
@@ -277,13 +278,15 @@ internal static class StorefrontCouponPricing
         Guid organizationId,
         Guid couponId,
         Guid userId,
+        bool replacesUnpaid,
         CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand($"""
             select count(*)::bigint
             from public.storefront_coupon_redemptions r
-            where r.organization_id = @org_id and r.coupon_id = @coupon_id and {UsedSql} and {NotReplacedSql}
+            where r.organization_id = @org_id and r.coupon_id = @coupon_id and {UsedSql} and (not @replaces or {NotReplacedSql})
             """, conn, tx);
+        cmd.Parameters.AddWithValue("replaces", replacesUnpaid);
         cmd.Parameters.AddWithValue("user_id", userId);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("coupon_id", couponId);
@@ -296,6 +299,7 @@ internal static class StorefrontCouponPricing
         Guid organizationId,
         Guid couponId,
         Guid userId,
+        bool replacesUnpaid,
         CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand($"""
@@ -305,8 +309,9 @@ internal static class StorefrontCouponPricing
               and r.coupon_id = @coupon_id
               and r.consumer_user_id = @user_id
               and {UsedSql}
-              and {NotReplacedSql}
+              and (not @replaces or {NotReplacedSql})
             """, conn, tx);
+        cmd.Parameters.AddWithValue("replaces", replacesUnpaid);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("coupon_id", couponId);
         cmd.Parameters.AddWithValue("user_id", userId);
@@ -436,13 +441,13 @@ internal static class StorefrontCouponPricing
             if (hasRedemptions)
             {
                 if (coupon.MaxUses is { } maxUses
-                    && await CountUsesAsync(conn, null, organizationId, coupon.Id, userId, cancellationToken) >= maxUses)
+                    && await CountUsesAsync(conn, null, organizationId, coupon.Id, userId, true, cancellationToken) >= maxUses)
                 {
                     continue;
                 }
 
                 if (coupon.MaxUsesPerUser is { } perUser
-                    && await CountUsesByUserAsync(conn, null, organizationId, coupon.Id, userId, cancellationToken) >= perUser)
+                    && await CountUsesByUserAsync(conn, null, organizationId, coupon.Id, userId, true, cancellationToken) >= perUser)
                 {
                     continue;
                 }

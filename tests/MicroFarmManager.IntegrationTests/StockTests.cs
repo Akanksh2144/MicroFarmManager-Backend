@@ -301,6 +301,74 @@ public sealed class StockTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task NobodyPaysTwiceWhileTheirFirstPaymentIsBeingChecked()
+    {
+        var shop = await ShopAsync("stock-twice");
+        var asha = await ShopperAsync(shop);
+        await ReceiveAsync(shop.Brand, shop.ProductId, 5);
+        var key = Guid.NewGuid();
+        var first = await asha.Client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, asha, 1, "online", key), HttpStatusCode.Created);
+        var firstId = first.GetProperty("orderId").GetGuid();
+        factory.Razorpay.AuthorizeOrder(first.GetProperty("payment").Text("razorpayOrderId"));
+
+        // A new basket, and the same request after the time ran out. Both could take the money again.
+        foreach (var method in new[] { "online", "cod" })
+        {
+            var wait = await asha.Client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, asha, 2, method, Guid.NewGuid()), HttpStatusCode.Conflict);
+            Assert.Contains("still being checked", wait.Text("detail"), StringComparison.Ordinal);
+        }
+
+        await TimeRunsOutAsync(firstId);
+        await asha.Client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, asha, 1, "online", key), HttpStatusCode.Conflict);
+        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_orders where organization_id = @id", shop.Brand.OrganizationId));
+
+        await PayAsync(asha, firstId, first.GetProperty("payment").Text("razorpayOrderId"));
+        Assert.Equal("confirmed", await OrderStatusAsync(firstId));
+        await asha.Client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, asha, 2, "cod", Guid.NewGuid()), HttpStatusCode.Created);
+    }
+
+    [IntegrationFact]
+    public async Task ACouponUsedAgainBeforeALatePaymentIsShownToTheBrand()
+    {
+        var shop = await ShopAsync("stock-coupon");
+        var asha = await ShopperAsync(shop);
+        await ReceiveAsync(shop.Brand, shop.ProductId, 5);
+        await shop.Brand.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
+        {
+            code = "ONCE10", percent = 10, publishShiso = true, publishBranded = false, maxUses = 1, maxUsesPerUser = 1,
+        }, HttpStatusCode.NoContent);
+        var orders = new List<JsonElement>();
+        for (var i = 0; i < 2; i++)
+        {
+            orders.Add(await asha.Client.PostExpectingAsync(
+                "/api/v1/app/checkout", Checkout(shop, asha, 1, "online", Guid.NewGuid(), "ONCE10"), HttpStatusCode.Created));
+        }
+
+        // The second order replaced the first, but its payment page was still open.
+        await PayAsync(asha, orders[1].GetProperty("orderId").GetGuid(), orders[1].GetProperty("payment").Text("razorpayOrderId"));
+        await PayAsync(asha, orders[0].GetProperty("orderId").GetGuid(), orders[0].GetProperty("payment").Text("razorpayOrderId"));
+        var late = orders[0].GetProperty("orderId").GetGuid();
+        Assert.Equal("confirmed", await OrderStatusAsync(late));
+        Assert.Equal(late, await IntegrationDatabase.ScalarAsync<Guid>(
+            "select entity_id from public.system_alerts where organization_id = @id and alert_type = 'coupon_used_again'", shop.Brand.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task ABrandThatCountsStockCantSwitchTheFarmPartOn()
+    {
+        var brand = await factory.CreateBrandAsync("stock-grows");
+        var honey = await SizeAsync(brand, "Forest honey", "500 g");
+        await ReceiveAsync(brand, honey, 3);
+        var refused = await brand.Client.SendExpectingAsync(
+            HttpMethod.Put, "/api/v1/organization/modules/farm", new { enabled = true }, HttpStatusCode.Conflict);
+        Assert.Equal("counts_stock", refused.Text("code"));
+        Assert.Contains("Stock page", refused.Text("detail"), StringComparison.Ordinal);
+        await brand.Client.PostExpectingAsync($"/api/v1/stock/sizes/{honey}/stop", new { }, HttpStatusCode.NoContent);
+        await brand.Client.SendExpectingAsync(HttpMethod.Put, "/api/v1/organization/modules/farm", new { enabled = true }, HttpStatusCode.OK);
+    }
+
+    [IntegrationFact]
     public async Task ASlowGatewayDoesntHoldUpOtherShoppersOfTheSameProduct()
     {
         var shop = await ShopAsync("stock-slow");
