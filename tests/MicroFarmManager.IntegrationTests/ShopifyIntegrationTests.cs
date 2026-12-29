@@ -349,14 +349,14 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task BringingInProductsIsOffUntilItKeepsSizesTogether()
+    public async Task AnOldPanelTabIsToldWhereProductsAreBroughtInNow()
     {
         var farm = await factory.CreateFarmAsync("shopify-catalog");
         await ConnectAsync(farm, NewDomain(), autoConfirm: true);
 
         var off = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/catalog", new { }, HttpStatusCode.Conflict);
 
-        Assert.Equal("Not available yet", off.Text("title"));
+        Assert.Contains("on the Products page now", off.Text("detail"), StringComparison.Ordinal);
         Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
             "select count(*) from public.products where organization_id = @id", farm.OrganizationId));
     }
@@ -388,6 +388,95 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
             where l.organization_id = @id and l.line_kind = 'product'
             """, farm.OrganizationId));
     }
+
+    [IntegrationFact]
+    public async Task AProductBroughtInFromShopifyTakesItsOrdersEvenWithoutASku()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-products");
+        var domain = NewDomain();
+        await farm.Client.SendExpectingAsync(HttpMethod.Get, "/api/v1/integrations/shopify/products", null, HttpStatusCode.NotFound);
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        factory.Shopify.AddProduct(domain, CatalogProduct("Forest honey", ("250 g", 720100, ""), ("500 g", 720200, "HONEY 500")));
+        factory.Shopify.AddProduct(domain, CatalogProduct("Turmeric", ("100 g", 720300, "")));
+
+        // The order came before the product did, so it waits.
+        using var shopify = factory.CreateClient();
+        var connectionId = await ConnectionIdAsync(farm);
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(shopify, connectionId, domain, Order(7201, ""), ApiSecret));
+
+        var first = await farm.Client.GetExpectingOkAsync("/api/v1/integrations/shopify/products");
+        Assert.Equal(2, first.GetProperty("total").GetInt32());
+        Assert.Empty(first.GetProperty("linked").EnumerateArray());
+        var honey = Assert.Single(first.GetProperty("products").EnumerateArray());
+        var variants = honey.GetProperty("variants").EnumerateArray().ToList();
+        Assert.Equal(["variant-720100", "honey-500"], variants.Select(v => v.Text("externalKey")));
+        var second = await farm.Client.GetExpectingOkAsync($"/api/v1/integrations/shopify/products?cursor={first.Text("nextCursor")}");
+        Assert.Equal("Turmeric", second.GetProperty("products")[0].Text("title"));
+        Assert.Equal(JsonValueKind.Null, second.GetProperty("nextCursor").ValueKind);
+
+        var import = await farm.Client.PostExpectingAsync("/api/v1/product-imports", new { source = "shopify" }, HttpStatusCode.Created);
+        var items = variants.Select(v => new
+        {
+            options = v.GetProperty("options").EnumerateArray().Select(o => o.GetString()!.ToUpperInvariant()),
+            key = v.Text("externalKey"),
+            title = "Forest honey",
+        }).ToArray();
+        var product = new
+        {
+            name = "Forest honey",
+            optionNames = new[] { "Pack size" },
+            sizes = new[] { new { options = new[] { "250 g" }, unitPrice = 299m }, new { options = new[] { "500 g" }, unitPrice = 549m } },
+        };
+        await farm.Client.PostExpectingAsync($"/api/v1/product-imports/{import.Id()}/products", new
+        {
+            product,
+            storeItems = new[] { new { options = new[] { "2 kg" }, key = "variant-1" } },
+        }, HttpStatusCode.BadRequest);
+        var saved = await farm.Client.PostExpectingAsync(
+            $"/api/v1/product-imports/{import.Id()}/products", new { product, storeItems = items }, HttpStatusCode.OK);
+
+        var finished = await farm.Client.PostExpectingAsync($"/api/v1/product-imports/{import.Id()}/finish", new { }, HttpStatusCode.OK);
+        Assert.Equal((1, 0), (finished.GetProperty("ordersBroughtIn").GetInt32(), finished.GetProperty("ordersWaiting").GetInt32()));
+        Assert.Equal("Forest honey, 250 g", await IntegrationDatabase.ScalarAsync<string>("""
+            select p.name from public.sales_order_lines l
+            join public.products p on p.id = l.product_id
+            where l.organization_id = @id and l.line_kind = 'product'
+            """, farm.OrganizationId));
+
+        // Next time the store item is recognised, even if the product was renamed here.
+        var again = await farm.Client.GetExpectingOkAsync("/api/v1/integrations/shopify/products");
+        var linked = again.GetProperty("linked").EnumerateArray().ToList();
+        Assert.Equal(2, linked.Count);
+        Assert.All(linked, link => Assert.Equal(saved.Id(), link.GetProperty("groupId").GetGuid()));
+
+        // Linking alone leaves the product as it is.
+        var onlyLinks = await farm.Client.PostExpectingAsync(
+            $"/api/v1/product-imports/{import.Id()}/products", new { groupId = saved.Id(), storeItems = items }, HttpStatusCode.OK);
+        Assert.False(onlyLinks.GetProperty("added").GetBoolean());
+        Assert.Equal(0, (await farm.Client.GetExpectingOkAsync("/api/v1/product-imports"))[0].GetProperty("updated").GetInt32());
+    }
+
+    private static JsonElement CatalogProduct(string title, params (string Size, long Id, string Sku)[] variants) =>
+        JsonSerializer.SerializeToElement(new
+        {
+            id = $"gid://shopify/Product/{variants[0].Id}",
+            title,
+            descriptionHtml = "",
+            status = "ACTIVE",
+            options = new[] { new { name = "Pack size", position = 1 } },
+            media = new { nodes = Array.Empty<object>() },
+            variants = new
+            {
+                pageInfo = new { hasNextPage = false },
+                nodes = variants.Select(v => new
+                {
+                    id = $"gid://shopify/ProductVariant/{v.Id}",
+                    sku = v.Sku,
+                    price = "299.00",
+                    selectedOptions = new[] { new { name = "Pack size", value = v.Size } },
+                }),
+            },
+        });
 
     [IntegrationFact]
     public async Task RemovingASizeKeepsItsStoreLink()

@@ -285,7 +285,7 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
 
         var off = await farm.Client.PostExpectingAsync($"{Path}/catalog", new { }, HttpStatusCode.Conflict);
 
-        Assert.Equal("Not available yet", off.Text("title"));
+        Assert.Contains("off for now", off.Text("detail"), StringComparison.Ordinal);
     }
 
     private static Task<string> LastSyncedAsync(Guid connectionId) =>

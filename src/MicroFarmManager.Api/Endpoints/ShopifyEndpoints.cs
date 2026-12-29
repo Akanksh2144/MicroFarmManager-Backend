@@ -22,6 +22,7 @@ public static partial class ShopifyEndpoints
     public const string WebhookTopic = "orders/create";
     private const int MaxWebhookBytes = 1_048_576;
     private const int MaxSyncPages = 10;
+    private const int MaxCursorLength = 500;
     private static readonly TimeSpan InitialSyncWindow = TimeSpan.FromDays(7);
     private static readonly TimeSpan SyncOverlap = TimeSpan.FromHours(1);
 
@@ -369,6 +370,55 @@ public static partial class ShopifyEndpoints
             await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
             return Results.NoContent();
         }).RequirePermission("organization:manage");
+
+        // One page of the store's products, to choose from. Nothing is saved here.
+        group.MapGet("/products", async (
+            string? cursor,
+            [FromServices] ITenantContext tenant,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] SecretBox secrets,
+            [FromServices] IShopifyClient shopify,
+            [FromServices] ShopifyAccessTokens tokens,
+            [FromServices] ShopifyOAuth oauth,
+            CancellationToken cancellationToken) =>
+        {
+            if (!secrets.IsConfigured)
+            {
+                return NotConfigured();
+            }
+
+            if (cursor?.Length > MaxCursorLength)
+            {
+                return EndpointHelpers.Invalid(nameof(cursor), "Start the list again.");
+            }
+
+            var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
+            if (connection is null)
+            {
+                return NotConnected();
+            }
+
+            try
+            {
+                var token = await AccessTokenAsync(new TokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken);
+                var page = await shopify.ListProductsAsync(connection.ShopDomain, token, EndpointHelpers.TrimOrNull(cursor), cancellationToken);
+                var linked = await LinkedSizesAsync(
+                    dataSource, connection, [.. page.Products.SelectMany(p => p.Variants).Select(v => v.ExternalKey).Distinct()], cancellationToken);
+                return Results.Ok(new
+                {
+                    page.Products,
+                    page.NextCursor,
+                    page.Total,
+                    page.Currency,
+                    page.TaxesIncluded,
+                    linked,
+                });
+            }
+            catch (ShopifyApiException exception)
+            {
+                return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Couldn't read your Shopify products");
+            }
+        }).RequirePermission("crops:manage");
 
         group.MapPost("/sync", async (
             [FromServices] ITenantContext tenant,
@@ -928,6 +978,37 @@ public static partial class ShopifyEndpoints
             importedCount = summary.Imported,
             recentOrders = summary.RecentOrders,
         };
+    }
+
+    /// <summary>Which of these store items already is a size here, so an import can find it again after a rename.</summary>
+    private static async Task<IReadOnlyList<object>> LinkedSizesAsync(
+        NpgsqlDataSource dataSource, ConnectionRow connection, string[] keys, CancellationToken cancellationToken)
+    {
+        if (keys.Length == 0)
+        {
+            return [];
+        }
+
+        await using var cmd = dataSource.CreateCommand("""
+            select m.external_key, p.id, p.group_id
+            from public.integration_product_mappings m
+            join public.products p on p.id = m.product_id and p.organization_id = m.organization_id
+            join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
+            where m.connection_id = @connection_id and m.organization_id = @org_id and m.external_key = any(@keys)
+              and p.is_active and g.removed_at is null
+            """);
+        cmd.Parameters
+            .AddTyped("connection_id", NpgsqlDbType.Uuid, connection.Id)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, connection.OrganizationId)
+            .AddTyped("keys", NpgsqlDbType.Array | NpgsqlDbType.Text, keys);
+        var linked = new List<object>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            linked.Add(new { externalKey = reader.GetString(0), sizeId = reader.GetGuid(1), groupId = reader.GetGuid(2) });
+        }
+
+        return linked;
     }
 
     private static Task<ConnectionRow?> LoadByOrganizationAsync(NpgsqlDataSource dataSource, Guid organizationId, CancellationToken cancellationToken) =>

@@ -10,9 +10,6 @@ public sealed record ShopifyShop(string Name, string Currency);
 /// <param name="NextPageInfo">Cursor for the next page, or null on the last page.</param>
 public sealed record ShopifyOrderPage(IReadOnlyList<JsonElement> Orders, string? NextPageInfo);
 
-/// <param name="NextPageInfo">Cursor for the next page, or null on the last page.</param>
-public sealed record ShopifyProductPage(IReadOnlyList<JsonElement> Products, string? NextPageInfo);
-
 /// <summary>A Shopify Admin API call failed; <see cref="Exception.Message"/> is safe to show the farm.</summary>
 public sealed class ShopifyApiException(string message, HttpStatusCode? status = null) : Exception(message)
 {
@@ -26,7 +23,7 @@ public sealed record ShopifyAccessToken(string Token, DateTimeOffset ExpiresAt);
 /// <param name="Scope">Comma-separated scopes the merchant granted.</param>
 public sealed record ShopifyOAuthToken(string AccessToken, DateTimeOffset? ExpiresAt, string? RefreshToken, string Scope);
 
-/// <summary>The Shopify Admin REST API calls the order import needs.</summary>
+/// <summary>The Shopify Admin API calls the order and product imports need.</summary>
 public interface IShopifyClient
 {
     /// <summary>Client credentials grant for a Dev Dashboard app in the store's own organization.</summary>
@@ -42,8 +39,8 @@ public interface IShopifyClient
         string? pageInfo,
         CancellationToken cancellationToken);
 
-    /// <summary>Active products, one page at a time. Pass the previous page's cursor to continue.</summary>
-    Task<ShopifyProductPage> ListProductsAsync(string shopDomain, string accessToken, string? pageInfo, CancellationToken cancellationToken);
+    /// <summary>Active and draft products by title, one page at a time. Pass the previous page's cursor to continue.</summary>
+    Task<ShopifyCatalogPage> ListProductsAsync(string shopDomain, string accessToken, string? cursor, CancellationToken cancellationToken);
 
     Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken);
 
@@ -62,6 +59,7 @@ public sealed partial class ShopifyClient(HttpClient http, IConfiguration config
 {
     public const string DefaultApiVersion = "2026-07";
     private const int PageSize = 50;
+    private const int MaxCatalogAttempts = 5;
 
     private readonly string _apiVersion = configuration["Shopify:ApiVersion"] is { Length: > 0 } version ? version : DefaultApiVersion;
 
@@ -129,19 +127,38 @@ public sealed partial class ShopifyClient(HttpClient http, IConfiguration config
         return new(orders, NextPageInfo(response));
     }
 
-    public async Task<ShopifyProductPage> ListProductsAsync(string shopDomain, string accessToken, string? pageInfo, CancellationToken cancellationToken)
+    /// <summary>
+    /// Shopify gives each store a budget of points. A page that costs too much is asked for again
+    /// in smaller parts, and one that comes too soon is asked for again after a short wait.
+    /// </summary>
+    public async Task<ShopifyCatalogPage> ListProductsAsync(string shopDomain, string accessToken, string? cursor, CancellationToken cancellationToken)
     {
-        var path = pageInfo is null
-            ? $"products.json?limit={PageSize}&status=active"
-            : $"products.json?limit={PageSize}&page_info={Uri.EscapeDataString(pageInfo)}";
-        using var response = await SendAsync(HttpMethod.Get, shopDomain, accessToken, path, null, cancellationToken);
-        var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
-        if (!body.TryGetProperty("products", out var products) || products.ValueKind != JsonValueKind.Array)
+        var first = ShopifyCatalog.PageSize;
+        for (var attempt = 1; ; attempt++)
         {
-            throw new ShopifyApiException("Shopify sent back something other than a list of products.");
+            var payload = new { query = ShopifyCatalog.Query, variables = new { first, after = cursor, isFirst = cursor is null } };
+            using var response = await SendAsync(HttpMethod.Post, shopDomain, accessToken, "graphql.json", payload, cancellationToken);
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+            switch (ShopifyCatalog.ErrorCode(body))
+            {
+                case null when body.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object:
+                    return ShopifyCatalog.Parse(data);
+                case "MAX_COST_EXCEEDED" when first > 1:
+                    first /= 2;
+                    break;
+                case "THROTTLED" when attempt < MaxCatalogAttempts:
+                    await Task.Delay(ShopifyCatalog.Wait(body), cancellationToken);
+                    break;
+                case "THROTTLED":
+                    throw new ShopifyApiException("Shopify is busy. Try again in a minute.", HttpStatusCode.TooManyRequests);
+                case "ACCESS_DENIED":
+                    throw new ShopifyApiException(
+                        "The Shopify app can't read products. Give it the read_products permission, then connect Shopify again.",
+                        HttpStatusCode.Forbidden);
+                default:
+                    throw new ShopifyApiException("Shopify sent back something other than a list of products.");
+            }
         }
-
-        return new(products.EnumerateArray().Select(p => p.Clone()).ToList(), NextPageInfo(response));
     }
 
     public async Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken)
