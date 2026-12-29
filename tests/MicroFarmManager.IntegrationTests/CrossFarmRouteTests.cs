@@ -228,7 +228,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             publishShiso = true,
             publishBranded = false,
             productIds = new[] { productId },
-        }, HttpStatusCode.NoContent);
+        }, HttpStatusCode.OK);
         var categoryId = await IntegrationDatabase.ScalarAsync<Guid>(
             "select id from public.storefront_categories where organization_id = @id order by created_at desc limit 1",
             farm.OrganizationId);
@@ -309,6 +309,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             HttpStatusCode.OK);
         var catalogCardId = catalogCard.Id();
 
+        var productGroupId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "select group_id from public.products where id = @id", productId);
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
             ["cropId"] = cropId,
@@ -353,6 +355,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["crop"] = cropId,
             ["products"] = productId,
             ["product"] = productId,
+            ["product-groups"] = productGroupId,
             ["batches"] = batchId,
             ["batch"] = batchId,
             ["logs"] = harvestLogId,

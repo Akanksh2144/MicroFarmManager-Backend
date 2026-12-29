@@ -15,6 +15,10 @@ public static class StorefrontPanelEndpoints
 {
     private static readonly string[] ViewPermissions = ["crops:view", "crops:manage"];
     private static readonly string[] ManagePermissions = ["crops:manage"];
+    private const int MaxCategories = 100;
+
+    private const int MaxCategoryProducts = 2000;
+
     private static readonly string[] Destinations = ["none", "product", "flash_sales", "category", "refer"];
 
     public static IEndpointRouteBuilder MapStorefrontPanelEndpoints(this IEndpointRouteBuilder app)
@@ -284,11 +288,16 @@ public static class StorefrontPanelEndpoints
 
         var products = new Dictionary<Guid, List<StorefrontCategoryProductDto>>();
         await using (var command = new NpgsqlCommand("""
-            select cp.category_id, cp.product_id, p.name, cp.sort_order
-            from public.storefront_category_products cp
-            join public.products p on p.id = cp.product_id and p.organization_id = cp.organization_id
-            where cp.organization_id = @org_id
-            order by cp.sort_order
+            select gc.category_id, g.id, g.name, gc.sort_order, first_size.id
+            from public.product_group_categories gc
+            join public.product_groups g on g.id = gc.group_id and g.organization_id = gc.organization_id
+            join lateral (
+                select p.id from public.products p
+                where p.group_id = g.id and p.organization_id = g.organization_id
+                order by p.is_active desc, p.size_order, p.id
+                limit 1) as first_size on true
+            where gc.organization_id = @org_id and g.removed_at is null
+            order by gc.sort_order, g.id
             """, connection))
         {
             command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
@@ -302,7 +311,7 @@ public static class StorefrontPanelEndpoints
                     products[categoryId] = list;
                 }
 
-                list.Add(new StorefrontCategoryProductDto(reader.GetGuid(1), reader.GetString(2), reader.GetInt16(3)));
+                list.Add(new StorefrontCategoryProductDto(reader.GetGuid(4), reader.GetString(2), reader.GetInt32(3), reader.GetGuid(1)));
             }
         }
 
@@ -326,12 +335,10 @@ public static class StorefrontPanelEndpoints
             return EndpointHelpers.Invalid(nameof(request.Name), "Give the category a name, up to 40 characters.");
         }
 
-        var apps = AppsError(request.PublishShiso, request.PublishBranded);
-        if (apps is not null) return apps;
-        var productIds = request.ProductIds?.Distinct().ToArray() ?? [];
-        if (productIds.Length > 50)
+        var productIds = (request.GroupIds ?? request.ProductIds)?.Distinct().ToArray();
+        if (productIds?.Length > MaxCategoryProducts)
         {
-            return EndpointHelpers.Invalid(nameof(request.ProductIds), "Fifty products is the limit.");
+            return EndpointHelpers.Invalid(nameof(request.GroupIds), $"A category can hold {MaxCategoryProducts:N0} products at most.");
         }
 
         return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
@@ -341,19 +348,19 @@ public static class StorefrontPanelEndpoints
                 return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
             }
 
-            foreach (var productId in productIds)
+            var groupIds = productIds is null
+                ? null
+                : await ProductGroupsOfAsync(connection, transaction, orgId, productIds, cancellationToken).ConfigureAwait(false);
+            if (productIds is not null && groupIds is null)
             {
-                if (!await RowExistsAsync(connection, transaction, "products", productId, orgId, cancellationToken).ConfigureAwait(false))
-                {
-                    return EndpointHelpers.Invalid(nameof(request.ProductIds), "One of those products is not on this farm.");
-                }
+                return EndpointHelpers.Invalid(nameof(request.GroupIds), "One of those products was removed. Pick again.");
             }
 
             Guid categoryId;
             if (id is null)
             {
-                var sort = await NextSortAsync(connection, transaction, "storefront_categories", orgId, 30, cancellationToken).ConfigureAwait(false);
-                if (sort is null) return EndpointHelpers.Invalid(nameof(request.Name), "Thirty categories is the limit.");
+                var sort = await NextSortAsync(connection, transaction, "storefront_categories", orgId, MaxCategories, cancellationToken).ConfigureAwait(false);
+                if (sort is null) return EndpointHelpers.Invalid(nameof(request.Name), $"You can have {MaxCategories} categories at most.");
                 await using var insert = EndpointHelpers.Sql(connection, transaction, """
                     insert into public.storefront_categories
                         (organization_id, name, sort_order, publish_shiso, publish_branded)
@@ -387,31 +394,59 @@ public static class StorefrontPanelEndpoints
                 }
 
                 categoryId = id.Value;
-                await using var clear = EndpointHelpers.Sql(connection, transaction, """
-                    delete from public.storefront_category_products
-                    where category_id = @id and organization_id = @org_id
-                    """);
-                clear.Parameters.AddTyped("id", NpgsqlDbType.Uuid, categoryId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
-                await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                if (groupIds is not null)
+                {
+                    await using var clear = EndpointHelpers.Sql(connection, transaction, """
+                        delete from public.product_group_categories
+                        where category_id = @id and organization_id = @org_id
+                        """);
+                    clear.Parameters.AddTyped("id", NpgsqlDbType.Uuid, categoryId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                }
             }
 
-            for (var index = 0; index < productIds.Length; index++)
+            if (groupIds is { Length: > 0 })
             {
-                await using var link = EndpointHelpers.Sql(connection, transaction, """
-                    insert into public.storefront_category_products
-                        (category_id, organization_id, product_id, sort_order)
-                    values (@category_id, @org_id, @product_id, @sort)
-                    """);
-                link.Parameters
-                    .AddTyped("category_id", NpgsqlDbType.Uuid, categoryId)
-                    .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                    .AddTyped("product_id", NpgsqlDbType.Uuid, productIds[index])
-                    .AddTyped("sort", NpgsqlDbType.Smallint, (short)(index + 1));
-                await link.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                await ProductGroupWriter.AddToCategoryAsync(connection, transaction, orgId, groupIds, categoryId, cancellationToken).ConfigureAwait(false);
             }
 
-            return Results.NoContent();
+            return id is null ? Results.Ok(new StorefrontCategoryCreated(categoryId)) : Results.NoContent();
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The products behind these IDs, in the same order. Each can be a product or one of its
+    /// sizes, because older screens only know sizes. Null when one is neither.
+    /// </summary>
+    private static async Task<Guid[]?> ProductGroupsOfAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid[] ids, CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction, """
+            select coalesce(g.id, size_group.id)
+            from unnest(@ids) with ordinality as chosen(id, place)
+            left join public.product_groups g
+              on g.id = chosen.id and g.organization_id = @org_id and g.removed_at is null
+            left join public.products p on p.id = chosen.id and p.organization_id = @org_id
+            left join public.product_groups size_group
+              on size_group.id = p.group_id and size_group.organization_id = p.organization_id
+            order by chosen.place
+            """);
+        command.Parameters
+            .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        var groups = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (reader.IsDBNull(0))
+            {
+                return null;
+            }
+
+            groups.Add(reader.GetGuid(0));
+        }
+
+        return groups.Distinct().ToArray();
     }
 
     private static async Task<IResult> DeleteCategoryAsync(
@@ -875,7 +910,10 @@ public sealed record StorefrontBannerWrite(
     Guid? ProductId,
     Guid? CategoryId);
 
-public sealed record StorefrontCategoryProductDto(Guid ProductId, string Name, int SortOrder);
+/// <summary>A product in a category. ProductId is its first size, for screens that only know sizes.</summary>
+public sealed record StorefrontCategoryProductDto(Guid ProductId, string Name, int SortOrder, Guid GroupId);
+
+public sealed record StorefrontCategoryCreated(Guid Id);
 
 public sealed record StorefrontCategoryDto(
     Guid Id,
@@ -885,7 +923,9 @@ public sealed record StorefrontCategoryDto(
     bool PublishBranded,
     IReadOnlyList<StorefrontCategoryProductDto> Products);
 
-public sealed record StorefrontCategoryWrite(string Name, bool PublishShiso, bool PublishBranded, Guid[]? ProductIds);
+/// <summary>GroupIds are its products in order. Leaving both lists out keeps the ones it has.</summary>
+public sealed record StorefrontCategoryWrite(
+    string Name, bool PublishShiso, bool PublishBranded, Guid[]? ProductIds = null, Guid[]? GroupIds = null);
 
 public sealed record StorefrontOrderWrite(Guid[]? Ids);
 

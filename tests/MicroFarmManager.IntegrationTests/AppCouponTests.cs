@@ -10,6 +10,41 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class AppCouponTests(ApiFactory factory)
 {
     [IntegrationFact]
+    public async Task GstInsideThePriceNeverRaisesWhatTheShopperPays()
+    {
+        if (!await RedemptionsReadyAsync())
+        {
+            return;
+        }
+
+        var shop = await ShopAsync("coupon-gst", "shiso");
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.products set price_includes_tax = true, unit_price = 499 where id = @id", ("id", shop.ProductId));
+        await InsertCouponAsync(shop, "GREENS10", percent: 10, amount: null, publishShiso: true, publishBranded: false);
+        using var client = shop.Client;
+        var day = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1);
+
+        // Three at 499 are 1,497, so delivery is free. 10% off leaves 1,347.30, with 64.16 of GST inside.
+        var quote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 3, "GREENS10"), HttpStatusCode.OK);
+        Assert.Equal(1497m, quote.GetProperty("subtotal").GetDecimal());
+        Assert.Equal(149.70m, quote.GetProperty("discount").GetDecimal());
+        Assert.Equal(0m, quote.GetProperty("tax").GetDecimal());
+        Assert.Equal(64.16m, quote.GetProperty("taxIncluded").GetDecimal());
+        Assert.Equal(1347.30m, quote.GetProperty("total").GetDecimal());
+
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, 3, "cod", Guid.NewGuid(), "GREENS10"), HttpStatusCode.Created);
+        Assert.Equal(1347.30m, placed.GetProperty("total").GetDecimal());
+        Assert.Equal(64.16m, placed.GetProperty("taxIncluded").GetDecimal());
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        Assert.Equal(1347.30m, await IntegrationDatabase.ScalarAsync<decimal>("select total_amount from public.sales_orders where id = @id", orderId));
+        Assert.Equal(64.16m, await IntegrationDatabase.ScalarAsync<decimal>("select tax_amount from public.sales_orders where id = @id", orderId));
+        Assert.Equal(1347.30m, await IntegrationDatabase.ScalarAsync<decimal>("""
+            select line_total from public.sales_order_lines where sales_order_id = @id and line_kind = 'product' and price_includes_tax
+            """, orderId));
+    }
+
+    [IntegrationFact]
     public async Task QuoteAndCheckoutApplyAPercentCouponAndReplayKeepsOneRedemption()
     {
         if (!await RedemptionsReadyAsync())
@@ -604,7 +639,7 @@ public sealed class AppCouponTests(ApiFactory factory)
         var productId = await farm.CreateProductAsync(cropId, "Amaranth", 100m);
         await IntegrationDatabase.ExecuteAsync("""
             update public.products
-            set publish_shiso = true, publish_branded = true, tax_rate_percent = 5
+            set publish_shiso = true, publish_branded = true, tax_rate_percent = 5, price_includes_tax = false
             where id = @id
             """, ("id", productId));
         await IntegrationDatabase.ExecuteAsync("""

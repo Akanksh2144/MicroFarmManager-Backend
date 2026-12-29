@@ -331,28 +331,22 @@ public static partial class AppCheckoutEndpoints
         var products = new List<AppShopProduct>();
         await using (var cmd = new NpgsqlCommand("""
             select p.id, p.name, p.sku,
-                   case
-                       when p.sale_price is not null
-                        and p.sale_starts_on is not null
-                        and @today between p.sale_starts_on and p.sale_ends_on
-                       then p.sale_price
-                       else p.unit_price
-                   end,
-                   p.tax_rate_percent, p.sold_out, img.public_url
+                   private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, @today),
+                   p.tax_rate_percent, p.sold_out, img.public_url, p.price_includes_tax, p.mrp, p.group_id
             from public.products p
             left join lateral (
                 select public_url
-                from public.product_images
-                where product_id = p.id and organization_id = p.organization_id
-                order by sort_order
+                from public.product_group_images
+                where group_id = p.group_id and organization_id = p.organization_id
+                order by private.size_photo_rank(option_position, option_value, p.option1, p.option2, p.option3), sort_order
                 limit 1
             ) img on true
             where p.organization_id = @org_id
               and p.is_active
               and btrim(p.currency) = @currency
               and case when @scope = 'shiso' then p.publish_shiso else p.publish_branded end
-            order by p.name, p.id
-            limit 200
+            order by p.name, p.size_order, p.id
+            limit 2000
             """, conn))
         {
             cmd.Parameters.AddWithValue("today", farm.Today);
@@ -369,7 +363,10 @@ public static partial class AppCheckoutEndpoints
                     reader.GetDecimal(3),
                     reader.GetDecimal(4),
                     reader.GetBoolean(5),
-                    reader.IsDBNull(6) ? null : reader.GetString(6)));
+                    reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.GetBoolean(7),
+                    reader.IsDBNull(8) ? null : reader.GetDecimal(8),
+                    reader.GetGuid(9)));
             }
         }
 
@@ -867,7 +864,7 @@ public static partial class AppCheckoutEndpoints
             .ToList();
         var fee = basket.DeliveryFee;
         var productGross = productLines.Sum(line => line.Amounts.Gross);
-        var preCouponSubtotal = productLines.Sum(line => line.Amounts.Subtotal);
+        var preCouponSubtotal = productLines.Sum(line => line.Amounts.Shown);
 
         var coupon = await StorefrontCouponPricing.TryApplyAsync(
             conn,
@@ -890,7 +887,7 @@ public static partial class AppCheckoutEndpoints
             productLines = productLines.Select(line =>
             {
                 var amounts = OrderAmounts.Line(
-                    line.Quantity, line.Amounts.UnitPrice, line.Amounts.TaxRatePercent, coupon.DiscountPercent);
+                    line.Quantity, line.Amounts.UnitPrice, line.Amounts.TaxRatePercent, coupon.DiscountPercent, line.Amounts.PriceIncludesTax);
                 return line with { Amounts = amounts };
             }).ToList();
         }
@@ -1530,10 +1527,11 @@ public static partial class AppCheckoutEndpoints
             await using var insert = EndpointHelpers.Sql(conn, tx, """
                 insert into public.sales_order_lines (
                     organization_id, sales_order_id, product_id, line_kind, line_number, product_name, product_sku,
-                    quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, discount_percent, notes, updated_by_user_id)
+                    quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, price_includes_tax, discount_percent, notes,
+                    updated_by_user_id)
                 values (
                     @org_id, @order_id, @product_id, @kind, @line_number, @name, @sku,
-                    @quantity, @allocated, @price, @tax, @discount, @notes, @user_id)
+                    @quantity, @allocated, @price, @tax, @tax_inside, @discount, @notes, @user_id)
                 """);
             insert.Parameters.AddWithValue("org_id", orgId);
             insert.Parameters.AddWithValue("order_id", orderId);
@@ -1546,6 +1544,7 @@ public static partial class AppCheckoutEndpoints
             insert.Parameters.AddWithValue("allocated", line.Kind == SalesOrderLineKinds.DeliveryFee ? 1 : 0);
             insert.Parameters.AddWithValue("price", line.Amounts.UnitPrice);
             insert.Parameters.AddWithValue("tax", line.Amounts.TaxRatePercent);
+            insert.Parameters.AddWithValue("tax_inside", line.Amounts.PriceIncludesTax);
             insert.Parameters.AddWithValue("discount", line.Amounts.DiscountPercent);
             insert.Parameters.AddTyped("notes", NpgsqlDbType.Text, line.Note);
             insert.Parameters.AddWithValue("user_id", userId);
@@ -1693,12 +1692,14 @@ public static partial class AppCheckoutEndpoints
         await using (var cmd = new NpgsqlCommand($"""
             select so.id, so.organization_id, so.order_number, so.status::text, so.payment_status::text, btrim(so.currency),
                    so.target_delivery_date, so.total_amount, so.internal_notes, so.app_scope,
-                   coalesce((select sum(l.line_subtotal) from public.sales_order_lines l
+                   coalesce((select sum(case when l.price_includes_tax then l.line_total else l.line_subtotal end) from public.sales_order_lines l
                              where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.line_kind = 'product'), 0),
                    coalesce((select sum(l.line_tax) from public.sales_order_lines l
-                             where l.sales_order_id = so.id and l.organization_id = so.organization_id), 0),
+                             where l.sales_order_id = so.id and l.organization_id = so.organization_id and not l.price_includes_tax), 0),
                    coalesce((select sum(l.line_total) from public.sales_order_lines l
-                             where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.line_kind = 'delivery_fee'), 0)
+                             where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.line_kind = 'delivery_fee'), 0),
+                   coalesce((select sum(l.line_tax) from public.sales_order_lines l
+                             where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.price_includes_tax), 0)
             from public.sales_orders so
             where so.consumer_user_id = @user_id
               and (@org_id::uuid is null or so.organization_id = @org_id)
@@ -1746,7 +1747,8 @@ public static partial class AppCheckoutEndpoints
                 [],
                 [],
                 couponCode,
-                Discount: 0m);
+                Discount: 0m,
+                TaxIncluded: reader.GetDecimal(13));
         }
 
         var lines = new List<(Guid? ProductId, int Quantity)>();
@@ -1883,7 +1885,7 @@ public static partial class AppCheckoutEndpoints
             Lines = lines,
             CouponCode = redemptionCode ?? placed.CouponCode,
             Discount = discount,
-            // Quote/order subtotal is products before the coupon (gross of product lines after tax strip).
+            // Products before the coupon, the way their prices were written.
             Subtotal = placed.Subtotal + discount,
         };
     }
@@ -1901,8 +1903,9 @@ public static partial class AppCheckoutEndpoints
     {
         var rows = new Dictionary<Guid, CatalogProduct>();
         await using (var cmd = new NpgsqlCommand("""
-            select p.id, p.name, p.sku, p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on,
-                   p.tax_rate_percent, p.sold_out, p.is_active,
+            select p.id, p.name, p.sku,
+                   private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, @today),
+                   p.tax_rate_percent, p.price_includes_tax, p.sold_out, p.is_active,
                    case when @scope = 'shiso' then p.publish_shiso else p.publish_branded end
             from public.products p
             where p.organization_id = @org_id
@@ -1911,6 +1914,7 @@ public static partial class AppCheckoutEndpoints
             """, conn))
         {
             cmd.Parameters.AddWithValue("scope", scope);
+            cmd.Parameters.AddWithValue("today", farm.Today);
             cmd.Parameters.AddWithValue("org_id", farm.Id);
             cmd.Parameters.AddWithValue("currency", farm.Currency);
             cmd.Parameters.AddWithValue("ids", lines.Select(l => l.ProductId).ToArray());
@@ -1922,13 +1926,11 @@ public static partial class AppCheckoutEndpoints
                     reader.GetString(1),
                     reader.GetString(2),
                     reader.GetDecimal(3),
-                    reader.IsDBNull(4) ? null : reader.GetDecimal(4),
-                    reader.IsDBNull(5) ? null : reader.GetFieldValue<DateOnly>(5),
-                    reader.IsDBNull(6) ? null : reader.GetFieldValue<DateOnly>(6),
-                    reader.GetDecimal(7),
-                    reader.GetBoolean(8),
-                    reader.GetBoolean(9),
-                    reader.GetBoolean(10));
+                    reader.GetDecimal(4),
+                    reader.GetBoolean(5),
+                    reader.GetBoolean(6),
+                    reader.GetBoolean(7),
+                    reader.GetBoolean(8));
             }
         }
 
@@ -1945,16 +1947,15 @@ public static partial class AppCheckoutEndpoints
                 return (Conflict($"{product.Name.Trim()} is sold out."), null, null);
             }
 
-            var price = SellingPrice(product, farm.Today);
-            var amounts = OrderAmounts.Line(line.Quantity, price, product.TaxRatePercent, 0m);
+            var amounts = OrderAmounts.Line(line.Quantity, product.PriceToday, product.TaxRatePercent, 0m, product.PriceIncludesTax);
             var sku = string.IsNullOrWhiteSpace(product.Sku) ? "ITEM" : product.Sku.Trim();
             priced.Add(new PricedLine(product.Id, SalesOrderLineKinds.Product, product.Name.Trim(), sku, line.Quantity, amounts, null));
         }
 
         var profile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
             conn, farm.Id, HouseholdDeliveryPricing.ChannelOneTime, cancellationToken);
-        // Free delivery and minimum order use the pre-coupon product subtotal.
-        var preCouponSubtotal = priced.Sum(l => l.Amounts.Subtotal);
+        // Free delivery and minimum order compare the prices shoppers see, before the coupon.
+        var preCouponSubtotal = priced.Sum(l => l.Amounts.Shown);
         var productGross = priced.Sum(l => l.Amounts.Gross);
         var resolution = HouseholdDeliveryPricing.Resolve(
             profile,
@@ -1984,7 +1985,7 @@ public static partial class AppCheckoutEndpoints
             priced = priced.Select(line =>
             {
                 var amounts = OrderAmounts.Line(
-                    line.Quantity, line.Amounts.UnitPrice, line.Amounts.TaxRatePercent, coupon.DiscountPercent);
+                    line.Quantity, line.Amounts.UnitPrice, line.Amounts.TaxRatePercent, coupon.DiscountPercent, line.Amounts.PriceIncludesTax);
                 return line with { Amounts = amounts };
             }).ToList();
         }
@@ -2524,31 +2525,16 @@ public static partial class AppCheckoutEndpoints
         }
 
         var header = OrderAmounts.Header(all.Select(l => l.Amounts));
-        var productSubtotal = lines.Sum(l => l.Amounts.Subtotal);
-        var tax = all.Sum(l => l.Amounts.Tax);
+        var productSubtotal = lines.Sum(l => l.Amounts.Shown);
         var feeTotal = fee > 0 ? all[^1].Amounts.Total : 0m;
         return new PricedBasket(
             productSubtotalBeforeCoupon ?? productSubtotal,
-            tax,
+            header.TaxOnTop,
             feeTotal,
             header.Total,
             header,
             all,
             coupon);
-    }
-
-    private static decimal SellingPrice(CatalogProduct product, DateOnly today)
-    {
-        if (product.SalePrice is { } sale
-            && product.SaleStarts is { } starts
-            && product.SaleEnds is { } ends
-            && today >= starts
-            && today <= ends)
-        {
-            return sale;
-        }
-
-        return product.UnitPrice;
     }
 
     private static async Task<Person?> LoadPersonAsync(
@@ -2915,7 +2901,8 @@ public static partial class AppCheckoutEndpoints
         farm.MinimumOrderAmount,
         resolution?.RateName,
         resolution?.DistanceKm,
-        basket.Coupon?.Code);
+        basket.Coupon?.Code,
+        basket.Header.TaxIncluded);
 
     private static AppOrderResponse ToResponse(PlacedOrder order, BuyerCheckoutResponse? payment) => new(
         order.Id,
@@ -2931,7 +2918,8 @@ public static partial class AppCheckoutEndpoints
         order.Method ?? "online",
         payment,
         order.CouponCode,
-        order.SubscriptionConfirmations ?? []);
+        order.SubscriptionConfirmations ?? [],
+        order.TaxIncluded);
 
     private static IResult Conflict(string detail) =>
         Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Cannot check out");
@@ -2979,11 +2967,9 @@ public static partial class AppCheckoutEndpoints
         Guid Id,
         string Name,
         string Sku,
-        decimal UnitPrice,
-        decimal? SalePrice,
-        DateOnly? SaleStarts,
-        DateOnly? SaleEnds,
+        decimal PriceToday,
         decimal TaxRatePercent,
+        bool PriceIncludesTax,
         bool SoldOut,
         bool IsActive,
         bool Published);
@@ -3042,7 +3028,8 @@ public static partial class AppCheckoutEndpoints
         IReadOnlyList<(Guid? ProductId, int Quantity)> Lines,
         string? CouponCode,
         decimal Discount,
-        IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null);
+        IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null,
+        decimal TaxIncluded = 0m);
 }
 
 public sealed record AppLineRequest(Guid ProductId, int Quantity);
@@ -3089,7 +3076,9 @@ public sealed record AppPrepaidRequest(
     string? CouponCode = null,
     List<AppPrepaidPlanRequest>? Plans = null);
 
-/// <param name="Subtotal">Products before tax and before the coupon. The delivery fee is separate.</param>
+/// <param name="Subtotal">Products before the coupon, at the prices shoppers see. The delivery fee is separate.</param>
+/// <param name="Tax">Tax to add on top. Zero when every price already includes it.</param>
+/// <param name="TaxIncluded">GST already inside <paramref name="Subtotal"/>, so not added to the total.</param>
 /// <param name="Discount">Rupees taken off product lines by the coupon. Zero when none.</param>
 public sealed record AppQuoteResponse(
     decimal Subtotal,
@@ -3105,8 +3094,11 @@ public sealed record AppQuoteResponse(
     decimal? MinimumOrderAmount,
     string? DeliveryRateName = null,
     decimal? DeliveryDistanceKm = null,
-    string? AppliedCouponCode = null);
+    string? AppliedCouponCode = null,
+    decimal TaxIncluded = 0m);
 
+/// <param name="Price">What it costs today: the offer while one runs. With GST when <paramref name="PriceIncludesTax"/>.</param>
+/// <param name="GroupId">The product this is a size of. Sizes of one product share it.</param>
 public sealed record AppShopProduct(
     Guid Id,
     string Name,
@@ -3114,7 +3106,10 @@ public sealed record AppShopProduct(
     decimal Price,
     decimal TaxRatePercent,
     bool SoldOut,
-    string? ImageUrl);
+    string? ImageUrl,
+    bool PriceIncludesTax = false,
+    decimal? Mrp = null,
+    Guid? GroupId = null);
 
 public sealed record AppShopResponse(
     Guid OrganizationId,
@@ -3143,4 +3138,5 @@ public sealed record AppOrderResponse(
     string Method,
     BuyerCheckoutResponse? Payment,
     string? AppliedCouponCode = null,
-    IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null);
+    IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null,
+    decimal TaxIncluded = 0m);

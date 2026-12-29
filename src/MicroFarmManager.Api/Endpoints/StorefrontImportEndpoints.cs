@@ -30,6 +30,12 @@ public static class StorefrontImportEndpoints
     {
         var label = StorefrontProviders.Label(provider);
 
+        // Bringing in a store's products is being rebuilt to keep sizes, colours and photos together.
+        group.MapPost("/catalog", () => Results.Problem(
+            title: "Not available yet",
+            detail: $"Bringing in products from {label} is off while we improve it. Your {label} orders still arrive.",
+            statusCode: StatusCodes.Status409Conflict)).RequirePermission("crops:manage");
+
         group.MapGet("/imports", async (
             string? status,
             [FromServices] ITenantContext tenant,

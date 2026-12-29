@@ -96,13 +96,28 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
     public async Task OrderTotalsAreComputedFromLines()
     {
         var farm = await factory.CreateFarmAsync("totals");
-        var (order, _) = await CreateOrderAsync(farm, quantity: 4, unitPrice: 250m, discountPercent: 10m, taxRatePercent: 5m);
+        var (order, _) = await CreateOrderAsync(farm, quantity: 4, unitPrice: 250m, discountPercent: 10m, taxRatePercent: 5m, taxOnTop: true);
 
         // 4 x 250 = 1000, 10% discount = 100, 5% tax on 900 = 45.
         Assert.Equal(1000m, order.GetProperty("subtotalAmount").GetDecimal());
         Assert.Equal(100m, order.GetProperty("discountAmount").GetDecimal());
         Assert.Equal(45m, order.GetProperty("taxAmount").GetDecimal());
         Assert.Equal(945m, order.GetProperty("totalAmount").GetDecimal());
+    }
+
+    [IntegrationFact]
+    public async Task GstInsideThePriceNeverRaisesTheTotal()
+    {
+        var farm = await factory.CreateFarmAsync("gst-inside");
+        var (order, _) = await CreateOrderAsync(farm, quantity: 3, unitPrice: 499m, discountPercent: 10m, taxRatePercent: 5m);
+
+        Assert.Equal(1347.30m, order.GetProperty("totalAmount").GetDecimal());
+        Assert.Equal(64.16m, order.GetProperty("taxAmount").GetDecimal());
+        Assert.Equal(149.70m, order.GetProperty("discountAmount").GetDecimal());
+        Assert.Equal(1432.84m, order.GetProperty("subtotalAmount").GetDecimal());
+        var line = Assert.Single(order.GetProperty("lines").EnumerateArray());
+        Assert.True(line.GetProperty("priceIncludesTax").GetBoolean());
+        Assert.Equal(1347.30m, line.GetProperty("lineTotal").GetDecimal());
     }
 
     [IntegrationFact]
@@ -385,11 +400,17 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
         int quantity,
         decimal unitPrice = 150m,
         decimal discountPercent = 0m,
-        decimal taxRatePercent = 0m)
+        decimal taxRatePercent = 0m,
+        bool taxOnTop = false)
     {
         var customerId = await farm.CreateCustomerAsync();
         var productId = await farm.CreateProductAsync(
             await farm.CreateVarietyAsync(await farm.CreateCropAsync()), unitPrice: unitPrice);
+        if (taxOnTop)
+        {
+            await IntegrationDatabase.ExecuteAsync(
+                "update public.products set price_includes_tax = false where id = @id", ("id", productId));
+        }
 
         var order = await farm.Client.PostExpectingAsync("/api/v1/orders", new
         {

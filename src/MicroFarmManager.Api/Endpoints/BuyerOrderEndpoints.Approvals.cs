@@ -122,7 +122,7 @@ public static partial class BuyerOrderEndpoints
             insert.Parameters.AddWithValue("currency", outlet.Currency);
             insert.Parameters.AddWithValue("subtotal", held.ProductSubtotal);
             insert.Parameters.AddWithValue("discount", header.Discount);
-            insert.Parameters.AddWithValue("tax", header.Tax);
+            insert.Parameters.AddWithValue("tax", header.TaxOnTop);
             insert.Parameters.AddWithValue("delivery_fee", held.DeliveryFee);
             insert.Parameters.AddWithValue("total", header.Total);
             insert.Parameters.AddWithValue("mode", mode);

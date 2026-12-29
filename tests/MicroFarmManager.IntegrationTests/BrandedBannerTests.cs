@@ -23,7 +23,7 @@ public sealed class BrandedBannerTests(ApiFactory factory)
             publishShiso = false,
             publishBranded = true,
             productIds = new[] { productId },
-        }, HttpStatusCode.NoContent);
+        }, HttpStatusCode.OK);
         var categoryId = await IntegrationDatabase.ScalarAsync<Guid>(
             "select id from public.storefront_categories where organization_id = @id order by created_at desc limit 1",
             farm.OrganizationId);

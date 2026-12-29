@@ -499,7 +499,7 @@ public sealed class QuickBooksSync(
                     }
 
                     var itemId = await ItemAsync(line, cancellationToken);
-                    var unitPrice = line.DiscountPercent == 0 ? line.UnitPrice : decimal.Round(line.Subtotal / line.Quantity, 5);
+                    var unitPrice = line.UnitPrice * line.Quantity == line.Subtotal ? line.UnitPrice : decimal.Round(line.Subtotal / line.Quantity, 5);
                     var detail = new Dictionary<string, object>
                     {
                         ["ItemRef"] = new { value = itemId },
@@ -686,7 +686,10 @@ public sealed class QuickBooksSync(
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            select product_id, product_name, quantity_ordered, unit_price, coalesce(discount_percent, 0),
+            select product_id, product_name, quantity_ordered,
+                   -- QuickBooks adds the tax itself, so it gets the price without it.
+                   case when price_includes_tax then round(unit_price * 100 / (100 + tax_rate_percent), 5) else unit_price end,
+                   coalesce(discount_percent, 0),
                    coalesce(tax_rate_percent, 0), line_subtotal, line_kind = 'delivery_fee'
             from public.sales_order_lines
             where sales_order_id = @order and organization_id = @org
@@ -760,7 +763,12 @@ public sealed class QuickBooksSync(
         {
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "select name, description, unit_price, coalesce(tax_rate_percent, 0) from public.products where id = @id and organization_id = @org";
+            cmd.CommandText = """
+                select name, description,
+                       case when price_includes_tax then round(unit_price * 100 / (100 + tax_rate_percent), 2) else unit_price end,
+                       coalesce(tax_rate_percent, 0)
+                from public.products where id = @id and organization_id = @org
+                """;
             cmd.Parameters.AddWithValue("id", NpgsqlDbType.Uuid, productId);
             cmd.Parameters.AddWithValue("org", NpgsqlDbType.Uuid, connection.OrganizationId);
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);

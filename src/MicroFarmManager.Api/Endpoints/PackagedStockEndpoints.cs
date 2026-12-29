@@ -908,7 +908,7 @@ public sealed record FinishedGoodSkuResponse(
     decimal WholesalePrice,
     string Currency,
     decimal? NetWeightGrams,
-    short ShelfLifeDays,
+    short? ShelfLifeDays,
     int CurrentStockPacks,
     int CommittedPacks,
     int AvailablePacks,

@@ -349,64 +349,43 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task ImportingTheCatalogCreatesShopProductsAndUpdatesAMatchingSku()
+    public async Task BringingInProductsIsOffUntilItKeepsSizesTogether()
     {
         var farm = await factory.CreateFarmAsync("shopify-catalog");
-        var domain = NewDomain();
-        await ConnectAsync(farm, domain, autoConfirm: true);
-        await CreateProductWithSkuAsync(farm, "sun-100");
-        factory.Shopify.AddProduct(domain, CatalogJson("""
-            {
-              "id": 1, "title": "Sunflower shoots", "body_html": "<p>Cut today</p>", "status": "active",
-              "variants": [
-                {"id": 10, "title": "100g", "sku": "SUN-100", "price": "80.00", "grams": 100},
-                {"id": 11, "title": "200g", "sku": "SUN-200", "price": "140.00", "grams": 200},
-                {"id": 12, "title": "Default Title", "sku": "", "price": "1", "grams": 0}
-              ],
-              "images": [{"src": "https://cdn.example/sun.jpg"}]
-            }
-            """));
-        factory.Shopify.AddProduct(domain, CatalogJson("""
-            { "id": 2, "title": "Draft mix", "status": "draft", "variants": [
-              {"id": 20, "sku": "draft-1", "price": "5", "grams": 50}
-            ]}
-            """));
+        await ConnectAsync(farm, NewDomain(), autoConfirm: true);
 
-        var result = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/catalog", new { }, HttpStatusCode.OK);
-        Assert.Equal(1, result.GetProperty("created").GetInt32());
-        Assert.Equal(1, result.GetProperty("updated").GetInt32());
-        Assert.Equal(1, result.GetProperty("skipped").GetInt32());
-        Assert.True(result.GetProperty("complete").GetBoolean());
+        var off = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/catalog", new { }, HttpStatusCode.Conflict);
 
-        Assert.Equal("Sunflower shoots", await IntegrationDatabase.ScalarAsync<string>(
-            "select name from public.products where organization_id = @id and sku = 'sun-100'", farm.OrganizationId));
-        Assert.Equal(80m, await IntegrationDatabase.ScalarAsync<decimal>(
-            "select unit_price from public.products where organization_id = @id and sku = 'sun-100'", farm.OrganizationId));
-        Assert.Equal("single_variety_cut", await IntegrationDatabase.ScalarAsync<string>(
-            "select product_type::text from public.products where organization_id = @id and sku = 'sun-100'", farm.OrganizationId));
-
-        Assert.Equal("other", await IntegrationDatabase.ScalarAsync<string>(
-            "select product_type::text from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
-        Assert.Equal(200m, await IntegrationDatabase.ScalarAsync<decimal>(
-            "select target_net_weight_grams from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
-        Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
-            "select publish_tatsoi from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
-        Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
-            "select publish_shiso from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
-        Assert.Equal("Cut today", await IntegrationDatabase.ScalarAsync<string>(
-            "select description from public.products where organization_id = @id and sku = 'sun-200'", farm.OrganizationId));
-        Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
-            "select count(*) from public.product_images i join public.products p on p.id = i.product_id where p.organization_id = @id and p.sku = 'sun-200'", farm.OrganizationId));
-
-        var again = await farm.Client.PostExpectingAsync("/api/v1/integrations/shopify/catalog", new { }, HttpStatusCode.OK);
-        Assert.Equal(0, again.GetProperty("created").GetInt32());
-        Assert.Equal(2, again.GetProperty("updated").GetInt32());
+        Assert.Equal("Not available yet", off.Text("title"));
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.products where organization_id = @id", farm.OrganizationId));
     }
 
-    private static JsonElement CatalogJson(string json)
+    [IntegrationFact]
+    public async Task AHiddenProductStillTakesItsShopifyOrders()
     {
-        using var document = JsonDocument.Parse(json);
-        return document.RootElement.Clone();
+        var farm = await factory.CreateFarmAsync("shopify-hidden");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        await farm.Client.PostExpectingAsync("/api/v1/product-groups", new
+        {
+            name = "Forest honey",
+            status = "hidden",
+            optionNames = new[] { "Pack size" },
+            sizes = new[]
+            {
+                new { options = new[] { "250 g" }, sku = "honey-250", unitPrice = 299m },
+                new { options = new[] { "500 g" }, sku = "honey-500", unitPrice = 549m },
+            },
+        }, HttpStatusCode.Created);
+        using var shopify = factory.CreateClient();
+
+        Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(shopify, await ConnectionIdAsync(farm), domain, Order(7001, "HONEY-500"), ApiSecret));
+
+        Assert.Equal("Forest honey, 500 g", await IntegrationDatabase.ScalarAsync<string>("""
+            select l.product_name from public.sales_order_lines l
+            where l.organization_id = @id and l.line_kind = 'product'
+            """, farm.OrganizationId));
     }
 
     private const int MaxSyncPages = 10;

@@ -799,8 +799,13 @@ public static partial class WhatsAppEndpoints
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                select id, name, sku, unit_price, currency::text from public.products
-                where organization_id = @org_id and id = any(@ids) and is_active
+                select p.id, p.name, p.sku,
+                       private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on,
+                           (now() at time zone coalesce(nullif(o.timezone, ''), 'UTC'))::date),
+                       p.currency::text
+                from public.products p
+                join public.organizations o on o.id = p.organization_id
+                where p.organization_id = @org_id and p.id = any(@ids) and p.is_active
                 """;
             cmd.Parameters.AddWithValue("org_id", orgId);
             cmd.Parameters.AddWithValue("ids", productIds);

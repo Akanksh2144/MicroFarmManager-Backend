@@ -93,14 +93,15 @@ public sealed class ShopifyOrderTests
     }
 
     [Fact]
-    public void TaxInclusivePricesAreReducedToNet()
+    public void PricesWithGstInsideStayAsTheShopperPaidThem()
     {
         var order = ShopifyOrder.Parse(Json("""
             { "id": "1", "order_number": 7, "taxes_included": true, "financial_status": "pending",
               "line_items": [ { "sku": "basil", "title": "Basil", "quantity": 1, "price": "110.00", "tax_lines": [ { "rate": 0.1 } ] } ] }
             """));
 
-        Assert.Equal(100m, order.Lines[0].UnitPrice);
+        Assert.Equal(110m, order.Lines[0].UnitPrice);
+        Assert.True(order.Lines[0].PriceIncludesTax);
         Assert.Equal(10m, order.Lines[0].TaxRatePercent);
         Assert.Equal("pending", order.PaymentStatus);
     }

@@ -15,7 +15,7 @@ public sealed record StorefrontAddress(
     string? Phone);
 
 /// <param name="Key">What farm products are matched on: the SKU in product code form, else the store's own item id.</param>
-/// <param name="UnitPrice">Per unit, before tax.</param>
+/// <param name="UnitPrice">Per unit, with tax inside when <paramref name="PriceIncludesTax"/>.</param>
 public sealed record StorefrontLine(
     string Key,
     string? Sku,
@@ -23,7 +23,8 @@ public sealed record StorefrontLine(
     int Quantity,
     decimal UnitPrice,
     decimal DiscountPercent,
-    decimal TaxRatePercent);
+    decimal TaxRatePercent,
+    bool PriceIncludesTax = false);
 
 /// <summary>An online store order, read by the store's own parser into what the import needs.</summary>
 /// <param name="Id">The store's order id; imports are keyed on it.</param>

@@ -99,10 +99,6 @@ public static class ShopifyOrder
         }
 
         taxRate = Math.Clamp(Math.Round(taxRate, 2), 0m, 100m);
-        if (taxesIncluded && taxRate > 0m)
-        {
-            price /= 1m + taxRate / 100m;
-        }
 
         decimal discount = 0m;
         if (item.TryGetProperty("discount_allocations", out var allocations) && allocations.ValueKind == JsonValueKind.Array && allocations.GetArrayLength() > 0)
@@ -112,11 +108,6 @@ public static class ShopifyOrder
         else
         {
             discount = Decimal(item, "total_discount");
-        }
-
-        if (taxesIncluded && taxRate > 0m)
-        {
-            discount /= 1m + taxRate / 100m;
         }
 
         var gross = price * quantity;
@@ -129,7 +120,8 @@ public static class ShopifyOrder
             quantity,
             OrderAmounts.Money(price),
             discountPercent,
-            taxRate);
+            taxRate,
+            taxesIncluded);
     }
 
     private static StorefrontAddress? ReadAddress(JsonElement parent, string property)

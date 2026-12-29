@@ -527,9 +527,14 @@ public sealed class ZohoBooksSync(
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            select l.product_id, l.product_name, l.quantity_ordered, l.unit_price, coalesce(l.discount_percent, 0),
+            select l.product_id, l.product_name, l.quantity_ordered,
+                   -- Zoho adds the GST itself, so it gets the price without it. Rounded up, because
+                   -- the discount that brings the line to its exact amount can't be negative.
+                   case when l.price_includes_tax then ceil(l.unit_price * 10000 / (100 + l.tax_rate_percent)) / 100 else l.unit_price end,
+                   coalesce(l.discount_percent, 0),
                    coalesce(l.tax_rate_percent, 0), l.line_subtotal, l.line_kind = 'delivery_fee',
-                   p.hsn_sac_code, p.name, p.description, p.unit_price
+                   p.hsn_sac_code, p.name, p.description,
+                   case when p.price_includes_tax then round(p.unit_price * 100 / (100 + p.tax_rate_percent), 2) else p.unit_price end
             from public.sales_order_lines l
             left join public.products p on p.id = l.product_id and p.organization_id = l.organization_id
             where l.sales_order_id = @order and l.organization_id = @org

@@ -363,7 +363,9 @@ public static partial class OrderEndpoints
             var products = (await db.Database
                     .SqlQuery<ProductPricingRow>($"""
                         select id as "Id", name as "Name", sku as "Sku", unit_price as "UnitPrice",
-                               tax_rate_percent as "TaxRatePercent", currency::text as "Currency", is_active as "IsActive"
+                               tax_rate_percent as "TaxRatePercent", currency::text as "Currency", is_active as "IsActive",
+                               price_includes_tax as "PriceIncludesTax",
+                               private.product_price_on(unit_price, sale_price, sale_starts_on, sale_ends_on, {today}) as "PriceToday"
                         from public.products
                         where organization_id = {orgId} and id = any({productIds})
                         """)
@@ -401,7 +403,7 @@ public static partial class OrderEndpoints
                 }
 
                 var discount = lineReq.DiscountPercent ?? outlet?.DefaultDiscount ?? customer.StandardDiscountPercent;
-                var amounts = OrderAmounts.Line(lineReq.QuantityOrdered, priced.UnitPrice, priced.TaxRatePercent, discount);
+                var amounts = OrderAmounts.Line(lineReq.QuantityOrdered, priced.UnitPrice, priced.TaxRatePercent, discount, priced.PriceIncludesTax);
                 lineAmounts.Add(amounts);
 
                 lineRecords.Add(new SalesOrderLineRecord
@@ -418,6 +420,7 @@ public static partial class OrderEndpoints
                     QuantityFulfilled = 0,
                     UnitPrice = amounts.UnitPrice,
                     TaxRatePercent = amounts.TaxRatePercent,
+                    PriceIncludesTax = amounts.PriceIncludesTax,
                     DiscountPercent = amounts.DiscountPercent,
                     LineSubtotal = amounts.Subtotal,
                     LineTax = amounts.Tax,
@@ -1106,15 +1109,25 @@ public sealed record CreateOrderLineItem
     public string? Notes { get; init; }
 }
 
-public sealed record ProductPricing(Guid Id, string Name, string Sku, decimal UnitPrice, decimal TaxRatePercent, string Currency, bool IsActive);
+/// <param name="PriceToday">The offer while one runs, otherwise <paramref name="UnitPrice"/>. Null means no offer.</param>
+public sealed record ProductPricing(
+    Guid Id,
+    string Name,
+    string Sku,
+    decimal UnitPrice,
+    decimal TaxRatePercent,
+    string Currency,
+    bool IsActive,
+    bool PriceIncludesTax = false,
+    decimal? PriceToday = null);
 
-public sealed record PricedOrderLine(string ProductName, string ProductSku, decimal UnitPrice, decimal TaxRatePercent);
+public sealed record PricedOrderLine(string ProductName, string ProductSku, decimal UnitPrice, decimal TaxRatePercent, bool PriceIncludesTax = false);
 
 public sealed record OrderLinePricingResult(PricedOrderLine? Line, string? Error, bool Forbidden = false);
 
 /// <summary>
-/// Name, SKU, unit price and tax rate come from the product. A unit price or
-/// tax rate that differs from the product is an override and needs orders:edit;
+/// Name, SKU, today's price and tax rate come from the product. A unit price that is
+/// neither its price nor its offer, or another tax rate, is an override and needs orders:edit;
 /// a product priced in another currency always needs an explicit price.
 /// </summary>
 public static class OrderLinePricing
@@ -1147,18 +1160,23 @@ public static class OrderLinePricing
             return new(null, $"Product '{product.Name}' is priced in {product.Currency.Trim()}; send a unitPrice in {orderCurrency}.");
         }
 
-        var unitPrice = line.UnitPrice ?? product.UnitPrice;
+        var priceToday = product.PriceToday ?? product.UnitPrice;
+        var unitPrice = line.UnitPrice ?? priceToday;
         var taxRate = line.TaxRatePercent ?? product.TaxRatePercent;
-        var overridden = !sameCurrency || unitPrice != product.UnitPrice || taxRate != product.TaxRatePercent;
+        var overridden = !sameCurrency
+            || (unitPrice != product.UnitPrice && unitPrice != priceToday)
+            || taxRate != product.TaxRatePercent;
         if (overridden && !canOverride)
         {
             return new(null, "Overriding the product price or tax rate requires the orders:edit permission.", Forbidden: true);
         }
 
-        return new(new PricedOrderLine(product.Name.Trim(), product.Sku.Trim(), unitPrice, taxRate), null);
+        return new(new PricedOrderLine(product.Name.Trim(), product.Sku.Trim(), unitPrice, taxRate, product.PriceIncludesTax), null);
     }
 }
 
+/// <param name="Gross">Quantity times price, before the discount.</param>
+/// <param name="Subtotal">After the discount, without tax.</param>
 public sealed record OrderLineAmounts(
     decimal UnitPrice,
     decimal TaxRatePercent,
@@ -1166,34 +1184,60 @@ public sealed record OrderLineAmounts(
     decimal Gross,
     decimal Subtotal,
     decimal Tax,
-    decimal Total);
+    decimal Total,
+    bool PriceIncludesTax = false)
+{
+    /// <summary>After the discount, the way the price was written: with GST when it is inside the price.</summary>
+    public decimal Shown => PriceIncludesTax ? Total : Subtotal;
 
-public sealed record OrderHeaderAmounts(decimal Subtotal, decimal Discount, decimal Tax, decimal Total);
+    /// <summary>What the discount took off the price as written.</summary>
+    public decimal Discount => Gross - Shown;
+}
+
+/// <param name="Subtotal">Without tax, before the discount.</param>
+/// <param name="Tax">All the tax, whether it was added or already inside a price.</param>
+/// <param name="Shown">What the prices add up to before the discount, as written.</param>
+/// <param name="TaxIncluded">The part of <paramref name="Tax"/> that was already inside <paramref name="Shown"/>.</param>
+public sealed record OrderHeaderAmounts(decimal Subtotal, decimal Discount, decimal Tax, decimal Total, decimal Shown, decimal TaxIncluded)
+{
+    /// <summary>Tax to add to the prices as written: <c>Shown - Discount + TaxOnTop = Total</c>.</summary>
+    public decimal TaxOnTop => Tax - TaxIncluded;
+}
 
 /// <summary>
 /// Mirrors the generated columns on sales_order_lines (numeric inputs rounded
 /// to their column scale, each amount rounded once from the exact product) so
 /// the order header always equals the sum of its stored lines:
 /// total = SUM(line_total), tax = SUM(line_tax), subtotal - discount = SUM(line_subtotal).
+/// When GST is inside the price, the total is the price and the tax is taken out of it,
+/// so three at 499 less 10% are 1,347.30, with 64.16 of GST at 5% inside.
 /// </summary>
 public static class OrderAmounts
 {
     public static decimal Money(decimal value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
 
-    public static OrderLineAmounts Line(int quantity, decimal unitPrice, decimal taxRatePercent, decimal discountPercent)
+    public static OrderLineAmounts Line(
+        int quantity, decimal unitPrice, decimal taxRatePercent, decimal discountPercent, bool priceIncludesTax = false)
     {
         var price = Money(unitPrice);
-        var tax = Money(taxRatePercent);
+        var rate = Money(taxRatePercent);
         var discount = Money(discountPercent);
         var discounted = quantity * price * (1 - discount / 100m);
+        if (priceIncludesTax)
+        {
+            var total = Money(discounted);
+            var inside = Money(total * rate / (100m + rate));
+            return new(price, rate, discount, Money(quantity * price), total - inside, inside, total, PriceIncludesTax: true);
+        }
+
         return new(
             price,
-            tax,
+            rate,
             discount,
             Money(quantity * price),
             Money(discounted),
-            Money(discounted * (tax / 100m)),
-            Money(discounted * (1 + tax / 100m)));
+            Money(discounted * (rate / 100m)),
+            Money(discounted * (1 + rate / 100m)));
     }
 
     /// <summary>A delivery fee line: one, untaxed and undiscounted.</summary>
@@ -1201,16 +1245,18 @@ public static class OrderAmounts
 
     public static OrderHeaderAmounts Header(IEnumerable<OrderLineAmounts> lines)
     {
-        decimal gross = 0m, subtotal = 0m, tax = 0m, total = 0m;
+        decimal subtotal = 0m, discount = 0m, tax = 0m, total = 0m, shown = 0m, included = 0m;
         foreach (var line in lines)
         {
-            gross += line.Gross;
-            subtotal += line.Subtotal;
+            subtotal += line.Subtotal + line.Discount;
+            discount += line.Discount;
             tax += line.Tax;
             total += line.Total;
+            shown += line.Gross;
+            included += line.PriceIncludesTax ? line.Tax : 0m;
         }
 
-        return new(gross, gross - subtotal, tax, total);
+        return new(subtotal, discount, tax, total, shown, included);
     }
 }
 
@@ -1224,7 +1270,10 @@ internal sealed class ProductPricingRow
     public string Currency { get; set; } = string.Empty;
     public bool IsActive { get; set; }
 
-    public ProductPricing ToPricing() => new(Id, Name, Sku, UnitPrice, TaxRatePercent, Currency, IsActive);
+    public bool PriceIncludesTax { get; set; }
+    public decimal PriceToday { get; set; }
+
+    public ProductPricing ToPricing() => new(Id, Name, Sku, UnitPrice, TaxRatePercent, Currency, IsActive, PriceIncludesTax, PriceToday);
 }
 
 public sealed record CreateOrderRequest
@@ -1362,7 +1411,8 @@ public sealed record OrderLineResponse(
     decimal? LineSubtotal,
     decimal? LineTax,
     decimal? LineTotal,
-    string? Notes)
+    string? Notes,
+    bool PriceIncludesTax = false)
 {
     public static OrderLineResponse From(SalesOrderLineRecord record) => new(
         record.Id,
@@ -1379,7 +1429,8 @@ public sealed record OrderLineResponse(
         record.LineSubtotal,
         record.LineTax,
         record.LineTotal,
-        record.Notes);
+        record.Notes,
+        record.PriceIncludesTax);
 }
 
 /// <param name="DeliveryFee">The delivery fee line's total, already in <c>SubtotalAmount</c> and <c>TotalAmount</c>; 0 when none.</param>
