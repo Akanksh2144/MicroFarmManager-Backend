@@ -44,6 +44,61 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ShoppersReadAProductsDescriptionAndSizesOnlyWhileItIsOnSaleThere()
+    {
+        var shop = await ShopAsync("app-words", "shiso");
+        static object Line(string text) => new { type = "paragraph", content = new[] { new { type = "text", text } } };
+        static object Heading(string text) => new { type = "heading", attrs = new { level = 2 }, content = new[] { new { type = "text", text } } };
+        static object[] Photo(string name) => [new { publicUrl = $"https://cdn.example/{name}.jpg", storagePath = $"{name}.jpg" }];
+        object Honey(string? version, bool shiso, string status = "on_sale", Guid? id = null) => new
+        {
+            name = "Forest honey",
+            version,
+            status,
+            publishShiso = shiso,
+            optionNames = new[] { "Pack size" },
+            images = Photo("honey"),
+            descriptionBody = new { type = "doc", content = new[] { Line("Raw honey."), Heading("How to use") } },
+            detailSections = new[] { new { title = "Storage", format = "paragraph", body = new { type = "doc", content = new[] { Line("Keep it dry.") } } } },
+            sizes = new[] { new { id, options = new[] { "500 g" }, unitPrice = 299m } },
+        };
+        var product = await shop.Farm.Client.PostExpectingAsync("/api/v1/product-groups", Honey(null, shiso: true), HttpStatusCode.Created);
+        var plain = await shop.Farm.Client.PostExpectingAsync(
+            "/api/v1/product-groups",
+            new { name = "Ghee", description = "From\nA2 milk", publishShiso = true, images = Photo("ghee"), sizes = new[] { new { unitPrice = 700m, netAmount = 1m, netUnit = "l" } } },
+            HttpStatusCode.Created);
+        using var client = shop.Client;
+        var path = $"/api/v1/app/{shop.Farm.OrganizationId}";
+
+        var page = await client.GetExpectingOkAsync($"{path}/products/{product.Id()}?scope=shiso");
+        Assert.Equal("Forest honey", page.Text("name"));
+        // The heading has nothing under it, so shoppers don't see it.
+        Assert.Equal("Raw honey.", page.Text("description"));
+        Assert.Single(page.GetProperty("descriptionBody").GetProperty("content").EnumerateArray());
+        Assert.Equal("Storage", Assert.Single(page.GetProperty("detailSections").EnumerateArray()).Text("title"));
+
+        var words = await client.GetExpectingOkAsync($"{path}/products/{plain.Id()}?scope=shiso");
+        Assert.Equal("From\nA2 milk", words.Text("description"));
+        Assert.Equal(JsonValueKind.Null, words.GetProperty("descriptionBody").ValueKind);
+
+        var list = (await client.GetExpectingOkAsync($"{path}/shop?scope=shiso")).GetProperty("products").EnumerateArray().ToList();
+        var honey = list.Single(p => p.GetProperty("groupId").GetGuid() == product.Id());
+        Assert.Equal(("Forest honey", "500 g"), (honey.Text("productName"), honey.Text("sizeLabel")));
+        Assert.Equal("1 litre", list.Single(p => p.GetProperty("groupId").GetGuid() == plain.Id()).Text("sizeLabel"));
+
+        // Not in another brand's shop, not in an app it isn't sold in, and not once it's hidden.
+        var other = await factory.CreateFarmAsync("app-words-b");
+        await client.SendExpectingAsync(HttpMethod.Get, $"/api/v1/app/{other.OrganizationId}/products/{product.Id()}?scope=shiso", null, HttpStatusCode.NotFound);
+        var size = product.GetProperty("sizes")[0].Id();
+        product = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put, $"/api/v1/product-groups/{product.Id()}", Honey(product.Text("version"), shiso: false, id: size), HttpStatusCode.OK);
+        await client.SendExpectingAsync(HttpMethod.Get, $"{path}/products/{product.Id()}?scope=shiso", null, HttpStatusCode.NotFound);
+        await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put, $"/api/v1/product-groups/{product.Id()}", Honey(product.Text("version"), shiso: true, "hidden", size), HttpStatusCode.OK);
+        await client.SendExpectingAsync(HttpMethod.Get, $"{path}/products/{product.Id()}?scope=shiso", null, HttpStatusCode.NotFound);
+    }
+
+    [IntegrationFact]
     public async Task QuoteAndCashOnDeliveryArePricedAndARepeatedTapReturnsTheSameOrder()
     {
         var shop = await ShopAsync("app-cod", "shiso");

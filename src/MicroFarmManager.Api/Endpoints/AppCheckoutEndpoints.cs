@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Json;
@@ -29,6 +30,7 @@ public static partial class AppCheckoutEndpoints
         var group = app.MapGroup("/api/v1/app").RequireAuthorization();
         group.MapGet("/farms", ListFarmsAsync).WithName("AppListFarms");
         group.MapGet("/{organizationId:guid}/shop", ShopAsync).WithName("AppShop");
+        group.MapGet("/{organizationId:guid}/products/{groupId:guid}", ShopProductAsync).WithName("AppShopProduct");
         group.MapGet("/{organizationId:guid}/delivery-serviceability", DeliveryServiceabilityAsync)
             .WithName("AppDeliveryServiceability");
         group.MapGet("/{organizationId:guid}/coupons", ListCouponsAsync).WithName("AppListCoupons");
@@ -336,8 +338,10 @@ public static partial class AppCheckoutEndpoints
             select p.id, p.name, p.sku,
                    private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, @today),
                    p.tax_rate_percent, p.sold_out or coalesce(stock.left_to_sell <= 0, false),
-                   img.public_url, p.price_includes_tax, p.mrp, p.group_id
+                   img.public_url, p.price_includes_tax, p.mrp, p.group_id, g.name,
+                   nullif(concat_ws(', ', p.option1, p.option2, p.option3), ''), p.net_amount, p.net_unit, p.pack_count
             from public.products p
+            join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             left join ({LeftToSellSql}) stock on stock.product_id = p.id
             left join lateral (
                 select public_url
@@ -350,7 +354,7 @@ public static partial class AppCheckoutEndpoints
               and p.is_active
               and btrim(p.currency) = @currency
               and case when @scope = 'shiso' then p.publish_shiso else p.publish_branded end
-            order by p.name, p.size_order, p.id
+            order by g.name, g.id, p.size_order, p.id
             limit 2000
             """, conn))
         {
@@ -372,7 +376,12 @@ public static partial class AppCheckoutEndpoints
                     reader.IsDBNull(6) ? null : reader.GetString(6),
                     reader.GetBoolean(7),
                     reader.IsDBNull(8) ? null : reader.GetDecimal(8),
-                    reader.GetGuid(9)));
+                    reader.GetGuid(9),
+                    reader.GetString(10),
+                    reader.IsDBNull(11)
+                        ? ProductAmounts.Label(
+                            reader.IsDBNull(12) ? null : reader.GetDecimal(12), reader.IsDBNull(13) ? null : reader.GetString(13), reader.GetInt16(14))
+                        : reader.GetString(11)));
             }
         }
 
@@ -386,6 +395,83 @@ public static partial class AppCheckoutEndpoints
             farm.OnlineFlag && gateway,
             farm.CodFlag,
             products));
+    }
+
+    /// <summary>What one product's page says. The shop list leaves it out, so 300 sizes still load fast.</summary>
+    private static async Task<IResult> ShopProductAsync(
+        Guid organizationId,
+        Guid groupId,
+        [FromQuery] string? scope,
+        ClaimsPrincipal user,
+        [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken)
+    {
+        if (OrganizationAuthorization.CallerId(user) is not { } userId)
+        {
+            return Results.Unauthorized();
+        }
+
+        if (NormalizeScope(scope) is not { } appScope)
+        {
+            return EndpointHelpers.Invalid("scope", "Scope must be shiso or branded.");
+        }
+
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        if (await LoadPersonAsync(conn, userId, appScope, organizationId, cancellationToken) is null)
+        {
+            return await PersonErrorAsync(conn, userId, cancellationToken);
+        }
+
+        if (await LoadFarmAsync(conn, organizationId, cancellationToken) is not { } farm)
+        {
+            return MissingFarm();
+        }
+
+        if (appScope == "branded" && farm.BrandedStatus != "active")
+        {
+            return NotInApp();
+        }
+
+        // The same products the shop list has, so a hidden one can't be read by its id.
+        await using var cmd = new NpgsqlCommand("""
+            select g.name, g.description, g.description_body::text,
+                   coalesce((
+                       select jsonb_agg(jsonb_build_object('title', s.title, 'format', s.format, 'note', s.note, 'body', s.body) order by s.sort_order)::text
+                       from public.product_group_sections s
+                       where s.group_id = g.id and s.organization_id = g.organization_id), '[]')
+            from public.product_groups g
+            where g.id = @group_id
+              and g.organization_id = @org_id
+              and exists (
+                  select 1
+                  from public.products p
+                  where p.group_id = g.id
+                    and p.organization_id = g.organization_id
+                    and p.is_active
+                    and btrim(p.currency) = @currency
+                    and case when @scope = 'shiso' then p.publish_shiso else p.publish_branded end)
+            """, conn);
+        cmd.Parameters.AddWithValue("group_id", groupId);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.Parameters.AddWithValue("currency", farm.Currency);
+        cmd.Parameters.AddWithValue("scope", appScope);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return EndpointHelpers.NotFound("This product isn't in the shop any more.");
+        }
+
+        var words = reader.IsDBNull(1) ? null : reader.GetString(1);
+        JsonElement? body = null;
+        if (!reader.IsDBNull(2))
+        {
+            (var shown, words) = FormattedText.ForShoppers(JsonSerializer.Deserialize<JsonElement>(reader.GetString(2)));
+            body = shown is null ? null : JsonSerializer.Deserialize<JsonElement>(shown);
+        }
+
+        return Results.Ok(new AppShopProductPage(
+            groupId, reader.GetString(0), words, body,
+            JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(3), JsonSerializerOptions.Web) ?? []));
     }
 
     // Shop still returns the display charge from the one_time profile (no address).
@@ -3480,6 +3566,8 @@ public sealed record AppQuoteResponse(
 
 /// <param name="Price">What it costs today: the offer while one runs. With GST when <paramref name="PriceIncludesTax"/>.</param>
 /// <param name="GroupId">The product this is a size of. Sizes of one product share it.</param>
+/// <param name="ProductName">The name without the size.</param>
+/// <param name="SizeLabel">What sets this size apart, such as "500 g" or "Blue, M". Null when nothing does.</param>
 public sealed record AppShopProduct(
     Guid Id,
     string Name,
@@ -3490,7 +3578,18 @@ public sealed record AppShopProduct(
     string? ImageUrl,
     bool PriceIncludesTax = false,
     decimal? Mrp = null,
-    Guid? GroupId = null);
+    Guid? GroupId = null,
+    string? ProductName = null,
+    string? SizeLabel = null);
+
+/// <param name="Description">The words without formatting.</param>
+/// <param name="DescriptionBody">The same as a TipTap document. Null when the brand typed plain words.</param>
+public sealed record AppShopProductPage(
+    Guid GroupId,
+    string Name,
+    string? Description,
+    JsonElement? DescriptionBody,
+    IReadOnlyList<ProductDetailSectionResponse> DetailSections);
 
 public sealed record AppShopResponse(
     Guid OrganizationId,

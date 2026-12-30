@@ -1,3 +1,4 @@
+using System.Text.Json;
 using MicroFarmManager.Api.Endpoints;
 using Xunit;
 
@@ -24,6 +25,29 @@ public sealed class ProductGroupRulesTests
         Assert.Empty(errors);
         Assert.Empty(draft.OptionNames);
         Assert.Null(Assert.Single(draft.Sizes).Option1);
+    }
+
+    [Fact]
+    public void The_words_come_from_the_formatted_description()
+    {
+        static ProductGroupWrite With(string text, string? plain = null) => Honey(Size("250 g")) with
+        {
+            Description = plain,
+            DescriptionBody = JsonSerializer.SerializeToElement(new
+            {
+                type = "doc",
+                content = new[] { new { type = "paragraph", content = new[] { new { type = "text", text } } } },
+            }),
+        };
+
+        Assert.Empty(ProductGroupRules.Check(With("Raw honey", "Something else"), out var draft));
+        Assert.Equal("Raw honey", draft.Description);
+        Assert.NotNull(draft.DescriptionBody);
+        Assert.Equal(["Keep the description to 10,000 characters."], Errors(With(new string('a', 10_001)))["Description"]);
+
+        ProductGroupRules.Check(Honey(Size("250 g")) with { Description = "Plain" }, out var plain);
+        Assert.Equal("Plain", plain.Description);
+        Assert.Null(plain.DescriptionBody);
     }
 
     [Fact]

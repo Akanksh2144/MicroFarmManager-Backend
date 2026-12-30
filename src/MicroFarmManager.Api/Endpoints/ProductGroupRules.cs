@@ -37,7 +37,17 @@ public static class ProductGroupRules
         }
 
         var description = EndpointHelpers.TrimOrNull(request.Description);
-        if (description?.Length > 10_000)
+        string? descriptionBody = null;
+        if (request.DescriptionBody is { ValueKind: not JsonValueKind.Null } body)
+        {
+            // The words always come from the formatted text, so the two can't disagree.
+            if (FormattedText.Read(body, out descriptionBody, out description) is { } bodyError)
+            {
+                Add(nameof(request.Description), bodyError);
+            }
+        }
+
+        if (description?.Length > 10_000 || descriptionBody?.Length > FormattedText.MaxLength)
         {
             Add(nameof(request.Description), "Keep the description to 10,000 characters.");
         }
@@ -117,7 +127,7 @@ public static class ProductGroupRules
         var sizes = CheckSizes(request.Sizes, optionNames.Length, status != "hidden", request.PriceIncludesTax ?? true, Add);
         var food = CheckFood(request.Food, sizes, Add);
 
-        draft = new ProductDraft(name ?? string.Empty, description, status, optionNames, hsn, origin, makerName, makerAddress, productType, categories, food, sizes);
+        draft = new ProductDraft(name ?? string.Empty, description, descriptionBody, status, optionNames, hsn, origin, makerName, makerAddress, productType, categories, food, sizes);
         return errors;
     }
 
@@ -422,6 +432,12 @@ public sealed record ProductGroupWrite
     public string? Name { get; init; }
     public string? Description { get; init; }
 
+    /// <summary>
+    /// The description with its formatting, as a TipTap document. Description is then made from it. Left out:
+    /// the formatting stays while Description is the same words, and goes when it isn't.
+    /// </summary>
+    public JsonElement? DescriptionBody { get; init; }
+
     /// <summary>on_sale or hidden. Left out: on sale for a new product, unchanged for an old one.</summary>
     public string? Status { get; init; }
 
@@ -515,6 +531,7 @@ public sealed record ProductFoodDetails
 public sealed record ProductDraft(
     string Name,
     string? Description,
+    string? DescriptionBody,
     string? Status,
     string[] OptionNames,
     string? HsnSacCode,
@@ -613,7 +630,11 @@ public sealed record ProductGroupResponse(
     ProductFoodDetails? Food,
     IReadOnlyList<ProductSizeResponse> Sizes,
     DateTimeOffset UpdatedAt,
-    string Version);
+    string Version)
+{
+    /// <summary>The description with its formatting. Null when it is plain words.</summary>
+    public JsonElement? DescriptionBody { get; init; }
+}
 
 /// <summary>One row of the product list, with its sizes for when it is opened.</summary>
 public sealed record ProductGroupListItem(

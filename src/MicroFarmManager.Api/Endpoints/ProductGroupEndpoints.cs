@@ -868,7 +868,7 @@ public static class ProductGroupEndpoints
                                'sodiumMg', d.sodium_mg, 'servingSize', d.serving_size, 'storageNote', d.storage_note)::text
                     from public.product_food_details d
                     where d.group_id = g.id and d.organization_id = g.organization_id),
-                   g.id
+                   g.id, g.description_body::text
             from public.product_groups g
             join public.organizations o on o.id = g.organization_id
             left join lateral (
@@ -923,7 +923,10 @@ public static class ProductGroupEndpoints
             reader.IsDBNull(24) ? null : JsonSerializer.Deserialize<ProductFoodDetails>(reader.GetString(24), Json),
             sizes.GetValueOrDefault(id) ?? [],
             reader.GetFieldValue<DateTimeOffset>(13),
-            reader.GetString(14));
+            reader.GetString(14))
+        {
+            DescriptionBody = reader.IsDBNull(26) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(26)),
+        };
     }
 
     private static string? Text(NpgsqlDataReader reader, int column) => reader.IsDBNull(column) ? null : reader.GetString(column);

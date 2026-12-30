@@ -432,6 +432,63 @@ public sealed class ProductGroupTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AFormattedDescriptionComesBackTheSameAndNewPlainWordsReplaceIt()
+    {
+        var brand = await factory.CreateFarmAsync("formatted");
+        static object Doc(string text, string href = "https://example.com/lab") => new
+        {
+            type = "doc",
+            content = new object[]
+            {
+                new { type = "heading", attrs = new { level = 2 }, content = new[] { new { type = "text", text = "About it" } } },
+                new { type = "paragraph", content = new[] { new { type = "text", text, marks = new object[] { new { type = "bold" }, new { type = "link", attrs = new { href } } } } } },
+            },
+        };
+        var product = await HoneyAsync(brand);
+        async Task<JsonElement> SaveAsync(object? body, string? words, HttpStatusCode expected = HttpStatusCode.OK)
+        {
+            var answer = await brand.Client.SendExpectingAsync(HttpMethod.Put, $"{Path}/{product.Id()}", new
+            {
+                name = "Forest honey",
+                version = product.Text("version"),
+                description = words,
+                descriptionBody = body,
+                optionNames = new[] { "Pack size" },
+                sizes = product.GetProperty("sizes").EnumerateArray().Select(s => new { id = s.Id(), options = s.GetProperty("options"), unitPrice = s.GetProperty("unitPrice") }),
+            }, expected);
+            product = expected == HttpStatusCode.OK ? answer : product;
+            return answer;
+        }
+
+        await SaveAsync(Doc("Lab tested"), null);
+        Assert.Equal("About it\n\nLab tested", product.Text("description"));
+        Assert.True(JsonElement.DeepEquals(JsonSerializer.SerializeToElement(Doc("Lab tested")), product.GetProperty("descriptionBody")));
+
+        // Bold alone changes no words, but someone else's older page must still be told.
+        var before = product.Text("version");
+        await SaveAsync(Doc("Lab tested", "https://example.com/other"), null);
+        Assert.NotEqual(before, product.Text("version"));
+
+        // A spreadsheet that didn't touch the words leaves the formatting.
+        await SaveAsync(null, "About it\n\nLab tested");
+        Assert.Equal(JsonValueKind.Object, product.GetProperty("descriptionBody").ValueKind);
+        await SaveAsync(null, "Raw");
+        Assert.Equal("Raw", product.Text("description"));
+        Assert.Equal(JsonValueKind.Null, product.GetProperty("descriptionBody").ValueKind);
+
+        var refused = await SaveAsync(Doc("Lab tested", "javascript:alert(1)"), null, HttpStatusCode.BadRequest);
+        Assert.True(refused.GetProperty("errors").TryGetProperty("Description", out _));
+
+        // The older product route changes only the words.
+        await SaveAsync(Doc("Lab tested"), null);
+        await brand.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/products/{product.GetProperty("sizes")[0].Id()}", new { description = "Older words" }, HttpStatusCode.OK);
+        product = await brand.Client.GetExpectingOkAsync($"{Path}/{product.Id()}");
+        Assert.Equal("Older words", product.Text("description"));
+        Assert.Equal(JsonValueKind.Null, product.GetProperty("descriptionBody").ValueKind);
+    }
+
+    [IntegrationFact]
     public async Task AnotherBrandCannotReadOrChangeAProduct()
     {
         var owner = await factory.CreateFarmAsync("own-products");

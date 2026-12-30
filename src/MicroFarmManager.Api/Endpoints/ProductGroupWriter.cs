@@ -346,15 +346,20 @@ internal static class ProductGroupWriter
         await using var command = EndpointHelpers.Sql(connection, transaction, isNew
             ? """
               insert into public.product_groups (
-                  id, organization_id, name, description, status, option_names, publish_shiso, publish_branded,
+                  id, organization_id, name, description, description_body, status, option_names, publish_shiso, publish_branded,
                   tax_rate_percent, hsn_sac_code, origin_country, maker_name, maker_address)
               values (
-                  @id, @org_id, @name, @description, coalesce(@status, 'on_sale'), @options, coalesce(@shiso, false),
+                  @id, @org_id, @name, @description, @description_body, coalesce(@status, 'on_sale'), @options, coalesce(@shiso, false),
                   coalesce(@branded, false), @tax, @hsn, @origin, @maker_name, @maker_address)
               """
             : """
               update public.product_groups
-              set name = @name, description = @description, status = coalesce(@status, status), option_names = @options,
+              set name = @name, description = @description,
+                  description_body = case
+                      when @description_body is not null then @description_body
+                      when description is not distinct from @description then description_body
+                  end,
+                  status = coalesce(@status, status), option_names = @options,
                   publish_shiso = coalesce(@shiso, publish_shiso),
                   publish_branded = coalesce(@branded, publish_branded), tax_rate_percent = @tax, hsn_sac_code = @hsn,
                   origin_country = @origin, maker_name = @maker_name, maker_address = @maker_address
@@ -365,6 +370,7 @@ internal static class ProductGroupWriter
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
             .AddTyped("name", NpgsqlDbType.Text, draft.Name)
             .AddTyped("description", NpgsqlDbType.Text, draft.Description)
+            .AddTyped("description_body", NpgsqlDbType.Jsonb, draft.DescriptionBody)
             .AddTyped("status", NpgsqlDbType.Text, draft.Status)
             .AddTyped("options", NpgsqlDbType.Array | NpgsqlDbType.Text, draft.OptionNames)
             .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
