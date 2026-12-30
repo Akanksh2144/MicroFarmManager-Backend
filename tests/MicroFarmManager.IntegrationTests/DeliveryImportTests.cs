@@ -168,6 +168,8 @@ public sealed class DeliveryImportTests(ApiFactory factory)
             "select count(*) from public.customers where organization_id = @id and phone like '%9876543210%'",
             farm.OrganizationId));
         Assert.Equal(1L, await HolderCountAsync(farm.OrganizationId));
+        Assert.Equal("spreadsheet", await IntegrationDatabase.ScalarAsync<string>(
+            "select string_agg(distinct channel, ',') from public.sales_orders where organization_id = @id", farm.OrganizationId));
     }
 
     [IntegrationFact]

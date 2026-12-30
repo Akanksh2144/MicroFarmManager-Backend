@@ -24,14 +24,14 @@ internal static class StorefrontCouponPricing
     internal sealed record AppliedCoupon(Guid CouponId, string Code, decimal DiscountAmount);
 
     /// <summary>
-    /// Whether redemption <c>r</c> counts as a use. An order cancelled because nobody paid gives its use
-    /// back, and takes it again if the money still comes.
+    /// Whether redemption <c>r</c> counts as a use. A cancelled order gives its use back, whoever cancelled
+    /// it, and takes it again if it was cancelled for not paying and the money still comes.
     /// </summary>
     internal const string UsedSql = """
         not exists (
-            select 1 from public.sales_orders unpaid
-            where unpaid.id = r.sales_order_id and unpaid.organization_id = r.organization_id
-              and unpaid.status = 'cancelled' and unpaid.unpaid_cancelled_at is not null)
+            select 1 from public.sales_orders called_off
+            where called_off.id = r.sales_order_id and called_off.organization_id = r.organization_id
+              and called_off.status = 'cancelled')
         """;
 
     /// <summary>Leaves out @user_id's own unpaid order, because a new basket replaces it. A prepaid card doesn't.</summary>
@@ -151,6 +151,52 @@ internal static class StorefrontCouponPricing
 
         var percentOff = OrderAmounts.Money(discount / productGross * 100m);
         return (null, new AppliedCoupon(coupon.Id, coupon.Code, discount), percentOff);
+    }
+
+    /// <summary>
+    /// Holds a coupon that has a limit until this order is saved, and counts its uses again. Two people
+    /// checking out at once both saw one use left when their baskets were priced; the second one waits here.
+    /// </summary>
+    internal static async Task<IResult?> HoldLimitedAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid organizationId,
+        Guid userId,
+        AppliedCoupon applied,
+        bool replacesUnpaid,
+        CancellationToken cancellationToken)
+    {
+        int? maxUses;
+        int? maxUsesPerUser;
+        await using (var hold = EndpointHelpers.Sql(conn, tx, """
+            select max_uses, max_uses_per_user
+            from public.storefront_coupons
+            where id = @coupon_id and organization_id = @org_id and (max_uses is not null or max_uses_per_user is not null)
+            for no key update
+            """))
+        {
+            hold.Parameters.AddWithValue("coupon_id", applied.CouponId);
+            hold.Parameters.AddWithValue("org_id", organizationId);
+            await using var reader = await hold.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return null;
+            }
+
+            maxUses = reader.IsDBNull(0) ? null : reader.GetInt32(0);
+            maxUsesPerUser = reader.IsDBNull(1) ? null : reader.GetInt32(1);
+        }
+
+        if (maxUses is { } limit
+            && await CountUsesAsync(conn, tx, organizationId, applied.CouponId, userId, replacesUnpaid, cancellationToken) >= limit)
+        {
+            return EndpointHelpers.Invalid("couponCode", "max_uses");
+        }
+
+        return maxUsesPerUser is { } each
+            && await CountUsesByUserAsync(conn, tx, organizationId, applied.CouponId, userId, replacesUnpaid, cancellationToken) >= each
+                ? EndpointHelpers.Invalid("couponCode", "max_uses_per_user")
+                : null;
     }
 
     internal static async Task InsertRedemptionAsync(

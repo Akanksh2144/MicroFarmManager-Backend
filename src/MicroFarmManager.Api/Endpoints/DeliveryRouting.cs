@@ -862,6 +862,12 @@ public static class DeliveryRouting
 
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await using (var claim = new NpgsqlCommand("select set_config('request.jwt.claim.sub', @user_id, true)", connection, transaction))
+        {
+            claim.Parameters.AddWithValue("user_id", userId.ToString());
+            await claim.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         await using (var update = new NpgsqlCommand(outcome == "skip"
             ? """
               update public.sales_orders

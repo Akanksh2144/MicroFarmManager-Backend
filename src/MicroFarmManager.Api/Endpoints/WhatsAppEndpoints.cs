@@ -383,6 +383,17 @@ public static partial class WhatsAppEndpoints
                     await update.ExecuteNonQueryAsync(cancellationToken);
                 }
 
+                // Staff typed the order in, but the customer placed it on WhatsApp.
+                await using (var source = EndpointHelpers.Sql(conn, tx, """
+                    update public.sales_orders set channel = 'whatsapp'
+                    where id = @order_id and organization_id = @org_id and channel = 'staff'
+                    """))
+                {
+                    source.Parameters.AddWithValue("order_id", request.SalesOrderId);
+                    source.Parameters.AddWithValue("org_id", orgId);
+                    await source.ExecuteNonQueryAsync(cancellationToken);
+                }
+
                 await tx.CommitAsync(cancellationToken);
             }
 

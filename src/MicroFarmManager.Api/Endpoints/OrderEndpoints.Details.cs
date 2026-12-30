@@ -1,0 +1,146 @@
+using System.Text.Json;
+using MicroFarmManager.Infrastructure.Persistence;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>What the order page shows besides the order and its lines: photos, who carries it and what happened to it.</summary>
+public static partial class OrderEndpoints
+{
+    private sealed record OrderExtras(
+        string Channel,
+        string? ExternalOrderName,
+        string Step,
+        DateTimeOffset? PayBy,
+        bool NeverPaid,
+        string? DriverName,
+        IReadOnlyDictionary<Guid, string> Photos,
+        IReadOnlyList<DeliveryProofResponse> Proofs,
+        IReadOnlyList<OrderEventResponse> History);
+
+    private static async Task<OrderExtras> LoadExtrasAsync(
+        NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand($"""
+            select {OrderChannels.ChannelSql}, imp.external_order_name, {StepSql}, so.pay_by,
+                   so.status = 'cancelled' and so.unpaid_cancelled_at is not null,
+                   (select coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1))
+                    from auth.users u
+                    left join public.organization_memberships m on m.user_id = u.id and m.organization_id = so.organization_id
+                    where u.id = so.assigned_driver_user_id)
+            from public.sales_orders so
+            {OrderChannels.ImportJoin}
+            where so.id = @id and so.organization_id = @org_id;
+
+            select distinct on (p.id) p.id, i.public_url
+            from public.sales_order_lines l
+            join public.products p on p.id = l.product_id and p.organization_id = l.organization_id
+            join public.product_group_images i on i.group_id = p.group_id and i.organization_id = p.organization_id
+            where l.sales_order_id = @id and l.organization_id = @org_id
+            order by p.id, private.size_photo_rank(i.option_position, i.option_values, p.option1, p.option2, p.option3), i.sort_order;
+
+            select proof_type, storage_path, recipient_name, notes, captured_at
+            from public.delivery_proofs
+            where sales_order_id = @id and organization_id = @org_id
+            order by captured_at;
+
+            select e.id, e.kind, e.from_status::text, e.to_status::text, e.detail::text, e.created_at,
+                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1))
+            from public.sales_order_events e
+            left join auth.users u on u.id = e.actor_user_id
+            left join public.organization_memberships m on m.user_id = u.id and m.organization_id = e.organization_id
+            where e.sales_order_id = @id and e.organization_id = @org_id
+            order by e.id desc
+            limit {MaxOrderEvents};
+            """);
+        command.Parameters.AddTyped("id", NpgsqlDbType.Uuid, orderId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        var extras = new OrderExtras(
+            reader.GetString(0),
+            Text(reader, 1),
+            reader.GetString(2),
+            reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3),
+            reader.GetBoolean(4),
+            Text(reader, 5),
+            new Dictionary<Guid, string>(),
+            [],
+            []);
+
+        var photos = new Dictionary<Guid, string>();
+        await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            photos[reader.GetGuid(0)] = reader.GetString(1);
+        }
+
+        var proofs = new List<DeliveryProofResponse>();
+        await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            proofs.Add(new DeliveryProofResponse(
+                reader.GetString(0), reader.GetString(1), Text(reader, 2), Text(reader, 3), reader.GetFieldValue<DateTimeOffset>(4)));
+        }
+
+        var history = new List<OrderEventResponse>();
+        await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            using var detail = JsonDocument.Parse(reader.GetString(4));
+            history.Add(new OrderEventResponse(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                Text(reader, 2),
+                Text(reader, 3),
+                detail.RootElement.Clone(),
+                reader.GetFieldValue<DateTimeOffset>(5),
+                Text(reader, 6)));
+        }
+
+        return extras with { Photos = photos, Proofs = proofs, History = history };
+    }
+
+    private const int MaxOrderEvents = 200;
+
+    private static string? Text(NpgsqlDataReader reader, int at) => reader.IsDBNull(at) ? null : reader.GetString(at);
+
+    /// <summary>What this person may do with a brand's order now, so the page only shows buttons that work.</summary>
+    private static OrderActions ActionsFor(SalesOrderRecord order, OrderExtras extras, bool canEdit, bool canFulfill)
+    {
+        var step = extras.Step;
+        var open = order.Status is not (SalesOrderStatus.Delivered or SalesOrderStatus.Cancelled);
+        var isBox = order.SubscriptionDeliveryPurchaseId is not null;
+        SalesOrderStatus? next = step switch
+        {
+            OrderSteps.ToConfirm when canEdit => SalesOrderStatus.Confirmed,
+            OrderSteps.ToPack when canFulfill => SalesOrderStatus.Packed,
+            OrderSteps.Packed when canFulfill => SalesOrderStatus.OutForDelivery,
+            OrderSteps.Sent when canFulfill => SalesOrderStatus.Delivered,
+            _ => null,
+        };
+        var back = canFulfill && !isBox && step != OrderSteps.Plan
+            ? StepBefore(order.Status, extras.History.FirstOrDefault(e => e is { Kind: "moved", ToStatus: "delivered" })?.FromStatus)
+            : null;
+        return new OrderActions(
+            NextStatus: next is { } to ? PgEnum.Label(to) : null,
+            BackStatus: back is { } earlier ? PgEnum.Label(earlier) : null,
+            // An unpaid app order cancels itself, and cancelling it now could cross with the customer's payment.
+            CanCancel: canEdit && open && !(step == OrderSteps.WaitingForPayment && order.PaymentStatus == OrderPaymentStatus.Pending && extras.PayBy is not null),
+            CanEdit: canEdit && open);
+    }
+}
+
+/// <param name="NextStatus">The status to send to <c>/status</c> for the next step; null when there is none or it isn't theirs to do.</param>
+/// <param name="BackStatus">Where <c>/back</c> would put the order; null when it can't go back.</param>
+/// <param name="CanEdit">May change the address, the date, the notes and the courier.</param>
+public sealed record OrderActions(string? NextStatus, string? BackStatus, bool CanCancel, bool CanEdit);
+
+/// <param name="Kind">placed, moved, cancelled, came_back, paid or changed.</param>
+/// <param name="Detail">
+/// The rest: <c>reason</c> or <c>not_paid_in_time</c> for cancelled, <c>courier</c> and <c>tracking_number</c> when sent,
+/// <c>amount</c>, <c>currency</c>, <c>method</c>, <c>gateway</c> and <c>test</c> for paid, <c>fields</c> and dates for changed.
+/// </param>
+/// <param name="By">The staff member who did it; null when the customer, an import or the system did.</param>
+public sealed record OrderEventResponse(
+    long Id, string Kind, string? FromStatus, string? ToStatus, JsonElement Detail, DateTimeOffset At, string? By);

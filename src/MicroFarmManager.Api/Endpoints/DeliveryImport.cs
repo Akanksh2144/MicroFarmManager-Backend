@@ -452,7 +452,7 @@ public static partial class DeliveryImport
                         delivery_address_line1, delivery_city, delivery_postal_code, delivery_country,
                         delivery_instructions, delivery_latitude, delivery_longitude,
                         delivery_geocoded_address, delivery_geocode_partial, internal_notes,
-                        assigned_driver_user_id)
+                        assigned_driver_user_id, channel)
                     values (
                         @id, @org_id, @facility_id, @customer_id, @order_number,
                         'packed'::public.sales_order_status,
@@ -460,7 +460,7 @@ public static partial class DeliveryImport
                         0, 0, 0, 0,
                         @name, @phone, @email,
                         @line1, @city, @postal, @country,
-                        @pack, @lat, @lng, @geocoded, false, @notes, @driver)
+                        @pack, @lat, @lng, @geocoded, false, @notes, @driver, 'spreadsheet')
                     """);
                 insert.Parameters.AddWithValue("id", orderId);
                 insert.Parameters.AddWithValue("org_id", orgId);

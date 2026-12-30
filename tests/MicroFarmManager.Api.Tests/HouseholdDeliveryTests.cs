@@ -126,6 +126,25 @@ public sealed class HouseholdDeliveryTests
     }
 
     [Fact]
+    public void FurtherThanTheLastDistanceCostsWhatTheLastOneDoes()
+    {
+        var origin = new HouseholdDeliveryPricing.Origin(12.97, 77.59);
+        var profile = new HouseholdDeliveryPricing.Profile(
+            null,
+            null,
+            [
+                new HouseholdDeliveryPricing.Rate(
+                    "Bands", "distance_bands", null, [new HouseholdDeliveryPricing.Band(0, 5, 40), new HouseholdDeliveryPricing.Band(5, 10, 70)]),
+            ]);
+
+        var far = HouseholdDeliveryPricing.Resolve(profile, origin, 13.33, 77.59, 0);
+        Assert.InRange(far.DistanceKm!.Value, 39, 41);
+        Assert.Equal(70, far.AppliedFee);
+        Assert.Equal(70, HouseholdDeliveryPricing.Resolve(profile, origin, 13.03, 77.59, 0).AppliedFee);
+        Assert.Equal(40, HouseholdDeliveryPricing.Resolve(profile, origin, 12.98, 77.59, 0).AppliedFee);
+    }
+
+    [Fact]
     public void ResolveMatchesDistanceBand()
     {
         var origin = new HouseholdDeliveryPricing.Origin(12.97, 77.59);

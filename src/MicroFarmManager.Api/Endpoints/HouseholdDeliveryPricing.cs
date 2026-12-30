@@ -89,13 +89,11 @@ public static class HouseholdDeliveryPricing
 
             if (distanceKm is { } km)
             {
-                var band = rate.Bands.FirstOrDefault(b =>
-                    km >= b.FromKm && (b.ToKm is null || km < b.ToKm));
-                if (band is not null)
-                {
-                    candidates.Add((rate.Name, band.Fee));
-                }
-
+                // Further out than the last distance costs what the last one costs, not nothing.
+                var band = rate.Bands.FirstOrDefault(b => km >= b.FromKm && (b.ToKm is null || km < b.ToKm))
+                    ?? rate.Bands.Where(b => km >= b.FromKm).MaxBy(b => b.FromKm)
+                    ?? rate.Bands.MinBy(b => b.FromKm)!;
+                candidates.Add((rate.Name, band.Fee));
                 continue;
             }
 

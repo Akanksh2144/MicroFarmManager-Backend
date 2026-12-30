@@ -361,6 +361,19 @@ public sealed class SalesOrderRecord
 
     public string? AppScope { get; set; }
 
+    /// <summary>Where the order came from. The database fills it in when it is null on insert.</summary>
+    public string? Channel { get; set; }
+
+    public string? PaymentMethod { get; set; }
+
+    public string? CourierName { get; set; }
+
+    public string? TrackingNumber { get; set; }
+
+    public string? TrackingUrl { get; set; }
+
+    public string? CancelReason { get; set; }
+
     public string? SubscriptionDeliverySource { get; set; }
 
     public Guid? SubscriptionDeliveryPurchaseId { get; set; }

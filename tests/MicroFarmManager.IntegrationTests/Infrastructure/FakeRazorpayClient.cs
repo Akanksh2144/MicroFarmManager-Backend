@@ -14,6 +14,7 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     private readonly ConcurrentDictionary<string, List<RazorpayPayment>> _orderPayments = new();
     private readonly ConcurrentDictionary<string, TimeSpan> _orderDelays = new();
     private readonly ConcurrentDictionary<string, string> _receipts = new();
+    private readonly ConcurrentDictionary<string, bool> _unreachable = new();
     private int _failCreates;
 
     private static string NewId() => Guid.NewGuid().ToString("N")[..14];
@@ -66,6 +67,17 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     }
 
     public void FailNextOrder() => _failCreates++;
+
+    /// <summary>Razorpay stops answering questions about orders for this key.</summary>
+    public void GoAway(string keyId) => _unreachable[keyId] = true;
+
+    /// <summary>An order in the same Razorpay account that this app didn't save: another shop's, or one still on its way.</summary>
+    public string AddOrder(decimal amount, string? receipt = null, Guid? ourOrderId = null)
+    {
+        var order = new RazorpayOrder($"order_{NewId()}", amount, amount, "INR", "paid", receipt, ourOrderId);
+        _orders[order.Id] = order;
+        return order.Id;
+    }
 
     public Task VerifyKeysAsync(RazorpayCredentials credentials, CancellationToken cancellationToken) =>
         credentials.KeySecret == ValidSecret
@@ -127,7 +139,8 @@ public sealed class FakeRazorpayClient : IRazorpayClient
             return prior;
         }
 
-        var order = new RazorpayOrder($"order_{NewId()}", amount, 0, currency, "created");
+        var order = new RazorpayOrder(
+            $"order_{NewId()}", amount, 0, currency, "created", receipt, Guid.TryParse(notes.GetValueOrDefault("order_id"), out var ours) ? ours : null);
         _orders[order.Id] = order;
         _receipts[receiptKey] = order.Id;
         return order;
@@ -136,7 +149,11 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     public Task<RazorpayOrder> GetOrderAsync(RazorpayCredentials credentials, string orderId, CancellationToken cancellationToken)
     {
         Verify(credentials);
-        return Task.FromResult(_orders[orderId]);
+        return _unreachable.ContainsKey(credentials.KeyId)
+            ? throw new RazorpayApiException("Razorpay could not be reached. Try again in a moment.")
+            : _orders.TryGetValue(orderId, out var order)
+                ? Task.FromResult(order)
+                : throw new RazorpayApiException("Razorpay: The id provided does not exist", System.Net.HttpStatusCode.BadRequest);
     }
 
     public Task<IReadOnlyList<RazorpayPayment>> GetOrderPaymentsAsync(RazorpayCredentials credentials, string orderId, CancellationToken cancellationToken)

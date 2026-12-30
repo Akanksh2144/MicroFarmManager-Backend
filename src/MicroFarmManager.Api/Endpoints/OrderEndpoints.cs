@@ -208,6 +208,8 @@ public static partial class OrderEndpoints
             Guid id,
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] IPermissionChecker permissions,
             CancellationToken cancellationToken) =>
         {
             var found = await db.SalesOrders
@@ -231,31 +233,25 @@ public static partial class OrderEndpoints
                 return Results.NotFound();
             }
 
-            var channel = (await OrderChannels.LoadAsync(db, [id], cancellationToken).ConfigureAwait(false)).GetValueOrDefault(id);
-            var proofs = await db.Database.SqlQueryRaw<DeliveryProofRow>(
-                $"""
-                {CallerClaimInterceptor.ReadOnlyTag}
-                select proof_type as "ProofType", storage_path as "StoragePath", recipient_name as "RecipientName",
-                       notes as "Notes", captured_at as "CapturedAt"
-                from public.delivery_proofs
-                where sales_order_id = @order_id and organization_id = @org_id
-                order by captured_at
-                """,
-                new NpgsqlParameter("order_id", id),
-                new NpgsqlParameter("org_id", found.Order.OrganizationId))
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            return Results.Ok(OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines, found.Counted) with
+            var extras = await LoadExtrasAsync(dataSource, found.Order.OrganizationId, id, cancellationToken).ConfigureAwait(false);
+            var isBrand = !await permissions.IsModuleEnabledAsync(Modules.Farm, cancellationToken).ConfigureAwait(false);
+            var canEdit = await permissions.HasPermissionAsync("orders:edit", cancellationToken).ConfigureAwait(false);
+            var canFulfill = await permissions.HasPermissionAsync("orders:fulfill", cancellationToken).ConfigureAwait(false);
+            var response = OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines, found.Counted);
+            return Results.Ok(response with
             {
-                Channel = channel?.Channel ?? OrderChannels.Farm,
-                ExternalOrderName = channel?.ExternalOrderName,
-                Proofs = proofs.Select(proof => new DeliveryProofResponse(
-                    proof.ProofType,
-                    proof.StoragePath,
-                    proof.RecipientName,
-                    proof.Notes,
-                    proof.CapturedAt)).ToList(),
+                Channel = extras.Channel,
+                ExternalOrderName = extras.ExternalOrderName,
+                Proofs = extras.Proofs,
+                Lines = response.Lines
+                    .Select(line => line with { ImageUrl = line.ProductId is { } product ? extras.Photos.GetValueOrDefault(product) : null })
+                    .ToList(),
+                Step = extras.Step,
+                PayBy = extras.PayBy,
+                NeverPaid = extras.NeverPaid,
+                DriverName = extras.DriverName,
+                History = extras.History,
+                Actions = isBrand ? ActionsFor(found.Order, extras, canEdit, canFulfill) : null,
             });
         })
         .WithName("GetOrder")
@@ -270,6 +266,7 @@ public static partial class OrderEndpoints
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
             [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             if (request.CustomerId == Guid.Empty)
@@ -475,6 +472,7 @@ public static partial class OrderEndpoints
                 DeliveryInstructions = request.DeliveryInstructions ?? (site is null ? customer.DeliveryInstructions : site.Instructions),
                 CustomerNotes = request.CustomerNotes?.Trim(),
                 InternalNotes = request.InternalNotes?.Trim(),
+                Channel = OrderSources.Staff,
                 UpdatedByUserId = userId != Guid.Empty ? userId : null,
             };
 
@@ -492,6 +490,8 @@ public static partial class OrderEndpoints
 
             async Task<IResult> CreatedAsync()
             {
+                PublishOrder(realtime, orgId, OrderCreated, order.Id, order.FacilityId);
+
                 // The order kept its stock as it was saved, so the lines are read back to say what it got.
                 var counted = await CountedProductsAsync(db, order.Id, cancellationToken).ConfigureAwait(false);
                 var saved = counted.Count == 0
@@ -539,6 +539,7 @@ public static partial class OrderEndpoints
             ClaimsPrincipal user,
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             var order = await db.SalesOrders
@@ -577,6 +578,9 @@ public static partial class OrderEndpoints
             if (request.DeliveryInstructions is not null) order.DeliveryInstructions = request.DeliveryInstructions.Trim();
             if (request.CustomerNotes is not null) order.CustomerNotes = request.CustomerNotes.Trim();
             if (request.InternalNotes is not null) order.InternalNotes = request.InternalNotes.Trim();
+            if (request.CourierName is not null) order.CourierName = EndpointHelpers.TrimOrNull(request.CourierName);
+            if (request.TrackingNumber is not null) order.TrackingNumber = EndpointHelpers.TrimOrNull(request.TrackingNumber);
+            if (request.TrackingUrl is not null) order.TrackingUrl = EndpointHelpers.TrimOrNull(request.TrackingUrl);
 
             if (Guid.TryParse(user.FindFirstValue("sub"), out var userId) && userId != Guid.Empty)
             {
@@ -584,7 +588,13 @@ public static partial class OrderEndpoints
             }
 
             var saved = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
-            return saved is Ok ? await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false) : saved;
+            if (saved is not Ok)
+            {
+                return saved;
+            }
+
+            PublishOrder(realtime, order.OrganizationId, OrderUpdated, id, order.FacilityId);
+            return await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false);
         })
         .WithName("UpdateOrder")
         .RequirePermission("orders:edit");
@@ -666,6 +676,7 @@ public static partial class OrderEndpoints
             [FromServices] IInteraktWhatsApp whatsApp,
             [FromServices] IEmailSender email,
             [FromServices] ILoggerFactory logs,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             if (OrganizationAuthorization.CallerId(user) is not { } userId)
@@ -709,7 +720,25 @@ public static partial class OrderEndpoints
 
             if (targetStatus == SalesOrderStatus.Cancelled)
             {
-                return await CancelViaDatabaseAsync(db, dataSource, tenant.FarmId.Value, userId, id, request.Reason, cancellationToken).ConfigureAwait(false);
+                return await CancelViaDatabaseAsync(
+                    db, dataSource, realtime, tenant.FarmId.Value, order.FacilityId, userId, id, request.Reason, itemsCameBack: false, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            // The customer may be paying right now. If they do, it confirms itself; if not, it lets its items go.
+            if (!grows && order is { Status: SalesOrderStatus.Draft, AppScope: not null })
+            {
+                return Results.Problem(
+                    title: "Waiting for payment",
+                    detail: "The customer hasn't paid for this order yet. It moves on by itself when they do.",
+                    statusCode: StatusCodes.Status409Conflict,
+                    extensions: new Dictionary<string, object?> { ["code"] = "waiting_for_payment" });
+            }
+
+            var sending = targetStatus == SalesOrderStatus.OutForDelivery;
+            if (sending && InvalidCourier(request.CourierName, request.TrackingNumber, request.TrackingUrl) is { } invalidCourier)
+            {
+                return invalidCourier;
             }
 
             if (targetStatus == SalesOrderStatus.Delivered)
@@ -725,6 +754,7 @@ public static partial class OrderEndpoints
                 await MgmDeliveredWhatsApp.TryNotifyAsync(
                     whatsApp, email, dataSource, orgId, id, logs.CreateLogger("MgmDeliveredWhatsApp"), cancellationToken)
                     .ConfigureAwait(false);
+                PublishOrder(realtime, orgId, OrderUpdated, id, order.FacilityId);
                 return await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false);
             }
 
@@ -754,22 +784,27 @@ public static partial class OrderEndpoints
 
             var currentStatus = order.Status;
             var now = DateTimeOffset.UtcNow;
+            var (courier, trackingNumber, trackingUrl) = (
+                EndpointHelpers.TrimOrNull(request.CourierName),
+                EndpointHelpers.TrimOrNull(request.TrackingNumber),
+                EndpointHelpers.TrimOrNull(request.TrackingUrl));
             var updated = await db.SalesOrders
                 .Where(o => o.Id == id && o.Status == currentStatus)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(o => o.Status, targetStatus)
+                    .SetProperty(o => o.CourierName, o => sending ? courier : o.CourierName)
+                    .SetProperty(o => o.TrackingNumber, o => sending ? trackingNumber : o.TrackingNumber)
+                    .SetProperty(o => o.TrackingUrl, o => sending ? trackingUrl : o.TrackingUrl)
                     .SetProperty(o => o.UpdatedByUserId, (Guid?)userId)
                     .SetProperty(o => o.UpdatedAt, now), cancellationToken)
                 .ConfigureAwait(false);
 
             if (updated == 0)
             {
-                return Results.Problem(
-                    title: "Order changed",
-                    detail: "The order status changed while this request was in flight. Reload and try again.",
-                    statusCode: StatusCodes.Status409Conflict);
+                return OrderChanged();
             }
 
+            PublishOrder(realtime, order.OrganizationId, OrderUpdated, id, order.FacilityId);
             return await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false);
         })
         .WithName("UpdateOrderStatus")
@@ -784,6 +819,7 @@ public static partial class OrderEndpoints
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
+            [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
             if (OrganizationAuthorization.CallerId(user) is not { } userId)
@@ -801,7 +837,9 @@ public static partial class OrderEndpoints
                 return Results.NotFound();
             }
 
-            return await CancelViaDatabaseAsync(db, dataSource, tenant.FarmId.Value, userId, id, request?.Reason, cancellationToken).ConfigureAwait(false);
+            return await CancelViaDatabaseAsync(
+                db, dataSource, realtime, tenant.FarmId.Value, facilityId.Value, userId, id, request?.Reason, request?.ItemsCameBack is true, cancellationToken)
+                .ConfigureAwait(false);
         })
         .WithName("CancelOrder")
         .RequirePermission("orders:edit")
@@ -809,26 +847,40 @@ public static partial class OrderEndpoints
 
         MapHistoryRoutes(group);
 
+        group.MapGet("/list", ListForBrandAsync).WithName("ListOrdersForBrand").RequirePermission("orders:view");
+        group.MapPost("/{id:guid}/back", BackAsync).WithName("MoveOrderBack").RequirePermission("orders:fulfill").WithIdempotency();
+
         return app;
     }
 
     /// <summary>
     /// cancel_sales_order releases every open reservation, deletes the
-    /// allocations and cancels the order in one locked transaction.
+    /// allocations and cancels the order in one locked transaction. An order that was
+    /// sent and came back puts its counted items on the shelf first.
     /// </summary>
     private static async Task<IResult> CancelViaDatabaseAsync(
         MicroFarmDbContext db,
         NpgsqlDataSource dataSource,
+        IRealtimeEventService realtime,
         Guid orgId,
+        Guid facilityId,
         Guid userId,
         Guid orderId,
         string? reason,
+        bool itemsCameBack,
         CancellationToken cancellationToken)
     {
+        if (InvalidCancelReason(reason) is { } invalid)
+        {
+            return invalid;
+        }
+
         var result = await EndpointHelpers.CallFunctionAsync(
             dataSource,
             userId,
-            "select public.cancel_sales_order(@org_id, @order_id, @reason)",
+            itemsCameBack
+                ? "select private.cancel_returned_order(@org_id, @order_id, @reason)"
+                : "select public.cancel_sales_order(@org_id, @order_id, @reason)",
             p =>
             {
                 p.AddWithValue("org_id", orgId);
@@ -838,7 +890,13 @@ public static partial class OrderEndpoints
             _ => Results.Ok(),
             cancellationToken).ConfigureAwait(false);
 
-        return result is Ok ? await OrderSummaryAsync(db, orderId, cancellationToken).ConfigureAwait(false) : result;
+        if (result is not Ok)
+        {
+            return result;
+        }
+
+        PublishOrder(realtime, orgId, OrderUpdated, orderId, facilityId);
+        return await OrderSummaryAsync(db, orderId, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1130,7 +1188,7 @@ public static partial class OrderEndpoints
             return EndpointHelpers.Invalid(nameof(request.DeliveryEmail), "Enter a valid email address.");
         }
 
-        return null;
+        return InvalidCourier(request.CourierName, request.TrackingNumber, request.TrackingUrl);
     }
 
     /// <summary>
@@ -1383,12 +1441,21 @@ public sealed record UpdateOrderRequest
     public string? DeliveryInstructions { get; init; }
     public string? CustomerNotes { get; init; }
     public string? InternalNotes { get; init; }
+    /// <summary>Who carries it. Blank empties it, null leaves it, as with the other fields.</summary>
+    public string? CourierName { get; init; }
+    public string? TrackingNumber { get; init; }
+    public string? TrackingUrl { get; init; }
 }
 
 public sealed record UpdateOrderStatusRequest
 {
     public string Status { get; init; } = string.Empty;
     public string? Reason { get; init; }
+
+    /// <summary>For "out_for_delivery": the courier taking it. Leave all three out when it's the brand's own person.</summary>
+    public string? CourierName { get; init; }
+    public string? TrackingNumber { get; init; }
+    public string? TrackingUrl { get; init; }
 
     /// <summary>
     /// For "packed" when the order is short: staff have the items in their hand, so they are added to the
@@ -1400,6 +1467,9 @@ public sealed record UpdateOrderStatusRequest
 public sealed record CancelOrderRequest
 {
     public string? Reason { get; init; }
+
+    /// <summary>For an order that was sent: its items are back, so they go into stock again.</summary>
+    public bool ItemsCameBack { get; init; }
 }
 
 /// <param name="LineCount">Product lines; a delivery fee line is not counted.</param>
@@ -1494,6 +1564,9 @@ public sealed record OrderLineResponse(
     /// <summary>How many the order still waits for. Always 0 for an uncounted size and a closed or draft order.</summary>
     public int UnitsShort { get; init; }
 
+    /// <summary>The size's photo; null when it has none, and in the answer to a new order.</summary>
+    public string? ImageUrl { get; init; }
+
     public static OrderLineResponse From(SalesOrderLineRecord record) => new(
         record.Id,
         record.LineNumber,
@@ -1563,6 +1636,38 @@ public sealed record OrderDetailResponse(
     /// <summary>Photos and signatures captured at the door. Empty until a driver records one.</summary>
     public IReadOnlyList<DeliveryProofResponse> Proofs { get; init; } = [];
 
+    /// <summary>Where it came from: app, shiso, shopify, woocommerce, whatsapp, spreadsheet, subscription, staff, pos, web_store or instagram.</summary>
+    public string? Source { get; init; }
+
+    /// <summary>How the customer chose to pay: online, cod, link, by_hand or later. Null when nobody said.</summary>
+    public string? PaymentMethod { get; init; }
+
+    public string? CourierName { get; init; }
+
+    public string? TrackingNumber { get; init; }
+
+    public string? TrackingUrl { get; init; }
+
+    public string? CancelReason { get; init; }
+
+    /// <summary>waiting_for_payment, to_confirm, to_pack, packed, sent, delivered, cancelled or plan. Only on the order's own page.</summary>
+    public string? Step { get; init; }
+
+    /// <summary>When an unpaid app order cancels itself.</summary>
+    public DateTimeOffset? PayBy { get; init; }
+
+    /// <summary>It was cancelled because nobody paid for it in time.</summary>
+    public bool NeverPaid { get; init; }
+
+    /// <summary>The brand's own person who takes it.</summary>
+    public string? DriverName { get; init; }
+
+    /// <summary>What happened to it, newest first.</summary>
+    public IReadOnlyList<OrderEventResponse> History { get; init; } = [];
+
+    /// <summary>What this person may do with it now. Null for farms, which keep their own steps.</summary>
+    public OrderActions? Actions { get; init; }
+
     public static OrderDetailResponse From(
         SalesOrderRecord record,
         string customerName,
@@ -1609,7 +1714,15 @@ public sealed record OrderDetailResponse(
         }).ToList(),
         record.CreatedAt,
         record.UpdatedAt,
-        record.CustomerLocationId);
+        record.CustomerLocationId)
+    {
+        Source = record.Channel,
+        PaymentMethod = record.PaymentMethod,
+        CourierName = record.CourierName,
+        TrackingNumber = record.TrackingNumber,
+        TrackingUrl = record.TrackingUrl,
+        CancelReason = record.CancelReason,
+    };
 }
 
 public sealed record DeliveryProofResponse(
@@ -1618,16 +1731,3 @@ public sealed record DeliveryProofResponse(
     string? RecipientName,
     string? Notes,
     DateTimeOffset CapturedAt);
-
-public sealed class DeliveryProofRow
-{
-    public string ProofType { get; set; } = string.Empty;
-
-    public string StoragePath { get; set; } = string.Empty;
-
-    public string? RecipientName { get; set; }
-
-    public string? Notes { get; set; }
-
-    public DateTimeOffset CapturedAt { get; set; }
-}

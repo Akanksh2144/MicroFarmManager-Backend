@@ -1313,6 +1313,13 @@ public static partial class AppCheckoutEndpoints
                     }
 
                     await LockAsync(conn, tx, $"app_customer:{userId}:{farm.Id}", cancellationToken);
+                    if (basket.Coupon is { } wanted
+                        && await StorefrontCouponPricing.HoldLimitedAsync(
+                            conn, tx, farm.Id, userId, wanted, replacesUnpaid: keepsItems, cancellationToken) is { } usedUp)
+                    {
+                        return usedUp;
+                    }
+
                     var customerId = await EnsureCustomerAsync(conn, tx, userId, person, farm, address, cancellationToken);
                     orderId = Guid.NewGuid();
                     await InsertOrderAsync(conn, tx, orderId, customerId, userId, person, farm, address, intent, basket, clientRequestId, cancellationToken);
@@ -1834,7 +1841,7 @@ public static partial class AppCheckoutEndpoints
                         delivery_recipient_name, delivery_phone, delivery_email,
                         delivery_address_line1, delivery_address_line2, delivery_city, delivery_postal_code, delivery_country,
                         delivery_instructions, delivery_latitude, delivery_longitude,
-                        consumer_user_id, app_scope, client_request_id, internal_notes, updated_by_user_id, pay_by)
+                        consumer_user_id, app_scope, client_request_id, internal_notes, updated_by_user_id, channel, payment_method, pay_by)
                     values (
                         @id, @org_id, @facility_id, @customer_id, @order_number,
                         @status::public.sales_order_status, @payment_status::public.order_payment_status,
@@ -1843,7 +1850,7 @@ public static partial class AppCheckoutEndpoints
                         @recipient, @phone, @email,
                         @line1, @line2, @city, @postal, 'IN',
                         @instructions, @lat, @lng,
-                        @user_id, @scope, @request_id, @notes, @user_id,
+                        @user_id, @scope, @request_id, @notes, @user_id, @channel, @method,
                         case when @keeps_items and 'farm' not in (select private.organization_module_codes(@org_id))
                              then now() + interval '15 minutes' end)
                     """);
@@ -1877,6 +1884,8 @@ public static partial class AppCheckoutEndpoints
                 insert.Parameters.AddTyped("lng", NpgsqlDbType.Numeric, address.Longitude);
                 insert.Parameters.AddWithValue("user_id", userId);
                 insert.Parameters.AddWithValue("scope", intent.Scope);
+                insert.Parameters.AddWithValue("channel", intent.Scope == "shiso" ? OrderSources.Shiso : OrderSources.App);
+                insert.Parameters.AddWithValue("method", intent.Method == "online" ? "online" : "cod");
                 insert.Parameters.AddWithValue("request_id", clientRequestId);
                 insert.Parameters.AddWithValue("notes", notes);
                 await insert.ExecuteNonQueryAsync(cancellationToken);

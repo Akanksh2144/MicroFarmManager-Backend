@@ -395,16 +395,17 @@ public sealed partial class StorefrontOrderImporter(
                         subtotal_amount, discount_amount, tax_amount, total_amount,
                         delivery_recipient_name, delivery_phone, delivery_email,
                         delivery_address_line1, delivery_address_line2, delivery_city, delivery_state_province,
-                        delivery_postal_code, delivery_country, customer_notes, internal_notes)
+                        delivery_postal_code, delivery_country, customer_notes, internal_notes, channel)
                     values (
                         @id, @org_id, @facility_id, @customer_id, @order_number,
                         @status::public.sales_order_status, @payment_status::public.order_payment_status,
                         @today, @today + 1, @currency,
                         @subtotal, @discount, @tax, @total,
                         @recipient, @phone, @email,
-                        @line1, @line2, @city, @province, @postal, @country, @note, @internal_note)
+                        @line1, @line2, @city, @province, @postal, @country, @note, @internal_note, @channel)
                     """);
                 insert.Parameters.AddWithValue("id", salesOrderId);
+                insert.Parameters.AddWithValue("channel", connection.Provider);
                 insert.Parameters.AddWithValue("org_id", connection.OrganizationId);
                 insert.Parameters.AddWithValue("facility_id", connection.FacilityId);
                 insert.Parameters.AddWithValue("customer_id", customerId);

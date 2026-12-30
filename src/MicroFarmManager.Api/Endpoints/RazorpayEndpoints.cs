@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -22,6 +23,9 @@ namespace MicroFarmManager.Api.Endpoints;
 public static partial class RazorpayEndpoints
 {
     public const string CredentialType = "razorpay_keys";
+    /// <summary>How long after a payment our own record of it can still be on its way.</summary>
+    private static readonly TimeSpan EarlyFor = TimeSpan.FromHours(1);
+
     public static readonly string[] WebhookEvents =
     [
         "payment_link.paid",
@@ -238,6 +242,7 @@ public static partial class RazorpayEndpoints
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
             [FromServices] IRealtimeEventService realtime,
+            [FromServices] IRazorpayClient razorpay,
             [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
@@ -341,7 +346,10 @@ public static partial class RazorpayEndpoints
 
             if (awaitLink)
             {
-                return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+                // Razorpay turns a webhook off when it keeps failing, so only ask for another try when it can help.
+                return await MayBeOursAsync(dataSource, secrets, razorpay, connection.OrganizationId, eventType, payload, cancellationToken)
+                    ? Results.StatusCode(StatusCodes.Status503ServiceUnavailable)
+                    : Results.Ok();
             }
 
             if (outcome is not null && orderId is { } id)
@@ -445,6 +453,61 @@ public static partial class RazorpayEndpoints
         var outcome = await GatewayPayments.ApplyAsync(
             conn, tx, link, status, amountPaid, GatewayPayments.Captured(payment is null ? [] : [payment]), cancellationToken);
         return new(outcome, link.SalesOrderId, false);
+    }
+
+    /// <summary>
+    /// Whether a payment we have no record of could still be ours: the webhook can arrive before our order
+    /// is saved. A brand's Razorpay account also takes payments from its other shops and pages, and those
+    /// never will be. Our own payment links are the same: their hidden Razorpay order isn't one we made.
+    /// </summary>
+    private static async Task<bool> MayBeOursAsync(
+        NpgsqlDataSource dataSource,
+        SecretBox secrets,
+        IRazorpayClient razorpay,
+        Guid organizationId,
+        string eventType,
+        JsonElement payload,
+        CancellationToken cancellationToken)
+    {
+        if (payload.TryGetProperty("created_at", out var at) && at.ValueKind == JsonValueKind.Number && at.TryGetInt64(out var seconds)
+            && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - seconds > (long)EarlyFor.TotalSeconds)
+        {
+            return false;
+        }
+
+        try
+        {
+            var inner = payload.GetProperty("payload");
+            if (eventType.StartsWith("payment_link.", StringComparison.Ordinal))
+            {
+                return Entity(inner, "payment_link") is { } link
+                    && (!link.TryGetProperty("notes", out _) || RazorpayJson.OurOrderId(link) is not null);
+            }
+
+            if (Entity(inner, "order") is { } entity && entity.TryGetProperty("notes", out _))
+            {
+                return RazorpayJson.ParseOrder(entity).IsOurCheckout;
+            }
+
+            var id = Entity(inner, "order") is { } known
+                ? RazorpayJson.ParseOrder(known).Id
+                : Entity(inner, "payment") is { } payment ? RazorpayJson.ParsePayment(payment).OrderId : null;
+            if (id is null || await CredentialsAsync(dataSource, secrets, organizationId, cancellationToken) is not { } keys)
+            {
+                return false;
+            }
+
+            return (await razorpay.GetOrderAsync(keys.Credentials, id, cancellationToken)).IsOurCheckout;
+        }
+        catch (RazorpayApiException exception)
+        {
+            // Razorpay says it has no such order for this brand. Anything else means we couldn't ask.
+            return exception.Status is not (HttpStatusCode.BadRequest or HttpStatusCode.NotFound);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static JsonElement? Entity(JsonElement payload, string name) =>

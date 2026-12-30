@@ -185,6 +185,10 @@ public sealed class WhatsAppIntegrationTests(ApiFactory factory)
         Assert.Equal("confirmed", confirmed.Text("status"));
         Assert.False(confirmed.GetProperty("replySent").GetBoolean());
         Assert.Contains("24 hours", confirmed.Text("replyError"), StringComparison.Ordinal);
+
+        // Staff typed it in, but it came from WhatsApp. The older pages still call that the farm's own.
+        var saved = await farm.Client.GetExpectingOkAsync($"/api/v1/orders/{order.Id()}");
+        Assert.Equal(("whatsapp", "farm"), (saved.Text("source"), saved.Text("channel")));
     }
 
     private static string NewPhoneNumberId() => Random.Shared.NextInt64(100_000_000_000_000, 999_999_999_999_999).ToString();
