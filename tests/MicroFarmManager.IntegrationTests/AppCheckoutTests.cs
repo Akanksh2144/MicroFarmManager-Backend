@@ -49,6 +49,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         var shop = await ShopAsync("app-words", "shiso");
         static object Line(string text) => new { type = "paragraph", content = new[] { new { type = "text", text } } };
         static object Heading(string text) => new { type = "heading", attrs = new { level = 2 }, content = new[] { new { type = "text", text } } };
+        static object[] Photo(string name) => [new { publicUrl = $"https://cdn.example/{name}.jpg", storagePath = $"{name}.jpg" }];
         object Honey(string? version, bool shiso, string status = "on_sale", Guid? id = null) => new
         {
             name = "Forest honey",
@@ -56,6 +57,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             status,
             publishShiso = shiso,
             optionNames = new[] { "Pack size" },
+            images = Photo("honey"),
             descriptionBody = new { type = "doc", content = new[] { Line("Raw honey."), Heading("How to use") } },
             detailSections = new[] { new { title = "Storage", format = "paragraph", body = new { type = "doc", content = new[] { Line("Keep it dry.") } } } },
             sizes = new[] { new { id, options = new[] { "500 g" }, unitPrice = 299m } },
@@ -63,7 +65,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         var product = await shop.Farm.Client.PostExpectingAsync("/api/v1/product-groups", Honey(null, shiso: true), HttpStatusCode.Created);
         var plain = await shop.Farm.Client.PostExpectingAsync(
             "/api/v1/product-groups",
-            new { name = "Ghee", description = "From\nA2 milk", publishShiso = true, sizes = new[] { new { unitPrice = 700m, netAmount = 1m, netUnit = "l" } } },
+            new { name = "Ghee", description = "From\nA2 milk", publishShiso = true, images = Photo("ghee"), sizes = new[] { new { unitPrice = 700m, netAmount = 1m, netUnit = "l" } } },
             HttpStatusCode.Created);
         using var client = shop.Client;
         var path = $"/api/v1/app/{shop.Farm.OrganizationId}";
