@@ -339,10 +339,15 @@ public static partial class AppCheckoutEndpoints
                    private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, @today),
                    p.tax_rate_percent, p.sold_out or coalesce(stock.left_to_sell <= 0, false),
                    img.public_url, p.price_includes_tax, p.mrp, p.group_id, g.name,
-                   nullif(concat_ws(', ', p.option1, p.option2, p.option3), ''), p.net_amount, p.net_unit, p.pack_count
+                   nullif(concat_ws(', ', p.option1, p.option2, p.option3), ''), p.net_amount, p.net_unit, p.pack_count,
+                   earlier.price
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             left join ({LeftToSellSql}) stock on stock.product_id = p.id
+            left join lateral (
+                select private.lowest_price_before(p.id, private.offer_began_on(p.id, @today)) as price
+                where p.sale_price is not null
+            ) earlier on earlier.price > p.sale_price
             left join lateral (
                 select public_url
                 from public.product_group_images
@@ -381,7 +386,8 @@ public static partial class AppCheckoutEndpoints
                     reader.IsDBNull(11)
                         ? ProductAmounts.Label(
                             reader.IsDBNull(12) ? null : reader.GetDecimal(12), reader.IsDBNull(13) ? null : reader.GetString(13), reader.GetInt16(14))
-                        : reader.GetString(11)));
+                        : reader.GetString(11),
+                    reader.IsDBNull(15) ? null : reader.GetDecimal(15)));
             }
         }
 
@@ -3601,6 +3607,10 @@ public sealed record AppQuoteResponse(
 /// <param name="GroupId">The product this is a size of. Sizes of one product share it.</param>
 /// <param name="ProductName">The name without the size.</param>
 /// <param name="SizeLabel">What sets this size apart, such as "500 g" or "Blue, M". Null when nothing does.</param>
+/// <param name="PriceBefore">
+/// The price to show crossed out: the lowest of the 30 days before the offer that runs today. Null without
+/// an offer, or when that price wasn't higher.
+/// </param>
 public sealed record AppShopProduct(
     Guid Id,
     string Name,
@@ -3613,7 +3623,8 @@ public sealed record AppShopProduct(
     decimal? Mrp = null,
     Guid? GroupId = null,
     string? ProductName = null,
-    string? SizeLabel = null);
+    string? SizeLabel = null,
+    decimal? PriceBefore = null);
 
 /// <param name="Description">The words without formatting.</param>
 /// <param name="DescriptionBody">The same as a TipTap document. Null when the brand typed plain words.</param>

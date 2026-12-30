@@ -745,7 +745,7 @@ public static class ProductGroupEndpoints
     {
         var usage = withUsage
             ? """
-              private.lowest_price_before(p.id, coalesce(p.sale_starts_on, day.today), 30),
+              private.lowest_price_before(p.id, coalesce(private.offer_began_on(p.id, day.today), p.sale_starts_on, day.today), 30),
               (select count(distinct l.sales_order_id)::int
                from public.sales_order_lines l
                join public.sales_orders so on so.id = l.sales_order_id and so.organization_id = l.organization_id
