@@ -218,19 +218,14 @@ internal static class OrderChannels
         """;
 
     /// <summary>
-    /// The channel of an order aliased <c>so</c> with <see cref="ImportJoin"/> joined. App scope wins
-    /// before the number guess: Shiso stays Shiso, and a branded checkout is the Farm app. Orders
-    /// without a scope or a storefront link fall back to what their number says.
+    /// The channel of an order aliased <c>so</c> in the older words that the farm pages, the staff app and the
+    /// assistants use: which app, which shop, or the farm itself. <see cref="OrderSources"/> has the full list.
     /// No braces: EF reads them as format placeholders in raw SQL.
     /// </summary>
     public const string ChannelSql = """
         (case when so.app_scope = 'shiso' then 'shiso'
-              when so.app_scope = 'branded' then 'app'
-              when so.subscription_delivery_source = 'branded' then 'app'
-              when imp.provider in ('shopify', 'woocommerce') then imp.provider
-              when so.order_number ~ '^(h[0-9][0-9][0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'shiso'
-              when so.order_number ~ '^(shopify-|shpf-|s[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'shopify'
-              when so.order_number ~ '^(woo-|w[0-9][0-9][0-9][0-9]-[a-z0-9][a-z0-9][a-z0-9]$)' then 'woocommerce'
+              when so.app_scope = 'branded' or so.subscription_delivery_source = 'branded' then 'app'
+              when so.channel in ('shiso', 'app', 'shopify', 'woocommerce') then so.channel
               else 'farm' end)
         """;
 

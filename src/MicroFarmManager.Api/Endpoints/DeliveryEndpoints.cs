@@ -735,24 +735,31 @@ public static class DeliveryEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
-            await using var command = dataSource.CreateCommand("""
-                update public.sales_orders
-                set status = 'out_for_delivery',
-                    assigned_driver_user_id = coalesce(assigned_driver_user_id, @user_id),
-                    delivery_started_at = now(),
-                    updated_by_user_id = @user_id,
-                    updated_at = now()
-                where id = @id and organization_id = @org_id and status = 'packed'
-                """);
-            command.Parameters.AddWithValue("user_id", userId);
-            command.Parameters.AddWithValue("id", id);
-            command.Parameters.AddWithValue("org_id", orgId);
-            if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            // As the driver, so the order's history says who set off with it.
+            var started = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
             {
-                return Results.Problem(
-                    title: "Order changed",
-                    detail: "The order changed while this request was in flight. Reload and try again.",
-                    statusCode: StatusCodes.Status409Conflict);
+                await using var command = EndpointHelpers.Sql(connection, transaction, """
+                    update public.sales_orders
+                    set status = 'out_for_delivery',
+                        assigned_driver_user_id = coalesce(assigned_driver_user_id, @user_id),
+                        delivery_started_at = now(),
+                        updated_by_user_id = @user_id,
+                        updated_at = now()
+                    where id = @id and organization_id = @org_id and status = 'packed'
+                    """);
+                command.Parameters.AddWithValue("user_id", userId);
+                command.Parameters.AddWithValue("id", id);
+                command.Parameters.AddWithValue("org_id", orgId);
+                return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) > 0
+                    ? Results.NoContent()
+                    : Results.Problem(
+                        title: "Order changed",
+                        detail: "The order changed while this request was in flight. Reload and try again.",
+                        statusCode: StatusCodes.Status409Conflict);
+            }, cancellationToken).ConfigureAwait(false);
+            if (!EndpointHelpers.IsSuccess(started))
+            {
+                return started;
             }
 
             realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = "out_for_delivery" });

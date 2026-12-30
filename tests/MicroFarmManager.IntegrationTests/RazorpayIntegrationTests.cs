@@ -221,6 +221,55 @@ public sealed class RazorpayIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task PaymentsFromTheBrandsOtherShopsGetANormalReply()
+    {
+        var farm = await factory.CreateFarmAsync("rzp-foreign");
+        var (secret, connectionId) = await ConnectAsync(farm);
+        using var anonymous = factory.CreateClient();
+        Task<HttpStatusCode> SendAsync(string json) => PostWebhookAsync(anonymous, connectionId, json, $"evt_{Guid.NewGuid():N}", secret);
+
+        // Another shop's checkout, a payment page, and the hidden order behind one of our own payment links.
+        var ours = Guid.NewGuid();
+        var elsewhere = factory.Razorpay.AddOrder(500m, "shop-17");
+        var behindALink = factory.Razorpay.AddOrder(500m, "o1-1-abc", ours);
+        Assert.Equal(HttpStatusCode.OK, await SendAsync(CapturedEvent(elsewhere)));
+        Assert.Equal(HttpStatusCode.OK, await SendAsync(CapturedEvent(behindALink)));
+        Assert.Equal(HttpStatusCode.OK, await SendAsync(CapturedEvent("order_nobody_knows")));
+        Assert.Equal(HttpStatusCode.OK, await SendAsync(CapturedEvent(null)));
+        Assert.Equal(HttpStatusCode.OK, await SendAsync(
+            WebhookEvent("order.paid", "order", new { id = elsewhere, amount = 50000, receipt = "shop-17", notes = Array.Empty<string>() })));
+        Assert.Equal(HttpStatusCode.OK, await SendAsync(
+            WebhookEvent("payment_link.paid", "payment_link", new { id = "plink_theirs", status = "paid", notes = new { table = "4" } })));
+
+        // Ours, and its order isn't saved yet: Razorpay should try again, but not for ever.
+        var early = factory.Razorpay.AddOrder(500m, ours.ToString("N"), ours);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, await SendAsync(CapturedEvent(early)));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, await SendAsync(
+            WebhookEvent("order.paid", "order", new { id = early, receipt = ours.ToString("N"), notes = new { order_id = ours } })));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, await SendAsync(
+            WebhookEvent("payment_link.paid", "payment_link", new { id = "plink_early", status = "paid", notes = new { order_id = ours } })));
+        Assert.Equal(HttpStatusCode.OK, await SendAsync(CapturedEvent(early, DateTimeOffset.UtcNow.AddHours(-2))));
+
+        // When Razorpay can't say whose it is, it's asked again later.
+        factory.Razorpay.GoAway(await IntegrationDatabase.ScalarAsync<string>(
+            "select client_id from public.integration_connections where id = @id", connectionId));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, await SendAsync(CapturedEvent(elsewhere)));
+    }
+
+    private static string CapturedEvent(string? razorpayOrderId, DateTimeOffset? at = null) => WebhookEvent(
+        "payment.captured",
+        "payment",
+        new { id = "pay_" + Guid.NewGuid().ToString("N")[..14], amount = 50000, currency = "INR", status = "captured", order_id = razorpayOrderId },
+        at);
+
+    private static string WebhookEvent(string type, string name, object entity, DateTimeOffset? at = null) => JsonSerializer.Serialize(new
+    {
+        @event = type,
+        created_at = (at ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds(),
+        payload = new Dictionary<string, object> { [name] = new { entity } },
+    });
+
+    [IntegrationFact]
     public async Task PaymentLinksNeedRazorpayConnected()
     {
         var farm = await factory.CreateFarmAsync("rzp-none");

@@ -116,6 +116,8 @@ public sealed class WooCommerceIntegrationTests(ApiFactory factory)
         Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, "order.updated", paid, secret));
 
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(WooOrdersSql, farm.OrganizationId));
+        Assert.Equal("woocommerce", await IntegrationDatabase.ScalarAsync<string>(
+            "select string_agg(distinct channel, ',') from public.sales_orders where organization_id = @id", farm.OrganizationId));
         Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>("""
             select payment_status::text from public.sales_orders
             where organization_id = @id and id = (select sales_order_id from public.integration_order_imports

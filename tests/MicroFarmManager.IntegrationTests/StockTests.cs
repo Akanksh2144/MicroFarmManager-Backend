@@ -1,11 +1,10 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
+using static MicroFarmManager.IntegrationTests.Infrastructure.BrandShop;
 
 namespace MicroFarmManager.IntegrationTests;
 
@@ -16,8 +15,6 @@ namespace MicroFarmManager.IntegrationTests;
 [Collection(ApiCollection.Name)]
 public sealed class StockTests(ApiFactory factory)
 {
-    private static readonly DateOnly Today = DateOnly.FromDateTime(DateTime.UtcNow.AddHours(5.5));
-
     [IntegrationFact]
     public async Task AddingStockStartsTheCountAndUndoTakesItBack()
     {
@@ -193,8 +190,8 @@ public sealed class StockTests(ApiFactory factory)
     [IntegrationFact]
     public async Task TwoShoppersCantBothBuyTheLastOneAndARepeatedTapFindsItsOrder()
     {
-        var shop = await ShopAsync("stock-last");
-        var (asha, ravi) = (await ShopperAsync(shop), await ShopperAsync(shop));
+        var shop = await factory.ShopAsync("stock-last");
+        var (asha, ravi) = (await factory.ShopperAsync(), await factory.ShopperAsync());
         for (var round = 0; round < 5; round++)
         {
             await ReceiveAsync(shop.Brand, shop.ProductId, 1);
@@ -224,8 +221,8 @@ public sealed class StockTests(ApiFactory factory)
     [IntegrationFact]
     public async Task AnUnpaidOrderLetsGoAfterItsTimeAndComesBackWhenTheMoneyDoes()
     {
-        var shop = await ShopAsync("stock-unpaid");
-        var (asha, ravi) = (await ShopperAsync(shop), await ShopperAsync(shop));
+        var shop = await factory.ShopAsync("stock-unpaid");
+        var (asha, ravi) = (await factory.ShopperAsync(), await factory.ShopperAsync());
         await ReceiveAsync(shop.Brand, shop.ProductId, 2);
         var key = Guid.NewGuid();
         var placed = await asha.Client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, asha, 2, "online", key), HttpStatusCode.Created);
@@ -243,7 +240,7 @@ public sealed class StockTests(ApiFactory factory)
 
         // Ravi buys one, then Asha's payment arrives after all. She paid, so her order is back, one short.
         await ravi.Client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, ravi, 1, "cod", Guid.NewGuid()), HttpStatusCode.Created);
-        await PayAsync(asha, orderId, placed.GetProperty("payment").Text("razorpayOrderId"));
+        await factory.PayAsync(asha, orderId, placed.GetProperty("payment").Text("razorpayOrderId"));
         Assert.Equal("confirmed", await OrderStatusAsync(orderId));
         var seen = await shop.Brand.Client.GetExpectingOkAsync($"/api/v1/orders/{orderId}");
         Assert.Equal("paid", seen.Text("paymentStatus"));
@@ -255,8 +252,8 @@ public sealed class StockTests(ApiFactory factory)
     [IntegrationFact]
     public async Task CheckingOutAgainReplacesTheUnpaidOrderAndGivesTheCouponBack()
     {
-        var shop = await ShopAsync("stock-again");
-        var asha = await ShopperAsync(shop);
+        var shop = await factory.ShopAsync("stock-again");
+        var asha = await factory.ShopperAsync();
         await ReceiveAsync(shop.Brand, shop.ProductId, 3);
         await shop.Brand.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
         {
@@ -274,7 +271,7 @@ public sealed class StockTests(ApiFactory factory)
         var third = await asha.Client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, asha, 3, "online", key, "ONCE10"), HttpStatusCode.Created);
         Assert.NotEqual(first.GetProperty("orderId").GetGuid(), third.GetProperty("orderId").GetGuid());
         await AssertNumbersAsync(shop.Brand, shop.ProductId, 3, 3, 0);
-        await PayAsync(asha, third.GetProperty("orderId").GetGuid(), third.GetProperty("payment").Text("razorpayOrderId"));
+        await factory.PayAsync(asha, third.GetProperty("orderId").GetGuid(), third.GetProperty("payment").Text("razorpayOrderId"));
         var used = await asha.Client.SendExpectingAsync(
             HttpMethod.Post, "/api/v1/app/checkout", Checkout(shop, asha, 1, "online", Guid.NewGuid(), "ONCE10"), HttpStatusCode.BadRequest);
         Assert.Contains("max_uses", used.ToString(), StringComparison.Ordinal);
@@ -283,8 +280,8 @@ public sealed class StockTests(ApiFactory factory)
     [IntegrationFact]
     public async Task WhenTheGatewayFailsNothingIsKeptAndTheSameTapWorksAgain()
     {
-        var shop = await ShopAsync("stock-gateway");
-        var asha = await ShopperAsync(shop);
+        var shop = await factory.ShopAsync("stock-gateway");
+        var asha = await factory.ShopperAsync();
         await ReceiveAsync(shop.Brand, shop.ProductId, 1);
         var key = Guid.NewGuid();
         factory.Razorpay.FailNextOrder();
@@ -303,8 +300,8 @@ public sealed class StockTests(ApiFactory factory)
     [IntegrationFact]
     public async Task NobodyPaysTwiceWhileTheirFirstPaymentIsBeingChecked()
     {
-        var shop = await ShopAsync("stock-twice");
-        var asha = await ShopperAsync(shop);
+        var shop = await factory.ShopAsync("stock-twice");
+        var asha = await factory.ShopperAsync();
         await ReceiveAsync(shop.Brand, shop.ProductId, 5);
         var key = Guid.NewGuid();
         var first = await asha.Client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, asha, 1, "online", key), HttpStatusCode.Created);
@@ -323,7 +320,7 @@ public sealed class StockTests(ApiFactory factory)
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>(
             "select count(*) from public.sales_orders where organization_id = @id", shop.Brand.OrganizationId));
 
-        await PayAsync(asha, firstId, first.GetProperty("payment").Text("razorpayOrderId"));
+        await factory.PayAsync(asha, firstId, first.GetProperty("payment").Text("razorpayOrderId"));
         Assert.Equal("confirmed", await OrderStatusAsync(firstId));
         await asha.Client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, asha, 2, "cod", Guid.NewGuid()), HttpStatusCode.Created);
     }
@@ -331,8 +328,8 @@ public sealed class StockTests(ApiFactory factory)
     [IntegrationFact]
     public async Task ACouponUsedAgainBeforeALatePaymentIsShownToTheBrand()
     {
-        var shop = await ShopAsync("stock-coupon");
-        var asha = await ShopperAsync(shop);
+        var shop = await factory.ShopAsync("stock-coupon");
+        var asha = await factory.ShopperAsync();
         await ReceiveAsync(shop.Brand, shop.ProductId, 5);
         await shop.Brand.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
         {
@@ -346,8 +343,8 @@ public sealed class StockTests(ApiFactory factory)
         }
 
         // The second order replaced the first, but its payment page was still open.
-        await PayAsync(asha, orders[1].GetProperty("orderId").GetGuid(), orders[1].GetProperty("payment").Text("razorpayOrderId"));
-        await PayAsync(asha, orders[0].GetProperty("orderId").GetGuid(), orders[0].GetProperty("payment").Text("razorpayOrderId"));
+        await factory.PayAsync(asha, orders[1].GetProperty("orderId").GetGuid(), orders[1].GetProperty("payment").Text("razorpayOrderId"));
+        await factory.PayAsync(asha, orders[0].GetProperty("orderId").GetGuid(), orders[0].GetProperty("payment").Text("razorpayOrderId"));
         var late = orders[0].GetProperty("orderId").GetGuid();
         Assert.Equal("confirmed", await OrderStatusAsync(late));
         Assert.Equal(late, await IntegrationDatabase.ScalarAsync<Guid>(
@@ -371,8 +368,8 @@ public sealed class StockTests(ApiFactory factory)
     [IntegrationFact]
     public async Task ASlowGatewayDoesntHoldUpOtherShoppersOfTheSameProduct()
     {
-        var shop = await ShopAsync("stock-slow");
-        var (asha, ravi) = (await ShopperAsync(shop), await ShopperAsync(shop));
+        var shop = await factory.ShopAsync("stock-slow");
+        var (asha, ravi) = (await factory.ShopperAsync(), await factory.ShopperAsync());
         await ReceiveAsync(shop.Brand, shop.ProductId, 10);
         factory.Razorpay.SlowOrders(shop.KeyId, TimeSpan.FromSeconds(4));
 
@@ -440,7 +437,7 @@ public sealed class StockTests(ApiFactory factory)
         var brand = await factory.CreateBrandAsync("stock-view");
         var honey = await SizeAsync(brand, "Forest honey", "500 g");
         var received = await ReceiveAsync(brand, honey, 9);
-        using var viewer = await ViewerAsync(brand);
+        using var viewer = await factory.MemberAsync(brand, "inventory", "view");
 
         await viewer.GetExpectingOkAsync("/api/v1/stock");
         await viewer.GetExpectingOkAsync($"/api/v1/stock/sizes/{honey}/history");
@@ -493,83 +490,13 @@ public sealed class StockTests(ApiFactory factory)
 
     // Helpers ------------------------------------------------------------------------------
 
-    private sealed record Shop(TestFarm Brand, Guid ProductId, string KeyId);
-
-    private sealed record Shopper(HttpClient Client, Guid AddressId);
-
-    private static async Task<Guid> SizeAsync(TestFarm brand, string name, string? size) =>
-        await IntegrationDatabase.ScalarAsync<Guid>("""
-            with made as (
-                insert into public.product_groups (organization_id, name, option_names, publish_shiso)
-                values (@id, @name, case when @size::text is null then '{}'::text[] else array['Size'] end, true) returning id)
-            insert into public.products (organization_id, group_id, name, sku, product_type, option1, unit_price, currency, tax_rate_percent, publish_shiso)
-            select @id, made.id, @name || coalesce(', ' || @size::text, ''), 's' || substr(md5(random()::text), 1, 12), 'other', @size::text, 100, 'INR', 0, true
-            from made returning id
-            """, ("id", brand.OrganizationId), ("name", name), ("size", size));
-
-    private static async Task<Guid> ReceiveAsync(TestFarm brand, Guid productId, int units, DateOnly? bestBy = null) =>
-        (await brand.Client.PostExpectingAsync(
-            "/api/v1/stock/received", new { lines = new[] { new { productId, units, bestBy } } }, HttpStatusCode.OK)).GetProperty("changeId").GetGuid();
-
     private static JsonElement Size(JsonElement list, Guid productId) =>
         list.GetProperty("items").EnumerateArray().SelectMany(p => p.GetProperty("sizes").EnumerateArray())
             .Single(s => s.GetProperty("productId").GetGuid() == productId);
 
-    private static async Task AssertNumbersAsync(TestFarm brand, Guid productId, int inHand, int forOrders, int toSell) =>
-        AssertNumbers((await brand.Client.GetExpectingOkAsync($"/api/v1/stock/sizes/{productId}")).GetProperty("size"), inHand, forOrders, toSell);
-
-    private static void AssertNumbers(JsonElement size, int inHand, int forOrders, int toSell) =>
-        Assert.Equal(
-            (inHand, forOrders, toSell),
-            (size.GetProperty("inHand").GetInt32(), size.GetProperty("forOrders").GetInt32(), size.GetProperty("toSell").GetInt32()));
-
-    private static Task<JsonElement> OrderAsync(TestFarm brand, Guid customerId, params (Guid ProductId, int Quantity)[] lines) =>
-        brand.Client.PostExpectingAsync("/api/v1/orders", new
-        {
-            customerId,
-            status = "confirmed",
-            targetDeliveryDate = Today.AddDays(1),
-            lines = lines.Select(l => new { productId = l.ProductId, quantityOrdered = l.Quantity }),
-        }, HttpStatusCode.Created);
-
-    private static Task<JsonElement> StatusAsync(TestFarm brand, Guid orderId, string status) =>
-        brand.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status }, HttpStatusCode.OK);
-
     private static async Task<List<JsonElement>> ScanAsync(TestFarm brand) =>
         (await brand.Client.PostExpectingAsync("/api/v1/notifications/scan", new { }, HttpStatusCode.OK))
             .GetProperty("alerts").EnumerateArray().Where(a => a.Text("alertType") != "order_cutoff").ToList();
-
-    private async Task<Shop> ShopAsync(string label)
-    {
-        var brand = await factory.CreateBrandAsync(label);
-        await ApiFactory.EnablePaymentsSandboxAsync(brand.OrganizationId);
-        var productId = await SizeAsync(brand, "Forest honey", "500 g");
-        await IntegrationDatabase.ExecuteAsync("""
-            insert into public.branded_app_settings (organization_id, delivery_charge, online_payments_enabled, cod_enabled)
-            values (@id, 0, true, true)
-            """, ("id", brand.OrganizationId));
-        await brand.AddDeliveryAreaAsync("560001");
-        var keyId = FakeRazorpayClient.NewKeyId();
-        var connected = await brand.Client.SendExpectingAsync(
-            HttpMethod.Put, "/api/v1/integrations/razorpay", new { keyId, keySecret = FakeRazorpayClient.ValidSecret }, HttpStatusCode.OK);
-        await RazorpayWebhook.ProveAsync(factory, brand.OrganizationId, connected);
-        return new Shop(brand, productId, keyId);
-    }
-
-    private async Task<Shopper> ShopperAsync(Shop shop)
-    {
-        var email = $"house-{Guid.NewGuid():N}@example.com";
-        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
-        await IntegrationDatabase.ExecuteAsync("""
-            insert into public.shiso_customers (user_id, name, phone, email) values (@id, 'Asha Rao', @phone, @email);
-            insert into public.app_accounts (user_id, app_id) values (@id, 'shiso');
-            insert into public.app_customer_addresses (user_id, label, line1, city, pincode)
-            values (@id, 'Home', '12 Lake Road', 'Bengaluru', '560001');
-            """, ("id", userId), ("phone", $"+919{Random.Shared.NextInt64(0, 1_000_000_000):000000000}"), ("email", email));
-        return new Shopper(
-            factory.CreateClient(TestTokens.Issue(userId, email)),
-            await IntegrationDatabase.ScalarAsync<Guid>("select id from public.app_customer_addresses where user_id = @id", userId));
-    }
 
     private static object Basket(Shop shop, Shopper who, int quantity) => new
     {
@@ -580,61 +507,7 @@ public sealed class StockTests(ApiFactory factory)
         lines = new[] { new { productId = shop.ProductId, quantity } },
     };
 
-    private static object Checkout(Shop shop, Shopper who, int quantity, string method, Guid key, string? couponCode = null) => new
-    {
-        scope = "shiso",
-        organizationId = shop.Brand.OrganizationId,
-        addressId = who.AddressId,
-        deliveryDate = Today.AddDays(1),
-        lines = new[] { new { productId = shop.ProductId, quantity } },
-        method,
-        clientRequestId = key,
-        couponCode,
-    };
-
     private static async Task<bool> SoldOutInTheAppAsync(Shop shop, Shopper who) =>
         (await who.Client.GetExpectingOkAsync($"/api/v1/app/{shop.Brand.OrganizationId}/shop?scope=shiso"))
             .GetProperty("products").EnumerateArray().Single(p => p.Id() == shop.ProductId).GetProperty("soldOut").GetBoolean();
-
-    /// <summary>Someone who may see stock and nothing more.</summary>
-    private async Task<HttpClient> ViewerAsync(TestFarm brand)
-    {
-        var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
-        var invite = await brand.Client.PostExpectingAsync("/api/v1/organization/members", new
-        {
-            email,
-            displayName = "Ravi",
-            areas = new Dictionary<string, string> { ["inventory"] = "view" },
-            owner = false,
-            allFacilities = true,
-        }, HttpStatusCode.Created);
-        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
-        using (var preTenant = factory.CreateClient(TestTokens.Issue(userId, email)))
-        {
-            await preTenant.PostExpectingAsync($"/api/v1/me/invitations/{invite.Id()}/accept", new { }, HttpStatusCode.OK);
-        }
-
-        return factory.CreateClient(TestTokens.Issue(userId, email, brand.OrganizationId, invite.Id()));
-    }
-
-    private static Task<string> OrderStatusAsync(Guid orderId) =>
-        IntegrationDatabase.ScalarAsync<string>("select status::text from public.sales_orders where id = @id", orderId);
-
-    /// <summary>What the every-minute job does, without waiting for it.</summary>
-    private static async Task TimeRunsOutAsync(Guid orderId)
-    {
-        await IntegrationDatabase.ExecuteAsync("update public.sales_orders set pay_by = now() - interval '1 second' where id = @id", ("id", orderId));
-        await IntegrationDatabase.ExecuteAsync("select private.cancel_unpaid_orders()");
-    }
-
-    private async Task PayAsync(Shopper who, Guid orderId, string razorpayOrderId)
-    {
-        var paid = factory.Razorpay.PayOrder(razorpayOrderId);
-        var signature = Convert.ToHexString(HMACSHA256.HashData(
-            Encoding.UTF8.GetBytes(FakeRazorpayClient.ValidSecret), Encoding.UTF8.GetBytes($"{razorpayOrderId}|{paid.Id}"))).ToLowerInvariant();
-        await who.Client.PostExpectingAsync(
-            $"/api/v1/app/orders/{orderId}/payment/verify",
-            new { razorpayOrderId, razorpayPaymentId = paid.Id, razorpaySignature = signature },
-            HttpStatusCode.OK);
-    }
 }

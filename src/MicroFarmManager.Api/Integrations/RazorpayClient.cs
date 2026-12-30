@@ -30,7 +30,20 @@ public sealed record RazorpayPaymentLink(
     DateTimeOffset? ExpiresAt,
     IReadOnlyList<RazorpayPayment> Payments);
 
-public sealed record RazorpayOrder(string Id, decimal Amount, decimal AmountPaid, string Currency, string Status);
+/// <param name="Receipt">What whoever made the order wrote on it. Ours is our order's id, without hyphens.</param>
+/// <param name="OurOrderId">The <c>order_id</c> in its notes, when that is one of ours.</param>
+public sealed record RazorpayOrder(
+    string Id,
+    decimal Amount,
+    decimal AmountPaid,
+    string Currency,
+    string Status,
+    string? Receipt = null,
+    Guid? OurOrderId = null)
+{
+    /// <summary>Checkout made it for one of our orders. A payment link's own order copies our note, but not our receipt.</summary>
+    public bool IsOurCheckout => OurOrderId is { } id && Receipt == id.ToString("N");
+}
 
 public sealed record RazorpayLinkRequest(
     decimal Amount,
@@ -298,7 +311,17 @@ public static class RazorpayJson
         RazorpayAmounts.FromMinor(Long(order, "amount")),
         RazorpayAmounts.FromMinor(Long(order, "amount_paid")),
         (Text(order, "currency") ?? "INR").ToUpperInvariant(),
-        Text(order, "status") ?? "created");
+        Text(order, "status") ?? "created",
+        Text(order, "receipt"),
+        OurOrderId(order));
+
+    /// <summary>The <c>order_id</c> we write in an order's or a link's notes. Razorpay sends an empty list when there are none.</summary>
+    public static Guid? OurOrderId(JsonElement entity) =>
+        entity.TryGetProperty("notes", out var notes)
+        && notes.ValueKind == JsonValueKind.Object
+        && Guid.TryParse(Text(notes, "order_id"), out var id)
+            ? id
+            : null;
 
     private static string? Text(JsonElement element, string property) =>
         element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String && value.GetString() is { Length: > 0 } text

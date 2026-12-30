@@ -85,6 +85,8 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
             where organization_id = @id and id = (select sales_order_id from public.integration_order_imports
                                                   where organization_id = @id and external_order_name = '#1001')
             """, farm.OrganizationId));
+        Assert.Equal("shopify", await IntegrationDatabase.ScalarAsync<string>(
+            "select string_agg(distinct channel, ',') from public.sales_orders where organization_id = @id", farm.OrganizationId));
         Assert.Equal("paid", await IntegrationDatabase.ScalarAsync<string>("""
             select payment_status::text from public.sales_orders
             where organization_id = @id and id = (select sales_order_id from public.integration_order_imports
