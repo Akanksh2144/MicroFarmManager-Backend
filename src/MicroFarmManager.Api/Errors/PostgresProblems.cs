@@ -16,6 +16,9 @@ internal static class PostgresProblems
     // Raised by the schema's plan-limit triggers (enforce_plan_limits).
     private const string PlanLimitReached = "53400";
 
+    // Raised by the stock functions, with a message written for people.
+    private const string StockRulePrefix = "ST";
+
     public const int MaxAuthoredMessageLength = 300;
 
     public const string ForeignKeyMessage = "Referenced record not found or belongs to another organization.";
@@ -104,6 +107,12 @@ internal static class PostgresProblems
                     title: "Busy, please retry",
                     detail: "Someone else was changing the same records. Nothing was saved; try again.",
                     statusCode: StatusCodes.Status409Conflict),
+            var state when state.StartsWith(StockRulePrefix, StringComparison.Ordinal) =>
+                Results.Problem(
+                    title: "Not saved",
+                    detail: AuthoredMessage(postgres.MessageText),
+                    statusCode: StatusCodes.Status409Conflict,
+                    extensions: new Dictionary<string, object?> { ["code"] = StockRuleCode(state) }),
             PlanLimitReached => Problem("Plan limit reached", AuthoredMessage(postgres.MessageText), StatusCodes.Status402PaymentRequired),
             _ => null!,
         };
@@ -115,6 +124,16 @@ internal static class PostgresProblems
 
         return result is not null;
     }
+
+    private static string StockRuleCode(string sqlState) => sqlState switch
+    {
+        "ST001" => "already_undone",
+        "ST002" => "already_sold",
+        "ST003" => "not_that_many",
+        "ST004" => "not_counted",
+        "ST006" => "counts_stock",
+        _ => "cannot_undo",
+    };
 
     public static IResult Concurrency() => Results.Problem(
         title: "Changed by someone else",

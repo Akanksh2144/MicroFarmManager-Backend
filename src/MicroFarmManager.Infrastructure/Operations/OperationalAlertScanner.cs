@@ -7,7 +7,10 @@ namespace MicroFarmManager.Infrastructure.Operations;
 /// <summary>
 /// Finds overdue harvests, orders near their delivery date and lots near their
 /// best-by date, and stages one alert per entity and type. An alert is never
-/// re-raised once it exists, dismissed or not, so dismissing sticks.
+/// re-raised once it exists, dismissed or not, so dismissing sticks. For brands that
+/// count their stock it also finds sizes running low, orders short of items and
+/// deliveries near their expiry; low and short ones are forgotten once they're put
+/// right, so the next time counts as new.
 /// Callers run it inside a transaction holding <see cref="LockKey"/> so the
 /// background pass and an on-demand scan never raise the same alert twice.
 /// </summary>
@@ -19,6 +22,15 @@ public static class OperationalAlertScanner
     public const string HarvestOverdue = "harvest_overdue";
     public const string OrderCutoff = "order_cutoff";
     public const string StockExpiry = "stock_expiry";
+    public const string LowStock = "low_stock";
+    public const string OrderShort = "order_short";
+    public const string StockExpired = "stock_expired";
+
+    /// <summary>What a combined stock alert is about: the whole Stock page.</summary>
+    public const string StockListEntity = "stock_list";
+
+    /// <summary>More new ones of a kind than this in one brand become a single alert.</summary>
+    private const int MaxSingleStockAlerts = 3;
 
     private const int MaxCandidatesPerCheck = 500;
 
@@ -90,6 +102,7 @@ public static class OperationalAlertScanner
 
         var expiringStock = await stock
             .Where(s => s.BestByDate <= widestToday.AddDays(2)
+                && !db.Products.IgnoreQueryFilters().Any(p => p.Id == s.ProductId && p.CountsStock)
                 && s.UnitsOnHand > 0
                 && (s.Status == PackagedStockStatus.Available || s.Status == PackagedStockStatus.Allocated)
                 && !db.SystemAlerts.Any(a => a.OrganizationId == s.OrganizationId && a.EntityId == s.Id && a.AlertType == StockExpiry))
@@ -104,9 +117,11 @@ public static class OperationalAlertScanner
             .Distinct()
             .ToList();
 
+        var stockAlerts = await ScanCountedStockAsync(db, organizationId, now, cancellationToken).ConfigureAwait(false);
         if (organizationIds.Count == 0)
         {
-            return [];
+            db.SystemAlerts.AddRange(stockAlerts);
+            return stockAlerts.Where(a => !a.IsDismissed).ToList();
         }
 
         var timeZones = await db.Organizations
@@ -224,8 +239,131 @@ public static class OperationalAlertScanner
         }
 
         db.SystemAlerts.AddRange(alerts);
+        db.SystemAlerts.AddRange(stockAlerts);
+        return [.. alerts, .. stockAlerts.Where(a => !a.IsDismissed)];
+    }
+
+    private sealed class StockFinding
+    {
+        public Guid OrganizationId { get; set; }
+        public string AlertType { get; set; } = string.Empty;
+        public Guid EntityId { get; set; }
+        public string Name { get; set; } = string.Empty;
+        public int Units { get; set; }
+        public DateOnly? Day { get; set; }
+        public bool IsPaid { get; set; }
+    }
+
+    /// <summary>
+    /// Counted sizes that need someone. Each finding leaves its own row, so it's raised once. When a brand
+    /// has many new ones at the same time, as after its first count, those rows stay hidden and one alert
+    /// speaks for them.
+    /// </summary>
+    private static async Task<List<SystemAlertRecord>> ScanCountedStockAsync(
+        MicroFarmDbContext db, Guid? organizationId, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var findings = await db.Database.SqlQuery<StockFinding>($"""
+            with brands as materialized (
+                select o.id, o.low_stock_at, private.brand_today(o.id) as today
+                from public.organizations o
+                where ({organizationId}::uuid is null or o.id = {organizationId}::uuid)
+                  and exists (select 1 from public.products p where p.organization_id = o.id and p.counts_stock)
+                  and 'farm' not in (select private.organization_module_codes(o.id))
+            ),
+            low as (
+                select b.id as organization_id, 'low_stock' as alert_type, p.id as entity_id, p.name::text as name,
+                       n.to_sell as units, null::date as day, false as is_paid
+                from brands b
+                cross join lateral private.stock_numbers(b.id) n
+                join public.products p on p.id = n.product_id
+                where p.is_active and coalesce(p.low_stock_at, b.low_stock_at) > 0
+                  and n.to_sell <= coalesce(p.low_stock_at, b.low_stock_at)
+            ),
+            short as (
+                select b.id, 'order_short', o.id, o.order_number::text, sum(l.quantity_ordered - l.quantity_allocated)::int,
+                       null::date, o.payment_status = 'paid'
+                from brands b
+                join public.sales_orders o on o.organization_id = b.id and o.status in ('confirmed', 'in_preparation', 'packed')
+                join public.sales_order_lines l on l.sales_order_id = o.id and l.organization_id = b.id
+                    and l.quantity_allocated < l.quantity_ordered
+                join public.products p on p.id = l.product_id and p.counts_stock
+                group by b.id, o.id, o.order_number, o.payment_status
+            ),
+            expiring as (
+                select b.id, case when k.best_by_date < b.today then 'stock_expired' else 'stock_expiry' end, k.id, p.name::text,
+                       k.units_on_hand, k.best_by_date, false
+                from brands b
+                join public.packaged_stock k on k.organization_id = b.id and k.units_on_hand > 0 and k.best_by_date <= b.today + 45
+                join public.products p on p.id = k.product_id and p.counts_stock
+            ),
+            found as (select * from low union all select * from short union all select * from expiring),
+            put_right as (
+                delete from public.system_alerts a
+                using brands b
+                where a.organization_id = b.id and a.alert_type in ('low_stock', 'order_short') and a.entity_type <> 'stock_list'
+                  and not exists (
+                      select 1 from found f
+                      where f.organization_id = a.organization_id and f.alert_type = a.alert_type and f.entity_id = a.entity_id)
+                returning a.id
+            )
+            select f.organization_id as "OrganizationId", f.alert_type as "AlertType", f.entity_id as "EntityId", f.name as "Name",
+                   f.units as "Units", f.day as "Day", f.is_paid as "IsPaid"
+            from found f
+            where not exists (
+                select 1 from public.system_alerts a
+                where a.organization_id = f.organization_id and a.entity_id = f.entity_id and a.alert_type = f.alert_type)
+            order by f.organization_id, f.alert_type, f.units, f.name
+            limit 5000
+            """).ToListAsync(cancellationToken).ConfigureAwait(false);
+
+        var alerts = new List<SystemAlertRecord>();
+        foreach (var kind in findings.GroupBy(f => (f.OrganizationId, f.AlertType)))
+        {
+            var many = kind.Count() > MaxSingleStockAlerts;
+            foreach (var finding in kind)
+            {
+                var alert = StockAlert(finding, now);
+                alert.IsRead = many;
+                alert.IsDismissed = many;
+                alerts.Add(alert);
+            }
+
+            if (many)
+            {
+                var (severity, title, message) = CombinedStockAlert(kind.Key.AlertType, kind.Count());
+                alerts.Add(NewAlert(
+                    kind.Key.OrganizationId, null, kind.Key.AlertType, severity, title, message, StockListEntity, Guid.NewGuid(), now));
+            }
+        }
+
         return alerts;
     }
+
+    private static SystemAlertRecord StockAlert(StockFinding finding, DateTimeOffset now)
+    {
+        var name = finding.Name.Trim();
+        var (severity, title, message, entity) = finding.AlertType switch
+        {
+            LowStock when finding.Units <= 0 => ("critical", "Sold out", $"{name} is sold out", "product"),
+            LowStock => ("warning", "Running low", $"{name} has {finding.Units} left to sell", "product"),
+            OrderShort => (
+                "critical",
+                finding.IsPaid ? $"Paid, {finding.Units} short" : $"Order is {finding.Units} short",
+                $"Order {name.ToUpperInvariant()} needs {finding.Units} more. Add stock to finish it",
+                "order"),
+            StockExpired => ("critical", "Expired", $"{name}: {finding.Units} expired on {finding.Day:d MMM}. Take them out", "stock_size"),
+            _ => ("warning", "Expiring soon", $"{name}: {finding.Units} expire on {finding.Day:d MMM}", "stock_size"),
+        };
+        return NewAlert(finding.OrganizationId, null, finding.AlertType, severity, title, message, entity, finding.EntityId, now);
+    }
+
+    private static (string Severity, string Title, string Message) CombinedStockAlert(string alertType, int count) => alertType switch
+    {
+        LowStock => ("warning", "Running low", $"{count} sizes are low or sold out"),
+        OrderShort => ("critical", "Orders are short", $"{count} orders wait for stock"),
+        StockExpired => ("critical", "Expired", $"{count} deliveries have expired. Take them out"),
+        _ => ("warning", "Expiring soon", $"{count} deliveries expire in the next 45 days"),
+    };
 
     private static string SummarizeProducts(List<string>? names)
     {

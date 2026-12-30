@@ -128,7 +128,7 @@ public static class PackagedStockEndpoints
                     crops.TryGetValue(product.CropId.Value, out crop);
                 }
 
-                var daysUntilExpiry = item.BestByDate.DayNumber - today.DayNumber;
+                var daysUntilExpiry = item.BestByDate?.DayNumber - today.DayNumber;
                 var isExpired = daysUntilExpiry < 0;
 
                 return new PackagedStockResponse(
@@ -719,7 +719,7 @@ public static class PackagedStockEndpoints
         public static SkuCounts From(IEnumerable<PackagedStockRecord> lots, DateOnly today)
         {
             var list = lots.ToList();
-            var sellable = list.Where(s => s.BestByDate >= today).ToList();
+            var sellable = list.Where(s => s.BestByDate is null || s.BestByDate >= today).ToList();
             var onHand = sellable.Sum(s => s.UnitsOnHand);
             var reserved = sellable.Sum(s => s.UnitsReserved);
             return new SkuCounts(onHand, reserved, Math.Max(0, onHand - reserved), list.Where(s => s.BestByDate < today).Sum(s => s.UnitsOnHand));
@@ -729,8 +729,9 @@ public static class PackagedStockEndpoints
     private static async Task<(Guid FacilityId, int UnitsOnHand, int UnitsReserved, string Status)?> LockStockAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid id, CancellationToken cancellationToken)
     {
+        // What a brand counts only changes through the stock functions, or its history wouldn't add up.
         await using var command = new NpgsqlCommand(
-            "select facility_id, units_on_hand, units_reserved, status::text from public.packaged_stock where id = @id and organization_id = @org_id for update",
+            "select facility_id, units_on_hand, units_reserved, status::text from public.packaged_stock where id = @id and organization_id = @org_id and stock_change_id is null for update",
             connection, transaction);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("org_id", orgId);
@@ -892,8 +893,8 @@ public sealed record PackagedStockResponse(
     decimal? ActualNetWeightGrams,
     decimal UnitCost,
     DateOnly PackDate,
-    DateOnly BestByDate,
-    int DaysUntilExpiry,
+    DateOnly? BestByDate,
+    int? DaysUntilExpiry,
     bool IsExpired,
     string? Notes,
     DateTimeOffset CreatedAt,

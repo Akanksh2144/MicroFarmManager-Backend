@@ -422,8 +422,8 @@ public static class LabelEndpoints
                     case "packed":
                         lines.Add($"Packed {farm.Day(item.PackDate)}");
                         break;
-                    case "best_by":
-                        lines.Add($"Best by {farm.Day(item.BestByDate)}");
+                    case "best_by" when item.BestByDate is { } bestBy:
+                        lines.Add($"Best by {farm.Day(bestBy)}");
                         break;
                     case "harvest_lot" when item.PrimaryHarvestLogId is { } harvestId && harvests.TryGetValue(harvestId, out var harvestLot):
                         lines.Add($"Harvest lot {harvestLot}");

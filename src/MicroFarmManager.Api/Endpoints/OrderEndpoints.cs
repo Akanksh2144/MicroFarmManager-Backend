@@ -175,6 +175,11 @@ public static partial class OrderEndpoints
                     DeliveryFee = db.SalesOrderLines
                         .Where(l => l.SalesOrderId == o.Id && l.LineKind == SalesOrderLineKinds.DeliveryFee)
                         .Sum(l => l.LineTotal ?? 0m),
+                    Short = db.SalesOrderLines
+                        .Where(l => l.SalesOrderId == o.Id
+                            && l.QuantityAllocated < l.QuantityOrdered
+                            && db.Products.Any(p => p.Id == l.ProductId && p.CountsStock))
+                        .Sum(l => l.QuantityOrdered - l.QuantityAllocated),
                 })
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
@@ -191,6 +196,7 @@ public static partial class OrderEndpoints
             {
                 Channel = channels.GetValueOrDefault(row.Order.Id)?.Channel ?? OrderChannels.Farm,
                 ExternalOrderName = channels.GetValueOrDefault(row.Order.Id)?.ExternalOrderName,
+                UnitsShort = WaitsForStock(row.Order.Status) ? row.Short : 0,
             }).ToList();
 
             return Results.Ok(responses);
@@ -212,6 +218,10 @@ public static partial class OrderEndpoints
                     Order = o,
                     CustomerName = db.Customers.Where(c => c.Id == o.CustomerId).Select(c => c.Name).FirstOrDefault(),
                     Lines = db.SalesOrderLines.Where(l => l.SalesOrderId == o.Id).OrderBy(l => l.LineNumber).ToList(),
+                    Counted = db.Products
+                        .Where(p => p.CountsStock && db.SalesOrderLines.Any(l => l.SalesOrderId == o.Id && l.ProductId == p.Id))
+                        .Select(p => p.Id)
+                        .ToList(),
                 })
                 .FirstOrDefaultAsync(cancellationToken)
                 .ConfigureAwait(false);
@@ -236,7 +246,7 @@ public static partial class OrderEndpoints
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            return Results.Ok(OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines) with
+            return Results.Ok(OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines, found.Counted) with
             {
                 Channel = channel?.Channel ?? OrderChannels.Farm,
                 ExternalOrderName = channel?.ExternalOrderName,
@@ -480,16 +490,31 @@ public static partial class OrderEndpoints
             db.SalesOrders.Add(order);
             db.SalesOrderLines.AddRange(lineRecords);
 
-            IResult CreatedResult() => Results.Created(
-                $"/api/v1/orders/{order.Id}",
-                OrderDetailResponse.From(order, customer.Name, lineRecords) with { Warnings = warnings is { Count: > 0 } ? warnings : null });
+            async Task<IResult> CreatedAsync()
+            {
+                // The order kept its stock as it was saved, so the lines are read back to say what it got.
+                var counted = await CountedProductsAsync(db, order.Id, cancellationToken).ConfigureAwait(false);
+                var saved = counted.Count == 0
+                    ? lineRecords
+                    : await db.SalesOrderLines.AsNoTracking()
+                        .Where(l => l.SalesOrderId == order.Id)
+                        .OrderBy(l => l.LineNumber)
+                        .ToListAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                return Results.Created(
+                    $"/api/v1/orders/{order.Id}",
+                    OrderDetailResponse.From(order, customer.Name, saved, counted) with
+                    {
+                        Warnings = warnings is { Count: > 0 } ? warnings : null,
+                    });
+            }
 
             for (var attempt = 1; generatedNumber && attempt < MaxOrderNumberAttempts; attempt++)
             {
                 try
                 {
                     await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                    return CreatedResult();
+                    return await CreatedAsync().ConfigureAwait(false);
                 }
                 catch (DbUpdateException exception) when (IsOrderNumberCollision(exception))
                 {
@@ -501,7 +526,8 @@ public static partial class OrderEndpoints
                 }
             }
 
-            return await EndpointHelpers.SaveAsync(db, CreatedResult, cancellationToken).ConfigureAwait(false);
+            var result = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
+            return result is Ok ? await CreatedAsync().ConfigureAwait(false) : result;
         })
         .WithName("CreateOrder")
         .RequirePermission("orders:create")
@@ -670,7 +696,10 @@ public static partial class OrderEndpoints
                 return PermissionAuthorizationExtensions.PermissionDenied(requiredPermission);
             }
 
-            if (!IsAllowedOrderTransition(order.Status, targetStatus))
+            // A brand that packs what it buys or makes has nothing to prepare first, so ready is one tap.
+            var grows = await permissions.IsModuleEnabledAsync(Modules.Farm, cancellationToken).ConfigureAwait(false);
+            var straightToPacked = !grows && (order.Status, targetStatus) is (SalesOrderStatus.Confirmed, SalesOrderStatus.Packed);
+            if (!straightToPacked && !IsAllowedOrderTransition(order.Status, targetStatus))
             {
                 return Results.Problem(
                     title: "Invalid order status transition",
@@ -699,7 +728,22 @@ public static partial class OrderEndpoints
                 return await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false);
             }
 
-            if (targetStatus == SalesOrderStatus.Packed
+            if (targetStatus == SalesOrderStatus.Packed && !grows)
+            {
+                if (request.PackAnyway)
+                {
+                    var found = await PackAnywayAsync(dataSource, tenant.FarmId.Value, userId, id, cancellationToken).ConfigureAwait(false);
+                    if (found is not Ok)
+                    {
+                        return found;
+                    }
+                }
+                else if (await ShortItemsAsync(dataSource, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false) is { Count: > 0 } missing)
+                {
+                    return NotEnoughStock(missing);
+                }
+            }
+            else if (targetStatus == SalesOrderStatus.Packed
                 && !await HasStockForEveryItemAsync(dataSource, tenant.FarmId.Value, id, cancellationToken).ConfigureAwait(false))
             {
                 return Results.Problem(
@@ -841,8 +885,8 @@ public static partial class OrderEndpoints
     /// Delivers under the order row lock that allocate_sales_order_line also
     /// takes: reserved stock is consumed by fulfill_sales_order, stock shipped
     /// through packaged-stock dispatch counts as fulfilled, spreadsheet imports
-    /// (no inventory) mark delivered without set-aside, and any other order that
-    /// no stock has left for cannot be delivered.
+    /// (no inventory) and brands that don't grow mark delivered without set-aside, and any other
+    /// order that no stock has left for cannot be delivered.
     /// </summary>
 
     internal static async Task<IResult> DeliverViaDatabaseAsync(
@@ -900,12 +944,18 @@ public static partial class OrderEndpoints
 
             bool hasAllocations;
             bool hasDispatches;
+            bool grows;
+            bool hasHarvestedPacks;
             await using (var check = new NpgsqlCommand(
                 """
                 select
                     exists (select 1 from public.sales_order_allocations where sales_order_id = @id and organization_id = @org_id),
                     exists (select 1 from public.packaged_stock_transactions
-                            where sales_order_id = @id and organization_id = @org_id and transaction_type = 'order_fulfillment')
+                            where sales_order_id = @id and organization_id = @org_id and transaction_type = 'order_fulfillment'),
+                    'farm' in (select private.organization_module_codes(@org_id)),
+                    exists (select 1 from public.sales_order_allocations a
+                            join public.packaged_stock s on s.id = a.packaged_stock_id
+                            where a.sales_order_id = @id and a.organization_id = @org_id and s.primary_harvest_log_id is not null)
                 """, connection, transaction))
             {
                 check.Parameters.AddWithValue("id", orderId);
@@ -914,6 +964,8 @@ public static partial class OrderEndpoints
                 await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
                 hasAllocations = reader.GetBoolean(0);
                 hasDispatches = reader.GetBoolean(1);
+                grows = reader.GetBoolean(2);
+                hasHarvestedPacks = reader.GetBoolean(3);
             }
 
             // Spreadsheet stops skip inventory on purpose; they only need a status change.
@@ -933,7 +985,11 @@ public static partial class OrderEndpoints
                 where so.id = @id and so.organization_id = @org_id
                 """;
 
-            var sql = hasAllocations
+            // What a brand counts leaves with the status change, in the database, and what it doesn't
+            // count needs nothing. Only packs it harvested while it still grew go the older way.
+            var sql = !grows && !hasHarvestedPacks
+                ? StatusOnlyDeliver
+                : hasAllocations
                 ? "select public.fulfill_sales_order(@org_id, @id, @notes)"
                 : hasDispatches || spreadsheetImport || subscriptionDelivery
                     ? StatusOnlyDeliver
@@ -1000,11 +1056,20 @@ public static partial class OrderEndpoints
             .ConfigureAwait(false);
 
         var channel = (await OrderChannels.LoadAsync(db, [orderId], cancellationToken).ConfigureAwait(false)).GetValueOrDefault(orderId);
+        var unitsShort = !WaitsForStock(order.Status)
+            ? 0
+            : await db.SalesOrderLines
+                .Where(l => l.SalesOrderId == orderId
+                    && l.QuantityAllocated < l.QuantityOrdered
+                    && db.Products.Any(p => p.Id == l.ProductId && p.CountsStock))
+                .SumAsync(l => l.QuantityOrdered - l.QuantityAllocated, cancellationToken)
+                .ConfigureAwait(false);
 
         return Results.Ok(OrderSummaryResponse.From(order, customerName ?? string.Empty, lineCount, deliveryFee, linesSetAside) with
         {
             Channel = channel?.Channel ?? OrderChannels.Farm,
             ExternalOrderName = channel?.ExternalOrderName,
+            UnitsShort = unitsShort,
         });
     }
 
@@ -1324,6 +1389,12 @@ public sealed record UpdateOrderStatusRequest
 {
     public string Status { get; init; } = string.Empty;
     public string? Reason { get; init; }
+
+    /// <summary>
+    /// For "packed" when the order is short: staff have the items in their hand, so they are added to the
+    /// count and packed. Without it a short order is refused with code "short_of_stock".
+    /// </summary>
+    public bool PackAnyway { get; init; }
 }
 
 public sealed record CancelOrderRequest
@@ -1364,6 +1435,9 @@ public sealed record OrderSummaryResponse(
 
     /// <summary>A storefront's own order name, e.g. <c>#1001</c> in Shopify; null for other channels.</summary>
     public string? ExternalOrderName { get; init; }
+
+    /// <summary>Items an open order still waits for, of the sizes the brand counts. 0 when it has everything.</summary>
+    public int UnitsShort { get; init; }
 
     public static OrderSummaryResponse From(
         SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m, int linesSetAside = 0) => new(
@@ -1414,6 +1488,12 @@ public sealed record OrderLineResponse(
     string? Notes,
     bool PriceIncludesTax = false)
 {
+    /// <summary>The brand counts this size. An uncounted one never holds up an order.</summary>
+    public bool CountsStock { get; init; }
+
+    /// <summary>How many the order still waits for. Always 0 for an uncounted size and a closed or draft order.</summary>
+    public int UnitsShort { get; init; }
+
     public static OrderLineResponse From(SalesOrderLineRecord record) => new(
         record.Id,
         record.LineNumber,
@@ -1486,7 +1566,8 @@ public sealed record OrderDetailResponse(
     public static OrderDetailResponse From(
         SalesOrderRecord record,
         string customerName,
-        IReadOnlyCollection<SalesOrderLineRecord> lines) => new(
+        IReadOnlyCollection<SalesOrderLineRecord> lines,
+        IReadOnlyCollection<Guid>? countedProducts = null) => new(
         record.Id,
         record.OrderNumber,
         record.CustomerId,
@@ -1517,7 +1598,15 @@ public sealed record OrderDetailResponse(
         record.DeliveryInstructions,
         record.CustomerNotes,
         record.InternalNotes,
-        lines.Where(l => l.LineKind == SalesOrderLineKinds.Product).Select(OrderLineResponse.From).ToList(),
+        lines.Where(l => l.LineKind == SalesOrderLineKinds.Product).Select(l =>
+        {
+            var counted = l.ProductId is { } productId && countedProducts?.Contains(productId) is true;
+            return OrderLineResponse.From(l) with
+            {
+                CountsStock = counted,
+                UnitsShort = counted && OrderEndpoints.WaitsForStock(record.Status) ? Math.Max(0, l.QuantityOrdered - l.QuantityAllocated) : 0,
+            };
+        }).ToList(),
         record.CreatedAt,
         record.UpdatedAt,
         record.CustomerLocationId);

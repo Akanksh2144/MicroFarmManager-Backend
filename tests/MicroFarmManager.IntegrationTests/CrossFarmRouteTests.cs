@@ -314,6 +314,11 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
 
         var productGroupId = await IntegrationDatabase.ScalarAsync<Guid>(
             "select group_id from public.products where id = @id", productId);
+        // A farm can't use the Stock pages, so its change comes from the database. StockTests has two brands try each other's.
+        var stockChangeId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "insert into public.stock_changes (organization_id, kind) values (@org_id, 'counted') returning id",
+            ("org_id", farm.OrganizationId));
+
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
             ["cropId"] = cropId,
@@ -395,6 +400,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["subscriptions"] = subscriptionPurchaseId,
             ["sizes"] = catalogSizeId,
             ["cards"] = catalogCardId,
+            ["changes"] = stockChangeId,
             ["plans"] = catalogPlanId,
         };
 
