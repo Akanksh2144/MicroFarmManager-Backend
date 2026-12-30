@@ -257,6 +257,9 @@ public static partial class OrderEndpoints
         .WithName("GetOrder")
         .RequirePermission("orders:view");
 
+        group.MapGet("/customers", CustomerChoicesAsync).WithName("ListOrderCustomers").RequirePermission("orders:create");
+        group.MapGet("/products", ProductChoicesAsync).WithName("ListOrderProducts").RequirePermission("orders:create");
+
         group.MapPost("/", async (
             CreateOrderRequest request,
             ClaimsPrincipal user,
@@ -380,6 +383,10 @@ public static partial class OrderEndpoints
                     .ConfigureAwait(false))
                 .ToDictionary(p => p.Id, p => p.ToPricing());
             var canOverridePrice = await permissions.HasAnyPermissionAsync(["orders:edit"], cancellationToken);
+            if (ValidateOrderMoney(request, canOverridePrice) is { } wrongMoney)
+            {
+                return wrongMoney;
+            }
 
             var orderId = Guid.NewGuid();
             var lineRecords = new List<SalesOrderLineRecord>();
@@ -409,7 +416,7 @@ public static partial class OrderEndpoints
                     return EndpointHelpers.Invalid($"Lines[{i}].ProductId", pricing.Error!);
                 }
 
-                var discount = lineReq.DiscountPercent ?? outlet?.DefaultDiscount ?? customer.StandardDiscountPercent;
+                var discount = lineReq.DiscountPercent ?? request.DiscountPercent ?? outlet?.DefaultDiscount ?? customer.StandardDiscountPercent;
                 var amounts = OrderAmounts.Line(lineReq.QuantityOrdered, priced.UnitPrice, priced.TaxRatePercent, discount, priced.PriceIncludesTax);
                 lineAmounts.Add(amounts);
 
@@ -437,7 +444,21 @@ public static partial class OrderEndpoints
                 });
             }
 
+            if (request.DeliveryFee is > 0)
+            {
+                var fee = OrderAmounts.DeliveryFee(request.DeliveryFee.Value);
+                lineAmounts.Add(fee);
+                lineRecords.Add(DeliveryFeeLine(orgId, orderId, lineRecords.Count + 1, fee, userId));
+            }
+
             var header = OrderAmounts.Header(lineAmounts);
+            if (request.ExpectedTotal is { } expected && expected != header.Total)
+            {
+                return TotalChanged(header.Total);
+            }
+
+            // A free order, such as a sample, has nothing left to pay.
+            var isFree = request.PaymentMethod is not null && header.Total == 0m;
             var orderNumber = generatedNumber
                 ? await OrderNumbers.NextAsync(db, orgId, OrderNumbers.Farm, cancellationToken).ConfigureAwait(false)
                 : request.OrderNumber!.Trim().ToLowerInvariant();
@@ -451,7 +472,8 @@ public static partial class OrderEndpoints
                 OrderNumber = orderNumber,
                 Status = initialStatus,
                 FulfillmentStatus = OrderFulfillmentStatus.Unfulfilled,
-                PaymentStatus = OrderPaymentStatus.Pending,
+                PaymentStatus = isFree ? OrderPaymentStatus.Paid : OrderPaymentStatus.Pending,
+                PaymentMethod = request.PaymentMethod,
                 OrderDate = today,
                 TargetDeliveryDate = targetDeliveryDate,
                 DeliveryRouteCode = request.DeliveryRouteCode ?? customer.DeliveryRouteCode,
@@ -492,6 +514,20 @@ public static partial class OrderEndpoints
             {
                 PublishOrder(realtime, orgId, OrderCreated, order.Id, order.FacilityId);
 
+                // The money is already in hand. If saving that fails, the order still stands and says it's due.
+                var isRecorded = false;
+                if (request.PaymentMethod == "by_hand" && header.Total > 0m)
+                {
+                    var payment = new RecordPaymentRequest(header.Total, request.PaidBy, request.PaymentReference, null);
+                    isRecorded = await OrderPayments
+                        .RecordAsync(dataSource, realtime, orgId, order.Id, userId, payment, [PgEnum.Label(SalesOrderStatus.Confirmed)], cancellationToken)
+                        .ConfigureAwait(false) is Ok<OrderPaymentsResponse>;
+                    if (isRecorded)
+                    {
+                        order.PaymentStatus = OrderPaymentStatus.Paid;
+                    }
+                }
+
                 // The order kept its stock as it was saved, so the lines are read back to say what it got.
                 var counted = await CountedProductsAsync(db, order.Id, cancellationToken).ConfigureAwait(false);
                 var saved = counted.Count == 0
@@ -506,6 +542,7 @@ public static partial class OrderEndpoints
                     OrderDetailResponse.From(order, customer.Name, saved, counted) with
                     {
                         Warnings = warnings is { Count: > 0 } ? warnings : null,
+                        PaymentFailed = request.PaymentMethod == "by_hand" && header.Total > 0m && !isRecorded,
                     });
             }
 
@@ -1422,6 +1459,25 @@ public sealed record CreateOrderRequest
     public string? DeliveryInstructions { get; init; }
     public string? CustomerNotes { get; init; }
     public string? InternalNotes { get; init; }
+
+    /// <summary>What the customer pays for delivery, untaxed. Null or 0 for none.</summary>
+    public decimal? DeliveryFee { get; init; }
+
+    /// <summary>Taken off every line that doesn't name its own. Null gives the customer's usual discount.</summary>
+    public decimal? DiscountPercent { get; init; }
+
+    /// <summary>later, cod, link or by_hand. by_hand is money the brand already has, so it needs <see cref="PaidBy"/> and the whole total is recorded.</summary>
+    public string? PaymentMethod { get; init; }
+
+    /// <summary>cash, upi, card, bank_transfer, cheque or other.</summary>
+    public string? PaidBy { get; init; }
+
+    /// <summary>A UPI or bank reference.</summary>
+    public string? PaymentReference { get; init; }
+
+    /// <summary>The total the person saw. Another total is refused with <c>total_changed</c>, so nobody is charged a price they weren't told.</summary>
+    public decimal? ExpectedTotal { get; init; }
+
     public List<CreateOrderLineItem> Lines { get; init; } = [];
 }
 
@@ -1626,6 +1682,9 @@ public sealed record OrderDetailResponse(
 {
     /// <summary>Set when an order is created: delivery day, minimum or credit concerns. None of them blocked the order.</summary>
     public IReadOnlyList<string>? Warnings { get; init; }
+
+    /// <summary>Set when an order is created with money already taken that couldn't be saved. The order is there, still due.</summary>
+    public bool PaymentFailed { get; init; }
 
     /// <summary>farm, shiso, shopify or woocommerce.</summary>
     public string Channel { get; init; } = "farm";
