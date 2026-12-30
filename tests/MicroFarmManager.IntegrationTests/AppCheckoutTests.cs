@@ -44,6 +44,64 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task TheShopSendsThePriceBeforeAnOfferOnlyWhileItIsARealCut()
+    {
+        var shop = await ShopAsync("app-offer", "shiso");
+        var product = await shop.Farm.Client.PostExpectingAsync("/api/v1/product-groups", new
+        {
+            name = "Forest honey",
+            publishShiso = true,
+            optionNames = new[] { "Pack size" },
+            images = new[] { new { publicUrl = "https://cdn.example/honey.jpg", storagePath = "honey.jpg" } },
+            sizes = new[] { "250 g", "500 g", "1 kg", "2 kg" }.Select(size => new { options = new[] { size }, unitPrice = 300m, mrp = 450m }),
+        }, HttpStatusCode.Created);
+        var ids = product.GetProperty("sizes").EnumerateArray().ToDictionary(s => s.GetProperty("options")[0].GetString()!, s => s.Id());
+        async Task OfferAsync(string size, decimal offer, int startsInDays, params (int DaysAgo, decimal Price)[] before)
+        {
+            await IntegrationDatabase.ExecuteAsync("""
+                update public.products p set unit_price = 400, sale_price = @offer, sale_starts_on = (now() at time zone o.timezone)::date + @starts
+                from public.organizations o where p.id = @id and o.id = p.organization_id;
+                update public.product_price_history set changed_at = now() - interval '2 days' where product_id = @id;
+                """, ("id", ids[size]), ("offer", offer), ("starts", startsInDays));
+            foreach (var (daysAgo, price) in before)
+            {
+                // Older prices come first, so they need lower numbers than the ones already kept.
+                await IntegrationDatabase.ExecuteAsync("""
+                    insert into public.product_price_history (id, organization_id, product_id, unit_price, changed_at)
+                    overriding system value
+                    select min(h.id) - 1000000 - @days, h.organization_id, h.product_id, @price, now() - make_interval(days => @days)
+                    from public.product_price_history h where h.product_id = @id
+                    group by h.organization_id, h.product_id
+                    """, ("id", ids[size]), ("price", price), ("days", daysAgo));
+            }
+        }
+
+        // The first price of each was kept today as well, so take those away.
+        await IntegrationDatabase.ExecuteAsync("delete from public.product_price_history where organization_id = @id", ("id", shop.Farm.OrganizationId));
+        await OfferAsync("250 g", 270m, 0, (60, 300m));
+        await OfferAsync("500 g", 300m, 0, (60, 300m));
+        await OfferAsync("1 kg", 270m, 1, (60, 300m));
+
+        using var client = shop.Client;
+        var sizes = (await client.GetExpectingOkAsync($"/api/v1/app/{shop.Farm.OrganizationId}/shop?scope=shiso")).GetProperty("products")
+            .EnumerateArray().Where(p => p.GetProperty("groupId").GetGuid() == product.Id()).ToDictionary(p => p.Text("sizeLabel"));
+        static decimal? Before(JsonElement size) => size.GetProperty("priceBefore") is { ValueKind: JsonValueKind.Number } price ? price.GetDecimal() : null;
+
+        // Its full price was put up to 400 before the offer. Shoppers see the 300 it really sold at.
+        Assert.Equal((270m, 300m), (sizes["250 g"].GetProperty("price").GetDecimal(), Before(sizes["250 g"])));
+        Assert.Equal(450m, sizes["250 g"].GetProperty("mrp").GetDecimal());
+        // An offer at what it sold for all along isn't a cut.
+        Assert.Equal((300m, null), (sizes["500 g"].GetProperty("price").GetDecimal(), Before(sizes["500 g"])));
+        // One that starts tomorrow, and none at all.
+        Assert.Equal((400m, null), (sizes["1 kg"].GetProperty("price").GetDecimal(), Before(sizes["1 kg"])));
+        Assert.Null(Before(sizes["2 kg"]));
+
+        // The brand's own page works it out the same way.
+        var own = (await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/product-groups/{product.Id()}")).GetProperty("sizes").EnumerateArray();
+        Assert.Equal(300m, own.Single(s => s.Id() == ids["250 g"]).GetProperty("lowestPrice30Days").GetDecimal());
+    }
+
+    [IntegrationFact]
     public async Task EachSizeShowsItsOwnPhotosFirstAndThenTheProducts()
     {
         var shop = await ShopAsync("app-photos", "shiso");
