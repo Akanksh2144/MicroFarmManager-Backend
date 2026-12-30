@@ -171,7 +171,7 @@ public static class StockEndpoints
                 left join lateral (
                     select public_url from public.product_group_images i
                     where i.group_id = p.group_id and i.organization_id = @org_id
-                    order by i.option_value is not null, i.sort_order
+                    order by i.option_position is not null, i.sort_order
                     limit 1
                 ) img on true
                 where p.place > @skip and p.place <= @skip + @take
@@ -264,7 +264,7 @@ public static class StockEndpoints
                 select i.public_url
                 from public.product_group_images i join public.products p on p.id = s.id
                 where i.group_id = s.group_id and i.organization_id = @org_id
-                order by private.size_photo_rank(i.option_position, i.option_value, p.option1, p.option2, p.option3), i.sort_order
+                order by private.size_photo_rank(i.option_position, i.option_values, p.option1, p.option2, p.option3), i.sort_order
                 limit 1
             ) img on true
             where s.id = @id

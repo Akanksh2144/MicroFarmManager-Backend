@@ -347,7 +347,7 @@ public static partial class AppCheckoutEndpoints
                 select public_url
                 from public.product_group_images
                 where group_id = p.group_id and organization_id = p.organization_id
-                order by private.size_photo_rank(option_position, option_value, p.option1, p.option2, p.option3), sort_order
+                order by private.size_photo_rank(option_position, option_values, p.option1, p.option2, p.option3), sort_order
                 limit 1
             ) img on true
             where p.organization_id = @org_id
@@ -434,22 +434,44 @@ public static partial class AppCheckoutEndpoints
 
         // The same products the shop list has, so a hidden one can't be read by its id.
         await using var cmd = new NpgsqlCommand("""
+            with sizes as (
+                select p.id, p.option1, p.option2, p.option3
+                from public.products p
+                where p.group_id = @group_id
+                  and p.organization_id = @org_id
+                  and p.is_active
+                  and btrim(p.currency) = @currency
+                  and case when @scope = 'shiso' then p.publish_shiso else p.publish_branded end
+            ), photos as (
+                select i.public_url, i.alt_text, i.option_position, i.option_values, row_number() over (order by i.sort_order) - 1 as place
+                from public.product_group_images i
+                where i.group_id = @group_id and i.organization_id = @org_id
+            ), shown as (
+                select s.id, i.place, r.rank, min(r.rank) over (partition by s.id) as best
+                from sizes s
+                cross join photos i
+                cross join lateral (
+                    select private.size_photo_rank(i.option_position, i.option_values, s.option1, s.option2, s.option3) as rank
+                ) r
+            )
             select g.name, g.description, g.description_body::text,
                    coalesce((
                        select jsonb_agg(jsonb_build_object('title', s.title, 'format', s.format, 'note', s.note, 'body', s.body) order by s.sort_order)::text
                        from public.product_group_sections s
-                       where s.group_id = g.id and s.organization_id = g.organization_id), '[]')
+                       where s.group_id = g.id and s.organization_id = g.organization_id), '[]'),
+                   coalesce((select jsonb_agg(jsonb_build_object('publicUrl', public_url, 'altText', alt_text) order by place)::text from photos), '[]'),
+                   -- Its own photos, then the product's. Only without either does it borrow one from another size.
+                   coalesce((
+                       select jsonb_object_agg(each.id, each.places)::text
+                       from (
+                           select id, jsonb_agg(place order by rank, place) as places
+                           from shown
+                           where rank < 2 or (best = 2 and place = 0)
+                           group by id) each), '{}')
             from public.product_groups g
             where g.id = @group_id
               and g.organization_id = @org_id
-              and exists (
-                  select 1
-                  from public.products p
-                  where p.group_id = g.id
-                    and p.organization_id = g.organization_id
-                    and p.is_active
-                    and btrim(p.currency) = @currency
-                    and case when @scope = 'shiso' then p.publish_shiso else p.publish_branded end)
+              and exists (select 1 from sizes)
             """, conn);
         cmd.Parameters.AddWithValue("group_id", groupId);
         cmd.Parameters.AddWithValue("org_id", organizationId);
@@ -471,7 +493,9 @@ public static partial class AppCheckoutEndpoints
 
         return Results.Ok(new AppShopProductPage(
             groupId, reader.GetString(0), words, body,
-            JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(3), JsonSerializerOptions.Web) ?? []));
+            JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(3), JsonSerializerOptions.Web) ?? [],
+            JsonSerializer.Deserialize<List<AppShopPhoto>>(reader.GetString(4), JsonSerializerOptions.Web) ?? [],
+            JsonSerializer.Deserialize<Dictionary<Guid, int[]>>(reader.GetString(5), JsonSerializerOptions.Web) ?? []));
     }
 
     // Shop still returns the display charge from the one_time profile (no address).
@@ -3584,12 +3608,18 @@ public sealed record AppShopProduct(
 
 /// <param name="Description">The words without formatting.</param>
 /// <param name="DescriptionBody">The same as a TipTap document. Null when the brand typed plain words.</param>
+/// <param name="Photos">Every photo once, the cover first.</param>
+/// <param name="SizePhotos">For each size, which of Photos to show and in what order, counting from 0. A size of a product without photos isn't here.</param>
 public sealed record AppShopProductPage(
     Guid GroupId,
     string Name,
     string? Description,
     JsonElement? DescriptionBody,
-    IReadOnlyList<ProductDetailSectionResponse> DetailSections);
+    IReadOnlyList<ProductDetailSectionResponse> DetailSections,
+    IReadOnlyList<AppShopPhoto> Photos,
+    IReadOnlyDictionary<Guid, int[]> SizePhotos);
+
+public sealed record AppShopPhoto(string PublicUrl, string? AltText);
 
 public sealed record AppShopResponse(
     Guid OrganizationId,

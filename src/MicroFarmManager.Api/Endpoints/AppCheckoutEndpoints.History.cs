@@ -318,7 +318,7 @@ public static partial class AppCheckoutEndpoints
                     from public.products p
                     join public.product_group_images img on img.group_id = p.group_id and img.organization_id = p.organization_id
                     where p.id = l.product_id and p.organization_id = l.organization_id
-                    order by private.size_photo_rank(img.option_position, img.option_value, p.option1, p.option2, p.option3),
+                    order by private.size_photo_rank(img.option_position, img.option_values, p.option1, p.option2, p.option3),
                              img.sort_order
                     limit 1
                 ) img on true
@@ -362,7 +362,7 @@ public static partial class AppCheckoutEndpoints
                 from public.products p
                 join public.product_group_images img on img.group_id = p.group_id and img.organization_id = p.organization_id
                 where p.id = l.product_id and p.organization_id = l.organization_id
-                order by private.size_photo_rank(img.option_position, img.option_value, p.option1, p.option2, p.option3),
+                order by private.size_photo_rank(img.option_position, img.option_values, p.option1, p.option2, p.option3),
                          img.sort_order
                 limit 1
             ) img on true

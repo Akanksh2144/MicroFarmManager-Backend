@@ -727,11 +727,10 @@ internal static class ProductGroupWriter
         return items;
     }
 
-    /// <summary>A photo of a colour that was removed goes back to being a photo of the whole product.</summary>
+    /// <summary>A photo forgets a colour that was removed. With none left, it's a photo of the whole product again.</summary>
     private static List<ProductGroupImageWrite> KeepKnownOptions(IReadOnlyList<ProductGroupImageWrite> images, ProductDraft draft) =>
         images.Select(image =>
         {
-            var value = EndpointHelpers.TrimOrNull(image.OptionValue);
             var known = image.OptionPosition switch
             {
                 1 => draft.Sizes.Select(s => s.Option1),
@@ -739,8 +738,9 @@ internal static class ProductGroupWriter
                 3 => draft.Sizes.Select(s => s.Option3),
                 _ => [],
             };
-            var match = value is null ? null : known.FirstOrDefault(o => string.Equals(o, value, StringComparison.OrdinalIgnoreCase));
-            return image with { OptionPosition = match is null ? null : image.OptionPosition, OptionValue = match };
+            var asked = image.Shows().Select(EndpointHelpers.TrimOrNull).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var shows = known.OfType<string>().Where(asked.Contains).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            return image with { OptionPosition = shows.Count == 0 ? null : image.OptionPosition, OptionValue = null, OptionValues = shows };
         }).ToList();
 
     /// <summary>Makes the photos exactly these, in this order. Ones that stay keep their ID.</summary>
@@ -792,11 +792,11 @@ internal static class ProductGroupWriter
         {
             var command = new NpgsqlBatchCommand("""
                 insert into public.product_group_images (
-                    id, organization_id, group_id, storage_path, public_url, alt_text, sort_order, option_position, option_value)
-                values (@id, @org_id, @group_id, @path, @url, @alt, @order, @position, @value)
+                    id, organization_id, group_id, storage_path, public_url, alt_text, sort_order, option_position, option_values)
+                values (@id, @org_id, @group_id, @path, @url, @alt, @order, @position, @shows)
                 on conflict (id) do update
                 set storage_path = excluded.storage_path, public_url = excluded.public_url, alt_text = excluded.alt_text,
-                    sort_order = excluded.sort_order, option_position = excluded.option_position, option_value = excluded.option_value
+                    sort_order = excluded.sort_order, option_position = excluded.option_position, option_values = excluded.option_values
                 """);
             command.Parameters
                 .AddTyped("id", NpgsqlDbType.Uuid, ids[i])
@@ -807,7 +807,7 @@ internal static class ProductGroupWriter
                 .AddTyped("alt", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(images[i].AltText))
                 .AddTyped("order", NpgsqlDbType.Smallint, (short)(i + 1))
                 .AddTyped("position", NpgsqlDbType.Smallint, images[i].OptionPosition)
-                .AddTyped("value", NpgsqlDbType.Text, images[i].OptionValue);
+                .AddTyped("shows", NpgsqlDbType.Array | NpgsqlDbType.Text, images[i].Shows().ToArray());
             batch.BatchCommands.Add(command);
         }
 
