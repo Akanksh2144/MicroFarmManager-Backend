@@ -44,6 +44,46 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task EachSizeShowsItsOwnPhotosFirstAndThenTheProducts()
+    {
+        var shop = await ShopAsync("app-photos", "shiso");
+        static object Photo(string name, params string[] shows) => new
+        {
+            publicUrl = $"https://cdn.example/{name}.jpg",
+            storagePath = $"{name}.jpg",
+            altText = name,
+            optionPosition = shows.Length > 0 ? 1 : (int?)null,
+            optionValues = shows,
+        };
+        Task<JsonElement> AddAsync(string name, object[] images) => shop.Farm.Client.PostExpectingAsync("/api/v1/product-groups", new
+        {
+            name,
+            publishShiso = true,
+            optionNames = new[] { "Pack size" },
+            images,
+            sizes = new[] { "250 g", "500 g", "1 kg" }.Select(size => new { options = new[] { size }, unitPrice = 299m }),
+        }, HttpStatusCode.Created);
+        using var client = shop.Client;
+        async Task<string> ShownAsync(JsonElement product)
+        {
+            var page = await client.GetExpectingOkAsync($"/api/v1/app/{shop.Farm.OrganizationId}/products/{product.Id()}?scope=shiso");
+            var photos = page.GetProperty("photos").EnumerateArray().Select(p => p.Text("altText")).ToArray();
+            return string.Join("; ", product.GetProperty("sizes").EnumerateArray().Select(size => string.Join(
+                ", ", page.GetProperty("sizePhotos").GetProperty(size.Id().ToString()).EnumerateArray().Select(place => photos[place.GetInt32()]))));
+        }
+
+        var honey = await AddAsync("Forest honey", [Photo("jar"), Photo("big", "1 kg"), Photo("pouch", "250 g", "500 g"), Photo("back"), Photo("tub", "1 kg")]);
+        Assert.Equal("pouch, jar, back; pouch, jar, back; big, tub, jar, back", await ShownAsync(honey));
+
+        // Without its own or the product's, a size borrows the first one there is.
+        Assert.Equal("pouch, side; pouch; pouch", await ShownAsync(await AddAsync("Ghee", [Photo("pouch", "250 g"), Photo("side", "250 g")])));
+
+        // The lists show the first of the same photos.
+        var listed = (await client.GetExpectingOkAsync($"/api/v1/app/{shop.Farm.OrganizationId}/shop?scope=shiso")).GetProperty("products").EnumerateArray();
+        Assert.Equal("https://cdn.example/pouch.jpg", listed.Single(p => p.Text("name") == "Forest honey, 500 g").Text("imageUrl"));
+    }
+
+    [IntegrationFact]
     public async Task ShoppersReadAProductsDescriptionAndSizesOnlyWhileItIsOnSaleThere()
     {
         var shop = await ShopAsync("app-words", "shiso");

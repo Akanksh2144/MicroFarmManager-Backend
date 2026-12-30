@@ -493,9 +493,16 @@ public sealed record ProductSizeWrite
     public int? ParcelWeightGrams { get; init; }
 }
 
-/// <summary>A photo. One with an option belongs to that colour or size, the rest to the whole product.</summary>
+/// <summary>
+/// A photo. One with an option belongs to those colours or sizes, the rest to the whole product.
+/// OptionValue is how older screens name just one, and is read only when OptionValues is left out.
+/// </summary>
 public sealed record ProductGroupImageWrite(
-    Guid? Id, string PublicUrl, string StoragePath, string? AltText = null, short? OptionPosition = null, string? OptionValue = null);
+    Guid? Id, string PublicUrl, string StoragePath, string? AltText = null, short? OptionPosition = null, string? OptionValue = null,
+    IReadOnlyList<string>? OptionValues = null)
+{
+    public IReadOnlyList<string> Shows() => OptionValues ?? (OptionValue is null ? [] : [OptionValue]);
+}
 
 /// <summary>What a food label has to say. Null allergens means not filled in yet, and empty means none.</summary>
 public sealed record ProductFoodDetails
@@ -571,7 +578,8 @@ public sealed record SizeDraft(
 public sealed record FullProductGroupListResponse(IReadOnlyList<ProductGroupResponse> Items, int Total, int Page, int PageSize);
 
 public sealed record ProductGroupImageResponse(
-    Guid Id, string PublicUrl, string StoragePath, string? AltText, int SortOrder, short? OptionPosition, string? OptionValue);
+    Guid Id, string PublicUrl, string StoragePath, string? AltText, int SortOrder, short? OptionPosition, string? OptionValue,
+    IReadOnlyList<string> OptionValues);
 
 public sealed record ProductGroupCategory(Guid Id, string Name);
 

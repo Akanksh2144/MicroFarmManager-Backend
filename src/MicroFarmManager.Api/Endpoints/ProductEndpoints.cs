@@ -866,14 +866,14 @@ public static class ProductEndpoints
         }
     }
 
-    /// <summary>These routes don't know that a photo can belong to one colour, so a photo that did still does.</summary>
+    /// <summary>These routes don't know that a photo can belong to some colours, so a photo that did still does.</summary>
     private static async Task<List<ProductGroupImageWrite>> KeepPhotoOptionsAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId,
         IReadOnlyList<ProductImageInput> images, CancellationToken cancellationToken)
     {
-        var known = new Dictionary<string, (short? Position, string? Value)>(StringComparer.Ordinal);
+        var known = new Dictionary<string, (short? Position, string[] Shows)>(StringComparer.Ordinal);
         await using (var command = EndpointHelpers.Sql(connection, transaction, """
-            select public_url, option_position, option_value from public.product_group_images
+            select public_url, option_position, option_values from public.product_group_images
             where group_id = @id and organization_id = @org_id
             """))
         {
@@ -881,14 +881,14 @@ public static class ProductEndpoints
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                known[reader.GetString(0)] = (reader.IsDBNull(1) ? null : reader.GetInt16(1), reader.IsDBNull(2) ? null : reader.GetString(2));
+                known[reader.GetString(0)] = (reader.IsDBNull(1) ? null : reader.GetInt16(1), reader.GetFieldValue<string[]>(2));
             }
         }
 
         return images.Select(image =>
         {
-            var (position, value) = known.GetValueOrDefault(image.PublicUrl.Trim());
-            return new ProductGroupImageWrite(null, image.PublicUrl, image.StoragePath, image.AltText, position, value);
+            var (position, shows) = known.GetValueOrDefault(image.PublicUrl.Trim());
+            return new ProductGroupImageWrite(null, image.PublicUrl, image.StoragePath, image.AltText, position, OptionValues: shows ?? []);
         }).ToList();
     }
 
@@ -923,10 +923,11 @@ public static class ProductEndpoints
     {
         await using var move = EndpointHelpers.Sql(connection, transaction, """
             update public.product_group_images i
-            set option_value = @to
+            set option_values = case
+                when @to = any(i.option_values) then array_remove(i.option_values, @from) else array_replace(i.option_values, @from, @to) end
             from public.products p
             where p.id = @id and p.organization_id = @org_id and i.group_id = p.group_id and i.organization_id = p.organization_id
-              and i.option_position = 1 and i.option_value = @from
+              and i.option_position = 1 and @from = any(i.option_values)
               and not exists (
                   select 1 from public.products other
                   where other.group_id = p.group_id and other.organization_id = p.organization_id and other.id <> p.id and other.option1 = @from)

@@ -846,7 +846,8 @@ public static class ProductGroupEndpoints
                    coalesce((
                        select jsonb_agg(jsonb_build_object(
                                   'id', i.id, 'publicUrl', i.public_url, 'storagePath', i.storage_path, 'altText', i.alt_text,
-                                  'sortOrder', i.sort_order, 'optionPosition', i.option_position, 'optionValue', i.option_value)
+                                  'sortOrder', i.sort_order, 'optionPosition', i.option_position, 'optionValue', i.option_value,
+                                  'optionValues', i.option_values)
                                   order by i.sort_order)::text
                        from public.product_group_images i
                        where i.group_id = g.id and i.organization_id = g.organization_id), '[]'),

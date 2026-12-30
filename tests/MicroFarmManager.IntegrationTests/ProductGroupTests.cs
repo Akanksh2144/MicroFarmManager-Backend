@@ -252,6 +252,49 @@ public sealed class ProductGroupTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task OnePhotoCanShowSeveralSizesAndKeepsTheRestWhenOneIsRenamedOrRemoved()
+    {
+        var brand = await factory.CreateFarmAsync("shared-photo");
+        static object Shared(string name, params string[] shows) =>
+            new { publicUrl = $"https://cdn.example/{name}.jpg", storagePath = $"photos/{name}.jpg", optionPosition = 1, optionValues = shows };
+        static string[] Shows(JsonElement product, int photo) =>
+            [.. product.GetProperty("images")[photo].GetProperty("optionValues").EnumerateArray().Select(v => v.GetString()!)];
+        object Honey(object photo, object[] sizes, string? version = null) => new
+        {
+            name = "Forest honey",
+            version,
+            optionNames = new[] { "Pack size" },
+            images = new[] { Photo("jar"), photo },
+            sizes,
+        };
+
+        var saved = await brand.Client.PostExpectingAsync(
+            Path, Honey(Shared("pouch", "1 KG", "250 g", "250 G", "5 kg"), [Size("250 g", 299m), Size("500 g", 549m), Size("1 kg", 999m)]), HttpStatusCode.Created);
+        Assert.Empty(Shows(saved, 0));
+        // In the order of the sizes, once each, without one the product doesn't have.
+        Assert.Equal(["250 g", "1 kg"], Shows(saved, 1));
+        Assert.Equal("250 g", saved.GetProperty("images")[1].Text("optionValue"));
+
+        var small = SizeOf(saved, "250 g").Id();
+        await brand.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/products/{small}", new { targetNetWeightGrams = 200m }, HttpStatusCode.OK);
+        var renamed = await brand.Client.GetExpectingOkAsync($"{Path}/{saved.Id()}");
+        Assert.Equal(["200 g", "1 kg"], Shows(renamed, 1));
+
+        var without = await brand.Client.SendExpectingAsync(HttpMethod.Put, $"{Path}/{saved.Id()}", Honey(
+            Shared("pouch", "200 g", "1 kg"),
+            [Size("500 g", 549m, id: SizeOf(saved, "500 g").Id()), Size("1 kg", 999m, id: SizeOf(saved, "1 kg").Id())],
+            renamed.Text("version")), HttpStatusCode.OK);
+        Assert.Equal(["1 kg"], Shows(without, 1));
+
+        // A screen left open from before names only one, and that still works.
+        var older = await brand.Client.SendExpectingAsync(HttpMethod.Put, $"{Path}/{saved.Id()}", Honey(
+            Photo("pouch", 1, "500 g"),
+            [Size("500 g", 549m, id: SizeOf(saved, "500 g").Id()), Size("1 kg", 999m, id: SizeOf(saved, "1 kg").Id())],
+            without.Text("version")), HttpStatusCode.OK);
+        Assert.Equal(["500 g"], Shows(older, 1));
+    }
+
+    [IntegrationFact]
     public async Task ANewSizeCanTakeTheNameAndCodesOfOneThatIsRenamed()
     {
         var brand = await factory.CreateFarmAsync("take-over");
