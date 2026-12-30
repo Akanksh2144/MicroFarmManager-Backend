@@ -1,0 +1,427 @@
+using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Infrastructure.Persistence;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace MicroFarmManager.Api.Orders;
+
+/// <summary>One line of an order, priced: a size, a card, or the delivery charge.</summary>
+internal sealed record OrderItem(Guid? ProductId, string Kind, string Name, string Sku, int Quantity, OrderLineAmounts Amounts, string? Note);
+
+/// <param name="ProductSubtotalBeforeCoupon">What the items add up to as the shopper sees them, before a coupon.</param>
+internal sealed record PricedOrder(
+    decimal ProductSubtotalBeforeCoupon,
+    decimal DeliveryFee,
+    OrderHeaderAmounts Header,
+    IReadOnlyList<OrderItem> Lines,
+    StorefrontCouponPricing.AppliedCoupon? Coupon)
+{
+    public decimal Total => Header.Total;
+
+    /// <summary>Tax to add to the prices as written.</summary>
+    public decimal Tax => Header.TaxOnTop;
+}
+
+/// <param name="Scope">shiso or branded.</param>
+/// <param name="PaymentMethod">online or cod. Null while they are still choosing.</param>
+/// <param name="ReplacesUnpaid">This order takes the place of one they never paid for, so that one's use doesn't count.</param>
+internal sealed record CouponRequest(
+    string? Code, string Scope, Guid UserId, DateOnly Today, string? PaymentMethod, bool ReplacesUnpaid);
+
+internal sealed record OrderAddress(
+    string Recipient,
+    string? Phone,
+    string? Email,
+    string Line1,
+    string? Line2,
+    string City,
+    string? StateProvince,
+    string PostalCode,
+    string Country,
+    string? Instructions,
+    decimal? Latitude = null,
+    decimal? Longitude = null);
+
+/// <summary>An order that is priced and ready to save, whoever it came from.</summary>
+internal sealed record NewOrder
+{
+    public required Guid Id { get; init; }
+
+    public required Guid OrganizationId { get; init; }
+
+    public required Guid FacilityId { get; init; }
+
+    public required Guid CustomerId { get; init; }
+
+    public Guid? CustomerLocationId { get; init; }
+
+    /// <summary>Whose order numbers to use: one of <see cref="OrderNumbers"/>.</summary>
+    public required string NumberPrefix { get; init; }
+
+    /// <summary>A number someone typed. Null draws the next free one.</summary>
+    public string? Number { get; init; }
+
+    /// <summary>One of <see cref="OrderSources"/>.</summary>
+    public required string Channel { get; init; }
+
+    public required SalesOrderStatus Status { get; init; }
+
+    public required OrderPaymentStatus PaymentStatus { get; init; }
+
+    public string? PaymentMethod { get; init; }
+
+    public required DateOnly OrderDate { get; init; }
+
+    public required DateOnly DeliveryDate { get; init; }
+
+    public string? RouteCode { get; init; }
+
+    public required string Currency { get; init; }
+
+    public required OrderAddress Address { get; init; }
+
+    public string? CustomerNotes { get; init; }
+
+    public string? InternalNotes { get; init; }
+
+    /// <summary>Who saved it: the shopper in an app, otherwise the staff member.</summary>
+    public Guid? UserId { get; init; }
+
+    /// <summary>The shopper, for an order from an app.</summary>
+    public Guid? ShopperId { get; init; }
+
+    public string? AppScope { get; init; }
+
+    public Guid? ClientRequestId { get; init; }
+
+    /// <summary>How long they have to pay before it cancels itself. Null means it doesn't.</summary>
+    public TimeSpan? PayWithin { get; init; }
+
+    /// <summary>
+    /// Refuses the order unless every counted item is there, and replaces what this shopper never paid for.
+    /// Otherwise the order keeps what is there, and staff see what is short.
+    /// </summary>
+    public bool NeedsEveryItem { get; init; }
+
+    public required PricedOrder Priced { get; init; }
+}
+
+/// <summary>
+/// The one way to add up an order and save it, so the same basket costs the same wherever it is bought. Each source
+/// decides who may buy what, and what it charges for delivery; this does the rest: today's price, tax, coupon,
+/// number, lines and stock. The database writes the order's history as it is saved. Nothing here calls a payment
+/// gateway: that happens after the order is saved, so a slow one can't hold up other shoppers or lose an order.
+/// </summary>
+internal static class OrderPlacement
+{
+    private const int MaxNumberAttempts = 5;
+
+    /// <summary>The sizes in an order with what they cost on <paramref name="day"/>. Ones this brand doesn't have are left out.</summary>
+    public static async Task<Dictionary<Guid, ProductPricing>> ProductsAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction? tx,
+        Guid organizationId,
+        IEnumerable<Guid> productIds,
+        DateOnly day,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = new NpgsqlCommand("""
+            select id, name, sku, unit_price, tax_rate_percent, currency::text, is_active, price_includes_tax,
+                   private.product_price_on(unit_price, sale_price, sale_starts_on, sale_ends_on, @day),
+                   sold_out, publish_shiso, publish_branded
+            from public.products
+            where organization_id = @org_id and id = any(@ids)
+            """, conn, tx);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.Parameters.AddWithValue("ids", productIds.Distinct().ToArray());
+        cmd.Parameters.AddWithValue("day", day);
+        var products = new Dictionary<Guid, ProductPricing>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            products[reader.GetGuid(0)] = new ProductPricing(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetDecimal(3),
+                reader.GetDecimal(4),
+                reader.GetString(5),
+                reader.GetBoolean(6),
+                reader.GetBoolean(7),
+                reader.GetDecimal(8),
+                reader.GetBoolean(9),
+                reader.GetBoolean(10),
+                reader.GetBoolean(11));
+        }
+
+        return products;
+    }
+
+    public static OrderItem Item(Guid productId, PricedOrderLine line, int quantity, decimal discountPercent, string? note = null) => new(
+        productId,
+        SalesOrderLineKinds.Product,
+        line.ProductName,
+        line.ProductSku,
+        quantity,
+        OrderAmounts.Line(quantity, line.UnitPrice, line.TaxRatePercent, discountPercent, line.PriceIncludesTax),
+        note);
+
+    /// <summary>Adds up an order: its items, then the delivery charge, which is never taxed or discounted.</summary>
+    public static PricedOrder Total(
+        IReadOnlyList<OrderItem> items,
+        decimal deliveryFee,
+        decimal? subtotalBeforeCoupon = null,
+        StorefrontCouponPricing.AppliedCoupon? coupon = null)
+    {
+        var lines = items.ToList();
+        var fee = 0m;
+        if (deliveryFee > 0)
+        {
+            var amounts = OrderAmounts.DeliveryFee(deliveryFee);
+            fee = amounts.Total;
+            lines.Add(new OrderItem(null, SalesOrderLineKinds.DeliveryFee, SalesOrderLineKinds.DeliveryFeeName, string.Empty, 1, amounts, null));
+        }
+
+        return new PricedOrder(
+            subtotalBeforeCoupon ?? items.Sum(i => i.Amounts.Shown), fee, OrderAmounts.Header(lines.Select(l => l.Amounts)), lines, coupon);
+    }
+
+    /// <summary>Adds up an order with a coupon, which comes off the items and never off the delivery charge.</summary>
+    public static async Task<(IResult? Error, PricedOrder? Order)> TotalWithCouponAsync(
+        NpgsqlConnection conn,
+        Guid organizationId,
+        IReadOnlyList<OrderItem> items,
+        decimal deliveryFee,
+        CouponRequest request,
+        CancellationToken cancellationToken)
+    {
+        var (error, applied, percent) = await StorefrontCouponPricing.TryApplyAsync(
+            conn,
+            tx: null,
+            organizationId,
+            request.Scope,
+            request.Today,
+            request.UserId,
+            request.Code,
+            items.Sum(i => i.Amounts.Gross),
+            request.PaymentMethod,
+            cancellationToken,
+            request.ReplacesUnpaid);
+        if (error is not null)
+        {
+            return (error, null);
+        }
+
+        var discounted = applied is null || percent <= 0m
+            ? items
+            : items.Select(item => item with
+            {
+                Amounts = OrderAmounts.Line(
+                    item.Quantity, item.Amounts.UnitPrice, item.Amounts.TaxRatePercent, percent, item.Amounts.PriceIncludesTax),
+            }).ToList();
+        return (null, Total(discounted, deliveryFee, items.Sum(i => i.Amounts.Shown), applied));
+    }
+
+    /// <summary>
+    /// Saves the order, its lines and its coupon, and keeps its stock. Returns why it can't be placed, or null.
+    /// The caller commits. Nothing is left behind when it rolls back.
+    /// </summary>
+    public static async Task<IResult?> SaveAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, NewOrder order, CancellationToken cancellationToken)
+    {
+        var coupon = order.Priced.Coupon;
+        if (coupon is not null
+            && await StorefrontCouponPricing.HoldLimitedAsync(
+                conn, tx, order.OrganizationId, Shopper(order), coupon, order.NeedsEveryItem, cancellationToken) is { } usedUp)
+        {
+            return usedUp;
+        }
+
+        await InsertOrderAsync(conn, tx, order, cancellationToken);
+        await InsertLinesAsync(conn, tx, order, cancellationToken);
+        if (coupon is not null)
+        {
+            await StorefrontCouponPricing.InsertRedemptionAsync(
+                conn, tx, order.OrganizationId, order.Id, Shopper(order), coupon, cancellationToken);
+        }
+
+        return order.NeedsEveryItem && await KeepEveryItemAsync(conn, tx, order, cancellationToken) is { } notEnough
+            ? NotEnough(notEnough)
+            : null;
+    }
+
+    public static IResult NotEnough(string detail) =>
+        Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Cannot check out");
+
+    /// <summary>Reads rows of name and how many are left. Null when there are none.</summary>
+    public static async Task<string?> ReadNotEnoughAsync(NpgsqlCommand cmd, CancellationToken cancellationToken)
+    {
+        var messages = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var name = reader.GetString(0).Trim();
+            messages.Add(reader.GetInt32(1) switch
+            {
+                <= 0 => $"{name} is sold out.",
+                1 => $"Only 1 of {name} is left.",
+                var left => $"Only {left} of {name} are left.",
+            });
+        }
+
+        return messages.Count == 0 ? null : string.Join(" ", messages);
+    }
+
+    private static Guid Shopper(NewOrder order) =>
+        order.ShopperId ?? throw new InvalidOperationException("Only a shopper's order can use a coupon or replace an unpaid one.");
+
+    private static async Task InsertOrderAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, NewOrder order, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            await tx.SaveAsync("order_number", cancellationToken);
+            try
+            {
+                await using var insert = EndpointHelpers.Sql(conn, tx, """
+                    insert into public.sales_orders (
+                        id, organization_id, facility_id, customer_id, customer_location_id, order_number,
+                        status, payment_status, payment_method, channel,
+                        order_date, target_delivery_date, delivery_route_code, currency,
+                        subtotal_amount, discount_amount, tax_amount, total_amount,
+                        delivery_recipient_name, delivery_phone, delivery_email,
+                        delivery_address_line1, delivery_address_line2, delivery_city, delivery_state_province, delivery_postal_code,
+                        delivery_country, delivery_instructions, delivery_latitude, delivery_longitude,
+                        customer_notes, internal_notes, updated_by_user_id, consumer_user_id, app_scope, client_request_id, pay_by)
+                    values (
+                        @id, @org_id, @facility_id, @customer_id, @location_id, coalesce(@number, public.next_order_number(@org_id, @prefix)),
+                        @status, @payment_status, @method, @channel,
+                        @order_date, @delivery_date, @route, @currency,
+                        @subtotal, @discount, @tax, @total,
+                        @recipient, @phone, @email,
+                        @line1, @line2, @city, @state, @postal,
+                        @country, @instructions, @lat, @lng,
+                        @customer_notes, @internal_notes, @user_id, @shopper_id, @scope, @request_id, now() + @pay_within)
+                    """);
+                var (header, address) = (order.Priced.Header, order.Address);
+                insert.Parameters.AddWithValue("id", order.Id);
+                insert.Parameters.AddWithValue("org_id", order.OrganizationId);
+                insert.Parameters.AddWithValue("facility_id", order.FacilityId);
+                insert.Parameters.AddWithValue("customer_id", order.CustomerId);
+                insert.Parameters.AddTyped("location_id", NpgsqlDbType.Uuid, order.CustomerLocationId);
+                insert.Parameters.AddTyped("number", NpgsqlDbType.Varchar, order.Number);
+                insert.Parameters.AddWithValue("prefix", order.NumberPrefix);
+                insert.Parameters.AddWithValue("status", order.Status);
+                insert.Parameters.AddWithValue("payment_status", order.PaymentStatus);
+                insert.Parameters.AddTyped("method", NpgsqlDbType.Text, order.PaymentMethod);
+                insert.Parameters.AddWithValue("channel", order.Channel);
+                insert.Parameters.AddWithValue("order_date", order.OrderDate);
+                insert.Parameters.AddWithValue("delivery_date", order.DeliveryDate);
+                insert.Parameters.AddTyped("route", NpgsqlDbType.Varchar, order.RouteCode);
+                insert.Parameters.AddWithValue("currency", order.Currency);
+                insert.Parameters.AddWithValue("subtotal", header.Subtotal);
+                insert.Parameters.AddWithValue("discount", header.Discount);
+                insert.Parameters.AddWithValue("tax", header.Tax);
+                insert.Parameters.AddWithValue("total", header.Total);
+                insert.Parameters.AddWithValue("recipient", address.Recipient);
+                insert.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, address.Phone);
+                insert.Parameters.AddTyped("email", NpgsqlDbType.Varchar, address.Email);
+                insert.Parameters.AddWithValue("line1", address.Line1);
+                insert.Parameters.AddTyped("line2", NpgsqlDbType.Varchar, address.Line2);
+                insert.Parameters.AddWithValue("city", address.City);
+                insert.Parameters.AddTyped("state", NpgsqlDbType.Varchar, address.StateProvince);
+                insert.Parameters.AddWithValue("postal", address.PostalCode);
+                insert.Parameters.AddWithValue("country", address.Country);
+                insert.Parameters.AddTyped("instructions", NpgsqlDbType.Text, address.Instructions);
+                insert.Parameters.AddTyped("lat", NpgsqlDbType.Numeric, address.Latitude);
+                insert.Parameters.AddTyped("lng", NpgsqlDbType.Numeric, address.Longitude);
+                insert.Parameters.AddTyped("customer_notes", NpgsqlDbType.Text, order.CustomerNotes);
+                insert.Parameters.AddTyped("internal_notes", NpgsqlDbType.Text, order.InternalNotes);
+                insert.Parameters.AddTyped("user_id", NpgsqlDbType.Uuid, order.UserId);
+                insert.Parameters.AddTyped("shopper_id", NpgsqlDbType.Uuid, order.ShopperId);
+                insert.Parameters.AddTyped("scope", NpgsqlDbType.Text, order.AppScope);
+                insert.Parameters.AddTyped("request_id", NpgsqlDbType.Uuid, order.ClientRequestId);
+                insert.Parameters.AddTyped("pay_within", NpgsqlDbType.Interval, order.PayWithin);
+                await insert.ExecuteNonQueryAsync(cancellationToken);
+                return;
+            }
+            catch (PostgresException exception) when (
+                order.Number is null
+                && attempt < MaxNumberAttempts
+                && exception is { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "uq_sales_orders_org_number" })
+            {
+                // Someone else took the number between drawing it and saving it.
+                await tx.RollbackAsync("order_number", cancellationToken);
+            }
+        }
+    }
+
+    private static async Task InsertLinesAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, NewOrder order, CancellationToken cancellationToken)
+    {
+        await using var insert = EndpointHelpers.Sql(conn, tx, """
+            insert into public.sales_order_lines (
+                organization_id, sales_order_id, line_number, product_id, line_kind, product_name, product_sku,
+                quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, price_includes_tax, discount_percent, notes,
+                updated_by_user_id)
+            select @org_id, @order_id, l.number, l.product_id, l.kind, l.name, l.sku,
+                   l.quantity, case when l.kind = @fee_kind then 1 else 0 end, l.price, l.tax, l.tax_inside, l.discount, l.notes,
+                   @user_id
+            from unnest(@product_ids, @kinds, @names, @skus, @quantities, @prices, @taxes, @taxes_inside, @discounts, @notes)
+                with ordinality as l(product_id, kind, name, sku, quantity, price, tax, tax_inside, discount, notes, number)
+            """);
+        var lines = order.Priced.Lines;
+        insert.Parameters.AddWithValue("org_id", order.OrganizationId);
+        insert.Parameters.AddWithValue("order_id", order.Id);
+        insert.Parameters.AddWithValue("fee_kind", SalesOrderLineKinds.DeliveryFee);
+        insert.Parameters.AddTyped("user_id", NpgsqlDbType.Uuid, order.UserId);
+        insert.Parameters.AddWithValue("product_ids", lines.Select(l => l.ProductId).ToArray());
+        insert.Parameters.AddWithValue("kinds", lines.Select(l => l.Kind).ToArray());
+        insert.Parameters.AddWithValue("names", lines.Select(l => l.Name).ToArray());
+        insert.Parameters.AddWithValue("skus", lines.Select(l => l.Sku).ToArray());
+        insert.Parameters.AddWithValue("quantities", lines.Select(l => l.Quantity).ToArray());
+        insert.Parameters.AddWithValue("prices", lines.Select(l => l.Amounts.UnitPrice).ToArray());
+        insert.Parameters.AddWithValue("taxes", lines.Select(l => l.Amounts.TaxRatePercent).ToArray());
+        insert.Parameters.AddWithValue("taxes_inside", lines.Select(l => l.Amounts.PriceIncludesTax).ToArray());
+        insert.Parameters.AddWithValue("discounts", lines.Select(l => l.Amounts.DiscountPercent).ToArray());
+        insert.Parameters.AddTyped("notes", NpgsqlDbType.Array | NpgsqlDbType.Text, lines.Select(l => l.Note).ToArray());
+        await insert.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Keeps everything a new basket needs, or returns what there isn't enough of. An earlier order
+    /// this shopper never paid for is replaced by this one, so its items count as theirs.
+    /// </summary>
+    private static async Task<string?> KeepEveryItemAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, NewOrder order, CancellationToken cancellationToken)
+    {
+        // Orders first and then their sizes, all at once: the order every other change takes its locks in.
+        await using (var replace = EndpointHelpers.Sql(conn, tx, """
+            with earlier as materialized (
+                select id from public.sales_orders
+                where organization_id = @org_id and consumer_user_id = @user_id and id <> @order_id
+                  and status = 'draft' and pay_by is not null and payment_status = 'pending'
+                order by id
+                for update),
+            locked as materialized (
+                select private.lock_order_stock((select array_agg(id) from earlier) || @order_id)
+                where exists (select 1 from earlier))
+            update public.sales_orders so
+            set status = 'cancelled', fulfillment_status = 'cancelled', unpaid_cancelled_at = now()
+            from earlier, (select count(*) from locked) as after_locks
+            where so.id = earlier.id
+            """))
+        {
+            replace.Parameters.AddWithValue("org_id", order.OrganizationId);
+            replace.Parameters.AddWithValue("user_id", Shopper(order));
+            replace.Parameters.AddWithValue("order_id", order.Id);
+            await replace.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var keep = EndpointHelpers.Sql(conn, tx, """
+            select product_name, left_to_sell from private.keep_checkout_stock(@order_id)
+            """);
+        keep.Parameters.AddWithValue("order_id", order.Id);
+        return await ReadNotEnoughAsync(keep, cancellationToken);
+    }
+}
