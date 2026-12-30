@@ -42,6 +42,11 @@ public static class ProductGroupEndpoints
         return app;
     }
 
+    /// <summary>Shoppers can't buy it: someone switched it off, or it's counted and none are left. Stock and the shop say the same.</summary>
+    private const string IsSoldOutSql = """
+        (s.sold_out or s.id in (select n.product_id from private.stock_numbers(@org_id) n where n.to_sell <= 0))
+        """;
+
     private static async Task<IResult> ListAsync(
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
@@ -74,7 +79,7 @@ public static class ProductGroupEndpoints
         var orgId = tenant.FarmId.Value;
         var code = EndpointHelpers.ToCode(search ?? string.Empty);
 
-        const string filter = """
+        const string filter = $"""
             g.organization_id = @org_id and g.removed_at is null
             and (@status::text is null or g.status = @status)
             and (@sold_in::text is null
@@ -87,7 +92,7 @@ public static class ProductGroupEndpoints
                  where i.group_id = g.id and i.organization_id = g.organization_id))
             and (not @sold_out or exists (
                  select 1 from public.products s
-                 where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active and s.sold_out))
+                 where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active and {IsSoldOutSql}))
             and (@search::text is null or g.name ilike @search or exists (
                  select 1 from public.products s
                  where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active
@@ -119,7 +124,7 @@ public static class ProductGroupEndpoints
             order by {(newest ? "g.created_at desc" : "lower(g.name)")}, g.id
             limit @take offset @skip
             """);
-        AddCommand("""
+        AddCommand($"""
             select count(*)::int,
                    count(*) filter (where g.status = 'on_sale')::int,
                    count(*) filter (where g.status = 'hidden')::int,
@@ -128,7 +133,7 @@ public static class ProductGroupEndpoints
                        where i.group_id = g.id and i.organization_id = g.organization_id))::int,
                    count(*) filter (where exists (
                        select 1 from public.products s
-                       where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active and s.sold_out))::int
+                       where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active and {IsSoldOutSql}))::int
             from public.product_groups g
             where g.organization_id = @org_id and g.removed_at is null
             """);
@@ -719,7 +724,7 @@ public static class ProductGroupEndpoints
                 reader.GetString(8).Trim(),
                 mine.Count == 0 ? 0 : mine.Min(s => s.PriceToday),
                 mine.Count == 0 ? 0 : mine.Max(s => s.PriceToday),
-                mine.Count > 0 && mine.All(s => s.SoldOut),
+                mine.Count > 0 && mine.All(s => s.SoldOut || s.NoneLeft),
                 JsonSerializer.Deserialize<List<ProductGroupCategory>>(reader.GetString(11), Json) ?? [],
                 mine,
                 reader.GetFieldValue<DateTimeOffset>(9)));
@@ -765,9 +770,12 @@ public static class ProductGroupEndpoints
                    private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, day.today),
                    p.mrp, p.sale_price, p.sale_starts_on, p.sale_ends_on, p.sold_out, p.back_on,
                    p.net_amount, p.net_unit, p.pack_count, p.parcel_weight_grams,
-                   {usage}
+                   {usage}, coalesce(n.to_sell <= 0, false)
             from public.products p
             join public.organizations o on o.id = p.organization_id
+            left join private.stock_numbers(@org_id, array(
+                select mine.id from public.products mine
+                where mine.organization_id = @org_id and mine.group_id = any(@ids))) n on n.product_id = p.id
             cross join lateral (select (now() at time zone coalesce(nullif(o.timezone, ''), 'UTC'))::date as today) as day
             where p.organization_id = @org_id and p.group_id = any(@ids)
               and (p.is_active or not exists (
@@ -814,6 +822,7 @@ public static class ProductGroupEndpoints
                 OpenOrders = reader.GetInt32(21),
                 RepeatOrders = reader.GetInt32(22),
                 UnitsInStock = reader.GetInt32(23),
+                NoneLeft = reader.GetBoolean(24),
             });
         }
 

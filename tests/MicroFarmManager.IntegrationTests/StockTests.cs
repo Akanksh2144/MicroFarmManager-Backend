@@ -115,6 +115,71 @@ public sealed class StockTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ProductsSaySoldOutWhenTheCountRunsOut()
+    {
+        var brand = await factory.CreateBrandAsync("stock-out");
+        var oil = await brand.Client.PostExpectingAsync("/api/v1/product-groups", new
+        {
+            name = "Almond oil",
+            optionNames = new[] { "Pack size" },
+            sizes = new object[]
+            {
+                new { options = new[] { "100 ml" }, unitPrice = 250, netAmount = 100, netUnit = "ml" },
+                new { options = new[] { "200 ml" }, unitPrice = 450, netAmount = 200, netUnit = "ml" },
+            },
+        }, HttpStatusCode.Created);
+        var (small, big) = (oil.GetProperty("sizes")[0].Id(), oil.GetProperty("sizes")[1].Id());
+        await SizeAsync(brand, "Gift card", null);
+
+        // Not counted yet, so only the switch decides.
+        await AssertSoldOutAsync(product: false, small: false, big: false, filtered: 0);
+
+        await ReceiveAsync(brand, small, 2);
+        await ReceiveAsync(brand, big, 1);
+        await AssertSoldOutAsync(product: false, small: false, big: false, filtered: 0);
+
+        // The last ones are sold: one size at a time, then both.
+        var customer = await brand.CreateCustomerAsync();
+        await OrderAsync(brand, customer, (small, 2));
+        await AssertSoldOutAsync(product: false, small: true, big: false, filtered: 1);
+        var last = await OrderAsync(brand, customer, (big, 1));
+        await AssertSoldOutAsync(product: true, small: true, big: true, filtered: 1);
+
+        // A cancelled order and a new delivery put them back on sale by themselves.
+        await brand.Client.PostExpectingAsync($"/api/v1/orders/{last.Id()}/cancel", new { }, HttpStatusCode.OK);
+        await AssertSoldOutAsync(product: false, small: true, big: false, filtered: 1);
+        await ReceiveAsync(brand, small, 5);
+        await AssertSoldOutAsync(product: false, small: false, big: false, filtered: 0);
+
+        // Expired stock can't be sold either.
+        var other = await SizeAsync(brand, "Rose water", null);
+        await ReceiveAsync(brand, other, 4, Today.AddDays(3));
+        Assert.Empty(await SoldOutAsync());
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.packaged_stock set best_by_date = @day, pack_date = @day where product_id = @id", ("day", Today.AddDays(-1)), ("id", other));
+        Assert.Equal("Rose water", Assert.Single(await SoldOutAsync()).Text("name"));
+
+        async Task<List<JsonElement>> SoldOutAsync() =>
+            [.. (await brand.Client.GetExpectingOkAsync("/api/v1/product-groups?soldOut=true")).GetProperty("items").EnumerateArray()];
+
+        async Task AssertSoldOutAsync(bool product, bool small, bool big, int filtered)
+        {
+            var list = await brand.Client.GetExpectingOkAsync("/api/v1/product-groups");
+            Assert.Equal(filtered, list.GetProperty("counts").GetProperty("soldOut").GetInt32());
+            Assert.Equal(filtered, (await SoldOutAsync()).Count);
+            var row = list.GetProperty("items").EnumerateArray().Single(p => p.Id() == oil.Id());
+            Assert.Equal(product, row.GetProperty("soldOut").GetBoolean());
+            var page = await brand.Client.GetExpectingOkAsync($"/api/v1/product-groups/{oil.Id()}");
+            foreach (var sizes in new[] { row.GetProperty("sizes"), page.GetProperty("sizes") })
+            {
+                Assert.Equal([small, big], sizes.EnumerateArray().Select(s => s.GetProperty("noneLeft").GetBoolean()));
+                // The switch itself never moves on its own.
+                Assert.All(sizes.EnumerateArray(), s => Assert.False(s.GetProperty("soldOut").GetBoolean()));
+            }
+        }
+    }
+
+    [IntegrationFact]
     public async Task AShortOrderSaysSoWaitsForStockAndCanBePackedAnyway()
     {
         var brand = await factory.CreateBrandAsync("stock-short");
