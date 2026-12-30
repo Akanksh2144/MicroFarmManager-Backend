@@ -15,6 +15,7 @@ public static class ProductGroupRules
     private const int MaxCategories = 20;
     private const int MaxOptionLength = 40;
     private const decimal MaxPrice = 9_999_999.99m;
+    private const int MaxUnits = 1_000_000;
 
     public static readonly string[] Allergens = ["gluten", "crustaceans", "milk", "egg", "fish", "nuts", "soy", "sulphites"];
 
@@ -312,6 +313,16 @@ public static class ProductGroupRules
                 Add(nameof(size.ParcelWeightGrams), "Enter the parcel weight in grams, such as 600.");
             }
 
+            if (size.UnitCost is < 0 or > MaxPrice)
+            {
+                Add(nameof(size.UnitCost), "Enter what one costs you, such as 180.");
+            }
+
+            if (size.OpeningStock is < 0 or > MaxUnits)
+            {
+                Add(nameof(size.OpeningStock), "Enter how many you have, from 0 to 1,000,000.");
+            }
+
             drafts.Add(new SizeDraft(
                 size.Id,
                 options.ElementAtOrDefault(0),
@@ -329,7 +340,11 @@ public static class ProductGroupRules
                 amount,
                 amount is null ? null : unit,
                 (short)Math.Clamp(packs, 1, 999),
-                size.ParcelWeightGrams));
+                size.ParcelWeightGrams)
+            {
+                UnitCost = size.UnitCost is { } cost ? OrderAmounts.Money(cost) : null,
+                OpeningStock = size.OpeningStock,
+            });
         }
 
         return drafts;
@@ -491,6 +506,15 @@ public sealed record ProductSizeWrite
     public string? NetUnit { get; init; }
     public int? PackCount { get; init; }
     public int? ParcelWeightGrams { get; init; }
+
+    /// <summary>
+    /// What one costs the brand. Left out, or sent by someone who can't open Stock: it stays as it was.
+    /// 0 empties it. The import routes don't read it.
+    /// </summary>
+    public decimal? UnitCost { get; init; }
+
+    /// <summary>How many there are now. Only for a new product; after that it's changed in Stock. Left out: not counted.</summary>
+    public int? OpeningStock { get; init; }
 }
 
 /// <summary>
@@ -569,6 +593,9 @@ public sealed record SizeDraft(
     short PackCount,
     int? ParcelWeightGrams)
 {
+    public decimal? UnitCost { get; init; }
+    public int? OpeningStock { get; init; }
+
     public string Key => KeyOf(Option1, Option2, Option3);
 
     public static string KeyOf(string? option1, string? option2, string? option3) =>
@@ -611,6 +638,12 @@ public sealed record ProductSizeResponse(
     public int UnitsInStock { get; init; }
     /// <summary>It's counted and there's nothing left to sell, so shoppers see it as sold out whatever <c>SoldOut</c> says.</summary>
     public bool NoneLeft { get; init; }
+
+    /// <summary>What one costs the brand. Only filled in for one product, and for people who can open Stock.</summary>
+    public decimal? UnitCost { get; init; }
+
+    /// <summary>The day of the delivery that <c>UnitCost</c> came from. Null when someone typed it.</summary>
+    public DateOnly? CostDeliveredOn { get; init; }
 }
 
 public sealed record ProductGroupResponse(
@@ -719,3 +752,17 @@ public sealed record ProductGroupChangesResponse(
     int Changed, IReadOnlyList<ProductGroupSkipped> Skipped, IReadOnlyList<ProductGroupChange> Undo);
 
 public sealed record DeleteProductGroupResponse(Guid Id, string Outcome);
+
+/// <summary>A product beside this one in the list.</summary>
+public sealed record ProductGroupNeighbour(Guid Id, string Name);
+
+/// <summary>Position is null when the product itself isn't in the filtered list, such as after it got the photo it needed.</summary>
+public sealed record ProductGroupNeighboursResponse(
+    ProductGroupNeighbour? Previous, ProductGroupNeighbour? Next, int? Position, int Total);
+
+/// <summary>What one size sold. A size that was taken off the product is still here if it sold.</summary>
+public sealed record ProductSizeSales(Guid Id, IReadOnlyList<string> Options, int Units, decimal Amount);
+
+/// <summary>Amount is what customers pay for the items: after discounts, with GST, without delivery.</summary>
+public sealed record ProductGroupSalesResponse(
+    int Days, DateOnly From, DateOnly To, int Units, decimal Amount, string Currency, IReadOnlyList<ProductSizeSales> Sizes);

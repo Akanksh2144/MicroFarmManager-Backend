@@ -744,7 +744,7 @@ public static class StockEndpoints
     // Small parts ------------------------------------------------------------------------------
 
     /// <summary>One count for the whole brand, so new stock always goes to its main place.</summary>
-    private const string PlaceSql =
+    internal const string PlaceSql =
         "(select f.id from public.facilities f where f.organization_id = @org_id and f.is_active order by f.is_primary desc, f.created_at limit 1)";
 
     /// <summary>
