@@ -818,9 +818,12 @@ public static partial class ProductGroupEndpoints
                where l.product_id = p.id and l.organization_id = p.organization_id and so.status = 'active'),
               (select coalesce(sum(s.units_on_hand - s.units_reserved), 0)::int
                from public.packaged_stock s
-               where s.product_id = p.id and s.organization_id = p.organization_id and s.status in ('available', 'allocated'))
+               where s.product_id = p.id and s.organization_id = p.organization_id and s.status in ('available', 'allocated')),
+              private.offer_began_on(p.id, day.today),
+              (select jsonb_agg(jsonb_build_object('from', s.first_day, 'to', s.last_day, 'price', s.price) order by s.first_day)::text
+               from private.price_stretches(p.id, coalesce(private.offer_began_on(p.id, day.today), day.today) - 30, day.today) s)
               """
-            : "null::numeric, 0, 0, 0";
+            : "null::numeric, 0, 0, 0, null::date, null::text";
         await using var command = new NpgsqlCommand($"""
             select p.group_id, p.id, p.name, p.option1, p.option2, p.option3, p.sku, p.barcode, p.unit_price,
                    private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, day.today),
@@ -878,7 +881,9 @@ public static partial class ProductGroupEndpoints
                 OpenOrders = reader.GetInt32(21),
                 RepeatOrders = reader.GetInt32(22),
                 UnitsInStock = reader.GetInt32(23),
-                NoneLeft = reader.GetBoolean(24),
+                OfferBeganOn = Day(24),
+                PriceStretches = JsonSerializer.Deserialize<List<PriceStretch>>(Text(reader, 25) ?? "[]", Json) ?? [],
+                NoneLeft = reader.GetBoolean(26),
             });
         }
 
