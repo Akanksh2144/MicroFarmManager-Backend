@@ -37,7 +37,7 @@ Auth: farm JWT with `farm_id`. Writes return **204 No Content**, not the created
 - `publishShiso` / `publishBranded` — at least one true (branded needs active branded add-on)
 - Optional: `endsOn`, `description` (≤80), `customerEligibility` (`all` \| `new` \| `existing`), `minAmount`, `paymentMethod` (`any` \| `online` \| `cod`), `maxDiscount` (percent coupons only), `maxUses`
 
-UI already lives under Storefront → Coupons. Prefer adapting that screen over a parallel page.
+UI already lives under Online store → Coupons. Prefer adapting that screen over a parallel page.
 
 ---
 
