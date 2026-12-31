@@ -609,6 +609,8 @@ public sealed record ProductSizeResponse(
     public int OpenOrders { get; init; }
     public int RepeatOrders { get; init; }
     public int UnitsInStock { get; init; }
+    /// <summary>It's counted and there's nothing left to sell, so shoppers see it as sold out whatever <c>SoldOut</c> says.</summary>
+    public bool NoneLeft { get; init; }
 }
 
 public sealed record ProductGroupResponse(
