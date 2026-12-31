@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Errors;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -144,6 +145,20 @@ internal static class EndpointHelpers
 
     public static string? TrimOrNull(string? value) =>
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    /// <summary>An amount the way people write it: ₹1,250.00.</summary>
+    public static string MoneyText(decimal amount, string currency)
+    {
+        var symbol = currency switch
+        {
+            "INR" => "₹",
+            "USD" => "$",
+            "EUR" => "€",
+            "GBP" => "£",
+            _ => $"{currency} ",
+        };
+        return $"{(amount < 0m ? "-" : string.Empty)}{symbol}{Math.Abs(amount).ToString("#,##0.00", CultureInfo.InvariantCulture)}";
+    }
 
     public static string? NullIfBlank(string? value) => TrimOrNull(value);
 

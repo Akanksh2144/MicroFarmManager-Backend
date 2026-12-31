@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -23,7 +24,6 @@ public static partial class DeliveryImport
     /// <summary>Account number of the inactive customer every spreadsheet stop uses.</summary>
     public const string RouteHolderAccount = "spreadsheet-stops";
     const string RouteHolderName = "Delivery stops";
-    const int MaxOrderNumberAttempts = 8;
     const int StopLineNameLength = 150;
     const string StopLineFallback = "Delivery stop";
 
@@ -106,7 +106,7 @@ public static partial class DeliveryImport
                 {
                     keep.Add(row.Notes);
                     var applied = await UpsertStopAsync(
-                        connection, transaction, orgId, facility, day, row, cancellationToken)
+                        connection, transaction, orgId, userId, facility, day, row, cancellationToken)
                         .ConfigureAwait(false);
 
                     if (applied == StopApply.Created)
@@ -369,6 +369,7 @@ public static partial class DeliveryImport
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid orgId,
+        Guid userId,
         FacilityRow facility,
         DateOnly day,
         ParsedStop row,
@@ -435,75 +436,29 @@ public static partial class DeliveryImport
             return StopApply.Updated;
         }
 
-        var orderId = Guid.NewGuid();
-        for (var attempt = 1; ; attempt++)
+        // Nothing is sold on a stop: its one line is the pack note, at no price.
+        var line = new OrderItem(null, SalesOrderLineKinds.Product, lineName, string.Empty, 1, OrderAmounts.Line(1, 0m, 0m, 0m), Note: null);
+        await OrderPlacement.SaveAsync(connection, transaction, new NewOrder
         {
-            await transaction.SaveAsync("order_number", cancellationToken).ConfigureAwait(false);
-            var orderNumber = await OrderNumbers.NextAsync(connection, transaction, orgId, OrderNumbers.Farm, cancellationToken)
-                .ConfigureAwait(false);
-            try
-            {
-                await using var insert = EndpointHelpers.Sql(connection, transaction, """
-                    insert into public.sales_orders (
-                        id, organization_id, facility_id, customer_id, order_number, status,
-                        order_date, target_delivery_date, currency,
-                        subtotal_amount, discount_amount, tax_amount, total_amount,
-                        delivery_recipient_name, delivery_phone, delivery_email,
-                        delivery_address_line1, delivery_city, delivery_postal_code, delivery_country,
-                        delivery_instructions, delivery_latitude, delivery_longitude,
-                        delivery_geocoded_address, delivery_geocode_partial, internal_notes,
-                        assigned_driver_user_id, channel)
-                    values (
-                        @id, @org_id, @facility_id, @customer_id, @order_number,
-                        'packed'::public.sales_order_status,
-                        @day, @day, @currency,
-                        0, 0, 0, 0,
-                        @name, @phone, @email,
-                        @line1, @city, @postal, @country,
-                        @pack, @lat, @lng, @geocoded, false, @notes, @driver, 'spreadsheet')
-                    """);
-                insert.Parameters.AddWithValue("id", orderId);
-                insert.Parameters.AddWithValue("org_id", orgId);
-                insert.Parameters.AddWithValue("facility_id", facility.Id);
-                insert.Parameters.AddWithValue("customer_id", customerId);
-                insert.Parameters.AddWithValue("order_number", orderNumber);
-                insert.Parameters.AddWithValue("day", day);
-                insert.Parameters.AddWithValue("currency", facility.Currency);
-                insert.Parameters.AddWithValue("name", row.Name);
-                insert.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, row.Phone);
-                insert.Parameters.AddTyped("email", NpgsqlDbType.Varchar, row.Email);
-                insert.Parameters.AddWithValue("line1", line1);
-                insert.Parameters.AddWithValue("city", city);
-                insert.Parameters.AddWithValue("postal", postal);
-                insert.Parameters.AddWithValue("country", country);
-                insert.Parameters.AddTyped("pack", NpgsqlDbType.Text, row.PackDetails);
-                insert.Parameters.AddWithValue("lat", row.Latitude);
-                insert.Parameters.AddWithValue("lng", row.Longitude);
-                insert.Parameters.AddWithValue("geocoded", composed);
-                insert.Parameters.AddWithValue("notes", row.Notes);
-                insert.Parameters.AddTyped("driver", NpgsqlDbType.Uuid, row.DriverId);
-                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                break;
-            }
-            catch (PostgresException exception) when (
-                exception.SqlState == PostgresErrorCodes.UniqueViolation
-                && exception.ConstraintName == "uq_sales_orders_org_number"
-                && attempt < MaxOrderNumberAttempts)
-            {
-                await transaction.RollbackAsync("order_number", cancellationToken).ConfigureAwait(false);
-            }
-        }
-
-        await using var line = EndpointHelpers.Sql(connection, transaction, """
-            insert into public.sales_order_lines (
-                organization_id, sales_order_id, line_number, product_name, product_sku,
-                quantity_ordered, unit_price)
-            values (@org_id, @order_id, 1, @name, '', 1, 0)
-            """);
-        line.Parameters.AddWithValue("org_id", orgId);
-        line.Parameters.AddWithValue("order_id", orderId);
-        line.Parameters.AddWithValue("name", lineName);
-        await line.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            Id = Guid.NewGuid(),
+            OrganizationId = orgId,
+            FacilityId = facility.Id,
+            CustomerId = customerId,
+            NumberPrefix = OrderNumbers.Farm,
+            Channel = OrderSources.Spreadsheet,
+            Status = SalesOrderStatus.Packed,
+            PaymentStatus = OrderPaymentStatus.Pending,
+            OrderDate = day,
+            DeliveryDate = day,
+            Currency = facility.Currency,
+            Address = new OrderAddress(
+                row.Name, row.Phone, row.Email, line1, Line2: null, city, StateProvince: null, postal, country, row.PackDetails,
+                (decimal)row.Latitude, (decimal)row.Longitude, composed),
+            InternalNotes = row.Notes,
+            UserId = userId,
+            DriverId = row.DriverId,
+            Priced = OrderPlacement.Total([line], 0m),
+        }, cancellationToken).ConfigureAwait(false);
         return StopApply.Created;
     }
 

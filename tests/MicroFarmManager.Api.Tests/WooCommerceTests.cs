@@ -1,6 +1,7 @@
 using System.Text.Json;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Infrastructure.Persistence;
 using Xunit;
 
 namespace MicroFarmManager.Api.Tests;
@@ -38,7 +39,7 @@ public sealed class WooCommerceOrderTests
         Assert.Equal("#727", order.Name);
         Assert.Equal(new DateTimeOffset(2026, 10, 1, 9, 30, 0, TimeSpan.Zero), order.CreatedAt);
         Assert.Equal("INR", order.Currency);
-        Assert.Equal("paid", order.PaymentStatus);
+        Assert.Equal(OrderPaymentStatus.Paid, order.PaymentStatus);
         Assert.False(order.Cancelled);
         Assert.Equal("Asha Rao", order.CustomerName);
         Assert.Equal("98000", order.Phone);
@@ -64,6 +65,22 @@ public sealed class WooCommerceOrderTests
     public void CheckoutsInProgressAreRecognised(string status, bool awaiting) =>
         Assert.Equal(awaiting, WooCommerceOrder.IsAwaitingCheckout(Json($$"""{ "id": 1, "status": "{{status}}" }""")));
 
+    [Fact]
+    public void DeliveryFeesAndCashOnDeliveryAreRead()
+    {
+        var order = WooCommerceOrder.Parse(Json("""
+            { "id": 5, "status": "processing", "payment_method": "cod", "total": "181.00", "line_items": [],
+              "shipping_lines": [ { "method_title": "Flat rate", "total": "50.00", "total_tax": "9.00" }, { "total": "0.00", "total_tax": "0.00" } ],
+              "fee_lines": [ { "name": "COD charge", "total": "30.00", "total_tax": "0.00" }, { "name": "Prepaid offer", "total": "-8.00", "total_tax": "0.00" } ] }
+            """));
+
+        Assert.Equal([new("Flat rate", 59m, 9m), new("Delivery", 0m, 0m)], order.Delivery);
+        Assert.Equal([new("COD charge", 30m, 0m), new("Prepaid offer", -8m, 0m)], order.Fees);
+        Assert.True(order.CashOnDelivery);
+        Assert.Equal(181m, order.Total);
+        Assert.False(WooCommerceOrder.Parse(Json("""{ "id": 5, "payment_method": "razorpay", "line_items": [] }""")).CashOnDelivery);
+    }
+
     [Theory]
     [InlineData("cancelled", true, "pending")]
     [InlineData("failed", true, "pending")]
@@ -72,7 +89,7 @@ public sealed class WooCommerceOrderTests
     {
         var order = WooCommerceOrder.Parse(Json($$"""{ "id": 5, "status": "{{status}}", "date_paid": null, "line_items": [] }"""));
         Assert.Equal(cancelled, order.Cancelled);
-        Assert.Equal(payment, order.PaymentStatus);
+        Assert.Equal(payment, PgEnum.Label(order.PaymentStatus));
         Assert.Empty(order.Lines);
     }
 }

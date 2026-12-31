@@ -1,11 +1,13 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Infrastructure.Persistence;
 using static MicroFarmManager.Api.Integrations.StorefrontJson;
 
 namespace MicroFarmManager.Api.Integrations;
 
-public static class ShopifyOrder
+public static partial class ShopifyOrder
 {
     /// <summary>
     /// Reads the fields the import uses from a Shopify order (REST Admin API or
@@ -54,7 +56,43 @@ public static class ShopifyOrder
             customerName ?? address?.Name,
             Text(order, "note"),
             address,
-            lines);
+            lines)
+        {
+            Delivery = Each(order, "shipping_lines").Select(line => ReadDelivery(line, taxesIncluded)).OfType<StorefrontCharge>().ToList(),
+            CashOnDelivery = IsCashOnDelivery(order),
+            Total = OptionalDecimal(order, "total_price"),
+        };
+    }
+
+    /// <summary>
+    /// Shopify's own cash on delivery is "Cash on Delivery (COD)". Apps that add it write "cash_on_delivery" or "COD".
+    /// </summary>
+    private static bool IsCashOnDelivery(JsonElement order) =>
+        order.TryGetProperty("payment_gateway_names", out var names)
+        && names.ValueKind == JsonValueKind.Array
+        && names.EnumerateArray().Any(name => name.ValueKind == JsonValueKind.String && CashOnDeliveryName().IsMatch(name.GetString()!));
+
+    [GeneratedRegex(@"\bcash[ _-]on[ _-]delivery\b|\bcod\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CashOnDeliveryName();
+
+    /// <summary>Its tax is on top of the price or inside it, the same as for the items.</summary>
+    private static StorefrontCharge? ReadDelivery(JsonElement line, bool taxesIncluded)
+    {
+        if (line.TryGetProperty("is_removed", out var removed) && removed.ValueKind == JsonValueKind.True)
+        {
+            return null;
+        }
+
+        // Some versions leave an offer on the whole basket out of discounted_price, so the lower one is what they paid.
+        var price = Decimal(line, "price") - Each(line, "discount_allocations").Sum(a => Decimal(a, "amount"));
+        price = Math.Min(price, OptionalDecimal(line, "discounted_price") ?? price);
+        if (price <= 0m)
+        {
+            return null;
+        }
+
+        var tax = Each(line, "tax_lines").Sum(t => Decimal(t, "price"));
+        return new(Text(line, "title") ?? "Delivery", taxesIncluded ? price : price + tax, tax);
     }
 
     /// <summary>The order's created time as Shopify sent it, or null when it has none.</summary>
@@ -66,13 +104,13 @@ public static class ShopifyOrder
             ? at
             : null;
 
-    private static string PaymentStatus(string? financialStatus) => financialStatus switch
+    private static OrderPaymentStatus PaymentStatus(string? financialStatus) => financialStatus switch
     {
-        "paid" => "paid",
-        "partially_paid" => "partially_paid",
-        "refunded" or "partially_refunded" => "refunded",
-        "voided" => "voided",
-        _ => "pending",
+        "paid" => OrderPaymentStatus.Paid,
+        "partially_paid" => OrderPaymentStatus.PartiallyPaid,
+        "refunded" or "partially_refunded" => OrderPaymentStatus.Refunded,
+        "voided" => OrderPaymentStatus.Voided,
+        _ => OrderPaymentStatus.Pending,
     };
 
     /// <summary>The key a line item matches farm products on.</summary>

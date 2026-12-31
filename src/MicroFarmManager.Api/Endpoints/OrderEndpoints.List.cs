@@ -310,10 +310,11 @@ internal static class OrderSources
     public const string App = "app";
     public const string Shiso = "shiso";
     public const string Staff = "staff";
+    public const string Spreadsheet = "spreadsheet";
 
     public static readonly string[] All =
     [
-        App, Shiso, "shopify", "woocommerce", "whatsapp", "spreadsheet", "subscription", Staff, "pos", "web_store", "instagram",
+        App, Shiso, "shopify", "woocommerce", "whatsapp", Spreadsheet, "subscription", Staff, "pos", "web_store", "instagram",
     ];
 }
 

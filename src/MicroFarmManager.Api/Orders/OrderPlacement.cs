@@ -28,6 +28,7 @@ internal sealed record PricedOrder(
 internal sealed record CouponRequest(
     string? Code, string Scope, Guid UserId, DateOnly Today, string? PaymentMethod, bool ReplacesUnpaid);
 
+/// <param name="Geocoded">The address the map point was found for, when it is already known.</param>
 internal sealed record OrderAddress(
     string Recipient,
     string? Phone,
@@ -40,7 +41,8 @@ internal sealed record OrderAddress(
     string Country,
     string? Instructions,
     decimal? Latitude = null,
-    decimal? Longitude = null);
+    decimal? Longitude = null,
+    string? Geocoded = null);
 
 /// <summary>An order that is priced and ready to save, whoever it came from.</summary>
 internal sealed record NewOrder
@@ -102,6 +104,9 @@ internal sealed record NewOrder
     /// Otherwise the order keeps what is there, and staff see what is short.
     /// </summary>
     public bool NeedsEveryItem { get; init; }
+
+    /// <summary>The brand's own person who takes it, when that is already decided.</summary>
+    public Guid? DriverId { get; init; }
 
     public required PricedOrder Priced { get; init; }
 }
@@ -166,18 +171,22 @@ internal static class OrderPlacement
         OrderAmounts.Line(quantity, line.UnitPrice, line.TaxRatePercent, discountPercent, line.PriceIncludesTax),
         note);
 
-    /// <summary>Adds up an order: its items, then the delivery charge, which is never taxed or discounted.</summary>
+    /// <summary>
+    /// Adds up an order: its items, then the delivery charge, which is never discounted. We don't tax it, but an online
+    /// store may have: <paramref name="deliveryTaxPercent"/> is what is already inside the charge.
+    /// </summary>
     public static PricedOrder Total(
         IReadOnlyList<OrderItem> items,
         decimal deliveryFee,
         decimal? subtotalBeforeCoupon = null,
-        StorefrontCouponPricing.AppliedCoupon? coupon = null)
+        StorefrontCouponPricing.AppliedCoupon? coupon = null,
+        decimal deliveryTaxPercent = 0m)
     {
         var lines = items.ToList();
         var fee = 0m;
         if (deliveryFee > 0)
         {
-            var amounts = OrderAmounts.DeliveryFee(deliveryFee);
+            var amounts = OrderAmounts.DeliveryFee(deliveryFee, deliveryTaxPercent);
             fee = amounts.Total;
             lines.Add(new OrderItem(null, SalesOrderLineKinds.DeliveryFee, SalesOrderLineKinds.DeliveryFeeName, string.Empty, 1, amounts, null));
         }
@@ -291,8 +300,8 @@ internal static class OrderPlacement
                         subtotal_amount, discount_amount, tax_amount, total_amount,
                         delivery_recipient_name, delivery_phone, delivery_email,
                         delivery_address_line1, delivery_address_line2, delivery_city, delivery_state_province, delivery_postal_code,
-                        delivery_country, delivery_instructions, delivery_latitude, delivery_longitude,
-                        customer_notes, internal_notes, updated_by_user_id, consumer_user_id, app_scope, client_request_id, pay_by)
+                        delivery_country, delivery_instructions, delivery_latitude, delivery_longitude, delivery_geocoded_address,
+                        assigned_driver_user_id, customer_notes, internal_notes, updated_by_user_id, consumer_user_id, app_scope, client_request_id, pay_by)
                     values (
                         @id, @org_id, @facility_id, @customer_id, @location_id, coalesce(@number, public.next_order_number(@org_id, @prefix)),
                         @status, @payment_status, @method, @channel,
@@ -300,8 +309,8 @@ internal static class OrderPlacement
                         @subtotal, @discount, @tax, @total,
                         @recipient, @phone, @email,
                         @line1, @line2, @city, @state, @postal,
-                        @country, @instructions, @lat, @lng,
-                        @customer_notes, @internal_notes, @user_id, @shopper_id, @scope, @request_id, now() + @pay_within)
+                        @country, @instructions, @lat, @lng, @geocoded,
+                        @driver_id, @customer_notes, @internal_notes, @user_id, @shopper_id, @scope, @request_id, now() + @pay_within)
                     """);
                 var (header, address) = (order.Priced.Header, order.Address);
                 insert.Parameters.AddWithValue("id", order.Id);
@@ -335,6 +344,8 @@ internal static class OrderPlacement
                 insert.Parameters.AddTyped("instructions", NpgsqlDbType.Text, address.Instructions);
                 insert.Parameters.AddTyped("lat", NpgsqlDbType.Numeric, address.Latitude);
                 insert.Parameters.AddTyped("lng", NpgsqlDbType.Numeric, address.Longitude);
+                insert.Parameters.AddTyped("geocoded", NpgsqlDbType.Text, address.Geocoded);
+                insert.Parameters.AddTyped("driver_id", NpgsqlDbType.Uuid, order.DriverId);
                 insert.Parameters.AddTyped("customer_notes", NpgsqlDbType.Text, order.CustomerNotes);
                 insert.Parameters.AddTyped("internal_notes", NpgsqlDbType.Text, order.InternalNotes);
                 insert.Parameters.AddTyped("user_id", NpgsqlDbType.Uuid, order.UserId);

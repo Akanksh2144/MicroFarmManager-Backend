@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Infrastructure.Persistence;
 using static MicroFarmManager.Api.Integrations.StorefrontJson;
 
 namespace MicroFarmManager.Api.Integrations;
@@ -43,14 +44,29 @@ public static class WooCommerceOrder
             $"#{number}",
             CreatedAt(order),
             (Text(order, "currency") ?? "USD").ToUpperInvariant(),
-            status == "refunded" ? "refunded" : (Text(order, "date_paid_gmt") ?? Text(order, "date_paid")) is not null ? "paid" : "pending",
+            status == "refunded" ? OrderPaymentStatus.Refunded
+                : (Text(order, "date_paid_gmt") ?? Text(order, "date_paid")) is not null ? OrderPaymentStatus.Paid
+                : OrderPaymentStatus.Pending,
             status is "cancelled" or "failed" or "trash",
             billing is { } be ? Text(be, "email") : null,
             address?.Phone ?? (billing is { } bp ? Text(bp, "phone") : null),
             customerName ?? address?.Name,
             Text(order, "customer_note"),
             address,
-            lines);
+            lines)
+        {
+            Delivery = Each(order, "shipping_lines").Select(line => ReadCharge(line, "method_title", "Delivery")).ToList(),
+            Fees = Each(order, "fee_lines").Select(line => ReadCharge(line, "name", "Fee")).ToList(),
+            CashOnDelivery = Text(order, "payment_method") is "cod",
+            Total = OptionalDecimal(order, "total"),
+        };
+    }
+
+    /// <summary>A delivery or fee line, whose <c>total</c> is before tax like the items'.</summary>
+    private static StorefrontCharge ReadCharge(JsonElement line, string nameProperty, string otherwise)
+    {
+        var tax = Decimal(line, "total_tax");
+        return new(Text(line, nameProperty) ?? otherwise, Decimal(line, "total") + tax, tax);
     }
 
     private static string StatusOf(JsonElement order) => (Text(order, "status") ?? "pending").ToLowerInvariant();

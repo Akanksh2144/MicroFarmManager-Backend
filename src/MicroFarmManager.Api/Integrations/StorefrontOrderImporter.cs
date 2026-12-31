@@ -2,7 +2,9 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Persistence;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -141,7 +143,8 @@ public sealed partial class StorefrontOrderImporter(
     IRealtimeEventService realtime,
     ILogger<StorefrontOrderImporter> logger)
 {
-    private const int MaxOrderNumberAttempts = 5;
+    /// <summary>How far our total may be from the store's before the order says so.</summary>
+    private const decimal RoundingRoom = 1m;
 
     public async Task<ImportOutcome> ImportAsync(
         StorefrontConnectionTarget connection,
@@ -238,7 +241,7 @@ public sealed partial class StorefrontOrderImporter(
 
         var facility = await LoadFacilityAsync(conn, tx, connection, cancellationToken);
         var customerId = await FindOrCreateCustomerAsync(conn, tx, connection, order, facility, cancellationToken);
-        var salesOrderId = await InsertSalesOrderAsync(conn, tx, connection, order, facility, customerId, products, cancellationToken);
+        var salesOrderId = await SaveOrderAsync(conn, tx, connection, order, facility, customerId, products, cancellationToken);
 
         await UpsertImportAsync(conn, tx, connection, order, payload, ImportStatuses.Imported, salesOrderId, [], null, cancellationToken);
         await tx.CommitAsync(cancellationToken);
@@ -364,7 +367,8 @@ public sealed partial class StorefrontOrderImporter(
         return (Guid)(await insert.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    private async Task<Guid> InsertSalesOrderAsync(
+    /// <summary>Saves it like every other order, at the prices the store charged.</summary>
+    private static async Task<Guid> SaveOrderAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         StorefrontConnectionTarget connection,
@@ -374,93 +378,84 @@ public sealed partial class StorefrontOrderImporter(
         Dictionary<string, FarmProduct> products,
         CancellationToken cancellationToken)
     {
-        var amounts = order.Lines
-            .Select(l => OrderAmounts.Line(l.Quantity, l.UnitPrice, l.TaxRatePercent, l.DiscountPercent, l.PriceIncludesTax))
-            .ToList();
-        var header = OrderAmounts.Header(amounts);
+        var isWooCommerce = connection.Provider == StorefrontProviders.WooCommerce;
         var address = DeliveryAddress(order, facility);
+        var items = order.Lines.Select(line => new OrderItem(
+            products[line.Key].Id,
+            SalesOrderLineKinds.Product,
+            line.Title,
+            products[line.Key].Sku,
+            line.Quantity,
+            OrderAmounts.Line(line.Quantity, line.UnitPrice, line.TaxRatePercent, line.DiscountPercent, line.PriceIncludesTax),
+            Note: null)).ToList();
+        var charge = DeliveryCharge(order);
+        var priced = OrderPlacement.Total(items, charge.Amount, deliveryTaxPercent: charge.TaxPercent);
         var salesOrderId = Guid.NewGuid();
-        var prefix = connection.Provider == StorefrontProviders.WooCommerce ? OrderNumbers.WooCommerce : OrderNumbers.Shopify;
-
-        for (var attempt = 1; ; attempt++)
+        await OrderPlacement.SaveAsync(conn, tx, new NewOrder
         {
-            await tx.SaveAsync("order_number", cancellationToken);
-            var orderNumber = await OrderNumbers.NextAsync(conn, tx, connection.OrganizationId, prefix, cancellationToken);
-            try
-            {
-                await using var insert = EndpointHelpers.Sql(conn, tx, """
-                    insert into public.sales_orders (
-                        id, organization_id, facility_id, customer_id, order_number, status, payment_status,
-                        order_date, target_delivery_date, currency,
-                        subtotal_amount, discount_amount, tax_amount, total_amount,
-                        delivery_recipient_name, delivery_phone, delivery_email,
-                        delivery_address_line1, delivery_address_line2, delivery_city, delivery_state_province,
-                        delivery_postal_code, delivery_country, customer_notes, internal_notes, channel)
-                    values (
-                        @id, @org_id, @facility_id, @customer_id, @order_number,
-                        @status::public.sales_order_status, @payment_status::public.order_payment_status,
-                        @today, @today + 1, @currency,
-                        @subtotal, @discount, @tax, @total,
-                        @recipient, @phone, @email,
-                        @line1, @line2, @city, @province, @postal, @country, @note, @internal_note, @channel)
-                    """);
-                insert.Parameters.AddWithValue("id", salesOrderId);
-                insert.Parameters.AddWithValue("channel", connection.Provider);
-                insert.Parameters.AddWithValue("org_id", connection.OrganizationId);
-                insert.Parameters.AddWithValue("facility_id", connection.FacilityId);
-                insert.Parameters.AddWithValue("customer_id", customerId);
-                insert.Parameters.AddWithValue("order_number", orderNumber);
-                insert.Parameters.AddWithValue("status", connection.AutoConfirm ? "confirmed" : "draft");
-                insert.Parameters.AddWithValue("payment_status", order.PaymentStatus);
-                insert.Parameters.AddWithValue("today", facility.Today);
-                insert.Parameters.AddWithValue("currency", order.Currency);
-                insert.Parameters.AddWithValue("subtotal", header.Subtotal);
-                insert.Parameters.AddWithValue("discount", header.Discount);
-                insert.Parameters.AddWithValue("tax", header.Tax);
-                insert.Parameters.AddWithValue("total", header.Total);
-                insert.Parameters.AddWithValue("recipient", Clip(order.Address?.Name ?? order.CustomerName ?? order.Email ?? $"{connection.Label} customer", 150)!);
-                insert.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, Clip(order.Phone, 50));
-                insert.Parameters.AddTyped("email", NpgsqlDbType.Varchar, order.Email is { } e && EmailPattern().IsMatch(e) ? Clip(e, 255) : null);
-                AddAddress(insert.Parameters, address);
-                insert.Parameters.AddTyped("note", NpgsqlDbType.Text, order.Note);
-                insert.Parameters.AddWithValue("internal_note", $"Imported from {connection.Label} order {order.Name}.");
-                await insert.ExecuteNonQueryAsync(cancellationToken);
-                break;
-            }
-            catch (PostgresException exception) when (
-                exception.SqlState == PostgresErrorCodes.UniqueViolation
-                && exception.ConstraintName == "uq_sales_orders_org_number"
-                && attempt < MaxOrderNumberAttempts)
-            {
-                await tx.RollbackAsync("order_number", cancellationToken);
-            }
-        }
-
-        for (var i = 0; i < order.Lines.Count; i++)
-        {
-            var line = order.Lines[i];
-            var product = products[line.Key];
-            await using var insertLine = EndpointHelpers.Sql(conn, tx, """
-                insert into public.sales_order_lines (
-                    organization_id, sales_order_id, product_id, line_number, product_name, product_sku,
-                    quantity_ordered, unit_price, tax_rate_percent, price_includes_tax, discount_percent)
-                values (@org_id, @order_id, @product_id, @line_number, @name, @sku, @quantity, @price, @tax, @tax_inside, @discount)
-                """);
-            insertLine.Parameters.AddWithValue("org_id", connection.OrganizationId);
-            insertLine.Parameters.AddWithValue("order_id", salesOrderId);
-            insertLine.Parameters.AddWithValue("product_id", product.Id);
-            insertLine.Parameters.AddWithValue("line_number", (short)(i + 1));
-            insertLine.Parameters.AddWithValue("name", line.Title);
-            insertLine.Parameters.AddWithValue("sku", product.Sku);
-            insertLine.Parameters.AddWithValue("quantity", line.Quantity);
-            insertLine.Parameters.AddWithValue("price", amounts[i].UnitPrice);
-            insertLine.Parameters.AddWithValue("tax", amounts[i].TaxRatePercent);
-            insertLine.Parameters.AddWithValue("tax_inside", amounts[i].PriceIncludesTax);
-            insertLine.Parameters.AddWithValue("discount", amounts[i].DiscountPercent);
-            await insertLine.ExecuteNonQueryAsync(cancellationToken);
-        }
-
+            Id = salesOrderId,
+            OrganizationId = connection.OrganizationId,
+            FacilityId = connection.FacilityId,
+            CustomerId = customerId,
+            NumberPrefix = isWooCommerce ? OrderNumbers.WooCommerce : OrderNumbers.Shopify,
+            Channel = connection.Provider,
+            Status = connection.AutoConfirm ? SalesOrderStatus.Confirmed : SalesOrderStatus.Draft,
+            PaymentStatus = order.PaymentStatus,
+            PaymentMethod = order.CashOnDelivery ? "cod" : null,
+            OrderDate = facility.Today,
+            DeliveryDate = facility.Today.AddDays(1),
+            Currency = order.Currency,
+            Address = new OrderAddress(
+                Clip(order.Address?.Name ?? order.CustomerName ?? order.Email ?? $"{connection.Label} customer", 150)!,
+                Clip(order.Phone, 50),
+                order.Email is { } e && EmailPattern().IsMatch(e) ? Clip(e, 255) : null,
+                address.Line1,
+                address.Line2,
+                address.City,
+                address.Province,
+                address.PostalCode,
+                address.Country,
+                Instructions: null),
+            CustomerNotes = order.Note,
+            InternalNotes = Note(connection, order, charge.HasFees, priced.Total),
+            Priced = priced,
+        }, cancellationToken);
         return salesOrderId;
+    }
+
+    /// <summary>
+    /// Delivery and the store's other fees in one, because an order has one line for them. Fees that take off more than
+    /// there is to take it from are left out, and the note then says what the store's own total was.
+    /// </summary>
+    private static (decimal Amount, decimal TaxPercent, bool HasFees) DeliveryCharge(StorefrontOrder order)
+    {
+        var fees = order.Fees.Where(f => f.Amount != 0m).ToList();
+        var charges = order.Delivery.Concat(fees).ToList();
+        var amount = charges.Sum(c => c.Amount);
+        if (fees.Count > 0 && amount < 0m)
+        {
+            (charges, fees) = ([.. order.Delivery], []);
+            amount = charges.Sum(c => c.Amount);
+        }
+
+        var tax = charges.Sum(c => c.Tax);
+        var percent = tax > 0m && amount > tax ? Math.Clamp(Math.Round(tax / (amount - tax) * 100m, 2), 0m, 100m) : 0m;
+        return (amount, percent, fees.Count > 0);
+    }
+
+    private static string Note(StorefrontConnectionTarget connection, StorefrontOrder order, bool hasFees, decimal total)
+    {
+        var note = $"Imported from {connection.Label} order {order.Name}.";
+        if (hasFees)
+        {
+            var fees = order.Fees.Where(f => f.Amount != 0m).Select(f => $"{Clip(f.Name, 60)} ({EndpointHelpers.MoneyText(f.Amount, order.Currency)})");
+            note += $" The delivery charge includes: {string.Join(", ", fees)}.";
+        }
+
+        // Tips and the like have no place on an order here. A few paise are only rounding.
+        return order.Total is { } theirs && Math.Abs(theirs - total) > RoundingRoom
+            ? $"{note} The customer's total in {connection.Label} is {EndpointHelpers.MoneyText(theirs, order.Currency)}."
+            : note;
     }
 
     private sealed record Address(string Line1, string? Line2, string City, string? Province, string PostalCode, string Country);

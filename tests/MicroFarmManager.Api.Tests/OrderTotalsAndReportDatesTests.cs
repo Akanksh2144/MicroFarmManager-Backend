@@ -52,6 +52,15 @@ public sealed class OrderTotalsAndReportDatesTests
     }
 
     [Fact]
+    public void A_delivery_fee_an_online_store_taxed_keeps_that_tax_inside_it()
+    {
+        var fee = OrderAmounts.DeliveryFee(59m, 18m);
+
+        Assert.Equal((59m, 9m, 50m, true), (fee.Total, fee.Tax, fee.Subtotal, fee.PriceIncludesTax));
+        Assert.Equal((59m, 9m, 0m), (OrderAmounts.Header([fee]).Total, OrderAmounts.Header([fee]).TaxIncluded, OrderAmounts.Header([fee]).TaxOnTop));
+    }
+
+    [Fact]
     public void Gst_inside_the_price_is_taken_out_of_it_not_added()
     {
         var inside = OrderAmounts.Line(3, 499m, 5m, 10m, priceIncludesTax: true);

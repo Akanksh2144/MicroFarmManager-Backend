@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Infrastructure.Persistence;
 using Xunit;
 
 namespace MicroFarmManager.Api.Tests;
@@ -77,7 +78,7 @@ public sealed class ShopifyOrderTests
         Assert.Equal("820982911946154508", order.Id);
         Assert.Equal("#1001", order.Name);
         Assert.Equal("INR", order.Currency);
-        Assert.Equal("paid", order.PaymentStatus);
+        Assert.Equal(OrderPaymentStatus.Paid, order.PaymentStatus);
         Assert.False(order.Cancelled);
         Assert.Equal("Asha Rao", order.CustomerName);
         Assert.Equal("IN", order.Address?.CountryCode);
@@ -103,8 +104,41 @@ public sealed class ShopifyOrderTests
         Assert.Equal(110m, order.Lines[0].UnitPrice);
         Assert.True(order.Lines[0].PriceIncludesTax);
         Assert.Equal(10m, order.Lines[0].TaxRatePercent);
-        Assert.Equal("pending", order.PaymentStatus);
+        Assert.Equal(OrderPaymentStatus.Pending, order.PaymentStatus);
     }
+
+    [Fact]
+    public void DeliveryIsWhatTheShopperPaidForItWithItsTax()
+    {
+        // 50 less 10 off, with 18% on top, and a second parcel that was free after an offer on the basket.
+        var onTop = ShopifyOrder.Parse(Json("""
+            { "id": 1, "total_price": "257.20", "line_items": [], "shipping_lines": [
+                { "title": "Standard", "price": "50.00", "discounted_price": "50.00", "discount_allocations": [ { "amount": "10.00" } ],
+                  "tax_lines": [ { "price": "3.60", "rate": 0.09 }, { "price": "3.60", "rate": 0.09 } ] },
+                { "title": "Second parcel", "price": "30.00", "discounted_price": "0.00", "discount_allocations": [], "tax_lines": [] },
+                { "title": "Taken off later", "price": "99.00", "is_removed": true, "tax_lines": [] } ] }
+            """));
+        Assert.Equal(new StorefrontCharge("Standard", 47.20m, 7.20m), Assert.Single(onTop.Delivery));
+        Assert.Equal(257.20m, onTop.Total);
+
+        var inside = ShopifyOrder.Parse(Json("""
+            { "id": 1, "taxes_included": true, "line_items": [], "shipping_lines": [
+                { "price": "59.00", "discounted_price": "59.00", "tax_lines": [ { "price": "9.00", "rate": 0.18 } ] } ] }
+            """));
+        Assert.Equal(new StorefrontCharge("Delivery", 59m, 9m), Assert.Single(inside.Delivery));
+        Assert.Null(inside.Total);
+    }
+
+    [Theory]
+    [InlineData("""["Cash on Delivery (COD)"]""", true)]
+    [InlineData("""["cash_on_delivery"]""", true)]
+    [InlineData("""["gift_card", "GoKwik COD"]""", true)]
+    [InlineData("""["shopify_payments"]""", false)]
+    [InlineData("""["Codebase Pay"]""", false)]
+    [InlineData("""[null, 7]""", false)]
+    [InlineData("null", false)]
+    public void CashOnDeliveryIsReadFromTheGateway(string gateways, bool expected) => Assert.Equal(
+        expected, ShopifyOrder.Parse(Json($$"""{ "id": 1, "line_items": [], "payment_gateway_names": {{gateways}} }""")).CashOnDelivery);
 
     [Fact]
     public void CancelledOrdersAreFlagged()

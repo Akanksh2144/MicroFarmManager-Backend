@@ -1299,8 +1299,9 @@ public static class OrderAmounts
             Money(discounted * (1 + rate / 100m)));
     }
 
-    /// <summary>A delivery fee line: one, untaxed and undiscounted.</summary>
-    public static OrderLineAmounts DeliveryFee(decimal fee) => Line(1, fee, 0m, 0m);
+    /// <summary>A delivery fee line: one, undiscounted, with any tax already inside the fee.</summary>
+    public static OrderLineAmounts DeliveryFee(decimal fee, decimal taxInsidePercent = 0m) =>
+        Line(1, fee, taxInsidePercent, 0m, priceIncludesTax: taxInsidePercent > 0m);
 
     public static OrderHeaderAmounts Header(IEnumerable<OrderLineAmounts> lines)
     {
@@ -1598,6 +1599,9 @@ public sealed record OrderDetailResponse(
     /// <summary>When an unpaid app order cancels itself.</summary>
     public DateTimeOffset? PayBy { get; init; }
 
+    /// <summary>The part of <see cref="DeliveryFee"/> that is tax. Only online stores tax delivery; 0 for every other order.</summary>
+    public decimal DeliveryTax { get; init; }
+
     /// <summary>It was cancelled because nobody paid for it in time.</summary>
     public bool NeverPaid { get; init; }
 
@@ -1662,6 +1666,7 @@ public sealed record OrderDetailResponse(
         record.CustomerLocationId)
     {
         Source = record.Channel,
+        DeliveryTax = lines.Where(l => l.LineKind == SalesOrderLineKinds.DeliveryFee).Sum(l => l.LineTax ?? 0m),
         PaymentMethod = record.PaymentMethod,
         CourierName = record.CourierName,
         TrackingNumber = record.TrackingNumber,
