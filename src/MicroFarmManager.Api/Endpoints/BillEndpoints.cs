@@ -116,6 +116,10 @@ public static partial class BillEndpoints
 /// <summary>The shop, as it was when the bill was given. Kept as <c>invoices.seller</c>.</summary>
 /// <param name="StateCode">The first two digits of the GST number. Null when the bill has none.</param>
 /// <param name="Gstin">Null for a brand that isn't registered.</param>
+/// <param name="GstType">
+/// registered, composition or unregistered. A bill from a brand on composition has to say so at the top. Null on bills from
+/// before this was kept.
+/// </param>
 public sealed record BillSeller(
     string Name,
     string Shop,
@@ -130,7 +134,8 @@ public sealed record BillSeller(
     string? Phone,
     string? Gstin,
     string? Fssai,
-    string? LogoUrl);
+    string? LogoUrl,
+    string? GstType = null);
 
 /// <param name="BillType">tax_invoice, bill_of_supply, invoice_cum_bill_of_supply or receipt.</param>
 /// <param name="Taxes">Empty when the bill has no GST.</param>
