@@ -172,6 +172,67 @@ public sealed class McpIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task RefundsAreTakenOffWhatWasSold()
+    {
+        var shop = await factory.ShopAsync("mcp-refunds");
+        var brand = shop.Brand;
+        await BrandShop.ReceiveAsync(brand, shop.ProductId, 20);
+        async Task<Guid> SentAsync(string customer, int quantity)
+        {
+            var id = (await BrandShop.OrderAsync(brand, await brand.CreateCustomerAsync(customer), (shop.ProductId, quantity))).Id();
+            await BrandShop.StatusAsync(brand, id, "packed");
+            await BrandShop.StatusAsync(brand, id, "delivered");
+            return id;
+        }
+
+        async Task RefundAsync(Guid id, int quantity, decimal? amount = null)
+        {
+            var line = (await brand.Client.GetExpectingOkAsync($"/api/v1/orders/{id}")).GetProperty("lines")[0].Id();
+            var body = new Dictionary<string, object?>
+            {
+                ["lines"] = quantity == 0 ? Array.Empty<object>() : new object[] { new { lineId = line, quantity, cameBack = true } },
+                ["amount"] = amount, ["reason"] = "quality", ["handMethod"] = "cash",
+            };
+            var quote = await brand.Client.PostExpectingAsync($"/api/v1/orders/{id}/refunds/quote", body, HttpStatusCode.OK);
+            body["version"] = quote.Text("version");
+            body["expectedAmount"] = quote.GetProperty("back").GetDecimal();
+            body["cancelsOrder"] = false;
+            await brand.Client.PostExpectingAsync($"/api/v1/orders/{id}/refunds", body, HttpStatusCode.OK);
+        }
+
+        // Asha paid 500, sent back two and got 20 more for the trouble. Ravi owes 300 and sent one back.
+        var asha = await SentAsync("Asha", 5);
+        await brand.Client.PostExpectingAsync($"/api/v1/orders/{asha}/payments", new { amount = 500, method = "cash" }, HttpStatusCode.OK);
+        await RefundAsync(asha, 2);
+        await RefundAsync(asha, 0, 20);
+        var ravi = await SentAsync("Ravi", 3);
+        await RefundAsync(ravi, 1);
+
+        await using var client = await ConnectAsync(await CreateTokenAsync(brand));
+        var sales = await CallAsync(client, "sales_summary", new());
+        var totals = Assert.Single(sales.GetProperty("totals").EnumerateArray());
+        Assert.Equal(
+            (2, 480m, 240m, 280m, 200m, 220m),
+            (totals.GetProperty("orders").GetInt32(), Money(totals, "revenue"), Money(totals, "averageOrder"), Money(totals, "paid"),
+                Money(totals, "unpaid"), Money(totals, "refunded")));
+        var honey = Assert.Single(sales.GetProperty("topProducts").EnumerateArray());
+        Assert.Equal((5m, 500m), (Money(honey, "quantity"), Money(honey, "revenue")));
+        Assert.Equal([("Asha", 280m), ("Ravi", 200m)],
+            sales.GetProperty("topCustomers").EnumerateArray().Select(c => (c.Text("name"), Money(c, "revenue"))));
+
+        var unpaid = await CallAsync(client, "unpaid_orders", new());
+        Assert.Equal(200m, Money(Assert.Single(unpaid.GetProperty("outstanding").EnumerateArray()), "total"));
+        var owes = Assert.Single(unpaid.GetProperty("orders").EnumerateArray());
+        Assert.Equal((200m, 0m, 200m), (Money(owes, "total"), Money(owes, "paid"), Money(owes, "due")));
+
+        var order = await CallAsync(client, "get_order", new() { ["order"] = asha.ToString() });
+        Assert.Equal((500m, 280m, 220m), (Money(order, "total"), Money(order, "totalAfterRefunds"), Money(order, "refunded")));
+        Assert.Equal(2, order.GetProperty("lines")[0].GetProperty("returned").GetInt32());
+    }
+
+    private static decimal Money(JsonElement of, string name) => of.GetProperty(name).GetDecimal();
+
+    [IntegrationFact]
     public async Task PackagedStockListsWholeProductsWhenThereAreTooManyLots()
     {
         var farm = await factory.CreateFarmAsync("mcp-lots");

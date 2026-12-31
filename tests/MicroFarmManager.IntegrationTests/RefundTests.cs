@@ -779,6 +779,81 @@ public sealed class RefundTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ToRefundHoldsWhatTheBrandStillHasToGiveBack()
+    {
+        var shop = await factory.ShopAsync("refund-waiting");
+        var brand = shop.Brand;
+        await ReceiveAsync(brand, shop.ProductId, 20);
+        async Task AssertWaitingAsync(params (Guid Id, decimal Amount)[] expected)
+        {
+            var list = await brand.Client.GetExpectingOkAsync($"{Orders}/list?step=to_refund");
+            Assert.Equal(expected, list.GetProperty("items").EnumerateArray().Select(o => (o.Id(), Money(o, "toRefund"))));
+            Assert.Equal((expected.Length, expected.Length), (list.GetProperty("total").GetInt32(), list.GetProperty("counts").GetProperty("toRefund").GetInt32()));
+        }
+
+        // Paid and fine, cancelled with nothing paid, and unpaid ones aren't in it.
+        var (fine, _) = await PaidOrderAsync(shop, 1);
+        var unpaid = (await OrderAsync(brand, await brand.CreateCustomerAsync("Asha"), (shop.ProductId, 1))).Id();
+        await brand.Client.PostExpectingAsync($"{Orders}/{unpaid}/cancel", new { reasonCode = "ran_out" }, HttpStatusCode.OK);
+        await AssertWaitingAsync();
+
+        // Cancelled, with the money left for later. Someone who gives back 120 of it keeps the rest on purpose, so it leaves.
+        var (cancelled, _) = await PaidOrderAsync(shop, 3);
+        await brand.Client.PostExpectingAsync($"{Orders}/{cancelled}/cancel", new { refund = "later", reasonCode = "ran_out" }, HttpStatusCode.OK);
+        await AssertWaitingAsync((cancelled, 300m));
+        await RefundAsync(brand, cancelled, await QuoteAsync(brand, cancelled, new { amount = 120 }), new() { ["amount"] = 120, ["reason"] = "ran_out" });
+        await AssertWaitingAsync();
+
+        // A refund that failed, until it's tried again.
+        var (failed, _) = await PaidOrderAsync(shop, 4);
+        NextRefunds(shop, RefundAnswer.Refuse);
+        var refund = (await RefundItemsAsync(brand, failed, 1)).GetProperty("refundId").GetGuid();
+        await AssertWaitingAsync((failed, 100m));
+        await RetryAsync(brand, failed, refund, null, HttpStatusCode.OK);
+        await AssertWaitingAsync();
+
+        // Shopify gives back its own money, so its orders never wait here.
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.sales_orders set channel = 'shopify', reduced_amount = 50 where id = @id", ("id", fine));
+        await AssertWaitingAsync();
+        await IntegrationDatabase.ExecuteAsync("update public.sales_orders set channel = 'app' where id = @id", ("id", fine));
+        await AssertWaitingAsync((fine, 50m));
+    }
+
+    [IntegrationFact]
+    public async Task AnUnpaidOrderIsWorthLessOnceAnItemComesBack()
+    {
+        var shop = await factory.ShopAsync("refund-unpaid");
+        var brand = shop.Brand;
+        await ReceiveAsync(brand, shop.ProductId, 5);
+        var id = (await OrderAsync(brand, await brand.CreateCustomerAsync("Asha"), (shop.ProductId, 3))).Id();
+        foreach (var step in new[] { "packed", "out_for_delivery", "delivered" })
+        {
+            await StatusAsync(brand, id, step);
+        }
+
+        var line = (await GetAsync(brand, id)).GetProperty("lines")[0].Id();
+        var body = new Dictionary<string, object?>
+        {
+            ["lines"] = new[] { new { lineId = line, quantity = 1, cameBack = true, putInStock = true } }, ["reason"] = "quality",
+        };
+        var quote = await QuoteAsync(brand, id, body);
+        Assert.Equal((0m, 200m), (Money(quote, "back"), Money(quote, "dueAfter")));
+        var money = (await RefundAsync(brand, id, quote, body)).GetProperty("payments");
+        Assert.Equal((0m, 100m, 200m, "pending"),
+            (Money(money, "refundedAmount"), Money(money, "reducedAmount"), Money(money, "balanceDue"), money.Text("paymentStatus")));
+        await AssertNumbersAsync(brand, shop.ProductId, 3, 0, 3);
+        await AssertMoneyAddsUpAsync(id);
+
+        // The rest comes back too: nothing is owed, and it leaves Not paid.
+        await RefundItemsAsync(brand, id, 2, new { cameBack = true });
+        money = await PaymentsAsync(brand, id);
+        Assert.Equal((0m, "voided"), (Money(money, "balanceDue"), money.Text("paymentStatus")));
+        await AssertNumbersAsync(brand, shop.ProductId, 3, 0, 3);
+        Assert.Equal(0, (await brand.Client.GetExpectingOkAsync($"{Orders}/list")).GetProperty("counts").GetProperty("notPaid").GetInt32());
+    }
+
+    [IntegrationFact]
     public async Task ItemsCanComeBackWithNoMoneyAndAnEmptyRefundIsRefused()
     {
         var shop = await factory.ShopAsync("refund-nothing");

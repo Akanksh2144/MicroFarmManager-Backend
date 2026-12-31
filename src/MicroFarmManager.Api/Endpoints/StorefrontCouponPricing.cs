@@ -21,7 +21,8 @@ internal static class StorefrontCouponPricing
         int? MaxUses,
         int? MaxUsesPerUser);
 
-    internal sealed record AppliedCoupon(Guid CouponId, string Code, decimal DiscountAmount);
+    /// <param name="Percent">What each item gets off, when the coupon is a plain percent.</param>
+    internal sealed record AppliedCoupon(Guid CouponId, string Code, decimal DiscountAmount, int? Percent);
 
     /// <summary>
     /// Whether redemption <c>r</c> counts as a use. A cancelled order gives its use back, whoever cancelled
@@ -54,7 +55,7 @@ internal static class StorefrontCouponPricing
         return code.Length is < 1 or > 20 ? null : code;
     }
 
-    internal static async Task<(IResult? Error, AppliedCoupon? Applied, decimal DiscountPercent)> TryApplyAsync(
+    internal static async Task<(IResult? Error, AppliedCoupon? Applied)> TryApplyAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
         Guid organizationId,
@@ -72,39 +73,39 @@ internal static class StorefrontCouponPricing
         {
             if (!string.IsNullOrWhiteSpace(couponCode))
             {
-                return (EndpointHelpers.Invalid("couponCode", "not_found"), null, 0m);
+                return (EndpointHelpers.Invalid("couponCode", "not_found"), null);
             }
 
-            return (null, null, 0m);
+            return (null, null);
         }
 
         var hasRedemptions = await TableExistsAsync(conn, tx, cancellationToken);
         var coupon = await LoadAsync(conn, tx, organizationId, scope, today, normalized, hasRedemptions, cancellationToken);
         if (coupon is null)
         {
-            return (EndpointHelpers.Invalid("couponCode", "not_found"), null, 0m);
+            return (EndpointHelpers.Invalid("couponCode", "not_found"), null);
         }
 
         if (coupon.EndsOn is { } ends && ends < today)
         {
-            return (EndpointHelpers.Invalid("couponCode", "expired"), null, 0m);
+            return (EndpointHelpers.Invalid("couponCode", "expired"), null);
         }
 
         if (coupon.MinAmount is { } min && productGross < min)
         {
-            return (EndpointHelpers.Invalid("couponCode", "min_amount"), null, 0m);
+            return (EndpointHelpers.Invalid("couponCode", "min_amount"), null);
         }
 
         if (await EligibilityErrorAsync(conn, tx, organizationId, userId, coupon.Eligibility, cancellationToken) is { } eligibility)
         {
-            return (eligibility, null, 0m);
+            return (eligibility, null);
         }
 
         if (paymentMethod is not null
             && coupon.PaymentMethod != "any"
             && !string.Equals(coupon.PaymentMethod, paymentMethod, StringComparison.Ordinal))
         {
-            return (EndpointHelpers.Invalid("couponCode", "payment_method"), null, 0m);
+            return (EndpointHelpers.Invalid("couponCode", "payment_method"), null);
         }
 
         if (coupon.MaxUses is { } maxUses && hasRedemptions)
@@ -112,7 +113,7 @@ internal static class StorefrontCouponPricing
             var used = await CountUsesAsync(conn, tx, organizationId, coupon.Id, userId, replacesUnpaid, cancellationToken);
             if (used >= maxUses)
             {
-                return (EndpointHelpers.Invalid("couponCode", "max_uses"), null, 0m);
+                return (EndpointHelpers.Invalid("couponCode", "max_uses"), null);
             }
         }
 
@@ -122,35 +123,34 @@ internal static class StorefrontCouponPricing
                 conn, tx, organizationId, coupon.Id, userId, replacesUnpaid, cancellationToken);
             if (usedByUser >= maxUsesPerUser)
             {
-                return (EndpointHelpers.Invalid("couponCode", "max_uses_per_user"), null, 0m);
+                return (EndpointHelpers.Invalid("couponCode", "max_uses_per_user"), null);
             }
         }
 
         if (productGross <= 0m)
         {
-            return (EndpointHelpers.Invalid("couponCode", "min_amount"), null, 0m);
+            return (EndpointHelpers.Invalid("couponCode", "min_amount"), null);
         }
 
-        var (discount, percentOff) = Worth(coupon.Percent, coupon.Amount, coupon.MaxDiscount, productGross);
+        var discount = Worth(coupon.Percent, coupon.Amount, coupon.MaxDiscount, productGross);
         if (discount <= 0m)
         {
-            return (EndpointHelpers.Invalid("couponCode", "not_found"), null, 0m);
+            return (EndpointHelpers.Invalid("couponCode", "not_found"), null);
         }
 
-        return (null, new AppliedCoupon(coupon.Id, coupon.Code, discount), percentOff);
+        return (null, new AppliedCoupon(coupon.Id, coupon.Code, discount, coupon.Percent));
     }
 
-    /// <summary>What a coupon takes off items that add up to <paramref name="gross"/>, in money and as the percent each line gets.</summary>
-    internal static (decimal Discount, decimal Percent) Worth(int? percent, decimal? amount, decimal? maxDiscount, decimal gross)
+    /// <summary>What a coupon takes off items that add up to <paramref name="gross"/>.</summary>
+    internal static decimal Worth(int? percent, decimal? amount, decimal? maxDiscount, decimal gross)
     {
         if (gross <= 0m)
         {
-            return (0m, 0m);
+            return 0m;
         }
 
         var discount = OrderAmounts.Money(percent is { } off ? gross * off / 100m : amount ?? 0m);
-        discount = Math.Min(Math.Min(discount, OrderAmounts.Money(maxDiscount ?? discount)), gross);
-        return (discount, OrderAmounts.Money(discount / gross * 100m));
+        return Math.Min(Math.Min(discount, OrderAmounts.Money(maxDiscount ?? discount)), gross);
     }
 
     /// <summary>

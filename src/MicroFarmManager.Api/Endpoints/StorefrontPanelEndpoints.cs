@@ -548,7 +548,7 @@ public static class StorefrontPanelEndpoints
                    (select coalesce(sum(r.discount_amount), 0)
                     from public.storefront_coupon_redemptions r
                     where r.coupon_id = c.id and r.organization_id = c.organization_id and {StorefrontCouponPricing.UsedSql}) as total_discount,
-                   (select coalesce(sum(so.total_amount), 0)
+                   (select coalesce(sum(so.total_amount - so.reduced_amount), 0)
                     from public.storefront_coupon_redemptions r
                     join public.sales_orders so
                         on so.id = r.sales_order_id and so.organization_id = r.organization_id

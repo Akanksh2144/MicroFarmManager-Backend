@@ -1289,12 +1289,19 @@ public static class OrderAmounts
 {
     public static decimal Money(decimal value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
 
+    /// <summary>Taking <paramref name="part"/> off <paramref name="whole"/>, as the percent a line keeps. Exact to the paisa.</summary>
+    public static decimal PercentOff(decimal part, decimal whole) =>
+        whole <= 0m ? 0m : Math.Clamp(Percent(part / whole * 100m), 0m, 100m);
+
+    /// <summary>The decimals of <c>sales_order_lines.discount_percent</c>.</summary>
+    private static decimal Percent(decimal value) => Math.Round(value, 8, MidpointRounding.AwayFromZero);
+
     public static OrderLineAmounts Line(
         int quantity, decimal unitPrice, decimal taxRatePercent, decimal discountPercent, bool priceIncludesTax = false)
     {
         var price = Money(unitPrice);
         var rate = Money(taxRatePercent);
-        var discount = Money(discountPercent);
+        var discount = Percent(discountPercent);
         var discounted = quantity * price * (1 - discount / 100m);
         if (priceIncludesTax)
         {

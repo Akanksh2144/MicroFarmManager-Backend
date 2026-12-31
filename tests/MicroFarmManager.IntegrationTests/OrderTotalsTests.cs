@@ -105,6 +105,14 @@ public sealed class OrderTotalsTests(ApiFactory factory)
             var name = $"{label} {i:00} {coupon ?? "-"}";
             totals.Append(name).Append(" quote ").Append(quoted == 200 ? Sums(quote) : Refusal(quoted, quote));
             await WriteAsync(name, status, placed, "orderId", totals, full);
+            if (quoted == 200 && status == 201)
+            {
+                // What the shopper saw is what's saved, to the paisa.
+                Assert.Equal(
+                    Sums(quote).Split(' ')[1],
+                    await IntegrationDatabase.ScalarAsync<string>(
+                        "select discount_amount::text from public.sales_orders where id = @id", placed.GetProperty("orderId").GetGuid()));
+            }
         }
     }
 
@@ -208,7 +216,8 @@ public sealed class OrderTotalsTests(ApiFactory factory)
     /// <summary>What an order was saved as: its sums, then each line's.</summary>
     internal static Task<string> SumsAsync(Guid orderId) => IntegrationDatabase.ScalarAsync<string>("""
         select concat_ws(' ', status, payment_status, subtotal_amount, discount_amount, tax_amount, total_amount) || ' = '
-            || (select string_agg(concat_ws(' ', product_sku, quantity_ordered, unit_price, tax_rate_percent, discount_percent, line_total), ', ' order by line_number)
+            || (select string_agg(concat_ws(' ', product_sku, quantity_ordered, unit_price, tax_rate_percent,
+                                 case when discount_percent = round(discount_percent, 2) then round(discount_percent, 2) else trim_scale(discount_percent) end, line_total), ', ' order by line_number)
                 from public.sales_order_lines where sales_order_id = so.id)
         from public.sales_orders so where id = @id
         """, orderId);
