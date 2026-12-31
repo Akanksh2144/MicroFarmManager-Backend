@@ -367,6 +367,7 @@ app.MapMicroFarmMcp();
 app.MapDeliveryZoneEndpoints();
 app.MapCustomerLocationEndpoints();
 app.MapPosSetupEndpoints();
+app.MapGstSettingsEndpoints();
 app.MapPosEndpoints();
 app.MapBillEndpoints();
 

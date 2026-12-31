@@ -975,7 +975,7 @@ public static partial class AppCheckoutEndpoints
         }
 
         var priced = await OrderPlacement.TotalWithCouponAsync(
-            conn, farm.Id, productLines, deliveryFee,
+            conn, farm.Id, productLines, deliveryFee, farm.GstType,
             new CouponRequest(couponCode, scope, userId, farm.Today, "online", ReplacesUnpaid: false), cancellationToken);
         return priced.Error is not null
             ? (priced.Error, null, null, null, null, null, null)
@@ -2090,7 +2090,7 @@ public static partial class AppCheckoutEndpoints
             preCouponSubtotal);
 
         var (error, order) = await OrderPlacement.TotalWithCouponAsync(
-            conn, farm.Id, items, resolution.AppliedFee,
+            conn, farm.Id, items, resolution.AppliedFee, farm.GstType,
             new CouponRequest(couponCode, scope, userId, farm.Today, paymentMethod, ReplacesUnpaid: true), cancellationToken);
         return error is not null ? (error, null, null) : (null, order, resolution);
     }
@@ -2571,7 +2571,7 @@ public static partial class AppCheckoutEndpoints
 
         short? storedWeekday = weekday is >= 0 and <= 6 ? (short)weekday : null;
         var line = new OrderItem(
-            null, SalesOrderLineKinds.Product, name.Trim(), "PLAN", 1, OrderAmounts.Line(1, price, 0m, 0m),
+            null, SalesOrderLineKinds.Product, name.Trim(), "PLAN", 1, farm.Card(price),
             BrandedNote(planId, boxes, grams, storedWeekday, varieties));
         var draft = new PurchaseDraft(planId, boxes, grams, storedWeekday, varieties, price, true);
         return (null, OrderPlacement.Total([line], 0m), draft);
@@ -2695,7 +2695,7 @@ public static partial class AppCheckoutEndpoints
             fee = 0m;
         }
 
-        var line = new OrderItem(null, SalesOrderLineKinds.Product, name!.Trim(), "CARD", 1, OrderAmounts.Line(1, price, 0m, 0m), null);
+        var line = new OrderItem(null, SalesOrderLineKinds.Product, name!.Trim(), "CARD", 1, farm.Card(price), null);
         var draft = new PurchaseDraft(variantId, boxes, grams, storedWeekday, varieties, price, false);
         return (null, OrderPlacement.Total([line], fee), draft);
     }
@@ -2783,7 +2783,8 @@ public static partial class AppCheckoutEndpoints
                    f.pickup_longitude,
                    coalesce(s.online_payments_enabled, true),
                    coalesce(s.cod_enabled, true),
-                   'farm' in (select private.organization_module_codes(o.id))
+                   'farm' in (select private.organization_module_codes(o.id)),
+                   o.gst_type, o.default_tax_rate_percent
             from public.organizations o
             left join lateral (
                 select id, pickup_latitude, pickup_longitude
@@ -2812,6 +2813,8 @@ public static partial class AppCheckoutEndpoints
         var online = reader.GetBoolean(7);
         var cod = reader.GetBoolean(8);
         var grows = reader.GetBoolean(9);
+        var gstType = reader.IsDBNull(10) ? null : reader.GetString(10);
+        var usualTaxRate = reader.GetDecimal(11);
         await reader.DisposeAsync();
 
         var profile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
@@ -2833,7 +2836,9 @@ public static partial class AppCheckoutEndpoints
             online,
             cod,
             origin,
-            grows);
+            grows,
+            gstType,
+            usualTaxRate);
     }
 
     private static async Task<SavedAddress?> LoadAddressAsync(
@@ -3143,7 +3148,15 @@ public static partial class AppCheckoutEndpoints
         bool OnlineFlag,
         bool CodFlag,
         HouseholdDeliveryPricing.Origin? Origin,
-        bool Grows);
+        bool Grows,
+        string? GstType,
+        decimal UsualTaxRate)
+    {
+        /// <summary>A prepaid card isn't one product, so a brand that charges GST has its usual rate in the card's price.</summary>
+        public OrderLineAmounts Card(decimal price) => GstType == GstTypes.Registered && UsualTaxRate > 0m
+            ? OrderAmounts.Line(1, price, UsualTaxRate, 0m, priceIncludesTax: true)
+            : OrderAmounts.Line(1, price, 0m, 0m);
+    }
 
     private sealed record SavedAddress(
         string Line1,

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Infrastructure.Persistence;
 using Npgsql;
 using NpgsqlTypes;
@@ -20,7 +21,8 @@ public static partial class OrderEndpoints
         IReadOnlyList<OrderEventResponse> History,
         OrderItemsChange ItemsChange,
         OrderRefundAccess Refund,
-        OrderPosSale? Pos);
+        OrderPosSale? Pos,
+        OrderOtherState? OtherState);
 
     private static async Task<OrderExtras> LoadExtrasAsync(
         NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
@@ -33,8 +35,18 @@ public static partial class OrderEndpoints
                     left join public.organization_memberships m on m.user_id = u.id and m.organization_id = so.organization_id
                     where u.id = so.assigned_driver_user_id),
                    {ItemsLockedSql}, {ItemsVersionSql}, coupon.code, coupon.percent, coupon.amount, coupon.max_discount, coupon.min_amount,
-                   {RefundLockedSql}, counter.name, seller.name, so.rounded_off, bill.invoice_number, bill.public_code
+                   {RefundLockedSql}, counter.name, seller.name, so.rounded_off, bill.invoice_number, bill.public_code,
+                   org.gst_type, org.tax_id, main.state_province, main.postal_code, so.delivery_state_province, so.delivery_postal_code,
+                   so.pos_counter_id is null and so.status not in ('delivered', 'cancelled') and upper(so.delivery_country) = 'IN'
             from public.sales_orders so
+            join public.organizations org on org.id = so.organization_id
+            left join lateral (
+                select f.state_province, f.postal_code
+                from public.facilities f
+                where f.organization_id = so.organization_id and f.is_active
+                order by f.is_primary desc, f.created_at
+                limit 1
+            ) main on true
             {OrderChannels.ImportJoin}
             {OrderCouponJoin}
             left join public.pos_counters counter on counter.id = so.pos_counter_id and counter.organization_id = so.organization_id
@@ -82,6 +94,11 @@ public static partial class OrderEndpoints
             Text(reader, 14) is { } counter
                 ? new OrderPosSale(
                     counter.Trim(), Text(reader, 15)?.Trim(), reader.GetDecimal(16), Text(reader, 17)?.ToUpperInvariant(), Text(reader, 18))
+                : null,
+            reader.GetBoolean(25)
+                ? OrderOtherState.For(
+                    Text(reader, 19), Gstin.HomeState(Text(reader, 19), Text(reader, 20), Text(reader, 21), Text(reader, 22)),
+                    IndianStates.Of(Text(reader, 23), Text(reader, 24)))
                 : null);
 
         var photos = new Dictionary<Guid, string>();
@@ -163,6 +180,16 @@ public sealed record OrderActions(string? NextStatus, string? BackStatus, bool C
 /// <param name="RoundedOff">Paise left off the bill. The total is already without them.</param>
 /// <param name="BillCode">The part of the bill's web address that can't be guessed.</param>
 public sealed record OrderPosSale(string Counter, string? SoldBy, decimal RoundedOff, string? BillNumber, string? BillCode);
+
+/// <summary>An order going where the brand may not sell to: only a brand registered for GST in the usual way sells to other states.</summary>
+/// <param name="GstType">composition or unregistered.</param>
+public sealed record OrderOtherState(string GstType, string From, string To)
+{
+    internal static OrderOtherState? For(string? gstType, string? from, string? to) =>
+        gstType is GstTypes.Composition or GstTypes.Unregistered && from is not null && to is not null && from != to
+            ? new OrderOtherState(gstType, from, to)
+            : null;
+}
 
 /// <param name="CanRefund">This person may give money back on it now.</param>
 /// <param name="Locked">

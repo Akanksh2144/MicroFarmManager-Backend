@@ -26,10 +26,11 @@ public static partial class ProductGroupEndpoints
         Guid? categoryId,
         bool? needsPhoto,
         bool? soldOut,
+        bool? needsTaxRate,
         string? sort,
         CancellationToken cancellationToken)
     {
-        if (ListFilter.Read(tenant.FarmId.Value, search, status, soldIn, categoryId, needsPhoto, soldOut, sort, out var filter) is { } problem)
+        if (ListFilter.Read(tenant.FarmId.Value, search, status, soldIn, categoryId, needsPhoto, soldOut, needsTaxRate, sort, out var filter) is { } problem)
         {
             return problem;
         }
