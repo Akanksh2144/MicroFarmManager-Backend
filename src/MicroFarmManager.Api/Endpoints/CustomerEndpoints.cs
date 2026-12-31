@@ -5,6 +5,7 @@ using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 
 namespace MicroFarmManager.Api.Endpoints;
@@ -13,7 +14,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// Customer management API for chefs, retail stores, distributors and direct consumers.
 /// Tenant isolation is enforced automatically via EF Core global query filters.
 /// </summary>
-public static class CustomerEndpoints
+public static partial class CustomerEndpoints
 {
     private const string AccountNumberError = "Account number must be 2-50 characters of letters, digits, '-' or '_'.";
 
@@ -139,6 +140,11 @@ public static class CustomerEndpoints
                 return EndpointHelpers.Invalid(nameof(request.AccountNumber), AccountNumberError);
             }
 
+            if (request.OffersAgreed is not null && !AgreedHow.Contains(request.OffersAgreed))
+            {
+                return EndpointHelpers.Invalid(nameof(request.OffersAgreed), $"Say how they agreed: {string.Join(", ", AgreedHow)}.");
+            }
+
             Guid.TryParse(user.FindFirstValue("sub"), out var userId);
 
             var customer = new CustomerRecord
@@ -189,10 +195,32 @@ public static class CustomerEndpoints
 
             db.Customers.Add(customer);
 
-            return await EndpointHelpers.SaveAsync(
+            // The customer and their yes to offers are saved together or not at all.
+            await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var result = await EndpointHelpers.SaveAsync(
                 db,
                 () => Results.Created($"/api/v1/customers/{customer.Id}", CustomerResponse.From(customer)),
                 cancellationToken).ConfigureAwait(false);
+            if (!EndpointHelpers.IsSuccess(result))
+            {
+                return result;
+            }
+
+            if (request.OffersAgreed is not null
+                && await SaveConsentAsync(
+                    (NpgsqlConnection)db.Database.GetDbConnection(),
+                    (NpgsqlTransaction)transaction.GetDbTransaction(),
+                    customer.OrganizationId,
+                    customer.Id,
+                    agreed: true,
+                    request.OffersAgreed,
+                    cancellationToken).ConfigureAwait(false) is { } refused)
+            {
+                return refused;
+            }
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return result;
         })
         .WithName("CreateCustomer")
         .RequirePermission("customers:manage")
@@ -357,6 +385,8 @@ public static class CustomerEndpoints
         .WithName("DeleteCustomer")
         .RequirePermission("customers:manage");
 
+        MapBrandRoutes(group);
+
         return app;
     }
 
@@ -425,6 +455,9 @@ public sealed record CreateCustomerRequest
     public string? BillingCountry { get; init; }
     public string? Notes { get; init; }
     public List<int>? PreferredDeliveryDays { get; init; }
+
+    /// <summary>They agreed to offers on WhatsApp, and how: shop, phone, whatsapp or form. Null when nobody asked them.</summary>
+    public string? OffersAgreed { get; init; }
 }
 
 public sealed record PaymentTermsResult(PaymentTermsType Terms, short? Days, string? Field = null, string? Error = null);

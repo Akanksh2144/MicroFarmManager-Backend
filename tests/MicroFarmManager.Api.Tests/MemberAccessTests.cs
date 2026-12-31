@@ -207,6 +207,20 @@ public sealed class MemberAccessTests
     }
 
     [Fact]
+    public void Downloading_customers_is_a_toggle_that_editing_them_does_not_bring()
+    {
+        Assert.Equal(StatusCodes.Status400BadRequest, MemberAccess.ValidateAreas(Areas(("customer_downloads", "view")))?.StatusCode);
+
+        var editor = MemberAccess.ComputeEffective(new HashSet<string>(), [], [], Areas(("customers", "edit")), reset: true);
+        var on = MemberAccess.ComputeEffective(editor, [], [], Areas(("customer_downloads", "edit")), reset: false);
+        var off = MemberAccess.ComputeEffective(on, [], [], Areas(("customer_downloads", "off"), ("customers", "view")), reset: false);
+
+        Assert.Equal(AccessLevels.Off, MemberAccess.LevelsOf(editor)["customer_downloads"]);
+        Assert.Equal(AccessLevels.Edit, MemberAccess.LevelsOf(on)["customer_downloads"]);
+        Assert.Equal(["customers:view"], off);
+    }
+
+    [Fact]
     public void Member_without_roles_holds_exactly_the_ticked_areas()
     {
         var effective = MemberAccess.ComputeEffective(
@@ -264,7 +278,7 @@ public sealed class MemberAccessTests
             "production:batch_terminate", "production:tray_move", "production:cull_record", "production:yield_record",
             "orders:view", "orders:fulfill", "orders:create", "orders:edit", "orders:refund",
             "inventory:view", "inventory:receive", "inventory:adjust", "inventory:consume",
-            "customers:view", "customers:manage", "deliveries:view", "deliveries:complete", "deliveries:assign",
+            "customers:view", "customers:manage", "customers:export", "deliveries:view", "deliveries:complete", "deliveries:assign",
             "analytics:view", "analytics:production_view", "analytics:financial_view",
             "audit:traceability_view", "staff:view", "staff:invite", "staff:manage_roles", "staff:remove",
         ];

@@ -323,6 +323,9 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             "insert into public.order_refunds (organization_id, sales_order_id, amount, reduced_by) values (@org_id, @order_id, 10, 10) returning id",
             ("org_id", farm.OrganizationId), ("order_id", orderId));
 
+        var noteId = (await farm.Client.PostExpectingAsync(
+            $"/api/v1/customers/{customerId}/notes", new { body = "Private note" }, HttpStatusCode.Created)).GetProperty("noteId").GetGuid();
+
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
             ["cropId"] = cropId,
@@ -360,6 +363,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["sizeId"] = catalogSizeId,
             ["cardId"] = catalogCardId,
             ["refundId"] = refundId,
+            ["noteId"] = noteId,
         };
 
         var segments = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)

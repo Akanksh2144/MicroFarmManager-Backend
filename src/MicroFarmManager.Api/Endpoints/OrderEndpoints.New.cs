@@ -14,25 +14,31 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static partial class OrderEndpoints
 {
-    private const int MaxCustomerChoices = 20;
+    private const int CustomerChoicesPage = 50;
     private const decimal MaxDeliveryFee = 100_000m;
 
     /// <summary>The ways to pay that someone adding an order can pick. "online" is only for a checkout.</summary>
     private static readonly string[] StaffPaymentMethods = ["cod", "link", "by_hand", "later"];
 
     /// <summary>
-    /// Customers to put on an order, the ones who ordered last first. <c>q</c> matches a name, a company, an
-    /// email or a phone number, however it's typed.
+    /// Customers to put on an order, the ones who ordered last first, 50 at a time from <c>offset</c>. <c>q</c> matches
+    /// a name, a company, an email or a phone number, however it's typed.
     /// </summary>
     private static async Task<IResult> CustomerChoicesAsync(
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
         string? q,
+        int? offset,
         CancellationToken cancellationToken)
     {
         if (q is { Length: > MaxSearchLength })
         {
             return EndpointHelpers.Invalid(nameof(q), $"Keep the search to {MaxSearchLength} characters.");
+        }
+
+        if (offset is < 0)
+        {
+            return EndpointHelpers.Invalid(nameof(offset), "Offset can't be negative.");
         }
 
         var search = OrderSearch.From(q);
@@ -61,14 +67,15 @@ public static partial class OrderEndpoints
                 group by so.customer_id
             ) o on o.customer_id = c.id
             order by o.last_at desc nulls last, lower(c.name), c.id
-            limit @take
+            offset @offset limit @take
             """);
         command.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value)
             .AddTyped("holder", NpgsqlDbType.Text, DeliveryImport.RouteHolderAccount)
             .AddTyped("search", NpgsqlDbType.Text, search.Term)
             .AddTyped("phone", NpgsqlDbType.Text, search.Phone)
-            .AddTyped("take", NpgsqlDbType.Integer, MaxCustomerChoices);
+            .AddTyped("offset", NpgsqlDbType.Integer, offset ?? 0)
+            .AddTyped("take", NpgsqlDbType.Integer, CustomerChoicesPage);
 
         var items = new List<OrderCustomerChoice>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
