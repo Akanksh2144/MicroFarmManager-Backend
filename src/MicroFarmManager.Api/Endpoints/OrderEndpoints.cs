@@ -252,6 +252,7 @@ public static partial class OrderEndpoints
                 DriverName = extras.DriverName,
                 History = extras.History,
                 Actions = isBrand ? ActionsFor(found.Order, extras, canEdit, canFulfill) : null,
+                ItemsChange = isBrand ? extras.ItemsChange with { CanChange = canEdit && extras.ItemsChange.Locked is null } : null,
             });
         })
         .WithName("GetOrder")
@@ -786,6 +787,7 @@ public static partial class OrderEndpoints
 
         group.MapGet("/list", ListForBrandAsync).WithName("ListOrdersForBrand").RequirePermission("orders:view");
         group.MapPost("/{id:guid}/back", BackAsync).WithName("MoveOrderBack").RequirePermission("orders:fulfill").WithIdempotency();
+        group.MapPatch("/{id:guid}/items", ChangeItemsAsync).WithName("ChangeOrderItems").RequirePermission("orders:edit").WithIdempotency();
 
         return app;
     }
@@ -1607,6 +1609,9 @@ public sealed record OrderDetailResponse(
 
     /// <summary>What this person may do with it now. Null for farms, which keep their own steps.</summary>
     public OrderActions? Actions { get; init; }
+
+    /// <summary>Whether what's on it can still change, and what the page needs to work out the new total. Null for farms.</summary>
+    public OrderItemsChange? ItemsChange { get; init; }
 
     public static OrderDetailResponse From(
         SalesOrderRecord record,

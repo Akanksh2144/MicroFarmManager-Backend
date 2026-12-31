@@ -191,9 +191,9 @@ public static partial class OrderEndpoints
     }
 
     /// <summary>A price changed since the person saw the total, so they look again before the order is saved.</summary>
-    private static IResult TotalChanged(decimal total) => Results.Problem(
+    private static IResult TotalChanged(decimal total, string doing = "adding") => Results.Problem(
         title: "The total has changed",
-        detail: "A price changed while you were adding this order. Check the new total.",
+        detail: $"A price changed while you were {doing} this order. Check the new total.",
         statusCode: StatusCodes.Status409Conflict,
         extensions: new Dictionary<string, object?> { ["code"] = "total_changed", ["total"] = total });
 

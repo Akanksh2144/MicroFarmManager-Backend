@@ -1,0 +1,461 @@
+using System.Security.Claims;
+using System.Text.Json;
+using MicroFarmManager.Api.Orders;
+using MicroFarmManager.Api.Security;
+using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Persistence;
+using Microsoft.AspNetCore.Mvc;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace MicroFarmManager.Api.Endpoints;
+
+/// <summary>
+/// Changing what's on a brand's order. It can change while the order is to pack and nobody has paid or been asked to.
+/// What was already on it keeps the price it was sold at; what's added costs what it costs today.
+/// </summary>
+public static partial class OrderEndpoints
+{
+    /// <summary>Why what's on an order aliased <c>so</c> can't change, or null when it can: one of <see cref="ItemsLocks"/>.</summary>
+    private static readonly string ItemsLockedSql = $"""
+        (case when so.channel in ('shopify', 'woocommerce') then '{ItemsLocks.Shop}'
+              when so.channel = 'spreadsheet' then '{ItemsLocks.Spreadsheet}'
+              when so.channel = 'subscription' or so.subscription_delivery_purchase_id is not null
+                or exists (select 1 from public.customer_subscription_purchases plan
+                           where plan.sales_order_id = so.id and plan.organization_id = so.organization_id)
+                or exists (select 1 from public.branded_subscription_purchases plan
+                           where plan.sales_order_id = so.id and plan.organization_id = so.organization_id) then '{ItemsLocks.Subscription}'
+              when so.status not in ('confirmed', 'in_preparation', 'packed') then '{ItemsLocks.Step}'
+              when {OrderPayments.PaidSql("so")} > 0
+                or not (so.payment_status = 'pending' or (so.payment_status = 'paid' and so.total_amount = 0)) then '{ItemsLocks.Paid}'
+              when exists (select 1 from public.payment_links link
+                           where link.sales_order_id = so.id and link.organization_id = so.organization_id
+                             and link.status in ('created', 'partially_paid') and (link.expires_at is null or link.expires_at > now())
+                             -- A checkout has no end, but one from a while ago was left without paying.
+                             and (link.kind = 'link' or link.created_at > now() - interval '30 minutes')) then '{ItemsLocks.Link}'
+              when exists (select 1 from public.invoices bill
+                           where bill.sales_order_id = so.id and bill.organization_id = so.organization_id
+                             and bill.status <> 'void') then '{ItemsLocks.Invoice}'
+              -- Last, because it's the one that taking the order back a step undoes.
+              when so.status = 'packed' then '{ItemsLocks.Packed}' end)
+        """;
+
+    /// <summary>What's on an order aliased <c>so</c>, as one short text, so two people don't change it over each other.</summary>
+    private const string ItemsVersionSql = """
+        (select coalesce(md5(string_agg(
+            concat_ws(':', item.id, item.quantity_ordered, item.unit_price, item.discount_percent), ',' order by item.id)), '')
+         from public.sales_order_lines item
+         where item.sales_order_id = so.id and item.organization_id = so.organization_id)
+        """;
+
+    /// <summary>The coupon used on an order aliased <c>so</c>.</summary>
+    private const string OrderCouponJoin = """
+        left join public.storefront_coupon_redemptions used
+            on used.sales_order_id = so.id and used.organization_id = so.organization_id
+        left join public.storefront_coupons coupon on coupon.id = used.coupon_id and coupon.organization_id = used.organization_id
+        """;
+
+    private static OrderCoupon? ReadCoupon(NpgsqlDataReader reader, int at)
+    {
+        decimal? Amount(int i) => reader.IsDBNull(i) ? null : reader.GetDecimal(i);
+        return reader.IsDBNull(at)
+            ? null
+            : new OrderCoupon(
+                reader.GetString(at),
+                reader.IsDBNull(at + 1) ? null : reader.GetInt16(at + 1),
+                Amount(at + 2),
+                Amount(at + 3),
+                Amount(at + 4));
+    }
+
+    private static async Task<IResult> ChangeItemsAsync(
+        Guid id,
+        ChangeOrderItemsRequest request,
+        ClaimsPrincipal user,
+        HttpContext http,
+        [FromServices] MicroFarmDbContext db,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        [FromServices] IPermissionChecker permissions,
+        [FromServices] IRealtimeEventService realtime,
+        CancellationToken cancellationToken)
+    {
+        if (OrganizationAuthorization.CallerId(user) is not { } userId)
+        {
+            return Results.Unauthorized();
+        }
+
+        if (InvalidItemsChange(request) is { } invalid)
+        {
+            return invalid;
+        }
+
+        // A farm plans its harvest from its orders, so it changes them on its own screens.
+        if (await permissions.IsModuleEnabledAsync(Modules.Farm, cancellationToken))
+        {
+            return CantChangeItems(ItemsLocks.Step, "What's on a farm's order can't be changed here.");
+        }
+
+        var orgId = tenant.FarmId.Value;
+        var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken);
+        Guid facilityId = default;
+        var changed = false;
+        var saved = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
+        {
+            // Whoever records a payment, makes a link or packs it locks the order too, so what's read next can't move.
+            await using (var hold = EndpointHelpers.Sql(connection, transaction, """
+                select facility_id from public.sales_orders where id = @id and organization_id = @org_id for update
+                """))
+            {
+                hold.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                if (await hold.ExecuteScalarAsync(cancellationToken) is not Guid facility || !scope.Allows(facility))
+                {
+                    return Results.NotFound();
+                }
+
+                facilityId = facility;
+            }
+
+            var order = await LoadItemsAsync(connection, transaction, orgId, id, cancellationToken);
+            if (order.Locked is { } reason)
+            {
+                return CantChangeItems(reason, ItemsLocks.Why(reason));
+            }
+
+            if (order.Version != request.Version)
+            {
+                return ItemsChangedMeanwhile();
+            }
+
+            if (request.DiscountPercent is not null && order.Coupon is not null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.DiscountPercent), $"This order uses the coupon {order.Coupon.Code}, so it can't have another discount.");
+            }
+
+            if (IsAsItWas(request, order))
+            {
+                return Results.Ok();
+            }
+
+            var (error, change) = await PriceChangeAsync(connection, transaction, orgId, request, order, cancellationToken);
+            if (change is null)
+            {
+                return error!;
+            }
+
+            if (request.ExpectedTotal is { } expected && expected != change.Priced.Total)
+            {
+                return TotalChanged(change.Priced.Total, "changing");
+            }
+
+            await SaveCouponAsync(connection, transaction, orgId, id, change, cancellationToken);
+            await SaveItemsAsync(connection, transaction, orgId, id, change, cancellationToken);
+            changed = true;
+            return Results.Ok();
+        }, cancellationToken);
+
+        if (!EndpointHelpers.IsSuccess(saved))
+        {
+            return saved;
+        }
+
+        if (changed)
+        {
+            PublishOrder(realtime, orgId, OrderUpdated, id, facilityId);
+        }
+
+        return await OrderSummaryAsync(db, id, cancellationToken);
+    }
+
+    private static IResult? InvalidItemsChange(ChangeOrderItemsRequest request)
+    {
+        if (request.Lines is not { Count: > 0 } lines)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Lines), "An order needs at least one item. To drop everything, cancel the order.");
+        }
+
+        if (lines.Count > MaxOrderLines)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Lines), $"An order can have at most {MaxOrderLines} lines.");
+        }
+
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var line = lines[i];
+            if (line.LineId is null == line.ProductId is null)
+            {
+                return EndpointHelpers.Invalid($"Lines[{i}]", "Send the line it already is, or the product to add.");
+            }
+
+            if (line.Quantity <= 0)
+            {
+                return EndpointHelpers.Invalid($"Lines[{i}].Quantity", "Quantity must be greater than zero.");
+            }
+
+            if (line.UnitPrice is { } price && (price < 0 || decimal.Round(price, 2) != price))
+            {
+                return EndpointHelpers.Invalid($"Lines[{i}].UnitPrice", "Enter a price of 0 or more, with at most two decimals.");
+            }
+        }
+
+        if (lines.Where(l => l.LineId is not null).GroupBy(l => l.LineId).Any(g => g.Count() > 1))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Lines), "Send each line once.");
+        }
+
+        if (request.DeliveryFee is { } fee && (fee is < 0 or > MaxDeliveryFee || decimal.Round(fee, 2) != fee))
+        {
+            return EndpointHelpers.Invalid(nameof(request.DeliveryFee), $"Enter a delivery charge from 0 to {MaxDeliveryFee:0}, with at most two decimals.");
+        }
+
+        return request.DiscountPercent is { } discount && (discount is < 0 or > 100 || decimal.Round(discount, 2) != discount)
+            ? EndpointHelpers.Invalid(nameof(request.DiscountPercent), "Enter a discount from 0 to 100, with at most two decimals.")
+            : null;
+    }
+
+    private sealed record ItemsOnOrder(
+        string? Locked, string Version, string Currency, DateOnly Today, OrderCoupon? Coupon, IReadOnlyList<LineOnOrder> Lines);
+
+    private sealed record LineOnOrder(
+        Guid Id, string Kind, Guid? ProductId, string Name, string Sku, int Quantity, decimal Price, decimal Tax, bool TaxInside, decimal Discount);
+
+    private static async Task<ItemsOnOrder> LoadItemsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid orderId, CancellationToken cancellationToken)
+    {
+        await using var load = EndpointHelpers.Sql(connection, transaction, $"""
+            select {ItemsLockedSql}, {ItemsVersionSql}, btrim(so.currency), private.brand_today(so.organization_id),
+                   coupon.code, coupon.percent, coupon.amount, coupon.max_discount, coupon.min_amount
+            from public.sales_orders so
+            {OrderCouponJoin}
+            where so.id = @id and so.organization_id = @org_id;
+
+            select l.id, l.line_kind, l.product_id, l.product_name, l.product_sku, l.quantity_ordered, l.unit_price, l.tax_rate_percent,
+                   l.price_includes_tax, l.discount_percent
+            from public.sales_order_lines l
+            where l.sales_order_id = @id and l.organization_id = @org_id
+            order by l.line_number;
+            """);
+        load.Parameters.AddTyped("id", NpgsqlDbType.Uuid, orderId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var reader = await load.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        var order = new ItemsOnOrder(
+            Text(reader, 0), reader.GetString(1), reader.GetString(2), reader.GetFieldValue<DateOnly>(3), ReadCoupon(reader, 4), []);
+        var lines = new List<LineOnOrder>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            lines.Add(new LineOnOrder(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetGuid(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetInt32(5),
+                reader.GetDecimal(6),
+                reader.GetDecimal(7),
+                reader.GetBoolean(8),
+                reader.GetDecimal(9)));
+        }
+
+        return order with { Lines = lines };
+    }
+
+    /// <summary>Saving without a change leaves the order alone, even if its coupon's rule has changed since.</summary>
+    private static bool IsAsItWas(ChangeOrderItemsRequest request, ItemsOnOrder order)
+    {
+        var items = order.Lines.Where(l => l.Kind == SalesOrderLineKinds.Product).ToDictionary(l => l.Id);
+        var fee = order.Lines.Where(l => l.Kind == SalesOrderLineKinds.DeliveryFee).Sum(l => l.Price * l.Quantity);
+        return request.Lines!.Count == items.Count
+            && (request.DeliveryFee ?? fee) == fee
+            && request.Lines.All(line => line.LineId is { } id
+                && items.TryGetValue(id, out var was)
+                && line.Quantity == was.Quantity
+                && (line.UnitPrice ?? was.Price) == was.Price
+                && (request.DiscountPercent ?? was.Discount) == was.Discount);
+    }
+
+    /// <param name="LineIds">The line each of <c>Priced.Lines</c> already is, or null for a new one.</param>
+    /// <param name="CouponOff">The coupon that no longer fits.</param>
+    /// <param name="CouponDiscount">What the coupon takes off now. Null when there is none.</param>
+    private sealed record ItemsChange(PricedOrder Priced, IReadOnlyList<Guid?> LineIds, string? CouponOff, decimal? CouponDiscount);
+
+    private static async Task<(IResult? Error, ItemsChange? Change)> PriceChangeAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid orgId,
+        ChangeOrderItemsRequest request,
+        ItemsOnOrder order,
+        CancellationToken cancellationToken)
+    {
+        var before = order.Lines.Where(l => l.Kind == SalesOrderLineKinds.Product).ToDictionary(l => l.Id);
+        var fees = order.Lines.Where(l => l.Kind == SalesOrderLineKinds.DeliveryFee).ToList();
+        var products = await OrderPlacement.ProductsAsync(
+            connection, transaction, orgId, request.Lines!.Where(l => l.ProductId is not null).Select(l => l.ProductId!.Value), order.Today, cancellationToken);
+
+        // What's added gets the discount the whole order has. When its lines have different ones, there's none to give.
+        var discounts = before.Values.Select(l => l.Discount).Distinct().ToList();
+        var newDiscount = request.DiscountPercent ?? (order.Coupon is null && discounts.Count == 1 ? discounts[0] : 0m);
+        var items = new List<OrderItem>();
+        for (var i = 0; i < request.Lines!.Count; i++)
+        {
+            var line = request.Lines[i];
+            if (line.LineId is { } lineId)
+            {
+                if (!before.TryGetValue(lineId, out var was))
+                {
+                    return (EndpointHelpers.Invalid($"Lines[{i}].LineId", "That line isn't on this order."), null);
+                }
+
+                items.Add(new OrderItem(was.ProductId, SalesOrderLineKinds.Product, was.Name, was.Sku, line.Quantity,
+                    OrderAmounts.Line(line.Quantity, line.UnitPrice ?? was.Price, was.Tax, request.DiscountPercent ?? was.Discount, was.TaxInside), null));
+                continue;
+            }
+
+            var productId = line.ProductId!.Value;
+            var pricing = OrderLinePricing.Resolve(
+                new CreateOrderLineItem { ProductId = productId, QuantityOrdered = line.Quantity, UnitPrice = line.UnitPrice },
+                products.GetValueOrDefault(productId), order.Currency, canOverride: true);
+            if (pricing.Line is not { } priced)
+            {
+                return (EndpointHelpers.Invalid($"Lines[{i}].ProductId", pricing.Error!), null);
+            }
+
+            items.Add(OrderPlacement.Item(productId, priced, line.Quantity, newDiscount));
+        }
+
+        string? couponOff = null;
+        decimal? couponDiscount = null;
+        if (order.Coupon is { } coupon)
+        {
+            // They already used it, so it stays whatever its last day is, as long as the items still reach its minimum.
+            var gross = items.Sum(i => i.Amounts.Gross);
+            var (discount, percent) = gross < coupon.MinAmount
+                ? (0m, 0m)
+                : StorefrontCouponPricing.Worth(coupon.Percent, coupon.Amount, coupon.MaxDiscount, gross);
+            (couponOff, couponDiscount) = discount > 0m ? (null, discount) : (coupon.Code, (decimal?)null);
+            items = items.Select(item => item with
+            {
+                Amounts = OrderAmounts.Line(
+                    item.Quantity, item.Amounts.UnitPrice, item.Amounts.TaxRatePercent, percent, item.Amounts.PriceIncludesTax),
+            }).ToList();
+        }
+
+        var total = OrderPlacement.Total(items, request.DeliveryFee ?? fees.Sum(f => f.Price * f.Quantity));
+        return (null, new ItemsChange(
+            total,
+            [.. request.Lines.Select(l => l.LineId), .. total.DeliveryFee > 0 ? new Guid?[] { fees.Count > 0 ? fees[0].Id : null } : []],
+            couponOff,
+            couponDiscount));
+    }
+
+    /// <summary>A coupon that no longer fits comes off, and whoever used it can use it again.</summary>
+    private static async Task SaveCouponAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid orderId, ItemsChange change, CancellationToken cancellationToken)
+    {
+        if (change is { CouponOff: null, CouponDiscount: null })
+        {
+            return;
+        }
+
+        await using var save = EndpointHelpers.Sql(connection, transaction, change.CouponOff is null
+            ? "update public.storefront_coupon_redemptions set discount_amount = @discount where sales_order_id = @id and organization_id = @org_id"
+            : "delete from public.storefront_coupon_redemptions where sales_order_id = @id and organization_id = @org_id");
+        save.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, orderId)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("discount", NpgsqlDbType.Numeric, change.CouponDiscount);
+        await save.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>The database changes the lines, moves the stock and writes the history together.</summary>
+    private static async Task SaveItemsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid orderId, ItemsChange change, CancellationToken cancellationToken)
+    {
+        var lines = change.Priced.Lines.Select((line, i) => new Dictionary<string, object?>
+        {
+            ["id"] = change.LineIds[i],
+            ["kind"] = line.Kind,
+            ["product_id"] = line.ProductId,
+            ["name"] = line.Name,
+            ["sku"] = line.Sku,
+            ["quantity"] = line.Quantity,
+            ["price"] = line.Amounts.UnitPrice,
+            ["tax"] = line.Amounts.TaxRatePercent,
+            ["tax_inside"] = line.Amounts.PriceIncludesTax,
+            ["discount"] = line.Amounts.DiscountPercent,
+        });
+        var header = change.Priced.Header;
+        await using var save = EndpointHelpers.Sql(connection, transaction, """
+            select private.change_order_items(@org_id, @id, @lines, @subtotal, @discount, @tax, @total, @coupon_off)
+            """);
+        save.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("id", NpgsqlDbType.Uuid, orderId)
+            .AddTyped("lines", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(lines))
+            .AddTyped("subtotal", NpgsqlDbType.Numeric, header.Subtotal)
+            .AddTyped("discount", NpgsqlDbType.Numeric, header.Discount)
+            .AddTyped("tax", NpgsqlDbType.Numeric, header.Tax)
+            .AddTyped("total", NpgsqlDbType.Numeric, header.Total)
+            .AddTyped("coupon_off", NpgsqlDbType.Text, change.CouponOff);
+        await save.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static IResult CantChangeItems(string reason, string detail) => Results.Problem(
+        title: "Can't change what's on this order",
+        detail: detail,
+        statusCode: StatusCodes.Status409Conflict,
+        extensions: new Dictionary<string, object?> { ["code"] = "items_locked", ["reason"] = reason });
+
+    private static IResult ItemsChangedMeanwhile() => Results.Problem(
+        title: "Order changed",
+        detail: "Someone else changed what's on this order. Look at it again before you change it.",
+        statusCode: StatusCodes.Status409Conflict,
+        extensions: new Dictionary<string, object?> { ["code"] = "items_changed" });
+}
+
+/// <summary>Why what's on an order can't change.</summary>
+internal static class ItemsLocks
+{
+    public const string Shop = "shop";
+    public const string Spreadsheet = "spreadsheet";
+    public const string Subscription = "subscription";
+    public const string Packed = "packed";
+    public const string Step = "step";
+    public const string Paid = "paid";
+    public const string Link = "link";
+    public const string Invoice = "invoice";
+
+    public static string Why(string reason) => reason switch
+    {
+        Shop => "This order came from your shop, so change it there.",
+        Spreadsheet => "This order came from a spreadsheet, so change it there and import it again.",
+        Subscription => "This is part of a subscription, so what's in it follows the plan.",
+        Packed => "This order is packed. Move it back to To pack first.",
+        Paid => "This order has a payment, so its total can't change.",
+        Link => "The customer has been asked to pay this total. Cancel the payment link first.",
+        Invoice => "This order has a bill, so its total can't change.",
+        _ => "What's on an order can only change while it's still to pack.",
+    };
+}
+
+/// <param name="Lines">Everything that should be on the order. A line that isn't sent comes off.</param>
+/// <param name="DiscountPercent">For every line. Null keeps what each line has. Not with a coupon.</param>
+/// <param name="DeliveryFee">Null keeps it as it is.</param>
+/// <param name="ExpectedTotal">The total the person saw. When it's no longer that, nothing is saved.</param>
+/// <param name="Version">From the order's <c>itemsChange</c>, so nobody's change is lost.</param>
+public sealed record ChangeOrderItemsRequest(
+    IReadOnlyList<ChangeOrderLine>? Lines, decimal? DiscountPercent, decimal? DeliveryFee, decimal? ExpectedTotal, string? Version);
+
+/// <param name="LineId">A line that is already there.</param>
+/// <param name="ProductId">A size to add, instead of <paramref name="LineId"/>.</param>
+/// <param name="UnitPrice">Null keeps the price it was sold at, or for a new one takes today's.</param>
+public sealed record ChangeOrderLine(Guid? LineId, Guid? ProductId, int Quantity, decimal? UnitPrice);
+
+/// <param name="Locked">
+/// Why nobody can change it: shop, spreadsheet, subscription, packed, step, paid, link or invoice. Null when it's open.
+/// </param>
+/// <param name="Version">Send it back with a change.</param>
+public sealed record OrderItemsChange(bool CanChange, string? Locked, string Version, OrderCoupon? Coupon);
+
+/// <summary>The coupon on an order, with its rule, so the page can say what a change does to it.</summary>
+public sealed record OrderCoupon(string Code, int? Percent, decimal? Amount, decimal? MaxDiscount, decimal? MinAmount);

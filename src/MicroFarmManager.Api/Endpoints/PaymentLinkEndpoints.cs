@@ -208,10 +208,40 @@ public static class PaymentLinkEndpoints
                 (connectionId, externalId, shortUrl, expiresAt) = (stripeAccount.Connection.Id, created.Id, created.Url, created.ExpiresAt ?? expiresAt);
             }
 
-            var link = await GatewayPayments.InsertAsync(
-                conn, null, orgId, orderId, connectionId, provider, GatewayPayments.LinkKind, externalId, shortUrl,
+            Task<GatewayPayments.LinkRow> SaveAsync(NpgsqlTransaction? tx) => GatewayPayments.InsertAsync(
+                conn, tx, orgId, orderId, connectionId, provider, GatewayPayments.LinkKind, externalId, shortUrl,
                 amount, order.Currency, expiresAt, OrganizationAuthorization.CallerId(user), gatewayLive, cancellationToken);
-            return Results.Created($"/api/v1/orders/{orderId}/payment-links/{link.Id}", link.ToDto());
+
+            // The order may have changed while the gateway answered, and this link asks for the old total.
+            await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
+            {
+                if (await DueNowAsync(conn, tx, orgId, orderId, cancellationToken) == amount)
+                {
+                    var link = await SaveAsync(tx);
+                    await tx.CommitAsync(cancellationToken);
+                    return Results.Created($"/api/v1/orders/{orderId}/payment-links/{link.Id}", link.ToDto());
+                }
+            }
+
+            try
+            {
+                if (razorpayKeys is { } account)
+                {
+                    await razorpay.CancelPaymentLinkAsync(account.Credentials, externalId, cancellationToken);
+                }
+                else
+                {
+                    await stripe.ExpireCheckoutSessionAsync(stripeKeys!.Value.Credentials, externalId, cancellationToken);
+                }
+            }
+            catch (Exception exception) when (exception is RazorpayApiException or StripeApiException)
+            {
+                // Still open at the gateway, so staff need to see it to cancel it.
+                await SaveAsync(null);
+                return Conflict("This order changed while its payment link was being made. Cancel that link, then send a new one.");
+            }
+
+            return Conflict("This order changed while its payment link was being made. Send a new link.");
         }).RequirePermission("orders:edit");
 
         group.MapPost("/{linkId:guid}/refresh", async (
@@ -376,6 +406,30 @@ public static class PaymentLinkEndpoints
         cmd.Parameters.AddWithValue("org_id", organizationId);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? GatewayPayments.ReadLink(reader) : null;
+    }
+
+    /// <summary>What's left to pay, with the order held so it can't change until the link is saved. Null when it can't be paid.</summary>
+    private static async Task<decimal?> DueNowAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid orderId, CancellationToken cancellationToken)
+    {
+        await using (var hold = EndpointHelpers.Sql(conn, tx, """
+            select 1 from public.sales_orders where id = @order_id and organization_id = @org_id for update
+            """))
+        {
+            hold.Parameters.AddWithValue("order_id", orderId);
+            hold.Parameters.AddWithValue("org_id", organizationId);
+            await hold.ExecuteScalarAsync(cancellationToken);
+        }
+
+        await using var due = EndpointHelpers.Sql(conn, tx, $"""
+            select so.total_amount - {OrderPayments.PaidSql("so")}
+            from public.sales_orders so
+            where so.id = @order_id and so.organization_id = @org_id
+              and so.status <> 'cancelled' and so.payment_status not in ('paid', 'refunded', 'voided')
+            """);
+        due.Parameters.AddWithValue("order_id", orderId);
+        due.Parameters.AddWithValue("org_id", organizationId);
+        return await due.ExecuteScalarAsync(cancellationToken) as decimal?;
     }
 
     /// <summary>The order is this farm's and sits in a facility the caller can see.</summary>
