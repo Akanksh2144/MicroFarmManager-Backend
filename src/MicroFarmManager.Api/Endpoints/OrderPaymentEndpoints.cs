@@ -115,7 +115,7 @@ public static class OrderPayments
     {
         var errors = new Dictionary<string, string[]>();
         var method = request.Method?.Trim().ToLowerInvariant() ?? string.Empty;
-        if (!Methods.TryGetValue(method, out var methodType))
+        if (!Methods.ContainsKey(method))
         {
             errors[nameof(request.Method)] = [$"Method must be one of: {string.Join(", ", Methods.Keys)}."];
         }
@@ -192,52 +192,65 @@ public static class OrderPayments
             return EndpointHelpers.Invalid(nameof(request.Amount), $"Only {due:0.##} is left to pay on this order.");
         }
 
-        Guid paymentId;
-        await using (var insert = EndpointHelpers.Sql(conn, tx, """
-            insert into public.payments
-                (organization_id, customer_id, sales_order_id, payment_number, payment_method, status, currency, amount,
-                 amount_allocated, payment_date, reference_number, notes, updated_by_user_id)
-            select so.organization_id, so.customer_id, so.id, @number, @method::public.payment_method_type, 'succeeded',
-                   upper(btrim(so.currency)), @amount, 0, (now() at time zone coalesce(nullif(org.timezone, ''), 'UTC'))::date,
-                   so.order_number, @notes, @user_id
-            from public.sales_orders so
-            join public.organizations org on org.id = so.organization_id
-            where so.id = @order_id and so.organization_id = @org_id
-            returning id
-            """))
-        {
-            insert.Parameters.AddWithValue("number", $"manual-{Guid.NewGuid():N}"[..30]);
-            insert.Parameters.AddWithValue("method", methodType!);
-            insert.Parameters.AddWithValue("amount", amount);
-            insert.Parameters.AddTyped("notes", NpgsqlDbType.Text, NotesText(reference, notes));
-            insert.Parameters.AddWithValue("user_id", userId);
-            insert.Parameters.AddWithValue("order_id", orderId);
-            insert.Parameters.AddWithValue("org_id", organizationId);
-            paymentId = (Guid)(await insert.ExecuteScalarAsync(cancellationToken))!;
-        }
-
-        await using (var ledger = EndpointHelpers.Sql(conn, tx, """
-            insert into public.customer_account_ledger
-                (organization_id, customer_id, entry_type, currency, debit_amount, credit_amount, payment_id, description, created_by_user_id)
-            select p.organization_id, p.customer_id, 'payment_received', p.currency, 0, p.amount, p.id,
-                   'Payment for ' || upper(so.order_number) || ' received (' || @method || ')', @user_id
-            from public.payments p
-            join public.sales_orders so on so.id = p.sales_order_id
-            where p.id = @payment_id
-            """))
-        {
-            ledger.Parameters.AddWithValue("method", method);
-            ledger.Parameters.AddWithValue("user_id", userId);
-            ledger.Parameters.AddWithValue("payment_id", paymentId);
-            await ledger.ExecuteNonQueryAsync(cancellationToken);
-        }
-
+        await SavePaymentAsync(conn, tx, organizationId, orderId, method, amount, NotesText(reference, notes), userId, null, cancellationToken);
         var newStatus = await RefreshStatusAsync(conn, tx, organizationId, orderId, cancellationToken);
         await tx.CommitAsync(cancellationToken);
 
         realtime.Publish(organizationId, GatewayPayments.PaymentEvent, new { orderId, linkStatus = (string?)null, paymentStatus = newStatus });
         var summary = await LoadSummaryAsync(dataSource, organizationId, orderId, cancellationToken);
         return Results.Ok(summary);
+    }
+
+    /// <summary>
+    /// Saves money taken by hand, on the order and on the customer's account. The caller has checked it, holds the order
+    /// and commits, so a sale at a counter saves its payments together with everything else.
+    /// </summary>
+    /// <param name="method">One of <see cref="Methods"/>.</param>
+    /// <param name="userId">Null when someone without an account took it, at a POS counter.</param>
+    /// <param name="cashGiven">What the customer handed over in cash, when there was change.</param>
+    internal static async Task SavePaymentAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid organizationId,
+        Guid orderId,
+        string method,
+        decimal amount,
+        string? notes,
+        Guid? userId,
+        decimal? cashGiven,
+        CancellationToken cancellationToken)
+    {
+        await using var save = EndpointHelpers.Sql(conn, tx, """
+            with paid as (
+                insert into public.payments
+                    (organization_id, customer_id, sales_order_id, payment_number, payment_method, status, currency, amount,
+                     amount_allocated, payment_date, reference_number, notes, updated_by_user_id, cash_given, created_at)
+                select so.organization_id, so.customer_id, so.id, @number, @type::public.payment_method_type, 'succeeded',
+                       upper(btrim(so.currency)), @amount, 0, (now() at time zone coalesce(nullif(org.timezone, ''), 'UTC'))::date,
+                       so.order_number, @notes, @user_id, @cash_given,
+                       -- Not now(): two payments saved together keep the order they were taken in.
+                       clock_timestamp()
+                from public.sales_orders so
+                join public.organizations org on org.id = so.organization_id
+                where so.id = @order_id and so.organization_id = @org_id
+                returning id, organization_id, customer_id, currency, amount, reference_number
+            )
+            insert into public.customer_account_ledger
+                (organization_id, customer_id, entry_type, currency, debit_amount, credit_amount, payment_id, description, created_by_user_id)
+            select p.organization_id, p.customer_id, 'payment_received', p.currency, 0, p.amount, p.id,
+                   'Payment for ' || upper(p.reference_number) || ' received (' || @method || ')', @user_id
+            from paid p
+            """);
+        save.Parameters.AddWithValue("number", $"manual-{Guid.NewGuid():N}"[..30]);
+        save.Parameters.AddWithValue("type", Methods[method]);
+        save.Parameters.AddWithValue("method", method);
+        save.Parameters.AddWithValue("amount", amount);
+        save.Parameters.AddTyped("notes", NpgsqlDbType.Text, notes);
+        save.Parameters.AddTyped("user_id", NpgsqlDbType.Uuid, userId);
+        save.Parameters.AddTyped("cash_given", NpgsqlDbType.Numeric, cashGiven);
+        save.Parameters.AddWithValue("order_id", orderId);
+        save.Parameters.AddWithValue("org_id", organizationId);
+        await save.ExecuteNonQueryAsync(cancellationToken);
     }
 
     public static async Task<OrderPaymentsResponse?> LoadSummaryAsync(

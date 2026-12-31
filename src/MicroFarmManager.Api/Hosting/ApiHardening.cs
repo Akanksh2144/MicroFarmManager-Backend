@@ -17,6 +17,7 @@ internal static class ApiHardening
     private const string SwaggerUiContentSecurityPolicy =
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'";
     private static readonly PathString IntegrationsPath = new("/api/v1/integrations");
+    private static readonly PathString PosPairingsPath = new("/api/v1/pos/pairings");
     private static readonly PathString ShopifyCompliancePath = new("/api/v1/integrations/shopify/compliance");
 
     /// <summary>
@@ -36,6 +37,7 @@ internal static class ApiHardening
         var webhooksPerMinute = Math.Max(1, section.GetValue("WebhooksPerMinute", 600));
         var mcpCallsPerMinute = Math.Max(1, section.GetValue("McpCallsPerMinute", 60));
         var calendarFetchesPerMinute = Math.Max(1, section.GetValue("CalendarFetchesPerMinute", 12));
+        var pairingsPerMinute = Math.Max(1, section.GetValue("PosPairingsPerMinute", 12));
         var directorySearchesPerMinute = Math.Max(1, section.GetValue("DirectorySearchesPerMinute", 30));
 
         return services.AddRateLimiter(options =>
@@ -67,7 +69,9 @@ internal static class ApiHardening
                     return RateLimitPartition.GetNoLimiter(string.Empty);
                 }
 
-                var subject = context.User.FindFirstValue("sub") ?? context.User.FindFirstValue(ClaimTypes.NameIdentifier);
+                // A POS device has no person behind it, but it's known, so a shop's devices don't share one address's budget.
+                var subject = context.User.FindFirstValue("sub") ?? context.User.FindFirstValue(ClaimTypes.NameIdentifier)
+                    ?? (context.User.FindFirstValue(PosDevices.DeviceIdClaim) is { } device ? $"pos:{device}" : null);
                 var caller = subject is not null
                     ? $"user:{subject}"
                     : $"ip:{context.Connection.RemoteIpAddress}";
@@ -104,6 +108,19 @@ internal static class ApiHardening
                     {
                         TokenLimit = directorySearchesPerMinute,
                         TokensPerPeriod = Math.Max(1, directorySearchesPerMinute / 6),
+                        ReplenishmentPeriod = TimeSpan.FromSeconds(10),
+                        AutoReplenishment = true,
+                        QueueLimit = 0,
+                    });
+                }
+
+                // Anyone can ask for a code, and each one is a row.
+                if (HttpMethods.IsPost(context.Request.Method) && context.Request.Path.StartsWithSegments(PosPairingsPath))
+                {
+                    return RateLimitPartition.GetTokenBucketLimiter($"pos-pairing:{caller}", _ => new TokenBucketRateLimiterOptions
+                    {
+                        TokenLimit = pairingsPerMinute,
+                        TokensPerPeriod = Math.Max(1, pairingsPerMinute / 6),
                         ReplenishmentPeriod = TimeSpan.FromSeconds(10),
                         AutoReplenishment = true,
                         QueueLimit = 0,

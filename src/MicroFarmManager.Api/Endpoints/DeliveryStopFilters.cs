@@ -5,6 +5,8 @@ internal static class DeliveryStopFilters
 {
     public const string NotAwaitingPrepaid = """
         and not o.subscription_delivery_hidden
+        -- Handed over at the counter, so nobody delivers it.
+        and o.channel <> 'pos'
         and (
             o.status = 'delivered'
             or exists (

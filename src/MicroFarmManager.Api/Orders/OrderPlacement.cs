@@ -136,7 +136,7 @@ internal static class OrderPlacement
         await using var cmd = new NpgsqlCommand("""
             select id, name, sku, unit_price, tax_rate_percent, currency::text, is_active, price_includes_tax,
                    private.product_price_on(unit_price, sale_price, sale_starts_on, sale_ends_on, @day),
-                   sold_out, publish_shiso, publish_branded
+                   sold_out, publish_shiso, publish_branded, hsn_sac_code
             from public.products
             where organization_id = @org_id and id = any(@ids)
             """, conn, tx);
@@ -159,7 +159,8 @@ internal static class OrderPlacement
                 reader.GetDecimal(8),
                 reader.GetBoolean(9),
                 reader.GetBoolean(10),
-                reader.GetBoolean(11));
+                reader.GetBoolean(11),
+                reader.IsDBNull(12) ? null : reader.GetString(12));
         }
 
         return products;
