@@ -115,9 +115,12 @@ if [[ $PROVIDERS == *token.actions.githubusercontent.com* ]] &&
   PROVIDER=false
 fi
 
+# AWS keeps a setting from the last run unless it is given here, so a new default alone changes nothing.
+SUBJECT="repo:microfarmmanager@356620132/MicroFarmManager-Backend@1378354475:ref:refs/heads/commerce"
+
 if ! aws cloudformation deploy --stack-name "$STACK" --template-file stack.yml \
   --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset \
-  --parameter-overrides "VpcId=$VPC" "SubnetIds=$SUBNETS" "SupabaseUrl=$SUPABASE_URL" "CreateGitHubProvider=$PROVIDER"; then
+  --parameter-overrides "VpcId=$VPC" "SubnetIds=$SUBNETS" "SupabaseUrl=$SUPABASE_URL" "CreateGitHubProvider=$PROVIDER" "GitHubSubject=$SUBJECT"; then
   echo
   echo "AWS gave these reasons, newest first:"
   aws cloudformation describe-stack-events --stack-name "$STACK" --output text \

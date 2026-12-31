@@ -1,4 +1,5 @@
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
@@ -196,26 +197,45 @@ public static partial class OrderEndpoints
         statusCode: StatusCodes.Status409Conflict,
         extensions: new Dictionary<string, object?> { ["code"] = "total_changed", ["total"] = total });
 
-    private static SalesOrderLineRecord DeliveryFeeLine(Guid orgId, Guid orderId, int number, OrderLineAmounts amounts, Guid userId) => new()
+    /// <summary>Prices what staff typed. Each line's own discount wins, then <paramref name="usualDiscount"/>.</summary>
+    private static (IResult? Error, List<OrderItem>? Items) PriceLines(
+        IReadOnlyList<CreateOrderLineItem> lines,
+        IReadOnlyDictionary<Guid, ProductPricing> products,
+        string currency,
+        decimal usualDiscount,
+        bool canOverridePrice)
     {
-        Id = Guid.NewGuid(),
-        OrganizationId = orgId,
-        SalesOrderId = orderId,
-        LineKind = SalesOrderLineKinds.DeliveryFee,
-        LineNumber = (short)number,
-        ProductName = SalesOrderLineKinds.DeliveryFeeName,
-        ProductSku = string.Empty,
-        QuantityOrdered = 1,
-        QuantityAllocated = 1,
-        QuantityFulfilled = 0,
-        UnitPrice = amounts.UnitPrice,
-        TaxRatePercent = amounts.TaxRatePercent,
-        DiscountPercent = amounts.DiscountPercent,
-        LineSubtotal = amounts.Subtotal,
-        LineTax = amounts.Tax,
-        LineTotal = amounts.Total,
-        UpdatedByUserId = userId != Guid.Empty ? userId : null,
-    };
+        var items = new List<OrderItem>();
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var line = lines[i];
+            if (line.QuantityOrdered <= 0)
+            {
+                return (EndpointHelpers.Invalid($"Lines[{i}].QuantityOrdered", "Quantity must be greater than zero."), null);
+            }
+
+            if (line.DiscountPercent is < 0 or > 100)
+            {
+                return (EndpointHelpers.Invalid($"Lines[{i}].DiscountPercent", "Discount must be between 0 and 100."), null);
+            }
+
+            var pricing = OrderLinePricing.Resolve(line, products.GetValueOrDefault(line.ProductId), currency, canOverridePrice);
+            if (pricing.Forbidden)
+            {
+                return (Results.Problem(title: "Forbidden", detail: pricing.Error, statusCode: StatusCodes.Status403Forbidden), null);
+            }
+
+            if (pricing.Line is not { } priced)
+            {
+                return (EndpointHelpers.Invalid($"Lines[{i}].ProductId", pricing.Error!), null);
+            }
+
+            items.Add(OrderPlacement.Item(
+                line.ProductId, priced, line.QuantityOrdered, line.DiscountPercent ?? usualDiscount, line.Notes?.Trim()));
+        }
+
+        return (null, items);
+    }
 }
 
 /// <param name="DiscountPercent">What they usually get off: their own, else their group's.</param>

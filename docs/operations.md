@@ -113,8 +113,8 @@ never shows it again, and without it the backups cannot be opened.
 Restore into a **new** Supabase project (or a local stack), never over production:
 
 1. Download the newest backup:
-   `gh run download -R Akanksh2144/MicroFarmManager -n <artifact name>`
-   (`gh run list -R Akanksh2144/MicroFarmManager --workflow db-backup.yml` shows the runs).
+   `gh run download -R microfarmmanager/MicroFarmManager -n <artifact name>`
+   (`gh run list -R microfarmmanager/MicroFarmManager --workflow db-backup.yml` shows the runs).
 2. Decrypt and unpack:
    `gpg --decrypt microfarm-db-<timestamp>.tar.gz.gpg > backup.tar.gz` (asks for the
    passphrase), then `tar -xzf backup.tar.gz`.
