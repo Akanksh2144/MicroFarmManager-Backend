@@ -111,7 +111,7 @@ public static class WooCommerceOrder
         var taxBase = total > 0m ? total : subtotal;
         var tax = total > 0m ? Decimal(item, "total_tax") : Decimal(item, "subtotal_tax");
         var taxRate = taxBase > 0m ? Math.Clamp(Math.Round(tax / taxBase * 100m, 2), 0m, 100m) : 0m;
-        var discountPercent = subtotal > 0m ? Math.Clamp(Math.Round((subtotal - total) / subtotal * 100m, 2), 0m, 100m) : 0m;
+        var discountPercent = OrderAmounts.PercentOff(subtotal - total, subtotal);
 
         return new(
             StorefrontOrder.LineKey(sku, fallbackKey, title),

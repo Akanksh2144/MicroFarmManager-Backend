@@ -91,11 +91,11 @@ public sealed class OrderTotalsAndReportDatesTests
     [Fact]
     public void Inputs_are_rounded_to_their_column_scale_first()
     {
-        var line = OrderAmounts.Line(2, 1.005m, 7.125m, 0.005m);
+        var line = OrderAmounts.Line(2, 1.005m, 7.125m, 0.123456785m);
 
         Assert.Equal(1.01m, line.UnitPrice);
         Assert.Equal(7.13m, line.TaxRatePercent);
-        Assert.Equal(0.01m, line.DiscountPercent);
+        Assert.Equal(0.12345679m, line.DiscountPercent);
         Assert.Equal(2.02m, line.Gross);
         Assert.Equal(2.02m, line.Subtotal);
         Assert.Equal(0.14m, line.Tax);

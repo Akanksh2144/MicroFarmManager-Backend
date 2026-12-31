@@ -51,9 +51,9 @@ public sealed class OrderListTests(ApiFactory factory)
         Assert.Equal([cancelled, draft, paid, owed, sent, packed, late, typed, waiting, cod], Ids(all));
         var counts = all.GetProperty("counts");
         Assert.Equal(
-            (10, 1, 1, 3, 1, 1, 1),
+            (10, 1, 1, 3, 1, 1, 1, 0),
             (Count(counts, "all"), Count(counts, "waitingForPayment"), Count(counts, "toConfirm"), Count(counts, "toPack"),
-                Count(counts, "packed"), Count(counts, "sent"), Count(counts, "notPaid")));
+                Count(counts, "packed"), Count(counts, "sent"), Count(counts, "notPaid"), Count(counts, "toRefund")));
         Assert.False(all.GetProperty("hasSubscriptions").GetBoolean());
 
         // Late ones come first to pack, then by the day they're due.

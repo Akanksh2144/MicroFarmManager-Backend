@@ -466,7 +466,7 @@ public static class CustomerLocationEndpoints
             ),
             primary_outlet as (select id from outlet where is_primary),
             orders as (
-                select coalesce(o.customer_location_id, (select id from primary_outlet)) as location_id, sum(o.total_amount) as amount
+                select coalesce(o.customer_location_id, (select id from primary_outlet)) as location_id, sum(o.total_amount - o.reduced_amount) as amount
                 from public.sales_orders o
                 where o.customer_id = @customer_id and o.organization_id = @org_id
                   and o.status not in ('draft', 'cancelled') and o.payment_status in ('pending', 'partially_paid')
@@ -634,7 +634,7 @@ public static class CustomerLocationEndpoints
                    coalesce((select array_agg(c.id order by c.name) from public.customers c where c.group_id = g.id and c.is_active), '{}'),
                    (select count(*) from public.customer_locations l join public.customers c on c.id = l.customer_id
                     where c.group_id = g.id and c.is_active and l.status = 'active'),
-                   coalesce((select sum(o.total_amount) from public.sales_orders o join public.customers c on c.id = o.customer_id
+                   coalesce((select sum(o.total_amount - o.reduced_amount) from public.sales_orders o join public.customers c on c.id = o.customer_id
                              where c.group_id = g.id and o.status not in ('draft', 'cancelled')
                                and o.order_date >= date_trunc('month', (select (now() at time zone coalesce(nullif(timezone, ''), 'UTC'))::date from public.organizations where id = @org_id))), 0)
             from public.customer_groups g

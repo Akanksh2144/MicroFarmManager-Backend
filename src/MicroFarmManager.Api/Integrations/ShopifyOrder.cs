@@ -157,7 +157,7 @@ public static partial class ShopifyOrder
         }
 
         var gross = price * quantity;
-        var discountPercent = gross > 0m ? Math.Clamp(Math.Round(discount / gross * 100m, 2), 0m, 100m) : 0m;
+        var discountPercent = OrderAmounts.PercentOff(discount, gross);
 
         return new(
             LineKey(sku, variantId, title),

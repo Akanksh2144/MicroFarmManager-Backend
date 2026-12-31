@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using MicroFarmManager.Api.Endpoints;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -698,7 +699,7 @@ public sealed class ZohoBooksSync(
                     var item = new Dictionary<string, object>
                     {
                         ["item_id"] = itemId,
-                        ["description"] = line.DiscountPercent == 0 ? line.Name : $"{line.Name} ({QuickBooksSync.RateKey(line.DiscountPercent)}% off)",
+                        ["description"] = line.DiscountPercent == 0 ? line.Name : $"{line.Name} ({QuickBooksSync.RateKey(OrderAmounts.Money(line.DiscountPercent))}% off)",
                         ["rate"] = line.UnitPrice,
                         ["quantity"] = line.Quantity,
                     };
