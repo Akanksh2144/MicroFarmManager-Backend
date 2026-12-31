@@ -5,4 +5,7 @@ public static class Modules
 {
     /// <summary>Crops, batches, planner, harvests and growing reports.</summary>
     public const string Farm = "farm";
+
+    /// <summary>Selling at a counter: counters, staff PINs and GST bills.</summary>
+    public const string Pos = "pos";
 }
