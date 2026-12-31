@@ -34,6 +34,8 @@ public static partial class RazorpayEndpoints
         "payment_link.cancelled",
         "order.paid",
         "payment.captured",
+        "refund.processed",
+        "refund.failed",
     ];
 
     private const int MaxWebhookBytes = 1_048_576;
@@ -288,6 +290,7 @@ public static partial class RazorpayEndpoints
             GatewayPayments.Outcome? outcome = null;
             Guid? orderId = null;
             var awaitLink = false;
+            string? refundedStatus = null;
             await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
             await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
             {
@@ -327,6 +330,7 @@ public static partial class RazorpayEndpoints
                         outcome = handled.Outcome;
                         orderId = handled.OrderId;
                         awaitLink = handled.AwaitLink;
+                        refundedStatus = handled.RefundedStatus;
                         if (awaitLink && eventId is not null)
                         {
                             // Let Razorpay retry until the local payment_links row exists.
@@ -355,6 +359,10 @@ public static partial class RazorpayEndpoints
             if (outcome is not null && orderId is { } id)
             {
                 GatewayPayments.Publish(realtime, connection.OrganizationId, id, outcome);
+            }
+            else if (refundedStatus is not null && orderId is { } refundedOrder)
+            {
+                GatewayRefunds.Publish(realtime, connection.OrganizationId, refundedOrder, refundedStatus);
             }
 
             return Results.Ok();
@@ -389,7 +397,8 @@ public static partial class RazorpayEndpoints
     public static bool IsValidCheckoutSignature(string orderId, string paymentId, string? signature, string keySecret) =>
         IsValidSignature(Encoding.UTF8.GetBytes($"{orderId}|{paymentId}"), signature, keySecret);
 
-    private sealed record HandleResult(GatewayPayments.Outcome? Outcome, Guid? OrderId, bool AwaitLink);
+    /// <param name="RefundedStatus">The order's payment status after a refund on it changed.</param>
+    private sealed record HandleResult(GatewayPayments.Outcome? Outcome, Guid? OrderId, bool AwaitLink, string? RefundedStatus = null);
 
     private static async Task<HandleResult> HandleEventAsync(
         NpgsqlConnection conn,
@@ -402,6 +411,15 @@ public static partial class RazorpayEndpoints
         if (!payload.TryGetProperty("payload", out var inner) || inner.ValueKind != JsonValueKind.Object)
         {
             return new(null, null, false);
+        }
+
+        if (eventType.StartsWith("refund.", StringComparison.Ordinal))
+        {
+            // The account's other shops have refunds too. Those aren't on any order here, and there's nothing to wait for.
+            return Entity(inner, "refund") is { } refund
+                && await GatewayRefunds.ApplyAsync(conn, tx, organizationId, RazorpayJson.ParseRefund(refund), cancellationToken) is { } changed
+                    ? new(null, changed.OrderId, false, changed.PaymentStatus)
+                    : new(null, null, false);
         }
 
         var payment = Entity(inner, "payment") is { } p ? RazorpayJson.ParsePayment(p) : null;

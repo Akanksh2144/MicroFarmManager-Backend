@@ -94,6 +94,11 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(ZohoBooksSyncWorker)));
 
+            // Tests ask Razorpay about refunds themselves, so they know when it happens.
+            services.Remove(services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(RefundCheckWorker)));
+
             services.RemoveAll<IQuickBooksClient>();
             services.AddSingleton<IQuickBooksClient>(QuickBooks);
 

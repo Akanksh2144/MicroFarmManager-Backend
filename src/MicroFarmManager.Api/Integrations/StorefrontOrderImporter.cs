@@ -401,6 +401,7 @@ public sealed partial class StorefrontOrderImporter(
             Channel = connection.Provider,
             Status = connection.AutoConfirm ? SalesOrderStatus.Confirmed : SalesOrderStatus.Draft,
             PaymentStatus = order.PaymentStatus,
+            Refunded = order.PaymentStatus == OrderPaymentStatus.Refunded ? priced.Total : Math.Min(order.Refunded, priced.Total),
             PaymentMethod = order.CashOnDelivery ? "cod" : null,
             OrderDate = facility.Today,
             DeliveryDate = facility.Today.AddDays(1),

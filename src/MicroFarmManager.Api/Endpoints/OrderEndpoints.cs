@@ -237,6 +237,7 @@ public static partial class OrderEndpoints
             var isBrand = !await permissions.IsModuleEnabledAsync(Modules.Farm, cancellationToken).ConfigureAwait(false);
             var canEdit = await permissions.HasPermissionAsync("orders:edit", cancellationToken).ConfigureAwait(false);
             var canFulfill = await permissions.HasPermissionAsync("orders:fulfill", cancellationToken).ConfigureAwait(false);
+            var canRefund = await permissions.HasPermissionAsync("orders:refund", cancellationToken).ConfigureAwait(false);
             var response = OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines, found.Counted);
             return Results.Ok(response with
             {
@@ -251,8 +252,11 @@ public static partial class OrderEndpoints
                 NeverPaid = extras.NeverPaid,
                 DriverName = extras.DriverName,
                 History = extras.History,
-                Actions = isBrand ? ActionsFor(found.Order, extras, canEdit, canFulfill) : null,
+                Actions = isBrand
+                    ? ActionsFor(found.Order, extras, canEdit, canFulfill, found.Lines.Any(l => l.RefundedQuantity > 0))
+                    : null,
                 ItemsChange = isBrand ? extras.ItemsChange with { CanChange = canEdit && extras.ItemsChange.Locked is null } : null,
+                Refund = isBrand ? extras.Refund with { CanRefund = canRefund && extras.Refund.Locked is null } : null,
             });
         })
         .WithName("GetOrder")
@@ -757,7 +761,9 @@ public static partial class OrderEndpoints
             [FromServices] MicroFarmDbContext db,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
+            [FromServices] GatewayRefunds gateway,
             CancellationToken cancellationToken) =>
         {
             if (OrganizationAuthorization.CallerId(user) is not { } userId)
@@ -775,6 +781,13 @@ public static partial class OrderEndpoints
                 return Results.NotFound();
             }
 
+            if (request is { Refund: not null } or { KeepOutOfStock: true })
+            {
+                return await CancelWithRefundAsync(
+                    db, dataSource, permissions, realtime, gateway, tenant.FarmId.Value, facilityId.Value, userId, id, request, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
             return await CancelViaDatabaseAsync(
                 db, dataSource, realtime, tenant.FarmId.Value, facilityId.Value, userId, id, request?.Reason, request?.ItemsCameBack is true, cancellationToken)
                 .ConfigureAwait(false);
@@ -788,6 +801,7 @@ public static partial class OrderEndpoints
         group.MapGet("/list", ListForBrandAsync).WithName("ListOrdersForBrand").RequirePermission("orders:view");
         group.MapPost("/{id:guid}/back", BackAsync).WithName("MoveOrderBack").RequirePermission("orders:fulfill").WithIdempotency();
         group.MapPatch("/{id:guid}/items", ChangeItemsAsync).WithName("ChangeOrderItems").RequirePermission("orders:edit").WithIdempotency();
+        MapRefundRoutes(group);
 
         return app;
     }
@@ -1410,6 +1424,27 @@ public sealed record CancelOrderRequest
 
     /// <summary>For an order that was sent: its items are back, so they go into stock again.</summary>
     public bool ItemsCameBack { get; init; }
+
+    /// <summary>For an order that isn't sent yet: its items can't be sold, so they leave the count.</summary>
+    public bool KeepOutOfStock { get; init; }
+
+    /// <summary>
+    /// What to do with money the customer has paid: <c>now</c> gives all of it back, <c>later</c> keeps it until someone
+    /// refunds it. Null when they haven't paid.
+    /// </summary>
+    public string? Refund { get; init; }
+
+    /// <summary>One of <see cref="RefundReasons"/>. Needed with <see cref="Refund"/>.</summary>
+    public string? ReasonCode { get; init; }
+
+    /// <summary>The money the button named, for <c>now</c>. When it's no longer that, nothing happens.</summary>
+    public decimal? ExpectedRefund { get; init; }
+
+    /// <summary>Staff give all of it back themselves, even what Razorpay could.</summary>
+    public bool ByHand { get; init; }
+
+    /// <summary>How staff gave back the part Razorpay doesn't: cash, upi, card, bank_transfer, cheque or other.</summary>
+    public string? HandMethod { get; init; }
 }
 
 /// <param name="LineCount">Product lines; a delivery fee line is not counted.</param>
@@ -1449,6 +1484,12 @@ public sealed record OrderSummaryResponse(
     /// <summary>Items an open order still waits for, of the sizes the brand counts. 0 when it has everything.</summary>
     public int UnitsShort { get; init; }
 
+    /// <summary>Money given back, with what is on its way.</summary>
+    public decimal RefundedAmount { get; init; }
+
+    /// <summary>How much less it's worth than <c>TotalAmount</c>.</summary>
+    public decimal ReducedAmount { get; init; }
+
     public static OrderSummaryResponse From(
         SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m, int linesSetAside = 0) => new(
         record.Id,
@@ -1473,7 +1514,11 @@ public sealed record OrderSummaryResponse(
         record.CreatedAt,
         lineCount,
         deliveryFee,
-        linesSetAside);
+        linesSetAside)
+    {
+        RefundedAmount = record.RefundedAmount,
+        ReducedAmount = record.ReducedAmount,
+    };
 }
 
 /// <summary>
@@ -1507,6 +1552,9 @@ public sealed record OrderLineResponse(
     /// <summary>The size's photo; null when it has none, and in the answer to a new order.</summary>
     public string? ImageUrl { get; init; }
 
+    /// <summary>How many of <c>QuantityOrdered</c> were refunded after the order was sent.</summary>
+    public int RefundedQuantity { get; init; }
+
     public static OrderLineResponse From(SalesOrderLineRecord record) => new(
         record.Id,
         record.LineNumber,
@@ -1523,7 +1571,10 @@ public sealed record OrderLineResponse(
         record.LineTax,
         record.LineTotal,
         record.Notes,
-        record.PriceIncludesTax);
+        record.PriceIncludesTax)
+    {
+        RefundedQuantity = record.RefundedQuantity,
+    };
 }
 
 /// <param name="DeliveryFee">The delivery fee line's total, already in <c>SubtotalAmount</c> and <c>TotalAmount</c>; 0 when none.</param>
@@ -1617,6 +1668,15 @@ public sealed record OrderDetailResponse(
     /// <summary>Whether what's on it can still change, and what the page needs to work out the new total. Null for farms.</summary>
     public OrderItemsChange? ItemsChange { get; init; }
 
+    /// <summary>Money given back, with what is on its way. For a shop's order, what the shop had refunded when it came in.</summary>
+    public decimal RefundedAmount { get; init; }
+
+    /// <summary>How much less it's worth than <c>TotalAmount</c>, after refunds or because it was cancelled.</summary>
+    public decimal ReducedAmount { get; init; }
+
+    /// <summary>Whether this person can give money back on it. Null for farms.</summary>
+    public OrderRefundAccess? Refund { get; init; }
+
     public static OrderDetailResponse From(
         SalesOrderRecord record,
         string customerName,
@@ -1672,6 +1732,8 @@ public sealed record OrderDetailResponse(
         TrackingNumber = record.TrackingNumber,
         TrackingUrl = record.TrackingUrl,
         CancelReason = record.CancelReason,
+        RefundedAmount = record.RefundedAmount,
+        ReducedAmount = record.ReducedAmount,
     };
 }
 

@@ -90,6 +90,42 @@ public sealed class StorefrontDeliveryChargeTests(ApiFactory factory)
         Assert.Equal("Imported from WooCommerce order #9.", rounded.Text("internalNotes"));
     }
 
+    [IntegrationFact]
+    public async Task AnOrderRefundedInTheStoreSaysHowMuchWentBack()
+    {
+        var shopify = await BrandAsync(StorefrontProviders.Shopify);
+        string Order(int id, string status, string refunds) => $$"""
+            { "id": {{id}}, "name": "#{{id}}", "currency": "INR", "taxes_included": true, "financial_status": "{{status}}", "customer": { "first_name": "Asha" },
+              "line_items": [ {{Honey}} ], "refunds": [ {{refunds}} ] }
+            """;
+        const string Fifty = """{ "transactions": [ { "kind": "refund", "status": "success", "amount": "50.00" } ] }""";
+
+        // The order stays paid, and nothing more has to go back.
+        var part = await ImportAsync(shopify, Order(11, "partially_refunded", Fifty));
+        Assert.Equal(("paid", 210m, 50m), Refund(part));
+        var row = Assert.Single(
+            (await shopify.Brand.Client.GetExpectingOkAsync("/api/v1/orders/list")).GetProperty("items").EnumerateArray(), order => order.Id() == part.Id());
+        Assert.Equal(("paid", 50m), (row.Text("paymentStatus"), row.GetProperty("refundedAmount").GetDecimal()));
+        var payments = await shopify.Brand.Client.GetExpectingOkAsync($"/api/v1/orders/{part.Id()}/payments");
+        Assert.Equal(0m, payments.GetProperty("toRefund").GetDecimal());
+
+        // The money went back in Shopify, so it can't be given back from here as well.
+        Assert.Equal((false, "shop"), (part.GetProperty("refund").GetProperty("canRefund").GetBoolean(), part.GetProperty("refund").Text("locked")));
+
+        var all = await ImportAsync(shopify, Order(12, "refunded", ""));
+        Assert.Equal(("refunded", 210m, 210m), Refund(all));
+
+        var woo = await BrandAsync(StorefrontProviders.WooCommerce);
+        var wooPart = await ImportAsync(woo, $$"""
+            { "id": 13, "number": "13", "currency": "INR", "status": "processing", "date_paid": "2026-12-30T10:00:00", "total": "210.00", "line_items": [ {{WooHoney}} ],
+              "refunds": [ { "id": 1, "total": "-30.00" } ] }
+            """);
+        Assert.Equal(("paid", 210m, 30m), Refund(wooPart));
+    }
+
+    private static (string? Payment, decimal Total, decimal Refunded) Refund(JsonElement order) =>
+        (order.Text("paymentStatus"), order.GetProperty("totalAmount").GetDecimal(), order.GetProperty("refundedAmount").GetDecimal());
+
     /// <summary>The total, the delivery charge, the tax in that charge, and all the tax.</summary>
     private static (decimal Total, decimal Delivery, decimal DeliveryTax, decimal Tax) Money(JsonElement order) => (
         order.GetProperty("totalAmount").GetDecimal(), order.GetProperty("deliveryFee").GetDecimal(),

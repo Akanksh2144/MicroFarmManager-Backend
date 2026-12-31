@@ -61,8 +61,15 @@ public static partial class ShopifyOrder
             Delivery = Each(order, "shipping_lines").Select(line => ReadDelivery(line, taxesIncluded)).OfType<StorefrontCharge>().ToList(),
             CashOnDelivery = IsCashOnDelivery(order),
             Total = OptionalDecimal(order, "total_price"),
+            Refunded = Refunded(order),
         };
     }
+
+    /// <summary>What Shopify gave back. Refunds that failed or are still waiting don't count.</summary>
+    private static decimal Refunded(JsonElement order) => Each(order, "refunds")
+        .SelectMany(refund => Each(refund, "transactions"))
+        .Where(transaction => Text(transaction, "kind") == "refund" && Text(transaction, "status") == "success")
+        .Sum(transaction => Decimal(transaction, "amount"));
 
     /// <summary>
     /// Shopify's own cash on delivery is "Cash on Delivery (COD)". Apps that add it write "cash_on_delivery" or "COD".
@@ -106,9 +113,10 @@ public static partial class ShopifyOrder
 
     private static OrderPaymentStatus PaymentStatus(string? financialStatus) => financialStatus switch
     {
-        "paid" => OrderPaymentStatus.Paid,
+        // The rest of it is still paid. How much went back is on the order.
+        "paid" or "partially_refunded" => OrderPaymentStatus.Paid,
         "partially_paid" => OrderPaymentStatus.PartiallyPaid,
-        "refunded" or "partially_refunded" => OrderPaymentStatus.Refunded,
+        "refunded" => OrderPaymentStatus.Refunded,
         "voided" => OrderPaymentStatus.Voided,
         _ => OrderPaymentStatus.Pending,
     };

@@ -73,12 +73,15 @@ public static partial class OrderEndpoints
         {
             SalesOrderStatus status;
             string? deliveredFrom;
+            bool hasRefundedItems;
             await using (var find = EndpointHelpers.Sql(connection, transaction, $"""
                 select so.facility_id, so.status::text, so.subscription_delivery_purchase_id is not null, {IsPlanSaleSql},
                        (select e.from_status::text from public.sales_order_events e
                         where e.sales_order_id = so.id and e.organization_id = so.organization_id
                           and e.kind = 'moved' and e.to_status = 'delivered'
-                        order by e.id desc limit 1)
+                        order by e.id desc limit 1),
+                       exists (select 1 from public.sales_order_lines l
+                               where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.refunded_quantity > 0)
                 from public.sales_orders so
                 where so.id = @id and so.organization_id = @org_id
                 for update of so
@@ -99,6 +102,7 @@ public static partial class OrderEndpoints
                 }
 
                 deliveredFrom = Text(reader, 4);
+                hasRefundedItems = reader.GetBoolean(5);
             }
 
             if (status != seen)
@@ -111,6 +115,12 @@ public static partial class OrderEndpoints
                 return CantGoBack(status == SalesOrderStatus.Cancelled
                     ? "A cancelled order can't come back. Make a new one."
                     : "This order is at its first step.");
+            }
+
+            // It would be packed again with items the customer has their money back for.
+            if (hasRefundedItems && earlier != SalesOrderStatus.OutForDelivery)
+            {
+                return CantGoBack("Items on this order were refunded after it was sent, so it can't be packed again.");
             }
 
             await using var update = EndpointHelpers.Sql(connection, transaction, """

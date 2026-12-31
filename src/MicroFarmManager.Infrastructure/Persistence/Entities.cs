@@ -335,6 +335,12 @@ public sealed class SalesOrderRecord
 
     public decimal TotalAmount { get; set; }
 
+    /// <summary>Money given back, with what is on its way. Only the database changes it.</summary>
+    public decimal RefundedAmount { get; private set; }
+
+    /// <summary>How much less it's worth than <see cref="TotalAmount"/>. Only the database changes it.</summary>
+    public decimal ReducedAmount { get; private set; }
+
     public string DeliveryRecipientName { get; set; } = string.Empty;
 
     public string? DeliveryPhone { get; set; }
@@ -424,6 +430,9 @@ public sealed class SalesOrderLineRecord
     public int QuantityAllocated { get; set; }
 
     public int QuantityFulfilled { get; set; }
+
+    /// <summary>How many were refunded after the order was sent. Only the database changes it.</summary>
+    public int RefundedQuantity { get; private set; }
 
     public decimal UnitPrice { get; set; }
 

@@ -140,8 +140,7 @@ public static class PaymentLinkEndpoints
                         $"Cancel it to send a {GatewayPayments.DisplayName(provider)} link instead.");
             }
 
-            var paidSoFar = await OrderPayments.PaidSoFarAsync(conn, null, orgId, orderId, cancellationToken);
-            var amount = order.TotalAmount - paidSoFar;
+            var amount = await OrderPayments.DueAsync(conn, null, orgId, orderId, cancellationToken);
             if (amount < 1m)
             {
                 return Conflict("Nothing is left to pay on this order.");
@@ -422,7 +421,7 @@ public static class PaymentLinkEndpoints
         }
 
         await using var due = EndpointHelpers.Sql(conn, tx, $"""
-            select so.total_amount - {OrderPayments.PaidSql("so")}
+            select {OrderPayments.DueSql("so")}
             from public.sales_orders so
             where so.id = @order_id and so.organization_id = @org_id
               and so.status <> 'cancelled' and so.payment_status not in ('paid', 'refunded', 'voided')

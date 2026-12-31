@@ -92,6 +92,17 @@ public sealed class WooCommerceOrderTests
         Assert.Equal(payment, PgEnum.Label(order.PaymentStatus));
         Assert.Empty(order.Lines);
     }
+
+    [Fact]
+    public void APartRefundKeepsTheOrderPaidAndSaysHowMuchWentBack()
+    {
+        // WooCommerce leaves the status alone and lists each refund below zero.
+        var order = WooCommerceOrder.Parse(Json(
+            """{ "id": 5, "status": "processing", "date_paid": "2026-12-30T10:00:00", "line_items": [], "refunds": [ { "id": 1, "total": "-50.00" }, { "id": 2, "total": "-25.50" } ] }"""));
+        Assert.Equal("paid", PgEnum.Label(order.PaymentStatus));
+        Assert.Equal(75.50m, order.Refunded);
+        Assert.Equal(0m, WooCommerceOrder.Parse(Json("""{ "id": 6, "status": "processing", "line_items": [] }""")).Refunded);
+    }
 }
 
 public sealed class WooCommerceEndpointRulesTests

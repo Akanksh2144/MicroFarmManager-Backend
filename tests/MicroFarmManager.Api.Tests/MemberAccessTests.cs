@@ -191,6 +191,22 @@ public sealed class MemberAccessTests
     }
 
     [Fact]
+    public void Refunds_are_a_toggle_that_leaves_the_orders_alone()
+    {
+        Assert.Equal(StatusCodes.Status400BadRequest, MemberAccess.ValidateAreas(Areas(("refunds", "view")))?.StatusCode);
+
+        var on = MemberAccess.ComputeEffective(Harvester, [], [], Areas(("refunds", "edit")), reset: false);
+        var off = MemberAccess.ComputeEffective(on, [], [], Areas(("refunds", "off"), ("orders", "edit")), reset: false);
+
+        Assert.Contains("orders:refund", on);
+        Assert.Equal(AccessLevels.Edit, MemberAccess.Find("refunds")!.LevelOf(on));
+        Assert.DoesNotContain("orders:refund", off);
+        Assert.Contains("orders:view", off);
+        // Editing orders doesn't bring refunds with it.
+        Assert.Equal(AccessLevels.Off, MemberAccess.LevelsOf(Harvester)["refunds"]);
+    }
+
+    [Fact]
     public void Member_without_roles_holds_exactly_the_ticked_areas()
     {
         var effective = MemberAccess.ComputeEffective(
@@ -246,7 +262,7 @@ public sealed class MemberAccessTests
             "organization:view", "organization:manage", "billing:view", "roles:view",
             "production:batch_view", "production:tray_view", "production:batch_create", "production:batch_edit",
             "production:batch_terminate", "production:tray_move", "production:cull_record", "production:yield_record",
-            "orders:view", "orders:fulfill", "orders:create", "orders:edit",
+            "orders:view", "orders:fulfill", "orders:create", "orders:edit", "orders:refund",
             "inventory:view", "inventory:receive", "inventory:adjust", "inventory:consume",
             "customers:view", "customers:manage", "deliveries:view", "deliveries:complete", "deliveries:assign",
             "analytics:view", "analytics:production_view", "analytics:financial_view",

@@ -15,8 +15,33 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     private readonly ConcurrentDictionary<string, TimeSpan> _orderDelays = new();
     private readonly ConcurrentDictionary<string, string> _receipts = new();
     private readonly ConcurrentDictionary<string, bool> _unreachable = new();
+    private readonly ConcurrentDictionary<string, bool> _inAnotherAccount = new();
     private readonly ConcurrentDictionary<string, Func<Task>> _duringLinks = new();
+    private readonly ConcurrentDictionary<string, decimal> _captured = new();
+    private readonly ConcurrentDictionary<string, List<RazorpayRefund>> _refunds = new();
+    private readonly ConcurrentDictionary<string, ConcurrentQueue<RefundAnswer>> _refundAnswers = new();
     private int _failCreates;
+
+    /// <summary>What Razorpay does with a refund it's asked for.</summary>
+    public enum RefundAnswer
+    {
+        /// <summary>The money has gone back. It's what happens when a test says nothing.</summary>
+        Done,
+        OnItsWay,
+        Refuse,
+
+        /// <summary>The connection dropped before Razorpay got it.</summary>
+        NeverArrives,
+
+        /// <summary>Razorpay made it, and the connection dropped before it could say so.</summary>
+        AnswerLost,
+
+        /// <summary>It's still busy with the same request.</summary>
+        Busy,
+
+        /// <summary>It made the refund, and then says it already has one with this number.</summary>
+        AlreadyThere,
+    }
 
     private static string NewId() => Guid.NewGuid().ToString("N")[..14];
 
@@ -32,6 +57,34 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     public IEnumerable<RazorpayPaymentLink> LinksFor(Guid orderId) =>
         _linkRequests.Where(r => r.Value.Notes["order_id"] == orderId.ToString()).Select(r => _links[r.Key]);
 
+    /// <summary>What happens to this key's next refunds, one after another.</summary>
+    public void NextRefunds(string keyId, params RefundAnswer[] answers) =>
+        _refundAnswers[keyId] = new ConcurrentQueue<RefundAnswer>(answers);
+
+    /// <summary>Every refund Razorpay made on a payment.</summary>
+    public IReadOnlyList<RazorpayRefund> RefundsOf(string paymentId)
+    {
+        var refunds = _refunds.GetOrAdd(paymentId, _ => []);
+        lock (refunds)
+        {
+            return [.. refunds];
+        }
+    }
+
+    /// <summary>Someone makes it on Razorpay's own site.</summary>
+    public RazorpayRefund RefundOnTheirSite(string paymentId, decimal amount) => MakeRefund(paymentId, amount, null, "processed");
+
+    /// <summary>Razorpay finishes a refund that was on its way.</summary>
+    public RazorpayRefund FinishRefund(string refundId, string status)
+    {
+        var refunds = _refunds.Values.Single(all => all.Exists(r => r.Id == refundId));
+        lock (refunds)
+        {
+            var at = refunds.FindIndex(r => r.Id == refundId);
+            return refunds[at] = refunds[at] with { Status = status };
+        }
+    }
+
     public RazorpayLinkRequest LinkRequest(string linkId) => _linkRequests[linkId];
 
     public RazorpayOrder Order(string orderId) => _orders[orderId];
@@ -42,6 +95,7 @@ public sealed class FakeRazorpayClient : IRazorpayClient
         var link = _links[linkId];
         var payment = new RazorpayPayment($"pay_{NewId()}", link.Amount, link.Currency, "captured", method, 2.36m, null);
         _links[linkId] = link with { Status = "paid", AmountPaid = link.Amount, Payments = [.. link.Payments, payment] };
+        _captured[payment.Id] = payment.Amount;
         return payment;
     }
 
@@ -51,6 +105,7 @@ public sealed class FakeRazorpayClient : IRazorpayClient
         var payment = new RazorpayPayment($"pay_{NewId()}", order.Amount, order.Currency, "captured", method, 4.72m, orderId);
         _orders[orderId] = order with { Status = "paid", AmountPaid = order.Amount };
         _orderPayments.GetOrAdd(orderId, _ => []).Add(payment);
+        _captured[payment.Id] = payment.Amount;
         return payment;
     }
 
@@ -78,6 +133,11 @@ public sealed class FakeRazorpayClient : IRazorpayClient
 
     /// <summary>Razorpay stops answering questions about orders for this key.</summary>
     public void GoAway(string keyId) => _unreachable[keyId] = true;
+
+    public void ComeBack(string keyId) => _unreachable.TryRemove(keyId, out _);
+
+    /// <summary>The brand uses a new account now, and this payment stayed in the old one.</summary>
+    public void LeaveBehind(string paymentId) => _inAnotherAccount[paymentId] = true;
 
     /// <summary>An order in the same Razorpay account that this app didn't save: another shop's, or one still on its way.</summary>
     public string AddOrder(decimal amount, string? receipt = null, Guid? ourOrderId = null)
@@ -173,6 +233,77 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     {
         Verify(credentials);
         return Task.FromResult<IReadOnlyList<RazorpayPayment>>(_orderPayments.TryGetValue(orderId, out var list) ? [.. list] : []);
+    }
+
+    public async Task<RazorpayRefund> CreateRefundAsync(
+        RazorpayCredentials credentials, string paymentId, decimal amount, Guid ourId, Guid orderId, CancellationToken cancellationToken)
+    {
+        Verify(credentials);
+        await Task.Yield();
+        var answer = _refundAnswers.TryGetValue(credentials.KeyId, out var next) && next.TryDequeue(out var said) ? said : RefundAnswer.Done;
+        switch (answer)
+        {
+            case RefundAnswer.NeverArrives:
+                throw new RazorpayApiException("Razorpay could not be reached. Try again in a moment.");
+            case RefundAnswer.Refuse:
+                throw new RazorpayApiException(
+                    "Razorpay: Your account does not have enough balance to carry out the refund operation.", System.Net.HttpStatusCode.BadRequest);
+            case RefundAnswer.Busy:
+                throw new RazorpayApiException(
+                    "Razorpay: Request failed because another payment operation is in progress", System.Net.HttpStatusCode.BadRequest);
+        }
+
+        var refund = MakeRefund(paymentId, amount, ourId, answer == RefundAnswer.OnItsWay ? "pending" : "processed");
+        return answer switch
+        {
+            RefundAnswer.AnswerLost => throw new RazorpayApiException("Razorpay could not be reached. Try again in a moment."),
+            RefundAnswer.AlreadyThere => throw new RazorpayApiException(
+                "Razorpay: Duplicate receipt found for this refund request", System.Net.HttpStatusCode.BadRequest),
+            _ => refund,
+        };
+    }
+
+    public Task<RazorpayRefund> GetRefundAsync(RazorpayCredentials credentials, string refundId, CancellationToken cancellationToken)
+    {
+        Verify(credentials);
+        return Task.FromResult(_refunds.Keys.SelectMany(RefundsOf).Single(r => r.Id == refundId));
+    }
+
+    public Task<IReadOnlyList<RazorpayRefund>> GetPaymentRefundsAsync(
+        RazorpayCredentials credentials, string paymentId, CancellationToken cancellationToken)
+    {
+        Verify(credentials);
+        return _unreachable.ContainsKey(credentials.KeyId)
+            ? throw new RazorpayApiException("Razorpay could not be reached. Try again in a moment.")
+            : _inAnotherAccount.ContainsKey(paymentId)
+                ? throw new RazorpayApiException("Razorpay: The id provided does not exist", System.Net.HttpStatusCode.BadRequest)
+                : Task.FromResult(RefundsOf(paymentId));
+    }
+
+    /// <summary>The same number asks for the same refund, and nobody gets back more than they paid.</summary>
+    private RazorpayRefund MakeRefund(string paymentId, decimal amount, Guid? ourId, string status)
+    {
+        var refunds = _refunds.GetOrAdd(paymentId, _ => []);
+        lock (refunds)
+        {
+            var receipt = ourId?.ToString("N");
+            if (receipt is not null && refunds.Find(r => r.Receipt == receipt) is { } made)
+            {
+                return made.Amount == amount
+                    ? made
+                    : throw new RazorpayApiException("Razorpay: Different request body sent for the same key", System.Net.HttpStatusCode.Conflict);
+            }
+
+            if (amount < 1m || refunds.Where(r => r.Status != "failed").Sum(r => r.Amount) + amount > _captured[paymentId])
+            {
+                throw new RazorpayApiException(
+                    "Razorpay: The total refund amount is greater than the refund payment amount", System.Net.HttpStatusCode.BadRequest);
+            }
+
+            var refund = new RazorpayRefund($"rfnd_{NewId()}", paymentId, amount, status, receipt);
+            refunds.Add(refund);
+            return refund;
+        }
     }
 
     private static void Verify(RazorpayCredentials credentials)

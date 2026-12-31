@@ -16,26 +16,40 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static partial class OrderEndpoints
 {
+    /// <summary>An order aliased <c>so</c> sold a subscription, or is one of its boxes.</summary>
+    private const string IsPartOfPlanSql = """
+        (so.channel = 'subscription' or so.subscription_delivery_purchase_id is not null
+         or exists (select 1 from public.customer_subscription_purchases plan
+                    where plan.sales_order_id = so.id and plan.organization_id = so.organization_id)
+         or exists (select 1 from public.branded_subscription_purchases plan
+                    where plan.sales_order_id = so.id and plan.organization_id = so.organization_id))
+        """;
+
+    /// <summary>The customer of an order aliased <c>so</c> may be paying right now.</summary>
+    private const string HasOpenLinkSql = """
+        exists (select 1 from public.payment_links link
+                where link.sales_order_id = so.id and link.organization_id = so.organization_id
+                  and link.status in ('created', 'partially_paid') and (link.expires_at is null or link.expires_at > now())
+                  -- A checkout has no end, but one from a while ago was left without paying.
+                  and (link.kind = 'link' or link.created_at > now() - interval '30 minutes'))
+        """;
+
+    private const string HasBillSql = """
+        exists (select 1 from public.invoices bill
+                where bill.sales_order_id = so.id and bill.organization_id = so.organization_id and bill.status <> 'void')
+        """;
+
     /// <summary>Why what's on an order aliased <c>so</c> can't change, or null when it can: one of <see cref="ItemsLocks"/>.</summary>
     private static readonly string ItemsLockedSql = $"""
         (case when so.channel in ('shopify', 'woocommerce') then '{ItemsLocks.Shop}'
               when so.channel = 'spreadsheet' then '{ItemsLocks.Spreadsheet}'
-              when so.channel = 'subscription' or so.subscription_delivery_purchase_id is not null
-                or exists (select 1 from public.customer_subscription_purchases plan
-                           where plan.sales_order_id = so.id and plan.organization_id = so.organization_id)
-                or exists (select 1 from public.branded_subscription_purchases plan
-                           where plan.sales_order_id = so.id and plan.organization_id = so.organization_id) then '{ItemsLocks.Subscription}'
+              when {IsPartOfPlanSql} then '{ItemsLocks.Subscription}'
               when so.status not in ('confirmed', 'in_preparation', 'packed') then '{ItemsLocks.Step}'
+              when so.reduced_amount <> 0 then '{ItemsLocks.Refunded}'
               when {OrderPayments.PaidSql("so")} > 0
                 or not (so.payment_status = 'pending' or (so.payment_status = 'paid' and so.total_amount = 0)) then '{ItemsLocks.Paid}'
-              when exists (select 1 from public.payment_links link
-                           where link.sales_order_id = so.id and link.organization_id = so.organization_id
-                             and link.status in ('created', 'partially_paid') and (link.expires_at is null or link.expires_at > now())
-                             -- A checkout has no end, but one from a while ago was left without paying.
-                             and (link.kind = 'link' or link.created_at > now() - interval '30 minutes')) then '{ItemsLocks.Link}'
-              when exists (select 1 from public.invoices bill
-                           where bill.sales_order_id = so.id and bill.organization_id = so.organization_id
-                             and bill.status <> 'void') then '{ItemsLocks.Invoice}'
+              when {HasOpenLinkSql} then '{ItemsLocks.Link}'
+              when {HasBillSql} then '{ItemsLocks.Invoice}'
               -- Last, because it's the one that taking the order back a step undoes.
               when so.status = 'packed' then '{ItemsLocks.Packed}' end)
         """;
@@ -421,6 +435,7 @@ internal static class ItemsLocks
     public const string Subscription = "subscription";
     public const string Packed = "packed";
     public const string Step = "step";
+    public const string Refunded = "refunded";
     public const string Paid = "paid";
     public const string Link = "link";
     public const string Invoice = "invoice";
@@ -431,6 +446,7 @@ internal static class ItemsLocks
         Spreadsheet => "This order came from a spreadsheet, so change it there and import it again.",
         Subscription => "This is part of a subscription, so what's in it follows the plan.",
         Packed => "This order is packed. Move it back to To pack first.",
+        Refunded => "Part of this order was refunded, so its total can't change.",
         Paid => "This order has a payment, so its total can't change.",
         Link => "The customer has been asked to pay this total. Cancel the payment link first.",
         Invoice => "This order has a bill, so its total can't change.",
@@ -452,7 +468,7 @@ public sealed record ChangeOrderItemsRequest(
 public sealed record ChangeOrderLine(Guid? LineId, Guid? ProductId, int Quantity, decimal? UnitPrice);
 
 /// <param name="Locked">
-/// Why nobody can change it: shop, spreadsheet, subscription, packed, step, paid, link or invoice. Null when it's open.
+/// Why nobody can change it: shop, spreadsheet, subscription, packed, step, refunded, paid, link or invoice. Null when it's open.
 /// </param>
 /// <param name="Version">Send it back with a change.</param>
 public sealed record OrderItemsChange(bool CanChange, string? Locked, string Version, OrderCoupon? Coupon);

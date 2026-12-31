@@ -868,6 +868,7 @@ public static class DeliveryRouting
             await claim.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        string movedTo;
         await using (var update = new NpgsqlCommand(outcome == "skip"
             ? """
               update public.sales_orders
@@ -877,10 +878,17 @@ public static class DeliveryRouting
               where id = @id and organization_id = @org_id
                 and status in ('packed', 'out_for_delivery')
                 and assigned_driver_user_id is not distinct from @driver
+              returning status::text
               """
             : """
-              update public.sales_orders
-              set status = 'packed',
+              update public.sales_orders so
+              set status = case
+                      -- Items were refunded on the way, so it can't be packed again. It stays sent until staff cancel it.
+                      when so.status = 'out_for_delivery' and exists (
+                          select 1 from public.sales_order_lines l
+                          where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.refunded_quantity > 0)
+                          then 'out_for_delivery'
+                      else 'packed' end::public.sales_order_status,
                   assigned_driver_user_id = null,
                   delivery_stop_sequence = null,
                   delivery_handback_reason = null,
@@ -893,19 +901,22 @@ public static class DeliveryRouting
               where id = @id and organization_id = @org_id
                 and status in ('packed', 'out_for_delivery')
                 and assigned_driver_user_id is not distinct from @driver
+              returning status::text
               """, connection, transaction))
         {
             update.Parameters.AddWithValue("user_id", userId);
             update.Parameters.AddWithValue("id", id);
             update.Parameters.AddWithValue("org_id", orgId);
             update.Parameters.AddTyped("driver", NpgsqlDbType.Uuid, stop.DriverUserId);
-            if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+            if (await update.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is not string status)
             {
                 return Results.Problem(
                     title: "Order changed",
                     detail: "The stop changed while this request was in flight. Reload and try again.",
                     statusCode: StatusCodes.Status409Conflict);
             }
+
+            movedTo = status;
         }
 
         await using (var insert = new NpgsqlCommand("""
@@ -928,7 +939,7 @@ public static class DeliveryRouting
             orderId = id,
             orderNumber = stop.OrderNumber,
             facilityId = stop.FacilityId,
-            status = outcome == "skip" ? "out_for_delivery" : "packed",
+            status = movedTo,
         });
         return Results.NoContent();
     }

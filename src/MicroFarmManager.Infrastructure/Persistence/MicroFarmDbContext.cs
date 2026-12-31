@@ -161,6 +161,8 @@ public sealed class MicroFarmDbContext : DbContext
         {
             entity.ToTable("sales_orders");
             entity.HasKey(record => record.Id);
+            entity.Property(record => record.RefundedAmount).ValueGeneratedOnAddOrUpdate();
+            entity.Property(record => record.ReducedAmount).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.Property(record => record.DeliveryCountry).HasColumnType("character(2)");
             entity.Property(record => record.OrderDate)
@@ -174,6 +176,7 @@ public sealed class MicroFarmDbContext : DbContext
             entity.ToTable("sales_order_lines");
             entity.Property<uint>("xmin").IsRowVersion();
             entity.HasKey(record => record.Id);
+            entity.Property(record => record.RefundedQuantity).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.LineSubtotal).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.LineTax).ValueGeneratedOnAddOrUpdate();
             entity.Property(record => record.LineTotal).ValueGeneratedOnAddOrUpdate();

@@ -41,7 +41,14 @@ public static class OrderPayments
         $" + coalesce((select sum(mp.amount) from public.payments mp where mp.sales_order_id = {order}.id and mp.organization_id = {order}.organization_id" +
         " and mp.status = 'succeeded' and mp.gateway_provider is null), 0))";
 
-    public static async Task<decimal> PaidSoFarAsync(
+    /// <summary>
+    /// SQL for what is still to be paid on the order aliased <paramref name="order"/>: what it's worth now, less
+    /// what the brand holds for it. Below zero when the brand holds too much.
+    /// </summary>
+    public static string DueSql(string order) =>
+        $"({order}.total_amount - {order}.reduced_amount - greatest({PaidSql(order)} - {order}.refunded_amount, 0))";
+
+    public static async Task<decimal> DueAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
         Guid organizationId,
@@ -49,17 +56,17 @@ public static class OrderPayments
         CancellationToken cancellationToken)
     {
         await using var cmd = new NpgsqlCommand($"""
-            select {PaidSql("so")}
+            select {DueSql("so")}
             from public.sales_orders so
             where so.id = @order_id and so.organization_id = @org_id
             """, conn, tx);
         cmd.Parameters.AddWithValue("order_id", orderId);
         cmd.Parameters.AddWithValue("org_id", organizationId);
-        return await cmd.ExecuteScalarAsync(cancellationToken) is decimal paid ? paid : 0m;
+        return await cmd.ExecuteScalarAsync(cancellationToken) is decimal due ? due : 0m;
     }
 
     /// <summary>
-    /// Moves a pending or partly paid order to partially_paid or paid from what has been paid.
+    /// Moves an order that isn't paid to partially_paid or paid, from what has been paid and not given back.
     /// Returns the new status, or null when it did not change.
     /// </summary>
     public static async Task<string?> RefreshStatusAsync(
@@ -71,21 +78,18 @@ public static class OrderPayments
     {
         await using var cmd = new NpgsqlCommand($"""
             with totals as (
-                select so.id, {PaidSql("so")} as paid
+                select so.id, case when {DueSql("so")} <= 0 then 'paid' else 'partially_paid' end::public.order_payment_status as status
                 from public.sales_orders so
                 where so.id = @order_id and so.organization_id = @org_id
+                  -- Money that comes in after a refund counts too, so the brand sees that it holds some again.
+                  and {PaidSql("so")} > so.refunded_amount
             )
             update public.sales_orders so
-            set payment_status = case
-                    when totals.paid >= so.total_amount then 'paid'::public.order_payment_status
-                    else 'partially_paid'::public.order_payment_status end
+            set payment_status = totals.status
             from totals
             where so.id = totals.id
-              and totals.paid > 0
-              and so.payment_status in ('pending', 'partially_paid')
-              and so.payment_status <> case
-                    when totals.paid >= so.total_amount then 'paid'::public.order_payment_status
-                    else 'partially_paid'::public.order_payment_status end
+              and so.payment_status <> 'paid'
+              and so.payment_status <> totals.status
             returning so.payment_status::text
             """, conn, tx);
         cmd.Parameters.AddWithValue("order_id", orderId);
@@ -143,9 +147,8 @@ public static class OrderPayments
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
         string status;
         string paymentStatus;
-        decimal total;
         await using (var load = EndpointHelpers.Sql(conn, tx, """
-            select status::text, payment_status::text, total_amount
+            select status::text, payment_status::text
             from public.sales_orders
             where id = @order_id and organization_id = @org_id
             for update
@@ -161,7 +164,6 @@ public static class OrderPayments
 
             status = reader.GetString(0);
             paymentStatus = reader.GetString(1);
-            total = reader.GetDecimal(2);
         }
 
         if (!openStatuses.Contains(status))
@@ -179,7 +181,7 @@ public static class OrderPayments
             return Conflict("This order is already settled.");
         }
 
-        var due = total - await PaidSoFarAsync(conn, tx, organizationId, orderId, cancellationToken);
+        var due = await DueAsync(conn, tx, organizationId, orderId, cancellationToken);
         if (due <= 0)
         {
             return Conflict("Nothing is left to pay on this order.");
@@ -249,8 +251,11 @@ public static class OrderPayments
         string currency;
         string paymentStatus;
         decimal paid;
+        decimal due;
+        decimal refunded;
+        decimal reduced;
         await using (var head = new NpgsqlCommand($"""
-            select so.total_amount, so.currency, so.payment_status::text, {PaidSql("so")}
+            select so.total_amount, so.currency, so.payment_status::text, {PaidSql("so")}, {DueSql("so")}, so.refunded_amount, so.reduced_amount
             from public.sales_orders so
             where so.id = @order_id and so.organization_id = @org_id
             """, conn))
@@ -267,6 +272,9 @@ public static class OrderPayments
             currency = reader.GetString(1).Trim();
             paymentStatus = reader.GetString(2);
             paid = reader.GetDecimal(3);
+            due = reader.GetDecimal(4);
+            refunded = reader.GetDecimal(5);
+            reduced = reader.GetDecimal(6);
         }
 
         var payments = new List<OrderPaymentResponse>();
@@ -307,7 +315,95 @@ public static class OrderPayments
             }
         }
 
-        return new OrderPaymentsResponse(orderId, currency, total, paid, Math.Max(total - paid, 0m), paymentStatus, payments);
+        return new OrderPaymentsResponse(orderId, currency, total, paid, Math.Max(due, 0m), paymentStatus, payments)
+        {
+            RefundedAmount = refunded,
+            ReducedAmount = reduced,
+            ToRefund = Math.Max(-due, 0m),
+            Refunds = await LoadRefundsAsync(conn, organizationId, orderId, Math.Max(-due, 0m), cancellationToken),
+        };
+    }
+
+    private static async Task<IReadOnlyList<OrderRefundResponse>> LoadRefundsAsync(
+        NpgsqlConnection conn, Guid organizationId, Guid orderId, decimal toRefund, CancellationToken cancellationToken)
+    {
+        await using var load = new NpgsqlCommand("""
+            select r.id, r.amount, r.reduced_by, r.source, r.reason, r.note, r.created_at,
+                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1))
+            from public.order_refunds r
+            left join auth.users u on u.id = r.created_by
+            left join public.organization_memberships m on m.organization_id = r.organization_id and m.user_id = u.id
+            where r.sales_order_id = @order_id and r.organization_id = @org_id
+            order by r.created_at desc, r.id;
+
+            select i.refund_id, i.sales_order_line_id, i.product_id, i.line_kind, i.product_name, i.product_sku, i.quantity, i.amount,
+                   i.tax_amount, i.came_back, i.put_in_stock
+            from public.order_refund_items i
+            join public.order_refunds r on r.id = i.refund_id and r.organization_id = i.organization_id
+            where r.sales_order_id = @order_id and r.organization_id = @org_id
+            order by i.line_kind = 'delivery_fee', i.product_name, i.id;
+
+            select p.refund_id, p.id, p.method, p.hand_method, paid.payment_method::text, p.amount, p.status, p.gateway_live is false, p.error,
+                   p.gateway_refund_id, p.replaced_by is not null, p.created_at, p.settled_at
+            from public.order_refund_payments p
+            join public.order_refunds r on r.id = p.refund_id and r.organization_id = p.organization_id
+            left join public.payments paid on paid.id = p.payment_id and paid.organization_id = p.organization_id
+            where r.sales_order_id = @order_id and r.organization_id = @org_id
+            order by p.created_at, p.id;
+            """, conn);
+        load.Parameters.AddTyped("order_id", NpgsqlDbType.Uuid, orderId).AddTyped("org_id", NpgsqlDbType.Uuid, organizationId);
+        await using var reader = await load.ExecuteReaderAsync(cancellationToken);
+        string? Text(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
+        var refunds = new List<OrderRefundResponse>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            refunds.Add(new OrderRefundResponse(
+                reader.GetGuid(0), reader.GetDecimal(1), reader.GetDecimal(2), reader.GetString(3), Text(4), Text(5),
+                reader.GetFieldValue<DateTimeOffset>(6), Text(7), [], []));
+        }
+
+        var items = new List<(Guid Refund, OrderRefundItemResponse Item)>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            items.Add((reader.GetGuid(0), new OrderRefundItemResponse(
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.IsDBNull(2) ? null : reader.GetGuid(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetInt32(6),
+                reader.GetDecimal(7),
+                reader.GetDecimal(8),
+                reader.IsDBNull(9) ? null : reader.GetBoolean(9),
+                reader.GetBoolean(10))));
+        }
+
+        var parts = new List<(Guid Refund, OrderRefundPartResponse Part)>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            parts.Add((reader.GetGuid(0), new OrderRefundPartResponse(
+                reader.GetGuid(1),
+                reader.GetString(2),
+                Text(3),
+                Text(4) is { } paidWith ? MethodCode(paidWith) : null,
+                reader.GetDecimal(5),
+                reader.GetString(6),
+                !reader.IsDBNull(7) && reader.GetBoolean(7),
+                Text(8),
+                Text(9),
+                reader.GetBoolean(10),
+                reader.GetString(6) == RefundStates.Failed && !reader.GetBoolean(10) && reader.GetDecimal(5) <= toRefund,
+                reader.GetFieldValue<DateTimeOffset>(11),
+                reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12))));
+        }
+
+        return refunds.Select(refund => refund with
+        {
+            Items = items.Where(i => i.Refund == refund.Id).Select(i => i.Item).ToList(),
+            Parts = parts.Where(p => p.Refund == refund.Id).Select(p => p.Part).ToList(),
+        }).ToList();
     }
 
     /// <summary>The app-facing method for a stored <c>payment_method_type</c>.</summary>
@@ -423,6 +519,8 @@ public sealed record OrderPaymentResponse(
     DateTimeOffset CreatedAt,
     string? RecordedBy);
 
+/// <param name="AmountPaid">What the customer paid, before refunds.</param>
+/// <param name="BalanceDue">What they still owe, after refunds.</param>
 public sealed record OrderPaymentsResponse(
     Guid OrderId,
     string Currency,
@@ -430,4 +528,73 @@ public sealed record OrderPaymentsResponse(
     decimal AmountPaid,
     decimal BalanceDue,
     string PaymentStatus,
-    IReadOnlyList<OrderPaymentResponse> Payments);
+    IReadOnlyList<OrderPaymentResponse> Payments)
+{
+    /// <summary>Money given back, with what is on its way.</summary>
+    public decimal RefundedAmount { get; init; }
+
+    /// <summary>How much less the order is worth than <see cref="TotalAmount"/>.</summary>
+    public decimal ReducedAmount { get; init; }
+
+    /// <summary>What the brand holds and shouldn't: paid too much, or for an order that was cancelled.</summary>
+    public decimal ToRefund { get; init; }
+
+    /// <summary>Newest first.</summary>
+    public IReadOnlyList<OrderRefundResponse> Refunds { get; init; } = [];
+}
+
+/// <param name="Amount">The money that goes back. 0 when they hadn't paid yet.</param>
+/// <param name="ReducedBy">How much less the order is worth.</param>
+/// <param name="Source">staff, or razorpay when it was made in Razorpay itself.</param>
+/// <param name="Reason">One of <see cref="RefundReasons"/>. Null when it was made in Razorpay.</param>
+/// <param name="By">The staff member who made it.</param>
+public sealed record OrderRefundResponse(
+    Guid Id,
+    decimal Amount,
+    decimal ReducedBy,
+    string Source,
+    string? Reason,
+    string? Note,
+    DateTimeOffset CreatedAt,
+    string? By,
+    IReadOnlyList<OrderRefundItemResponse> Items,
+    IReadOnlyList<OrderRefundPartResponse> Parts);
+
+/// <param name="LineId">Null once the whole line came off the order.</param>
+/// <param name="Kind">product or delivery_fee.</param>
+/// <param name="CameBack">Null when it was never sent.</param>
+public sealed record OrderRefundItemResponse(
+    Guid? LineId,
+    Guid? ProductId,
+    string Kind,
+    string Name,
+    string Sku,
+    int Quantity,
+    decimal Amount,
+    decimal TaxAmount,
+    bool? CameBack,
+    bool PutInStock);
+
+/// <param name="Method">razorpay or by_hand.</param>
+/// <param name="HandMethod">How staff gave it back.</param>
+/// <param name="PaidWith">How the customer had paid it. Null when nobody knows.</param>
+/// <param name="Status">waiting (we're checking with Razorpay), on_its_way, refunded, failed or taken_back.</param>
+/// <param name="Error">Why it failed, in Razorpay's words.</param>
+/// <param name="GatewayRefundId">Razorpay's number for it.</param>
+/// <param name="TriedAgain">It failed, and a later part took its place.</param>
+/// <param name="CanTryAgain">It failed, and its money hasn't gone back another way since.</param>
+/// <param name="SettledAt">When it was refunded, failed or taken back.</param>
+public sealed record OrderRefundPartResponse(
+    Guid Id,
+    string Method,
+    string? HandMethod,
+    string? PaidWith,
+    decimal Amount,
+    string Status,
+    bool Test,
+    string? Error,
+    string? GatewayRefundId,
+    bool TriedAgain,
+    bool CanTryAgain,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? SettledAt);

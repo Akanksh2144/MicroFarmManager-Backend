@@ -114,11 +114,13 @@ public static class DeliveryEndpoints
                        o.delivery_instructions, o.assigned_driver_user_id, o.delivery_stop_sequence,
                        o.delivery_started_at, o.delivered_at,
                        (select count(*) from public.sales_order_lines l where l.sales_order_id = o.id and l.line_kind = 'product')::int,
-                       (select coalesce(sum(l.quantity_ordered), 0) from public.sales_order_lines l
+                       (select coalesce(sum(l.quantity_ordered - l.refunded_quantity), 0) from public.sales_order_lines l
                         where l.sales_order_id = o.id and l.line_kind = 'product')::int,
                        (select count(*) from public.delivery_proofs p where p.sales_order_id = o.id)::int,
                        o.delivery_handback_reason, o.delivery_handback_at,
-                       o.total_amount, o.currency, o.payment_status::text, {OrderPayments.PaidSql("o")},
+                       -- What it's worth and what's held after refunds, so the driver collects only what's still owed.
+                       o.total_amount - o.reduced_amount, o.currency, o.payment_status::text,
+                       greatest({OrderPayments.PaidSql("o")} - o.refunded_amount, 0),
                        {string.Format(CultureInfo.InvariantCulture, TrayMovements.LiveTraysSql, "o")}, tm.dropped, tm.collected,
                        o.delivery_latitude, o.delivery_longitude, o.delivery_geocode_partial, o.delivery_geocoded_place,
                        o.delivery_leg_seconds, o.delivery_leg_meters,
