@@ -13,7 +13,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// details. Each size is a row in public.products, which orders, stock and imports use
 /// through <see cref="ProductEndpoints"/>.
 /// </summary>
-public static class ProductGroupEndpoints
+public static partial class ProductGroupEndpoints
 {
     private const int DefaultPageSize = 25;
     private const int MaxPageSize = 100;
@@ -34,6 +34,8 @@ public static class ProductGroupEndpoints
         group.MapGet("/", ListAsync).WithName("ListProductGroups").RequirePermission(ViewPermissions);
         group.MapGet("/full", ListFullAsync).WithName("ListFullProductGroups").RequirePermission(ViewPermissions);
         group.MapGet("/{id:guid}", GetAsync).WithName("GetProductGroup").RequirePermission(ViewPermissions);
+        group.MapGet("/{id:guid}/neighbours", NeighboursAsync).WithName("GetProductGroupNeighbours").RequirePermission(ViewPermissions);
+        group.MapGet("/{id:guid}/sales", SalesAsync).WithName("GetProductGroupSales").RequirePermission("analytics:financial_view", "analytics:view");
         group.MapPost("/", CreateAsync).WithName("CreateProductGroup").RequirePermission("crops:manage").WithIdempotency();
         group.MapPut("/{id:guid}", UpdateAsync).WithName("UpdateProductGroup").RequirePermission("crops:manage");
         group.MapDelete("/{id:guid}", DeleteAsync).WithName("DeleteProductGroup").RequirePermission("crops:manage");
@@ -47,39 +49,11 @@ public static class ProductGroupEndpoints
         (s.sold_out or s.id in (select n.product_id from private.stock_numbers(@org_id) n where n.to_sell <= 0))
         """;
 
-    private static async Task<IResult> ListAsync(
-        [FromServices] NpgsqlDataSource dataSource,
-        [FromServices] ITenantContext tenant,
-        string? search,
-        string? status,
-        string? soldIn,
-        Guid? categoryId,
-        bool? needsPhoto,
-        bool? soldOut,
-        string? sort,
-        int? page,
-        int? pageSize,
-        CancellationToken cancellationToken)
+    /// <summary>What the list was narrowed to. The arrows on a product use it too, so the two always agree.</summary>
+    private sealed record ListFilter(
+        Guid OrgId, string? Search, string? Status, string? SoldIn, Guid? CategoryId, bool NeedsPhoto, bool SoldOut, bool Newest)
     {
-        status = EndpointHelpers.TrimOrNull(status)?.ToLowerInvariant();
-        if (status is not (null or "on_sale" or "hidden"))
-        {
-            return EndpointHelpers.Invalid(nameof(status), "Choose on_sale or hidden.");
-        }
-
-        soldIn = EndpointHelpers.TrimOrNull(soldIn)?.ToLowerInvariant();
-        if (soldIn is not (null or "shiso" or "branded"))
-        {
-            return EndpointHelpers.Invalid(nameof(soldIn), "Choose shiso or branded.");
-        }
-
-        var newest = string.Equals(sort?.Trim(), "newest", StringComparison.OrdinalIgnoreCase);
-        var take = Math.Clamp(pageSize ?? DefaultPageSize, 1, MaxPageSize);
-        var number = Math.Max(page ?? 1, 1);
-        var orgId = tenant.FarmId.Value;
-        var code = EndpointHelpers.ToCode(search ?? string.Empty);
-
-        const string filter = $"""
+        public const string Sql = $"""
             g.organization_id = @org_id and g.removed_at is null
             and (@status::text is null or g.status = @status)
             and (@sold_in::text is null
@@ -99,29 +73,79 @@ public static class ProductGroupEndpoints
                    and (s.name ilike @search or s.sku ilike @search or s.sku ilike @code or s.barcode ilike @search)))
             """;
 
+        public string OrderSql => $"{(Newest ? "g.created_at desc" : "lower(g.name)")}, g.id";
+
+        public static IResult? Read(
+            Guid orgId, string? search, string? status, string? soldIn, Guid? categoryId, bool? needsPhoto, bool? soldOut, string? sort,
+            out ListFilter filter)
+        {
+            filter = new ListFilter(
+                orgId, search, EndpointHelpers.TrimOrNull(status)?.ToLowerInvariant(), EndpointHelpers.TrimOrNull(soldIn)?.ToLowerInvariant(),
+                categoryId, needsPhoto == true, soldOut == true, string.Equals(sort?.Trim(), "newest", StringComparison.OrdinalIgnoreCase));
+            if (filter.Status is not (null or "on_sale" or "hidden"))
+            {
+                return EndpointHelpers.Invalid(nameof(status), "Choose on_sale or hidden.");
+            }
+
+            return filter.SoldIn is null or "shiso" or "branded"
+                ? null
+                : EndpointHelpers.Invalid(nameof(soldIn), "Choose shiso or branded.");
+        }
+
+        public void AddTo(NpgsqlParameterCollection parameters)
+        {
+            var code = EndpointHelpers.ToCode(Search ?? string.Empty);
+            parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, OrgId)
+                .AddTyped("status", NpgsqlDbType.Text, Status)
+                .AddTyped("sold_in", NpgsqlDbType.Text, SoldIn)
+                .AddTyped("category_id", NpgsqlDbType.Uuid, CategoryId)
+                .AddTyped("needs_photo", NpgsqlDbType.Boolean, NeedsPhoto)
+                .AddTyped("sold_out", NpgsqlDbType.Boolean, SoldOut)
+                .AddTyped("search", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(Search))
+                .AddTyped("code", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(code.Length > 1 ? code : null));
+        }
+    }
+
+    private static async Task<IResult> ListAsync(
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        string? search,
+        string? status,
+        string? soldIn,
+        Guid? categoryId,
+        bool? needsPhoto,
+        bool? soldOut,
+        string? sort,
+        int? page,
+        int? pageSize,
+        CancellationToken cancellationToken)
+    {
+        var orgId = tenant.FarmId.Value;
+        if (ListFilter.Read(orgId, search, status, soldIn, categoryId, needsPhoto, soldOut, sort, out var filter) is { } problem)
+        {
+            return problem;
+        }
+
+        var take = Math.Clamp(pageSize ?? DefaultPageSize, 1, MaxPageSize);
+        var number = Math.Max(page ?? 1, 1);
+
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var batch = new NpgsqlBatch(connection);
         void AddCommand(string sql)
         {
             var command = new NpgsqlBatchCommand(sql);
+            filter.AddTo(command.Parameters);
             command.Parameters
-                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-                .AddTyped("status", NpgsqlDbType.Text, status)
-                .AddTyped("sold_in", NpgsqlDbType.Text, soldIn)
-                .AddTyped("category_id", NpgsqlDbType.Uuid, categoryId)
-                .AddTyped("needs_photo", NpgsqlDbType.Boolean, needsPhoto == true)
-                .AddTyped("sold_out", NpgsqlDbType.Boolean, soldOut == true)
-                .AddTyped("search", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(search))
-                .AddTyped("code", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(code.Length > 1 ? code : null))
                 .AddTyped("take", NpgsqlDbType.Integer, take)
                 .AddTyped("skip", NpgsqlDbType.Integer, (int)Math.Min((long)(number - 1) * take, int.MaxValue));
             batch.BatchCommands.Add(command);
         }
 
-        AddCommand($"select count(*)::int from public.product_groups g where {filter}");
+        AddCommand($"select count(*)::int from public.product_groups g where {ListFilter.Sql}");
         AddCommand($"""
-            select g.id from public.product_groups g where {filter}
-            order by {(newest ? "g.created_at desc" : "lower(g.name)")}, g.id
+            select g.id from public.product_groups g where {ListFilter.Sql}
+            order by {filter.OrderSql}
             limit @take offset @skip
             """);
         AddCommand($"""
@@ -207,11 +231,18 @@ public static class ProductGroupEndpoints
         Guid id,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
+        [FromServices] IPermissionChecker permissions,
         CancellationToken cancellationToken)
     {
+        var seesCosts = await permissions.HasAnyPermissionAsync(CostPermissions, cancellationToken);
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
         var product = await ReadAsync(connection, null, tenant.FarmId.Value, id, cancellationToken);
-        return product is null ? EndpointHelpers.NotFound("Product not found.") : Results.Ok(product);
+        if (product is null)
+        {
+            return EndpointHelpers.NotFound("Product not found.");
+        }
+
+        return Results.Ok(seesCosts ? await WithCostsAsync(connection, null, tenant.FarmId.Value, product, cancellationToken) : product);
     }
 
     private static Task<IResult> CreateAsync(
@@ -219,8 +250,10 @@ public static class ProductGroupEndpoints
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
+        [FromServices] IPermissionChecker permissions,
+        [FromServices] IRealtimeEventService realtime,
         CancellationToken cancellationToken) =>
-        SaveAsync(null, request, user, dataSource, tenant.FarmId.Value, cancellationToken);
+        SaveAsync(null, request, user, dataSource, tenant.FarmId.Value, permissions, realtime, cancellationToken);
 
     private static Task<IResult> UpdateAsync(
         Guid id,
@@ -228,11 +261,14 @@ public static class ProductGroupEndpoints
         ClaimsPrincipal user,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
+        [FromServices] IPermissionChecker permissions,
+        [FromServices] IRealtimeEventService realtime,
         CancellationToken cancellationToken) =>
-        SaveAsync(id, request, user, dataSource, tenant.FarmId.Value, cancellationToken);
+        SaveAsync(id, request, user, dataSource, tenant.FarmId.Value, permissions, realtime, cancellationToken);
 
     private static async Task<IResult> SaveAsync(
-        Guid? id, ProductGroupWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
+        Guid? id, ProductGroupWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, Guid orgId,
+        IPermissionChecker permissions, IRealtimeEventService realtime, CancellationToken cancellationToken)
     {
         var errors = ProductGroupRules.Check(request, out var draft);
         if (errors.Count > 0)
@@ -240,7 +276,15 @@ public static class ProductGroupEndpoints
             return Results.ValidationProblem(errors);
         }
 
-        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        if (await RefuseOpeningStockAsync(id, draft, permissions, cancellationToken) is { } refused)
+        {
+            return refused;
+        }
+
+        var callerId = OrganizationAuthorization.CallerId(user);
+        var seesCosts = await permissions.HasAnyPermissionAsync(CostPermissions, cancellationToken);
+        var counted = Array.Empty<Guid>();
+        var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
         {
             var (savedId, problem) = await ProductGroupWriter.SaveAsync(connection, transaction, orgId, id, request, draft, cancellationToken);
             if (problem is not null)
@@ -248,9 +292,21 @@ public static class ProductGroupEndpoints
                 return problem;
             }
 
-            var saved = await ReadAsync(connection, transaction, orgId, savedId, cancellationToken);
+            counted = await SaveCostsAndStockAsync(connection, transaction, orgId, savedId, draft, seesCosts, callerId, cancellationToken);
+            var saved = (await ReadAsync(connection, transaction, orgId, savedId, cancellationToken))!;
+            if (seesCosts)
+            {
+                saved = await WithCostsAsync(connection, transaction, orgId, saved, cancellationToken);
+            }
+
             return id is null ? Results.Created($"/api/v1/product-groups/{savedId}", saved) : Results.Ok(saved);
         }, cancellationToken);
+        if (counted.Length > 0 && EndpointHelpers.IsSuccess(result))
+        {
+            realtime.Publish(orgId, "stock.changed", new { productIds = counted });
+        }
+
+        return result;
     }
 
     private static async Task<IResult> DeleteAsync(

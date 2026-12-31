@@ -109,16 +109,21 @@ public static class BrandShop
     }
 
     /// <summary>Someone the brand invited, who may do only this.</summary>
-    public static async Task<HttpClient> MemberAsync(this ApiFactory factory, TestFarm brand, string area, string level, string name = "Ravi")
+    public static Task<HttpClient> MemberAsync(this ApiFactory factory, TestFarm brand, string area, string level, string name = "Ravi") =>
+        factory.MemberAsync(brand, new Dictionary<string, string> { [area] = level }, name);
+
+    public static async Task<HttpClient> MemberAsync(
+        this ApiFactory factory, TestFarm brand, Dictionary<string, string> areas, string name = "Ravi", Guid[]? facilityIds = null)
     {
         var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
         var invite = await brand.Client.PostExpectingAsync("/api/v1/organization/members", new
         {
             email,
             displayName = name,
-            areas = new Dictionary<string, string> { [area] = level },
+            areas,
             owner = false,
-            allFacilities = true,
+            allFacilities = facilityIds is null,
+            facilityIds,
         }, HttpStatusCode.Created);
         var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
         using (var preTenant = factory.CreateClient(TestTokens.Issue(userId, email)))
