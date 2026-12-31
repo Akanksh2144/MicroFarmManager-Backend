@@ -14,6 +14,8 @@ public static class ProductGroupRules
     public const int MaxOptions = 3;
     private const int MaxCategories = 20;
     private const int MaxOptionLength = 40;
+    internal const string OfferNotBelowPrice = "The offer price has to be below the price.";
+
     private const decimal MaxPrice = 9_999_999.99m;
     private const int MaxUnits = 1_000_000;
 
@@ -162,6 +164,28 @@ public static class ProductGroupRules
         return tidy;
     }
 
+    /// <summary>What's wrong with an offer. A product's own page and a change to many products both ask here.</summary>
+    internal static IEnumerable<(string Field, string Message)> OfferProblems(decimal price, decimal? offer, DateOnly? starts, DateOnly? ends)
+    {
+        if (offer <= 0)
+        {
+            yield return (nameof(ProductSizeWrite.SalePrice), "Enter an offer price above 0.");
+        }
+        else if (offer >= price)
+        {
+            yield return (nameof(ProductSizeWrite.SalePrice), OfferNotBelowPrice);
+        }
+
+        if (offer is null && (starts is not null || ends is not null))
+        {
+            yield return (nameof(ProductSizeWrite.SalePrice), "Add the offer price.");
+        }
+        else if (ends < starts)
+        {
+            yield return (nameof(ProductSizeWrite.SaleEndsOn), "The offer ends before it starts.");
+        }
+    }
+
     private static List<SizeDraft> CheckSizes(
         IReadOnlyList<ProductSizeWrite>? sizes, int optionCount, bool needsPrice, bool includesTax, Action<string, string> add)
     {
@@ -257,23 +281,9 @@ public static class ProductGroupRules
                 Add(nameof(size.UnitPrice), "The price can't be above the MRP.");
             }
 
-            var offer = size.SalePrice;
-            if (offer is not null && offer <= 0)
+            foreach (var (field, message) in OfferProblems(price, size.SalePrice, size.SaleStartsOn, size.SaleEndsOn))
             {
-                Add(nameof(size.SalePrice), "Enter an offer price above 0.");
-            }
-            else if (offer is not null && offer >= price)
-            {
-                Add(nameof(size.SalePrice), "The offer price has to be below the price.");
-            }
-
-            if (offer is null && (size.SaleStartsOn is not null || size.SaleEndsOn is not null))
-            {
-                Add(nameof(size.SalePrice), "Add the offer price.");
-            }
-            else if (size.SaleStartsOn is { } starts && size.SaleEndsOn is { } ends && ends < starts)
-            {
-                Add(nameof(size.SaleEndsOn), "The offer ends before it starts.");
+                Add(field, message);
             }
 
             var (amount, unit, packs) = (size.NetAmount, EndpointHelpers.TrimOrNull(size.NetUnit)?.ToLowerInvariant(), size.PackCount ?? 1);
@@ -332,7 +342,7 @@ public static class ProductGroupRules
                 barcode,
                 OrderAmounts.Money(price),
                 mrp is { } m ? OrderAmounts.Money(m) : null,
-                offer is { } o ? OrderAmounts.Money(o) : null,
+                size.SalePrice is { } o ? OrderAmounts.Money(o) : null,
                 size.SaleStartsOn,
                 size.SaleEndsOn,
                 size.SoldOut ?? false,
@@ -742,11 +752,24 @@ public sealed record ProductGroupChange
     /// <summary>Puts products back in a category, where they were. Undo uses it.</summary>
     public CategoryPlaces? RestoreCategory { get; init; }
 
+    /// <summary>
+    /// Puts these sizes on offer, or ends their offers. Sent on its own, without Ids, because it's about sizes.
+    /// The offers on one product keep the same dates, as they do on its own page.
+    /// </summary>
+    public IReadOnlyList<SizeOffer>? Offers { get; init; }
+
     /// <summary>Set on what undoes a change. It only puts back what was there, so a missing price doesn't stop it.</summary>
     public bool Undo { get; init; }
 }
 
 public sealed record SoldOutSize(Guid Id, DateOnly? BackOn);
+
+/// <summary>
+/// The offer on one size, or no SalePrice to end it. No start means today. PriceSeen is the normal price the
+/// offer was worked out from: if it has changed since, the size is left alone.
+/// </summary>
+public sealed record SizeOffer(
+    Guid Id, decimal? SalePrice = null, DateOnly? SaleStartsOn = null, DateOnly? SaleEndsOn = null, decimal? PriceSeen = null);
 
 public sealed record CategoryPlaces(Guid CategoryId, IReadOnlyList<CategoryPlace>? Places);
 
@@ -754,11 +777,12 @@ public sealed record CategoryPlace(Guid Id, int Position);
 
 public sealed record ProductGroupChangesRequest(IReadOnlyList<ProductGroupChange>? Changes);
 
+/// <summary>What was left alone, and why. For offers it's one size, or the whole product when none of its sizes could change.</summary>
 public sealed record ProductGroupSkipped(Guid Id, string Name, string Reason);
 
-/// <summary>Send Undo back as Changes to put everything as it was.</summary>
+/// <summary>Changed counts products, and Offers counts the sizes asked for whose offer changed. Send Undo back as Changes to put everything as it was.</summary>
 public sealed record ProductGroupChangesResponse(
-    int Changed, IReadOnlyList<ProductGroupSkipped> Skipped, IReadOnlyList<ProductGroupChange> Undo);
+    int Changed, IReadOnlyList<ProductGroupSkipped> Skipped, IReadOnlyList<ProductGroupChange> Undo, int Offers = 0);
 
 public sealed record DeleteProductGroupResponse(Guid Id, string Outcome);
 
