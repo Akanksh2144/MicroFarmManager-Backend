@@ -444,6 +444,106 @@ public sealed class AppCouponTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ACodeCantBeUsedOrSeenBeforeItsFirstDay()
+    {
+        var shop = await ShopAsync("coupon-start", "shiso");
+        var variantId = await CreatePrepaidCardAsync(shop, price: 800m, deliveryFee: 25m);
+        await ConnectRazorpayAsync(shop);
+        await InsertCouponAsync(shop, "SOON10", percent: 10, amount: null, publishShiso: true, publishBranded: false, startsOn: Today.AddDays(1));
+        using var client = shop.Client;
+        var day = Today.AddDays(1);
+        var list = $"/api/v1/app/{shop.Farm.OrganizationId}/coupons?scope=shiso";
+
+        // The same answer as a code nobody made, so the launch stays secret.
+        await AssertCouponError(client, "/api/v1/app/quote", Basket(shop, day, 4, "SOON10"), "not_found");
+        await AssertCouponError(client, "/api/v1/app/checkout", Checkout(shop, day, 4, "cod", Guid.NewGuid(), "SOON10"), "not_found");
+        await AssertCouponError(client, "/api/v1/app/prepaid-quote", PrepaidQuote(shop, variantId, 1, "SOON10"), "not_found");
+        await AssertCouponError(client, "/api/v1/app/prepaid-checkout", PrepaidCheckout(shop, variantId, 1, Guid.NewGuid(), "SOON10"), "not_found");
+        Assert.Empty(Codes(await client.GetExpectingOkAsync(list)));
+
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.storefront_coupons set starts_on = @today where organization_id = @org",
+            ("today", Today), ("org", shop.Farm.OrganizationId));
+
+        var quote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, 4, "SOON10"), HttpStatusCode.OK);
+        Assert.Equal(40m, quote.GetProperty("discount").GetDecimal());
+        var card = await client.PostExpectingAsync("/api/v1/app/prepaid-quote", PrepaidQuote(shop, variantId, 1, "SOON10"), HttpStatusCode.OK);
+        Assert.Equal(80m, card.GetProperty("discount").GetDecimal());
+        Assert.Equal(["SOON10"], Codes(await client.GetExpectingOkAsync(list)));
+        await client.PostExpectingAsync("/api/v1/app/checkout", Checkout(shop, day, 4, "cod", Guid.NewGuid(), "SOON10"), HttpStatusCode.Created);
+    }
+
+    [IntegrationFact]
+    public async Task TheSameCodeCanBeScheduledForDaysThatDontOverlap()
+    {
+        var shop = await ShopAsync("coupon-days", "shiso");
+        using var client = shop.Client;
+        var panel = shop.Farm.Client;
+        const string url = "/api/v1/storefront/coupons";
+        object Code(int percent, DateOnly? startsOn, DateOnly? endsOn) =>
+            new { code = "DIWALI", percent, publishShiso = true, publishBranded = false, startsOn, endsOn };
+
+        await panel.PostExpectingAsync(url, Code(10, null, Today.AddDays(5)), HttpStatusCode.NoContent);
+        await panel.PostExpectingAsync(url, Code(20, Today.AddDays(5), null), HttpStatusCode.Conflict);
+        await panel.PostExpectingAsync(url, Code(20, null, Today), HttpStatusCode.Conflict);
+        await panel.PostExpectingAsync(url, Code(20, Today.AddDays(6), Today.AddDays(9)), HttpStatusCode.NoContent);
+        // Between the two, touching both, and after both.
+        await panel.PostExpectingAsync(url, Code(30, Today.AddDays(5), Today.AddDays(6)), HttpStatusCode.Conflict);
+        await panel.PostExpectingAsync(url, Code(30, Today.AddDays(9), Today.AddDays(12)), HttpStatusCode.Conflict);
+        await panel.PostExpectingAsync(url, Code(30, Today.AddDays(10), null), HttpStatusCode.NoContent);
+
+        // Only the one that is on counts today.
+        var quote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, Today.AddDays(1), 4, "DIWALI"), HttpStatusCode.OK);
+        Assert.Equal(40m, quote.GetProperty("discount").GetDecimal());
+
+        var saved = (await panel.GetExpectingOkAsync(url)).EnumerateArray().ToList();
+        Assert.Equal(3, saved.Count);
+        var second = saved.Single(c => c.GetProperty("percent").GetInt32() == 20);
+        Assert.Equal(Today.AddDays(6).ToString("yyyy-MM-dd"), second.Text("startsOn"));
+        Assert.Equal(Today.AddDays(9).ToString("yyyy-MM-dd"), second.Text("endsOn"));
+
+        // Starting the second one now would put two on at once.
+        await panel.SendExpectingAsync(HttpMethod.Patch, $"{url}/{second.GetProperty("id").GetGuid()}", Code(20, Today, Today.AddDays(9)), HttpStatusCode.Conflict);
+        await panel.SendExpectingAsync(HttpMethod.Patch, $"{url}/{second.GetProperty("id").GetGuid()}", Code(25, Today.AddDays(7), Today.AddDays(9)), HttpStatusCode.NoContent);
+        Assert.Equal(Today.AddDays(7), await IntegrationDatabase.ScalarAsync<DateOnly>(
+            "select starts_on from public.storefront_coupons where id = @id", second.GetProperty("id").GetGuid()));
+
+        var backwards = await panel.PostExpectingAsync(url, Code(5, Today.AddDays(30), Today.AddDays(29)), HttpStatusCode.BadRequest);
+        Assert.Contains("before the first day", backwards.GetRawText());
+    }
+
+    [IntegrationFact]
+    public async Task EndedCodesDontCountTowardsTheHundred()
+    {
+        var shop = await ShopAsync("coupon-limit", "shiso");
+        var panel = shop.Farm.Client;
+        const string url = "/api/v1/storefront/coupons";
+        object Code(string code, DateOnly? startsOn, DateOnly? endsOn) =>
+            new { code, percent = 10, publishShiso = true, publishBranded = false, startsOn, endsOn };
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.storefront_coupons (organization_id, code, percent, publish_shiso, starts_on, ends_on)
+            select @org, 'ENDED' || n, 10, true, null::date, @today - 1 from generate_series(1, 120) n
+            union all
+            select @org, 'ON' || n, 10, true, null, null from generate_series(1, 50) n
+            union all
+            select @org, 'LATER' || n, 10, true, @today + 5, null from generate_series(1, 49) n
+            """, ("org", shop.Farm.OrganizationId), ("today", Today));
+
+        await panel.PostExpectingAsync(url, Code("HUNDRED", null, null), HttpStatusCode.NoContent);
+        var full = await panel.PostExpectingAsync(url, Code("ONEMORE", Today.AddDays(3), null), HttpStatusCode.BadRequest);
+        Assert.Contains("100 codes on or scheduled", full.GetRawText());
+
+        var ids = (await panel.GetExpectingOkAsync(url)).EnumerateArray().ToDictionary(c => c.Text("code"), c => c.GetProperty("id").GetGuid());
+        Assert.Equal(220, ids.Count);
+
+        // Turning an ended one back on counts, changing one that is on doesn't.
+        await panel.SendExpectingAsync(HttpMethod.Patch, $"{url}/{ids["ENDED1"]}", Code("ENDED1", null, null), HttpStatusCode.BadRequest);
+        await panel.SendExpectingAsync(HttpMethod.Patch, $"{url}/{ids["ON1"]}", Code("ON1", null, Today.AddDays(-1)), HttpStatusCode.NoContent);
+        await panel.SendExpectingAsync(HttpMethod.Patch, $"{url}/{ids["ENDED1"]}", Code("ENDED1", null, null), HttpStatusCode.NoContent);
+        await panel.SendExpectingAsync(HttpMethod.Patch, $"{url}/{ids["ON2"]}", Code("ON2", null, Today.AddDays(2)), HttpStatusCode.NoContent);
+    }
+
+    [IntegrationFact]
     public async Task ListReturnsOnlyActiveCouponsForThisFarmAndAppWithTheirRules()
     {
         if (!await RedemptionsReadyAsync() || !await MaxUsesPerUserReadyAsync())
@@ -520,6 +620,9 @@ public sealed class AppCouponTests(ApiFactory factory)
         await unauthorized.AssertStatusAsync(HttpStatusCode.Unauthorized);
     }
 
+    /// <summary>Today where the test farm is.</summary>
+    private static DateOnly Today => DateOnly.FromDateTime(DateTime.UtcNow.AddMinutes(330));
+
     private static IReadOnlyList<string> Codes(JsonElement body) =>
         body.GetProperty("coupons").EnumerateArray().Select(c => c.Text("code")).Order().ToList();
 
@@ -565,15 +668,16 @@ public sealed class AppCouponTests(ApiFactory factory)
         string paymentMethod = "any",
         int? maxUses = null,
         int? maxUsesPerUser = null,
-        DateOnly? endsOn = null)
+        DateOnly? endsOn = null,
+        DateOnly? startsOn = null)
     {
         await IntegrationDatabase.ExecuteAsync("""
             insert into public.storefront_coupons (
                 organization_id, code, percent, amount, publish_shiso, publish_branded,
-                customer_eligibility, min_amount, payment_method, max_uses, max_uses_per_user, ends_on)
+                customer_eligibility, min_amount, payment_method, max_uses, max_uses_per_user, ends_on, starts_on)
             values (
                 @org, @code, @percent, @amount, @shiso, @branded,
-                @eligibility, @min_amount, @payment, @max_uses, @max_uses_per_user, @ends_on)
+                @eligibility, @min_amount, @payment, @max_uses, @max_uses_per_user, @ends_on, @starts_on)
             """,
             ("org", shop.Farm.OrganizationId),
             ("code", code),
@@ -586,7 +690,8 @@ public sealed class AppCouponTests(ApiFactory factory)
             ("payment", paymentMethod),
             ("max_uses", maxUses),
             ("max_uses_per_user", maxUsesPerUser),
-            ("ends_on", endsOn));
+            ("ends_on", endsOn),
+            ("starts_on", startsOn));
     }
 
     private static async Task<bool> MaxUsesPerUserReadyAsync()

@@ -32,10 +32,12 @@ Auth: farm JWT with `farm_id`. Writes return **204 No Content**, not the created
 
 ### Write body (`StorefrontCouponWrite`)
 
-- `code` — alphanumeric, max 20; unique per farm (case-insensitive)
+- `code` — alphanumeric, max 20 (case-insensitive). Two coupons can share a code only when their days don't overlap, or when the other has no uses left. Otherwise `409`
 - Exactly one of `percent` (1–100) or `amount` (> 0)
 - `publishShiso` / `publishBranded` — at least one true (branded needs active branded add-on)
-- Optional: `endsOn`, `description` (≤80), `customerEligibility` (`all` \| `new` \| `existing`), `minAmount`, `paymentMethod` (`any` \| `online` \| `cod`), `maxDiscount` (percent coupons only), `maxUses`
+- Optional: `startsOn` (first day it works; null means from when it is saved), `endsOn` (last day; can't be before `startsOn`), `description` (≤80), `customerEligibility` (`all` \| `new` \| `existing`), `minAmount`, `paymentMethod` (`any` \| `online` \| `cod`), `maxDiscount` (percent coupons only), `maxUses`
+
+A farm can have 100 coupons on or scheduled at once. Ended ones don't count, and turning one back on counts it again. PATCH replaces every field, so send `startsOn` back or the code starts at once.
 
 The panel's screen is the Discounts page (`/discounts`, `apps/web/src/components/discounts/`), which lists codes beside products on offer. Codes are made, edited and ended there. Adapt that page instead of adding another.
 
@@ -124,7 +126,7 @@ Read `errors.couponCode[0]`:
 
 | Code | UI copy (example) |
 | --- | --- |
-| `not_found` | Promo code not found |
+| `not_found` | Promo code not found. Also sent for a code that hasn't started, so a launch stays secret |
 | `expired` | This promo has ended |
 | `min_amount` | Order does not meet the minimum for this code |
 | `eligibility` | This promo is not for your account |

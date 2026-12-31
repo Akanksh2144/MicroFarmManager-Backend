@@ -259,6 +259,15 @@ internal static class StorefrontCouponPricing
         return await probe.ExecuteScalarAsync(cancellationToken) is true;
     }
 
+    /// <summary>The most codes a farm can have on or scheduled at once. Ended ones don't count.</summary>
+    internal const int MaxLive = 100;
+
+    /// <summary>
+    /// A coupon aliased <c>c</c> that has reached its first day. One that hasn't is treated as if it doesn't exist,
+    /// so nobody finds out about it early.
+    /// </summary>
+    private const string StartedSql = "(c.starts_on is null or c.starts_on <= @today)";
+
     private static async Task<CouponRow?> LoadAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
@@ -291,6 +300,7 @@ internal static class StorefrontCouponPricing
             where c.organization_id = @org_id
               and lower(c.code) = lower(@code)
               and case when @scope = 'shiso' then c.publish_shiso else c.publish_branded end
+              and {StartedSql}
             order by ({activePredicate}) desc, c.created_at desc, c.id desc
             limit 1
             """, conn, tx);
@@ -426,7 +436,7 @@ internal static class StorefrontCouponPricing
         string CustomerEligibility);
 
     /// <summary>
-    /// Coupons published to this app that are not expired, not past max_uses, and that the
+    /// Coupons published to this app that have started, are not expired, not past max_uses, and that the
     /// customer's own history still allows (new/existing rule, per-customer limit). Basket
     /// rules (min_amount, payment_method) depend on the basket, so they are returned as
     /// fields instead of filtering. Uses the same counts and checks as <see cref="TryApplyAsync"/>.
@@ -441,15 +451,16 @@ internal static class StorefrontCouponPricing
     {
         var hasRedemptions = await TableExistsAsync(conn, null, cancellationToken);
         var rows = new List<(CouponRow Row, string? Description)>();
-        await using (var cmd = new NpgsqlCommand("""
+        await using (var cmd = new NpgsqlCommand($"""
             select c.id, c.code, c.percent, c.amount, c.ends_on, c.customer_eligibility, c.min_amount,
                    c.payment_method, c.max_discount, c.max_uses, c.max_uses_per_user, c.description
             from public.storefront_coupons c
             where c.organization_id = @org_id
               and case when @scope = 'shiso' then c.publish_shiso else c.publish_branded end
+              and {StartedSql}
               and (c.ends_on is null or c.ends_on >= @today)
             order by c.created_at desc, c.id desc
-            limit 100
+            limit {MaxLive}
             """, conn))
         {
             cmd.Parameters.AddWithValue("org_id", organizationId);
