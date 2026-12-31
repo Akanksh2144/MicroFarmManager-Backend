@@ -43,6 +43,11 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
     {
         var mine = await factory.CreateFarmAsync("iso-a");
         var other = await factory.CreateFarmAsync("iso-b");
+        foreach (var farm in new[] { mine, other })
+        {
+            await farm.Client.SendExpectingAsync(HttpMethod.Put, "/api/v1/organization/modules/pos", new { enabled = true }, HttpStatusCode.OK);
+        }
+
         var seeded = await SeedAsync(mine);
         var before = await FingerprintAsync(mine.OrganizationId);
         var failures = new List<string>();
@@ -325,6 +330,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
 
         var noteId = (await farm.Client.PostExpectingAsync(
             $"/api/v1/customers/{customerId}/notes", new { body = "Private note" }, HttpStatusCode.Created)).GetProperty("noteId").GetGuid();
+        await farm.Client.PostExpectingAsync("/api/v1/pos-settings/counters", new { name = "Counter 1" }, HttpStatusCode.OK);
+        var pos = await farm.Client.PostExpectingAsync("/api/v1/pos-settings/staff", new { name = "Asha", pin = "4826" }, HttpStatusCode.OK);
 
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
@@ -411,6 +418,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["cards"] = catalogCardId,
             ["changes"] = stockChangeId,
             ["plans"] = catalogPlanId,
+            ["counters"] = pos.GetProperty("counters")[0].Id(),
+            ["staff"] = pos.GetProperty("staff")[0].Id(),
         };
 
         var forbidden = ids.Values.Append(farm.OrganizationId).Append(farm.UserId).Append(farm.MembershipId).Distinct().ToArray();

@@ -1,3 +1,4 @@
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -66,8 +67,8 @@ public static partial class CustomerEndpoints
         """;
 
     /// <summary>
-    /// Every customer of the brand as <c>people</c>, with their numbers. Needs @org_id, @holder, @sees_orders and
-    /// @facility_ids. Someone who can't see orders gets no numbers.
+    /// Every customer of the brand as <c>people</c>, with their numbers. Needs @org_id, @holder, @walk_in, @sees_orders
+    /// and @facility_ids. Someone who can't see orders gets no numbers.
     /// </summary>
     private static readonly string PeopleSql = $"""
         numbers as materialized (
@@ -104,7 +105,7 @@ public static partial class CustomerEndpoints
                         else '{OrderSources.Staff}' end as source
             from public.customers c
             left join numbers n on n.customer_id = c.id
-            where c.organization_id = @org_id and c.account_number is distinct from @holder
+            where c.organization_id = @org_id and c.account_number is distinct from @holder and c.account_number is distinct from @walk_in
               and (@only::uuid[] is null or c.id = any(@only))
         )
         """;
@@ -245,7 +246,10 @@ public static partial class CustomerEndpoints
         CancellationToken cancellationToken)
     {
         var customer = await db.Customers.AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Id == id && (c.AccountNumber == null || c.AccountNumber != DeliveryImport.RouteHolderAccount), cancellationToken);
+            .FirstOrDefaultAsync(
+                c => c.Id == id && (c.AccountNumber == null
+                    || (c.AccountNumber != DeliveryImport.RouteHolderAccount && c.AccountNumber != PosCustomers.WalkInAccount)),
+                cancellationToken);
         if (customer is null)
         {
             return EndpointHelpers.NotFound("No customer with that id.");
@@ -608,6 +612,7 @@ public static partial class CustomerEndpoints
         parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
             .AddTyped("holder", NpgsqlDbType.Text, DeliveryImport.RouteHolderAccount)
+            .AddTyped("walk_in", NpgsqlDbType.Text, PosCustomers.WalkInAccount)
             .AddTyped("sees_orders", NpgsqlDbType.Boolean, seesOrders)
             .AddTyped("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, scope.AllFacilities ? null : scope.FacilityIds)
             .AddTyped("only", NpgsqlDbType.Array | NpgsqlDbType.Uuid, only);

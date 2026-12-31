@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.RegularExpressions;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -33,7 +34,8 @@ public static partial class CustomerEndpoints
             CancellationToken cancellationToken) =>
         {
             var query = db.Customers.AsNoTracking()
-                .Where(c => c.AccountNumber == null || c.AccountNumber != DeliveryImport.RouteHolderAccount);
+                .Where(c => c.AccountNumber == null
+                    || (c.AccountNumber != DeliveryImport.RouteHolderAccount && c.AccountNumber != PosCustomers.WalkInAccount));
 
             if (includeInactive != true)
             {

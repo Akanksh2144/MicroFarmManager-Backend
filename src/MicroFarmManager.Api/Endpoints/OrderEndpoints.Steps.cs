@@ -11,13 +11,13 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <summary>Moving a brand's order back a step, who carries it, and telling open pages that an order changed.</summary>
 public static partial class OrderEndpoints
 {
-    private const string OrderCreated = "order.created";
+    internal const string OrderCreated = "order.created";
     private const string OrderUpdated = "order.updated";
     private const int MaxCourier = 80;
     private const int MaxTrackingUrl = 500;
     private const int MaxCancelReason = 500;
 
-    private static void PublishOrder(IRealtimeEventService realtime, Guid orgId, string type, Guid orderId, Guid facilityId) =>
+    internal static void PublishOrder(IRealtimeEventService realtime, Guid orgId, string type, Guid orderId, Guid facilityId) =>
         realtime.Publish(orgId, type, new { orderId, facilityId });
 
     /// <summary>
@@ -81,7 +81,8 @@ public static partial class OrderEndpoints
                           and e.kind = 'moved' and e.to_status = 'delivered'
                         order by e.id desc limit 1),
                        exists (select 1 from public.sales_order_lines l
-                               where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.refunded_quantity > 0)
+                               where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.refunded_quantity > 0),
+                       so.channel = '{OrderSources.Pos}'
                 from public.sales_orders so
                 where so.id = @id and so.organization_id = @org_id
                 for update of so
@@ -99,6 +100,11 @@ public static partial class OrderEndpoints
                 if (reader.GetBoolean(2) || reader.GetBoolean(3))
                 {
                     return CantGoBack("A subscription order can't be moved back a step.");
+                }
+
+                if (reader.GetBoolean(6))
+                {
+                    return CantGoBack("A sale at the counter can't be moved back a step. The customer has the items and the bill.");
                 }
 
                 deliveredFrom = Text(reader, 4);

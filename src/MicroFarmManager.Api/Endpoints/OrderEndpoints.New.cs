@@ -45,7 +45,7 @@ public static partial class OrderEndpoints
         await using var command = dataSource.CreateCommand("""
             with found as (
                 select c.* from public.customers c
-                where c.organization_id = @org_id and c.is_active and c.account_number is distinct from @holder
+                where c.organization_id = @org_id and c.is_active and c.account_number is distinct from @holder and c.account_number is distinct from @walk_in
                   and (@search::text is null
                        or c.name ilike @search or c.company_name ilike @search or c.contact_name ilike @search or c.email ilike @search
                        or (@phone::text is not null and regexp_replace(c.phone, '[^0-9]', '', 'g') like @phone))
@@ -72,6 +72,7 @@ public static partial class OrderEndpoints
         command.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value)
             .AddTyped("holder", NpgsqlDbType.Text, DeliveryImport.RouteHolderAccount)
+            .AddTyped("walk_in", NpgsqlDbType.Text, PosCustomers.WalkInAccount)
             .AddTyped("search", NpgsqlDbType.Text, search.Term)
             .AddTyped("phone", NpgsqlDbType.Text, search.Phone)
             .AddTyped("offset", NpgsqlDbType.Integer, offset ?? 0)

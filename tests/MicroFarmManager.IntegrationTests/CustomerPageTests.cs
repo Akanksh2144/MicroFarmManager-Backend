@@ -255,6 +255,29 @@ public sealed class CustomerPageTests(ApiFactory factory)
         await brand.Client.SendExpectingAsync(HttpMethod.Get, $"{Orders}/customers?offset=-1", null, HttpStatusCode.BadRequest);
     }
 
+    [IntegrationFact]
+    public async Task ACounterSaleCountsForWhoGaveTheirNumberAndTheWalkInIsNowhere()
+    {
+        var desk = await factory.DeskAsync("customer-counter");
+        var honey = await desk.Brand.ItemAsync("Forest honey", 100m);
+        object[] lines = [PosDesks.Line(honey)];
+        var sold = await desk.SellAsync(desk.Sale(desk.NextBill, 100m, lines));
+        var walkIn = (await desk.Brand.Client.GetExpectingOkAsync($"{Orders}/{sold.Id()}")).GetProperty("customerId").GetGuid();
+        sold = await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 100m, lines, ("customer", new { phone = "98480 12345", name = "Meera Nair" })));
+        var meera = sold.GetProperty("customer").Id();
+
+        var list = await desk.Brand.Client.GetExpectingOkAsync(List);
+        Assert.Equal([meera], Ids(list));
+        Assert.Equal((1, 1, 0, 0, 0, 0), Counts(list));
+        Assert.Equal(((1, 100m, 0m), "pos"), (Money(list, meera), Item(list, meera).Text("source")));
+        Assert.Equal([meera], await IdsAsync(desk.Brand, "source=pos"));
+        Assert.Empty(await IdsAsync(desk.Brand, "group=archived"));
+        Assert.Equal(0, Count(await desk.Brand.Client.GetExpectingOkAsync($"{List}?q=walk-in"), "archivedMatches"));
+        await desk.Brand.Client.SendExpectingAsync(HttpMethod.Get, $"{Customers}/{walkIn}/page", null, HttpStatusCode.NotFound);
+        Assert.Equal(["Meera Nair"], Names(await desk.Brand.Client.PostExpectingAsync(Downloads, new { which = "all", fileType = "csv" }, HttpStatusCode.OK)));
+        Assert.Contains("added", Kinds(await PageAsync(desk.Brand, meera)));
+    }
+
     private static async Task<Guid> AddAsync(TestFarm brand, string name, string? phone, Dictionary<string, object?>? more = null) =>
         (await brand.Client.PostExpectingAsync(Customers, new Dictionary<string, object?>(more ?? [])
         {

@@ -64,6 +64,7 @@ public static class McpTokens
             .AddPolicyScheme(SelectorScheme, null, options =>
                 options.ForwardDefaultSelector = context =>
                     context.Request.Path.StartsWithSegments(CalendarFeeds.Path) ? CalendarFeeds.Scheme
+                    : PosDevices.FromHeader(context.Request) is not null ? PosDevices.Scheme
                     : FromHeader(context.Request) is null ? JwtBearerDefaults.AuthenticationScheme
                     : Scheme);
 

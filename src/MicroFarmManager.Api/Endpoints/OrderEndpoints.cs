@@ -251,6 +251,7 @@ public static partial class OrderEndpoints
                 PayBy = extras.PayBy,
                 NeverPaid = extras.NeverPaid,
                 DriverName = extras.DriverName,
+                Pos = extras.Pos,
                 History = extras.History,
                 Actions = isBrand
                     ? ActionsFor(found.Order, extras, canEdit, canFulfill, found.Lines.Any(l => l.RefundedQuantity > 0))
@@ -1192,7 +1193,8 @@ public sealed record ProductPricing(
     decimal? PriceToday = null,
     bool SoldOut = false,
     bool OnShiso = false,
-    bool OnBranded = false);
+    bool OnBranded = false,
+    string? Hsn = null);
 
 public sealed record PricedOrderLine(string ProductName, string ProductSku, decimal UnitPrice, decimal TaxRatePercent, bool PriceIncludesTax = false);
 
@@ -1665,6 +1667,9 @@ public sealed record OrderDetailResponse(
 
     /// <summary>The brand's own person who takes it.</summary>
     public string? DriverName { get; init; }
+
+    /// <summary>The counter, who sold it and the bill. Null unless it was sold at a counter.</summary>
+    public OrderPosSale? Pos { get; init; }
 
     /// <summary>What happened to it, newest first.</summary>
     public IReadOnlyList<OrderEventResponse> History { get; init; } = [];

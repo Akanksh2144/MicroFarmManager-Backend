@@ -8,6 +8,7 @@ using MicroFarmManager.Api.Hosting;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Json;
 using MicroFarmManager.Api.Mcp;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Http.Timeouts;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -93,6 +94,7 @@ builder.Services.AddExceptionHandler<ApiExceptionHandler>();
 builder.Services.AddSupabaseAuthentication(builder.Configuration, builder.Environment);
 builder.Services.AddMcpTokenAuthentication();
 builder.Services.AddCalendarFeedAuthentication();
+builder.Services.AddPosDeviceAuthentication();
 
 // Cloudflare Tunnel terminates TLS and appends the client address; only the hop it adds is trusted.
 builder.Services.Configure<ForwardedHeadersOptions>(options =>
@@ -125,6 +127,7 @@ builder.Services.AddMicroFarmInfrastructure(PostgresConnectionString.Resolve(
 builder.Services.AddHostedService<OperationalAlertsWorker>();
 builder.Services.AddMicroFarmPush(builder.Configuration);
 builder.Services.AddSingleton<SecretBox>();
+builder.Services.AddSingleton<PosPins>();
 builder.Services.AddHttpClient<IShopifyClient, ShopifyClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHttpClient<IInviteEmailSender, SupabaseInviteEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddHttpClient<IAuthUserAdmin, SupabaseAuthUserAdmin>(client => client.Timeout = TimeSpan.FromSeconds(10));
@@ -363,6 +366,9 @@ app.MapZohoBooksEndpoints();
 app.MapMicroFarmMcp();
 app.MapDeliveryZoneEndpoints();
 app.MapCustomerLocationEndpoints();
+app.MapPosSetupEndpoints();
+app.MapPosEndpoints();
+app.MapBillEndpoints();
 
 app.Run();
 
