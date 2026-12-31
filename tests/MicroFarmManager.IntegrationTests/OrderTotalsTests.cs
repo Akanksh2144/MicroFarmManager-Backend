@@ -201,27 +201,33 @@ public sealed class OrderTotalsTests(ApiFactory factory)
         }
 
         var id = body.GetProperty(idName).GetGuid();
-        totals.Append(" saved ").Append(await IntegrationDatabase.ScalarAsync<string>("""
-            select concat_ws(' ', status, payment_status, subtotal_amount, discount_amount, tax_amount, total_amount) || ' = '
-                || (select string_agg(concat_ws(' ', product_sku, quantity_ordered, unit_price, tax_rate_percent, discount_percent, line_total), ', ' order by line_number)
-                    from public.sales_order_lines where sales_order_id = so.id)
-            from public.sales_orders so where id = @id
-            """, id)).Append('\n');
-        full.Append(name).Append(' ').Append(await IntegrationDatabase.ScalarAsync<string>("""
-            select jsonb_build_object(
-                'order', (select jsonb_object_agg(key, case when key = any(array['id','organization_id','facility_id','customer_id','order_number','created_at',
-                        'updated_at','confirmed_at','delivery_phone','delivery_email','internal_notes','updated_by_user_id','consumer_user_id','client_request_id',
-                        'customer_location_id','order_date','target_delivery_date']) then '"set"' else value end)
-                    from jsonb_each(jsonb_strip_nulls(to_jsonb(so)))),
-                'lines', (select jsonb_agg(jsonb_strip_nulls(to_jsonb(l)) - array['id','organization_id','sales_order_id','product_id','created_at','updated_at','updated_by_user_id']
-                        || jsonb_build_object('product', l.product_id is not null, 'by', l.updated_by_user_id is not null) order by l.line_number)
-                    from public.sales_order_lines l where l.sales_order_id = so.id),
-                'history', (select jsonb_agg(concat_ws(' ', e.kind, e.from_status, e.to_status, e.detail, e.actor_user_id is not null) order by e.created_at, e.kind)
-                    from public.sales_order_events e where e.sales_order_id = so.id),
-                'coupon', (select jsonb_agg(r.code || ' ' || r.discount_amount) from public.storefront_coupon_redemptions r where r.sales_order_id = so.id))::text
-            from public.sales_orders so where id = @id
-            """, id)).Append('\n');
+        totals.Append(" saved ").Append(await SumsAsync(id)).Append('\n');
+        full.Append(name).Append(' ').Append(await EveryColumnAsync(id)).Append('\n');
     }
+
+    /// <summary>What an order was saved as: its sums, then each line's.</summary>
+    internal static Task<string> SumsAsync(Guid orderId) => IntegrationDatabase.ScalarAsync<string>("""
+        select concat_ws(' ', status, payment_status, subtotal_amount, discount_amount, tax_amount, total_amount) || ' = '
+            || (select string_agg(concat_ws(' ', product_sku, quantity_ordered, unit_price, tax_rate_percent, discount_percent, line_total), ', ' order by line_number)
+                from public.sales_order_lines where sales_order_id = so.id)
+        from public.sales_orders so where id = @id
+        """, orderId);
+
+    /// <summary>Everything saved for an order, with what differs on every run replaced by "set".</summary>
+    internal static Task<string> EveryColumnAsync(Guid orderId) => IntegrationDatabase.ScalarAsync<string>("""
+        select jsonb_build_object(
+            'order', (select jsonb_object_agg(key, case when key = any(array['id','organization_id','facility_id','customer_id','order_number','created_at',
+                    'updated_at','confirmed_at','delivery_phone','delivery_email','internal_notes','updated_by_user_id','consumer_user_id','client_request_id',
+                    'customer_location_id','order_date','target_delivery_date']) then '"set"' else value end)
+                from jsonb_each(jsonb_strip_nulls(to_jsonb(so)))),
+            'lines', (select jsonb_agg(jsonb_strip_nulls(to_jsonb(l)) - array['id','organization_id','sales_order_id','product_id','created_at','updated_at','updated_by_user_id']
+                    || jsonb_build_object('product', l.product_id is not null, 'by', l.updated_by_user_id is not null) order by l.line_number)
+                from public.sales_order_lines l where l.sales_order_id = so.id),
+            'history', (select jsonb_agg(concat_ws(' ', e.kind, e.from_status, e.to_status, e.detail, e.actor_user_id is not null) order by e.created_at, e.kind)
+                from public.sales_order_events e where e.sales_order_id = so.id),
+            'coupon', (select jsonb_agg(r.code || ' ' || r.discount_amount) from public.storefront_coupon_redemptions r where r.sales_order_id = so.id))::text
+        from public.sales_orders so where id = @id
+        """, orderId);
 
     private static IEnumerable<string> Pick(Random random) =>
         Products.OrderBy(_ => random.Next()).Take(random.Next(1, 5)).Select(p => p.Sku).ToList();

@@ -741,22 +741,9 @@ public static partial class WhatsAppEndpoints
         }
 
         text.Append("Delivery: ").Append(delivery.ToString("dddd d MMM", CultureInfo.InvariantCulture)).Append('\n');
-        text.Append("Total: ").Append(Money(total, currency)).Append('\n');
+        text.Append("Total: ").Append(EndpointHelpers.MoneyText(total, currency)).Append('\n');
         text.Append("Thank you!");
         return text.ToString();
-    }
-
-    private static string Money(decimal amount, string currency)
-    {
-        var symbol = currency switch
-        {
-            "INR" => "₹",
-            "USD" => "$",
-            "EUR" => "€",
-            "GBP" => "£",
-            _ => $"{currency} ",
-        };
-        return symbol + amount.ToString("#,##0.00", CultureInfo.InvariantCulture);
     }
 
     private static async Task<List<object>> ListRequestsAsync(

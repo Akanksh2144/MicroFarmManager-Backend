@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Infrastructure.Persistence;
 
 namespace MicroFarmManager.Api.Integrations;
 
@@ -26,16 +27,19 @@ public sealed record StorefrontLine(
     decimal TaxRatePercent,
     bool PriceIncludesTax = false);
 
+/// <param name="Amount">What the customer pays for it, tax included. Less than 0 when it takes money off.</param>
+/// <param name="Tax">The part of <paramref name="Amount"/> that is tax.</param>
+public sealed record StorefrontCharge(string Name, decimal Amount, decimal Tax);
+
 /// <summary>An online store order, read by the store's own parser into what the import needs.</summary>
 /// <param name="Id">The store's order id; imports are keyed on it.</param>
 /// <param name="Name">What the store calls the order, e.g. <c>#1001</c>.</param>
-/// <param name="PaymentStatus">An <c>order_payment_status</c> value.</param>
 public sealed record StorefrontOrder(
     string Id,
     string Name,
     DateTimeOffset CreatedAt,
     string Currency,
-    string PaymentStatus,
+    OrderPaymentStatus PaymentStatus,
     bool Cancelled,
     string? Email,
     string? Phone,
@@ -44,6 +48,18 @@ public sealed record StorefrontOrder(
     StorefrontAddress? Address,
     IReadOnlyList<StorefrontLine> Lines)
 {
+    /// <summary>What they pay for delivery, after any discount on it.</summary>
+    public IReadOnlyList<StorefrontCharge> Delivery { get; init; } = [];
+
+    /// <summary>Whatever else the store added or took off, such as a cash on delivery charge.</summary>
+    public IReadOnlyList<StorefrontCharge> Fees { get; init; } = [];
+
+    /// <summary>They pay when it arrives.</summary>
+    public bool CashOnDelivery { get; init; }
+
+    /// <summary>What the store says the whole order costs. Null when it doesn't say.</summary>
+    public decimal? Total { get; init; }
+
     /// <summary>The SKU in product code form when it is one, else <paramref name="fallbackKey"/>, else the title.</summary>
     public static string LineKey(string? sku, string? fallbackKey, string title)
     {
@@ -93,6 +109,16 @@ internal static class StorefrontJson
             ? parsed
             : 0m;
     }
+
+    /// <summary>The objects in a list; none when it is missing or something else.</summary>
+    public static IEnumerable<JsonElement> Each(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var list) && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.Object)
+            : [];
+
+    /// <summary>Money, or null when the store left it out.</summary>
+    public static decimal? OptionalDecimal(JsonElement element, string property) =>
+        Text(element, property) is null ? null : Decimal(element, property);
 
     public static string? Join(string? first, string? second) =>
         (first, second) switch
