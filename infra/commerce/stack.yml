@@ -21,7 +21,7 @@ Parameters:
     Default: https://commerce-api.microfarmmanager.com
   GitHubSubject:
     Type: String
-    Default: "repo:Akanksh2144@130879151/MicroFarmManager-Backend@1378354475:ref:refs/heads/commerce"
+    Default: "repo:microfarmmanager@356620132/MicroFarmManager-Backend@1378354475:ref:refs/heads/commerce"
     Description: GitHub's immutable subject for the commerce branch. No other branch or repository can deploy.
   CreateGitHubProvider:
     Type: String

@@ -42,7 +42,7 @@ Supabase pauses a free database after about a week with little use, and emails y
 2. Paste this in CloudShell and press Enter. It fetches [setup.sh](../infra/commerce/setup.sh) and [stack.yml](../infra/commerce/stack.yml) and starts the setup:
 
    ```bash
-   curl -fsSO "https://raw.githubusercontent.com/Akanksh2144/MicroFarmManager-Backend/commerce/infra/commerce/{setup.sh,stack.yml}" && bash setup.sh
+   curl -fsSO "https://raw.githubusercontent.com/microfarmmanager/MicroFarmManager-Backend/commerce/infra/commerce/{setup.sh,stack.yml}" && bash setup.sh
    ```
 
    Before the first backend pull request is merged, write `commerce-setup` instead of `commerce` in that address. If this repo is private, upload both files in CloudShell (Actions, Upload file) and run `bash setup.sh`.
