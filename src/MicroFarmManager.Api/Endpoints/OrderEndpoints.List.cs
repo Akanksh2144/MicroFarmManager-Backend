@@ -20,7 +20,7 @@ public static partial class OrderEndpoints
     private static readonly string[] OrderListSteps =
     [
         "all", OrderSteps.WaitingForPayment, OrderSteps.ToConfirm, OrderSteps.ToPack, OrderSteps.Packed, OrderSteps.Sent,
-        OrderSteps.Delivered, OrderSteps.Cancelled, "not_paid",
+        OrderSteps.Delivered, OrderSteps.Cancelled, "not_paid", "to_refund",
     ];
 
     /// <summary>
@@ -48,6 +48,15 @@ public static partial class OrderEndpoints
               when so.status = 'out_for_delivery' then '{OrderSteps.Sent}'
               when so.status = 'packed' then '{OrderSteps.Packed}'
               else '{OrderSteps.ToPack}' end)
+        """;
+
+    /// <summary>
+    /// What the brand still has to give back on an order aliased <c>so</c>: it was cancelled, a refund failed, or they
+    /// paid twice. A shop gives back its own, and a plan isn't refunded here.
+    /// </summary>
+    private static readonly string ToRefundSql = $"""
+        (case when so.payment_status <> 'paid' or so.channel in ('shopify', 'woocommerce') or {IsPartOfPlanSql} then 0
+              else greatest(-{OrderPayments.DueSql("so")}, 0) end)
         """;
 
     /// <summary>
@@ -121,7 +130,8 @@ public static partial class OrderEndpoints
                 select so.id, so.created_at, so.order_date, so.target_delivery_date, so.customer_id, so.channel,
                        so.order_number, so.delivery_recipient_name, so.delivery_phone, {StepSql} as step,
                        so.status = 'delivered' and so.payment_status in ('pending', 'partially_paid') as owes,
-                       so.status = 'cancelled' and so.unpaid_cancelled_at is not null as never_paid
+                       so.status = 'cancelled' and so.unpaid_cancelled_at is not null as never_paid,
+                       {ToRefundSql} as to_refund
                 from public.sales_orders so
                 where so.organization_id = @org_id
                   and so.subscription_delivery_purchase_id is null
@@ -136,6 +146,7 @@ public static partial class OrderEndpoints
                 from mine o
                 where case when @step = 'all' then not o.never_paid or @search::text is not null
                            when @step = 'not_paid' then o.owes
+                           when @step = 'to_refund' then o.to_refund > 0
                            else o.step = @step end
                   and (@source::text is null or o.channel = @source)
                   and (@customer_id::uuid is null or o.customer_id = @customer_id)
@@ -167,7 +178,8 @@ public static partial class OrderEndpoints
                        count(*) filter (where step = '{OrderSteps.ToPack}')::int,
                        count(*) filter (where step = '{OrderSteps.Packed}')::int,
                        count(*) filter (where step = '{OrderSteps.Sent}')::int,
-                       count(*) filter (where owes)::int
+                       count(*) filter (where owes)::int,
+                       count(*) filter (where to_refund > 0)::int
                 from mine
             ) n
             left join lateral (
@@ -177,7 +189,7 @@ public static partial class OrderEndpoints
                        m.step in ('{OrderSteps.ToConfirm}', '{OrderSteps.ToPack}', '{OrderSteps.Packed}', '{OrderSteps.Sent}')
                            and so.target_delivery_date < private.brand_today(@org_id),
                        so.pay_by, m.never_paid, case when m.step in ('{OrderSteps.ToPack}', '{OrderSteps.Packed}') then lines.short else 0 end,
-                       so.refunded_amount, so.reduced_amount
+                       so.refunded_amount, so.reduced_amount, m.to_refund
                 from matched m
                 join public.sales_orders so on so.id = m.id
                 join public.customers c on c.id = so.customer_id and c.organization_id = so.organization_id
@@ -209,7 +221,7 @@ public static partial class OrderEndpoints
             .AddTyped("limit", NpgsqlDbType.Integer, limit ?? DefaultOrderPage);
 
         var items = new List<OrderListItem>();
-        OrderListCounts counts = new(0, 0, 0, 0, 0, 0, 0);
+        OrderListCounts counts = new(0, 0, 0, 0, 0, 0, 0, 0);
         var total = 0;
         var hasSubscriptions = false;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -217,37 +229,38 @@ public static partial class OrderEndpoints
         {
             counts = new(
                 reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3),
-                reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6));
-            total = reader.GetInt32(7);
-            hasSubscriptions = reader.GetBoolean(8);
-            if (reader.IsDBNull(9))
+                reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6), reader.GetInt32(7));
+            total = reader.GetInt32(8);
+            hasSubscriptions = reader.GetBoolean(9);
+            if (reader.IsDBNull(10))
             {
                 break;
             }
 
             items.Add(new OrderListItem(
-                reader.GetGuid(9),
-                reader.GetString(10),
-                reader.IsDBNull(11) ? null : reader.GetString(11),
-                reader.GetFieldValue<DateTimeOffset>(12),
-                reader.GetGuid(13),
-                reader.GetString(14),
+                reader.GetGuid(10),
+                reader.GetString(11),
+                reader.IsDBNull(12) ? null : reader.GetString(12),
+                reader.GetFieldValue<DateTimeOffset>(13),
+                reader.GetGuid(14),
                 reader.GetString(15),
                 reader.GetString(16),
                 reader.GetString(17),
                 reader.GetString(18),
                 reader.GetString(19),
                 reader.GetString(20),
-                reader.GetDecimal(21),
-                reader.GetInt32(22),
+                reader.GetString(21),
+                reader.GetDecimal(22),
                 reader.GetInt32(23),
-                reader.GetFieldValue<DateOnly>(24),
-                reader.GetBoolean(25),
-                reader.IsDBNull(26) ? null : reader.GetFieldValue<DateTimeOffset>(26),
-                reader.GetBoolean(27),
-                reader.GetInt32(28),
-                reader.GetDecimal(29),
-                reader.GetDecimal(30)));
+                reader.GetInt32(24),
+                reader.GetFieldValue<DateOnly>(25),
+                reader.GetBoolean(26),
+                reader.IsDBNull(27) ? null : reader.GetFieldValue<DateTimeOffset>(27),
+                reader.GetBoolean(28),
+                reader.GetInt32(29),
+                reader.GetDecimal(30),
+                reader.GetDecimal(31),
+                reader.GetDecimal(32)));
         }
 
         return Results.Ok(new OrderListResponse(items, total, counts, hasSubscriptions));
@@ -323,7 +336,9 @@ internal static class OrderSources
 
 /// <param name="All">Every order except checkouts nobody paid for.</param>
 /// <param name="NotPaid">Delivered with money still due.</param>
-public sealed record OrderListCounts(int All, int WaitingForPayment, int ToConfirm, int ToPack, int Packed, int Sent, int NotPaid);
+/// <param name="ToRefund">The brand still holds money it has to give back.</param>
+public sealed record OrderListCounts(
+    int All, int WaitingForPayment, int ToConfirm, int ToPack, int Packed, int Sent, int NotPaid, int ToRefund);
 
 /// <param name="Total">How many match the search and filters.</param>
 /// <param name="Counts">How many there are at each step, whatever the search and filters say.</param>
@@ -340,6 +355,7 @@ public sealed record OrderListResponse(IReadOnlyList<OrderListItem> Items, int T
 /// <param name="UnitsShort">Items it still waits for, of the sizes the brand counts.</param>
 /// <param name="RefundedAmount">Money given back, with what is on its way.</param>
 /// <param name="ReducedAmount">How much less it's worth than <paramref name="TotalAmount"/>.</param>
+/// <param name="ToRefund">Money the brand still has to give back.</param>
 public sealed record OrderListItem(
     Guid Id,
     string OrderNumber,
@@ -362,4 +378,5 @@ public sealed record OrderListItem(
     bool NeverPaid,
     int UnitsShort,
     decimal RefundedAmount,
-    decimal ReducedAmount);
+    decimal ReducedAmount,
+    decimal ToRefund);

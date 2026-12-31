@@ -314,7 +314,7 @@ public static class AnalyticsEndpoints
 
             var weeklyRevenue = await db.Database.SqlQuery<WeekMoney>($"""
                 select to_char(date_trunc('week', o.order_date::timestamp), 'YYYY-MM-DD') as "WeekStart",
-                       round(sum(o.total_amount), 2) as "Value",
+                       round(sum(o.total_amount - o.reduced_amount), 2) as "Value",
                        o.currency as "Currency"
                 from public.sales_orders o
                 where o.organization_id = {orgId}
@@ -415,7 +415,7 @@ public static class AnalyticsEndpoints
             var weeklyMargin = await db.Database.SqlQuery<WeekValue>($"""
                 with weekly_sales as (
                     select date_trunc('week', o.order_date::timestamp) as week,
-                           sum(o.total_amount) as sales
+                           sum(o.total_amount - o.reduced_amount) as sales
                     from public.sales_orders o
                     where o.organization_id = {orgId}
                       and o.status = 'delivered'
@@ -461,7 +461,7 @@ public static class AnalyticsEndpoints
                 )
                 select
                     coalesce((
-                        select sum(o.total_amount)
+                        select sum(o.total_amount - o.reduced_amount)
                         from public.sales_orders o
                         where o.organization_id = {orgId}
                           and o.status in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery', 'delivered')

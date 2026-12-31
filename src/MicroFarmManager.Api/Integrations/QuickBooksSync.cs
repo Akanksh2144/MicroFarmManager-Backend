@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using MicroFarmManager.Api.Endpoints;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -513,7 +514,7 @@ public sealed class QuickBooksSync(
                     {
                         ["DetailType"] = "SalesItemLineDetail",
                         ["Amount"] = decimal.Round(line.Subtotal, 2),
-                        ["Description"] = line.DiscountPercent == 0 ? line.Name : $"{line.Name} ({RateKey(line.DiscountPercent)}% off)",
+                        ["Description"] = line.DiscountPercent == 0 ? line.Name : $"{line.Name} ({RateKey(OrderAmounts.Money(line.DiscountPercent))}% off)",
                         ["SalesItemLineDetail"] = detail,
                     });
                 }

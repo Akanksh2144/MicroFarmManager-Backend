@@ -198,6 +198,40 @@ internal static class OrderPlacement
             subtotalBeforeCoupon ?? items.Sum(i => i.Amounts.Shown), fee, OrderAmounts.Header(lines.Select(l => l.Amounts)), lines, coupon);
     }
 
+    /// <summary>
+    /// Takes <paramref name="discount"/> off the items, shared by what each costs, so what comes off them adds up to
+    /// all of it. This is the only discount they get.
+    /// </summary>
+    /// <param name="percent">Given to every item as it is, when that comes to the same.</param>
+    public static IReadOnlyList<OrderItem> TakeOff(IReadOnlyList<OrderItem> items, decimal discount, int? percent)
+    {
+        var gross = items.Sum(i => i.Amounts.Gross);
+        if (percent is { } same)
+        {
+            var plain = items.Select(item => WithDiscount(item, same)).ToList();
+            if (plain.Sum(i => i.Amounts.Discount) == discount)
+            {
+                return plain;
+            }
+        }
+
+        // Each gets what the discount comes to up to it, less what the ones before it got.
+        decimal soFar = 0m, given = 0m;
+        return items.Select(item =>
+        {
+            soFar += item.Amounts.Gross;
+            var share = gross <= 0m ? 0m : OrderAmounts.Money(discount * soFar / gross) - given;
+            given += share;
+            return WithDiscount(item, OrderAmounts.PercentOff(share, item.Amounts.Gross));
+        }).ToList();
+    }
+
+    private static OrderItem WithDiscount(OrderItem item, decimal percent) => item with
+    {
+        Amounts = OrderAmounts.Line(
+            item.Quantity, item.Amounts.UnitPrice, item.Amounts.TaxRatePercent, percent, item.Amounts.PriceIncludesTax),
+    };
+
     /// <summary>Adds up an order with a coupon, which comes off the items and never off the delivery charge.</summary>
     public static async Task<(IResult? Error, PricedOrder? Order)> TotalWithCouponAsync(
         NpgsqlConnection conn,
@@ -207,7 +241,7 @@ internal static class OrderPlacement
         CouponRequest request,
         CancellationToken cancellationToken)
     {
-        var (error, applied, percent) = await StorefrontCouponPricing.TryApplyAsync(
+        var (error, applied) = await StorefrontCouponPricing.TryApplyAsync(
             conn,
             tx: null,
             organizationId,
@@ -224,13 +258,7 @@ internal static class OrderPlacement
             return (error, null);
         }
 
-        var discounted = applied is null || percent <= 0m
-            ? items
-            : items.Select(item => item with
-            {
-                Amounts = OrderAmounts.Line(
-                    item.Quantity, item.Amounts.UnitPrice, item.Amounts.TaxRatePercent, percent, item.Amounts.PriceIncludesTax),
-            }).ToList();
+        var discounted = applied is null ? items : TakeOff(items, applied.DiscountAmount, applied.Percent);
         return (null, Total(discounted, deliveryFee, items.Sum(i => i.Amounts.Shown), applied));
     }
 

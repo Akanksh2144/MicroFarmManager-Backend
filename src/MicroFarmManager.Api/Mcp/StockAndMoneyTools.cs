@@ -159,7 +159,8 @@ public sealed class MoneyTools(McpFarm farm)
         decimal Discounts,
         decimal AverageOrder,
         decimal Paid,
-        decimal Unpaid);
+        decimal Unpaid,
+        decimal Refunded);
 
     public sealed record Ranked(string Name, string Currency, decimal Quantity, decimal Revenue);
 
@@ -180,7 +181,8 @@ public sealed class MoneyTools(McpFarm farm)
         DateOnly? DeliveryDate,
         string Currency,
         decimal Total,
-        decimal Paid);
+        decimal Paid,
+        decimal Due);
 
     public sealed record UnpaidOrders(int Count, IReadOnlyList<CurrencyAmount> Outstanding, bool Truncated, IReadOnlyList<UnpaidOrder> Orders);
 
@@ -202,7 +204,7 @@ public sealed class MoneyTools(McpFarm farm)
     public sealed record OpenLinks(int Count, bool Truncated, IReadOnlyList<OpenLink> Links);
 
     [McpServerTool(Name = "sales_summary", Title = "Sales summary", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Sales for a period by order date (drafts and cancelled orders excluded): order count, revenue, tax, discounts, average order, paid vs unpaid, and the top 10 products and customers by revenue. Defaults to the last 30 days.")]
+    [Description("Sales for a period by order date (drafts and cancelled orders excluded): order count, revenue, tax, discounts, average order, paid vs unpaid, money refunded on those orders, and the top 10 products and customers by revenue. Refunds and returned items are already taken off revenue, tax, the average and the top 10. Defaults to the last 30 days.")]
     public async Task<SalesSummary> GetSalesSummary(
         [Description("First order date, yyyy-MM-dd. Defaults to 29 days ago.")] string? from = null,
         [Description("Last order date, yyyy-MM-dd. Defaults to today.")] string? to = null,
@@ -226,9 +228,18 @@ public sealed class MoneyTools(McpFarm farm)
 
         var totals = await farm.QueryAsync(
             $"""
-            select o.currency, count(*)::int, sum(o.total_amount), sum(o.tax_amount), sum(o.discount_amount),
-                   coalesce(sum(o.total_amount) filter (where o.payment_status in ('paid', 'refunded')), 0)
+            select o.currency, count(*)::int, sum(o.total_amount - o.reduced_amount), sum(o.tax_amount - returned.tax), sum(o.discount_amount),
+                   coalesce(sum(o.total_amount - o.reduced_amount) filter (where o.payment_status in ('paid', 'refunded')), 0),
+                   sum(o.refunded_amount)
             from public.sales_orders o
+            cross join lateral (
+                -- What came off before the order was sent isn't in its tax any more.
+                select coalesce(sum(i.tax_amount), 0) as tax
+                from public.sales_order_lines l
+                join public.order_refund_items i on i.sales_order_line_id = l.id and i.organization_id = l.organization_id
+                where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.refunded_quantity > 0
+                  and (i.came_back is not null or i.line_kind = 'delivery_fee')
+            ) returned
             where {sold}
             group by o.currency
             order by 3 desc
@@ -241,17 +252,19 @@ public sealed class MoneyTools(McpFarm farm)
                 var paid = r.GetDecimal(5);
                 return new CurrencyTotals(
                     r.GetString(0), orders, revenue, r.GetDecimal(3), r.GetDecimal(4),
-                    orders == 0 ? 0 : Math.Round(revenue / orders, 2), paid, revenue - paid);
+                    orders == 0 ? 0 : Math.Round(revenue / orders, 2), paid, revenue - paid, r.GetDecimal(6));
             },
             cancellationToken);
 
         var products = await farm.QueryAsync(
             $"""
-            select l.product_name, o.currency, sum(l.quantity_ordered), sum(l.line_total)
+            select l.product_name, o.currency, sum(l.quantity_ordered - l.refunded_quantity),
+                   sum(round(l.line_total * (l.quantity_ordered - l.refunded_quantity) / l.quantity_ordered, 2))
             from public.sales_order_lines l
             join public.sales_orders o on o.id = l.sales_order_id and o.organization_id = l.organization_id
             where {sold} and l.line_kind = 'product'
             group by l.product_name, o.currency
+            having sum(l.quantity_ordered - l.refunded_quantity) > 0
             order by 4 desc
             limit 10
             """,
@@ -261,7 +274,7 @@ public sealed class MoneyTools(McpFarm farm)
 
         var customers = await farm.QueryAsync(
             $"""
-            select coalesce(c.name, o.delivery_recipient_name, 'Walk-in'), o.currency, count(*), sum(o.total_amount)
+            select coalesce(c.name, o.delivery_recipient_name, 'Walk-in'), o.currency, count(*), sum(o.total_amount - o.reduced_amount)
             from public.sales_orders o
             left join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             where {sold}
@@ -277,7 +290,7 @@ public sealed class MoneyTools(McpFarm farm)
     }
 
     [McpServerTool(Name = "unpaid_orders", Title = "Unpaid orders", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Orders not yet fully paid (drafts and cancelled excluded), oldest delivery first, with the customer's phone, the order total and what was paid so far (payment links plus cash, UPI or card taken by hand); plus the total outstanding.")]
+    [Description("Orders not yet fully paid (drafts and cancelled excluded), oldest delivery first, with the customer's phone, what the order is worth, what was paid so far (payment links plus cash, UPI or card taken by hand) and what is still due; plus the total outstanding. All of it is after refunds.")]
     public async Task<UnpaidOrders> ListUnpaidOrders(
         [Description("At most this many orders (1-200, default 50).")] int? limit = null,
         CancellationToken cancellationToken = default)
@@ -293,7 +306,7 @@ public sealed class MoneyTools(McpFarm farm)
 
         var outstanding = await farm.QueryAsync(
             $"""
-            select o.currency, count(*)::int, sum(o.total_amount)
+            select o.currency, count(*)::int, sum(greatest({OrderPayments.DueSql("o")}, 0))
             from public.sales_orders o
             where {unpaid}
             group by o.currency
@@ -306,8 +319,9 @@ public sealed class MoneyTools(McpFarm farm)
         var rows = await farm.QueryAsync(
             $"""
             select upper(o.order_number), coalesce(c.name, o.delivery_recipient_name), coalesce(c.phone, o.delivery_phone),
-                   o.status::text, o.payment_status::text, o.order_date, o.target_delivery_date, o.currency, o.total_amount,
-                   {OrderPayments.PaidSql("o")}
+                   o.status::text, o.payment_status::text, o.order_date, o.target_delivery_date, o.currency,
+                   o.total_amount - o.reduced_amount, greatest({OrderPayments.PaidSql("o")} - o.refunded_amount, 0),
+                   greatest({OrderPayments.DueSql("o")}, 0)
             from public.sales_orders o
             left join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             where {unpaid}
@@ -317,7 +331,7 @@ public sealed class MoneyTools(McpFarm farm)
             p => p.AddWithValue("take", NpgsqlDbType.Integer, take + 1),
             r => new UnpaidOrder(
                 r.GetString(0), r.Str(1), r.Str(2), r.GetString(3), r.GetString(4), r.GetFieldValue<DateOnly>(5), r.Day(6),
-                r.GetString(7), r.GetDecimal(8), r.GetDecimal(9)),
+                r.GetString(7), r.GetDecimal(8), r.GetDecimal(9), r.GetDecimal(10)),
             cancellationToken);
 
         return new UnpaidOrders(outstanding.Sum(o => o.Orders), outstanding, rows.Count > take, rows.Take(take).ToList());

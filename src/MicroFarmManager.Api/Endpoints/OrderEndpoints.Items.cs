@@ -343,15 +343,11 @@ public static partial class OrderEndpoints
         {
             // They already used it, so it stays whatever its last day is, as long as the items still reach its minimum.
             var gross = items.Sum(i => i.Amounts.Gross);
-            var (discount, percent) = gross < coupon.MinAmount
-                ? (0m, 0m)
+            var discount = gross < coupon.MinAmount
+                ? 0m
                 : StorefrontCouponPricing.Worth(coupon.Percent, coupon.Amount, coupon.MaxDiscount, gross);
             (couponOff, couponDiscount) = discount > 0m ? (null, discount) : (coupon.Code, (decimal?)null);
-            items = items.Select(item => item with
-            {
-                Amounts = OrderAmounts.Line(
-                    item.Quantity, item.Amounts.UnitPrice, item.Amounts.TaxRatePercent, percent, item.Amounts.PriceIncludesTax),
-            }).ToList();
+            items = [.. OrderPlacement.TakeOff(items, discount, discount > 0m ? coupon.Percent : null)];
         }
 
         var total = OrderPlacement.Total(items, request.DeliveryFee ?? fees.Sum(f => f.Price * f.Quantity));

@@ -21,11 +21,13 @@ public sealed class OrderTools(McpFarm farm)
         string? Customer,
         string Currency,
         decimal Total,
+        decimal TotalAfterRefunds,
+        decimal Refunded,
         string? Items);
 
     public sealed record OrderList(DateOnly From, DateOnly To, int Count, bool Truncated, IReadOnlyList<OrderSummary> Orders);
 
-    public sealed record OrderLine(string Product, string? Sku, int Ordered, int Fulfilled, decimal UnitPrice, decimal Total);
+    public sealed record OrderLine(string Product, string? Sku, int Ordered, int Fulfilled, int Returned, decimal UnitPrice, decimal Total);
 
     public sealed record OrderPaymentLink(string Provider, string Status, decimal Amount, decimal AmountPaid, string Url, DateTimeOffset? ExpiresAt);
 
@@ -52,6 +54,8 @@ public sealed class OrderTools(McpFarm farm)
         decimal Discount,
         decimal Tax,
         decimal Total,
+        decimal TotalAfterRefunds,
+        decimal Refunded,
         IReadOnlyList<OrderLine> Lines,
         IReadOnlyList<OrderPaymentLink> PaymentLinks);
 
@@ -93,7 +97,7 @@ public sealed class OrderTools(McpFarm farm)
         IReadOnlyList<OrderSummary>? RecentOrders);
 
     [McpServerTool(Name = "list_orders", Title = "List orders", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Sales orders by delivery date, earliest first, with customer, status, payment status, total and items. Defaults to deliveries from today through the next 14 days.")]
+    [Description("Sales orders by delivery date, earliest first, with customer, status, payment status, total, what it is worth after refunds (nothing once cancelled), money refunded, and items. Defaults to deliveries from today through the next 14 days.")]
     public async Task<OrderList> ListOrders(
         [Description("First delivery date, yyyy-MM-dd. Defaults to today.")] string? from = null,
         [Description("Last delivery date, yyyy-MM-dd. Defaults to 14 days from today.")] string? to = null,
@@ -112,6 +116,7 @@ public sealed class OrderTools(McpFarm farm)
             $"""
             select upper(o.order_number), o.status::text, o.fulfillment_status::text, o.payment_status::text,
                    o.target_delivery_date, coalesce(c.name, o.delivery_recipient_name), o.currency, o.total_amount,
+                   o.total_amount - o.reduced_amount, o.refunded_amount,
                    (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
                       from public.sales_order_lines l
                      where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product')
@@ -141,7 +146,7 @@ public sealed class OrderTools(McpFarm farm)
     }
 
     [McpServerTool(Name = "get_order", Title = "Get an order", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("One sales order in full: lines, totals, customer contact, delivery address and notes, and its Razorpay or Stripe payment links.")]
+    [Description("One sales order in full: lines with how many were returned, totals before and after refunds, customer contact, delivery address and notes, and its Razorpay or Stripe payment links.")]
     public async Task<OrderDetail> GetOrder(
         [Description("The order number (as shown in the app) or the order id.")] string order,
         CancellationToken cancellationToken = default)
@@ -158,7 +163,8 @@ public sealed class OrderTools(McpFarm farm)
                    nullif(concat_ws(', ', o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
                                     o.delivery_state_province, o.delivery_postal_code), ''),
                    o.delivery_instructions, o.customer_notes, o.internal_notes, o.currency,
-                   o.subtotal_amount, o.discount_amount, o.tax_amount, o.total_amount
+                   o.subtotal_amount, o.discount_amount, o.tax_amount, o.total_amount,
+                   o.total_amount - o.reduced_amount, o.refunded_amount
             from public.sales_orders o
             left join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
             left join public.facilities f on f.id = o.facility_id
@@ -176,7 +182,8 @@ public sealed class OrderTools(McpFarm farm)
                 r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4),
                 r.GetFieldValue<DateOnly>(5), r.Day(6), r.Day(7), r.Str(8),
                 r.Str(9), r.Str(10), r.Str(11), r.Str(12), r.Str(13), r.Str(14), r.Str(15), r.Str(16), r.Str(17),
-                r.GetString(18), r.GetDecimal(19), r.GetDecimal(20), r.GetDecimal(21), r.GetDecimal(22), [], [])),
+                r.GetString(18), r.GetDecimal(19), r.GetDecimal(20), r.GetDecimal(21), r.GetDecimal(22),
+                r.GetDecimal(23), r.GetDecimal(24), [], [])),
             cancellationToken);
         if (found.Count == 0)
         {
@@ -186,13 +193,13 @@ public sealed class OrderTools(McpFarm farm)
         var (orderId, detail) = found[0];
         var lines = await farm.QueryAsync(
             """
-            select product_name, product_sku, quantity_ordered, quantity_fulfilled, unit_price, line_total
+            select product_name, product_sku, quantity_ordered, quantity_fulfilled, refunded_quantity, unit_price, line_total
             from public.sales_order_lines
             where sales_order_id = @order and organization_id = @org
             order by line_number
             """,
             p => p.AddWithValue("order", NpgsqlDbType.Uuid, orderId),
-            r => new OrderLine(r.GetString(0), r.Str(1), r.GetInt32(2), r.GetInt32(3), r.GetDecimal(4), r.GetDecimal(5)),
+            r => new OrderLine(r.GetString(0), r.Str(1), r.GetInt32(2), r.GetInt32(3), r.GetInt32(4), r.GetDecimal(5), r.GetDecimal(6)),
             cancellationToken);
         var links = await farm.QueryAsync(
             """
@@ -309,6 +316,7 @@ public sealed class OrderTools(McpFarm farm)
             $"""
             select upper(o.order_number), o.status::text, o.fulfillment_status::text, o.payment_status::text,
                    o.target_delivery_date, c.name, o.currency, o.total_amount,
+                   o.total_amount - o.reduced_amount, o.refunded_amount,
                    (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
                       from public.sales_order_lines l
                      where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product')
@@ -326,7 +334,8 @@ public sealed class OrderTools(McpFarm farm)
     }
 
     internal static OrderSummary ReadSummary(Npgsql.NpgsqlDataReader r) => new(
-        r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.Day(4), r.Str(5), r.GetString(6), r.GetDecimal(7), r.Str(8));
+        r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.Day(4), r.Str(5), r.GetString(6), r.GetDecimal(7), r.GetDecimal(8),
+        r.GetDecimal(9), r.Str(10));
 
     private static string Terms(string terms, int? days) => terms switch
     {
