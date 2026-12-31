@@ -25,6 +25,8 @@ public sealed class GstTests(ApiFactory factory)
             page.GetProperty("samples").EnumerateArray().Select(s => $"{s.Text("gstType")}/{s.Text("billType")}"));
         Assert.Equal((1, 1), (Next(page, "number"), Next(page, "lowest")));
         Assert.Matches("^[A-Z][A-Z0-9]{1,3}-[0-9]{4}-00001$", page.GetProperty("nextBill").Text("text"));
+        var noNumber = await brand.Client.SendExpectingAsync(HttpMethod.Put, Settings, new { gstType = "registered" }, HttpStatusCode.BadRequest);
+        Assert.Equal(["GstNumber"], noNumber.GetProperty("errors").EnumerateObject().Select(e => e.Name));
 
         await IntegrationDatabase.ExecuteAsync("""
             update public.facilities set pickup_latitude = 17.4, pickup_longitude = 78.4, pickup_label = 'Here' where organization_id = @id

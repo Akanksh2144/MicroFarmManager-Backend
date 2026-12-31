@@ -124,17 +124,18 @@ public static class GstSettingsEndpoints
         {
             errors[nameof(request.GstType)] = ["Say whether your brand is registered for GST."];
         }
-        else if (request.GstType != GstTypes.Unregistered && number != now.GstNumber)
+        else if (request.GstType != GstTypes.Unregistered)
         {
             if (number is null)
             {
                 errors[nameof(request.GstNumber)] = ["Type your GST number."];
             }
-            else if (!Gstin.IsValid(number) || IndianStates.OfCode(Gstin.StateCode(number)) is null)
+            // One saved before the last letter was checked still counts, until someone changes it.
+            else if (number != now.GstNumber && (!Gstin.IsValid(number) || IndianStates.OfCode(Gstin.StateCode(number)) is null))
             {
                 errors[nameof(request.GstNumber)] = ["A GST number has 15 letters and numbers, like 27AAPFU0939F1ZV."];
             }
-            else if (!Gstin.HasRightLastLetter(number))
+            else if (number != now.GstNumber && !Gstin.HasRightLastLetter(number))
             {
                 errors[nameof(request.GstNumber)] = ["One letter or number is wrong. Check it against your GST certificate."];
             }
