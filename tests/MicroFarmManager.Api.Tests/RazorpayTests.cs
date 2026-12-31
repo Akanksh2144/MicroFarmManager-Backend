@@ -1,3 +1,4 @@
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -77,4 +78,82 @@ public sealed class RazorpayTests
     [Fact]
     public void AmountsRoundToPaise() =>
         Assert.Equal(12346L, RazorpayAmounts.ToMinor(123.455m));
+
+    private static readonly RazorpayCredentials Keys = new("rzp_test_key", "key_secret");
+
+    /// <summary>What Razorpay's documentation asks for: https://razorpay.com/docs/api/refunds/create-normal/</summary>
+    [Fact]
+    public async Task ARefundIsAskedForTheWayRazorpayDocumentsIt()
+    {
+        var (ours, order) = (Guid.NewGuid(), Guid.NewGuid());
+        var asked = new List<(string Call, string Key, string? Body)>();
+        var client = Client(HttpStatusCode.OK, $$"""
+            {
+              "id": "rfnd_FP8QHiV938haTz", "entity": "refund", "amount": 500100, "currency": "INR", "payment_id": "pay_29QQoUBi66xm2f",
+              "notes": { "order_id": "{{order}}" }, "receipt": "{{ours:N}}", "acquirer_data": { "arn": null }, "created_at": 1597078866,
+              "batch_id": null, "status": "processed", "speed_processed": "normal", "speed_requested": "normal"
+            }
+            """, asked);
+
+        // The second time is a retry, and has to be the same to the letter.
+        for (var i = 0; i < 2; i++)
+        {
+            var refund = await client.CreateRefundAsync(Keys, "pay_29QQoUBi66xm2f", 5001m, ours, order, CancellationToken.None);
+            Assert.Equal(("rfnd_FP8QHiV938haTz", "pay_29QQoUBi66xm2f", 5001m, "processed", ours), (refund.Id, refund.PaymentId, refund.Amount, refund.Status, refund.OurId));
+        }
+
+        Assert.Equal(asked[0], asked[1]);
+        Assert.Equal("POST https://api.razorpay.com/v1/payments/pay_29QQoUBi66xm2f/refund", asked[0].Call);
+        // At least 10 letters, numbers, hyphens or underscores.
+        Assert.Equal(ours.ToString("N"), asked[0].Key);
+        using var body = JsonDocument.Parse(asked[0].Body!);
+        Assert.Equal((500100, "normal", ours.ToString("N"), order.ToString()), (
+            body.RootElement.GetProperty("amount").GetInt64(), body.RootElement.GetProperty("speed").GetString(),
+            body.RootElement.GetProperty("receipt").GetString(), body.RootElement.GetProperty("notes").GetProperty("order_id").GetString()));
+    }
+
+    /// <summary>https://razorpay.com/docs/api/refunds/fetch-multiple-refund-payment/</summary>
+    [Fact]
+    public async Task RefundsOfAPaymentAreReadWithTheOnesMadeOnRazorpaysOwnSite()
+    {
+        var ours = Guid.NewGuid();
+        var asked = new List<(string Call, string Key, string? Body)>();
+        var refunds = await Client(HttpStatusCode.OK, $$"""
+            {
+              "entity": "collection", "count": 2,
+              "items": [
+                { "id": "rfnd_1", "entity": "refund", "amount": 300100, "payment_id": "pay_1", "notes": { "comment": "test" }, "receipt": null, "status": "processed" },
+                { "id": "rfnd_2", "entity": "refund", "amount": 100, "payment_id": "pay_1", "notes": [], "receipt": "{{ours:N}}", "status": "pending" }
+              ]
+            }
+            """, asked).GetPaymentRefundsAsync(Keys, "pay_1", CancellationToken.None);
+
+        // Without a count, Razorpay gives only the last 10.
+        Assert.Equal("GET https://api.razorpay.com/v1/payments/pay_1/refunds?count=100", Assert.Single(asked).Call);
+        Assert.Equal([(3001m, "processed", null), (1m, "pending", ours)], refunds.Select(r => (r.Amount, r.Status, r.OurId)));
+    }
+
+    [Fact]
+    public async Task ARefusedRefundSaysWhyInRazorpaysWords()
+    {
+        var refused = await Assert.ThrowsAsync<RazorpayApiException>(() => Client(HttpStatusCode.BadRequest, """
+            { "error": { "code": "BAD_REQUEST_ERROR", "description": "The payment has been fully refunded already", "source": "business" } }
+            """, []).CreateRefundAsync(Keys, "pay_1", 1m, Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None));
+        Assert.Equal((HttpStatusCode.BadRequest, "Razorpay: The payment has been fully refunded already"), (refused.Status!.Value, refused.Message));
+    }
+
+    private static RazorpayClient Client(HttpStatusCode status, string json, List<(string Call, string Key, string? Body)> asked) =>
+        new(new HttpClient(new Stub(status, json, asked)));
+
+    private sealed class Stub(HttpStatusCode status, string json, List<(string Call, string Key, string? Body)> asked) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            asked.Add((
+                $"{request.Method} {request.RequestUri}",
+                request.Headers.TryGetValues("X-Refund-Idempotency", out var keys) ? Assert.Single(keys) : "",
+                request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken)));
+            return new HttpResponseMessage(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+        }
+    }
 }
