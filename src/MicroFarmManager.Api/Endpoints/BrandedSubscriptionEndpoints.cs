@@ -566,7 +566,7 @@ public static class BrandedSubscriptionEndpoints
             {
                 return EndpointHelpers.Invalid(
                     "deliveryWeekdays",
-                    "Set delivery days on Storefront → Subscriptions before recording a purchase.");
+                    "Set delivery days on Online store → Subscriptions before recording a purchase.");
             }
 
             if (daysMode == "customer_picks")
@@ -748,7 +748,7 @@ public static class BrandedSubscriptionEndpoints
             {
                 return EndpointHelpers.Invalid(
                     "deliveryWeekdays",
-                    "Set delivery days on Storefront → Subscriptions before confirming.");
+                    "Set delivery days on Online store → Subscriptions before confirming.");
             }
 
             var firstDate = request.FirstDeliveryDate;
@@ -1100,7 +1100,7 @@ public static class BrandedSubscriptionEndpoints
         {
             return EndpointHelpers.Invalid(
                 "deliveryWeekdays",
-                "Set delivery days on Storefront → Subscriptions before confirming.");
+                "Set delivery days on Online store → Subscriptions before confirming.");
         }
 
         var firstDate = request.FirstDeliveryDate;
@@ -1198,7 +1198,7 @@ public static class BrandedSubscriptionEndpoints
     }
 
     /// <summary>
-    /// Delivery days from Storefront → Subscriptions defaults, with legacy branded_app_settings as fallback.
+    /// Delivery days from Online store → Subscriptions defaults, with legacy branded_app_settings as fallback.
     /// </summary>
     private static async Task<(string DaysMode, short[] Weekdays)> LoadSubscriptionDeliveryDaysAsync(
         NpgsqlConnection connection,
