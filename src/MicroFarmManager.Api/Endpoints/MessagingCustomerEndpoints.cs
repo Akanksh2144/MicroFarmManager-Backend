@@ -26,7 +26,7 @@ public static class MessagingCustomerEndpoints
 
         group.MapGet("/segments", ListSegments).RequirePermission("customers:view");
         group.MapGet("/", ListCustomers).RequirePermission("customers:view");
-        group.MapGet("/export.csv", ExportCsv).RequirePermission("customers:view");
+        group.MapGet("/export.csv", ExportCsv).RequirePermission("customers:export");
         group.MapGet("/{userId:guid}", GetCustomer).RequirePermission("customers:view");
         group.MapPatch("/{userId:guid}", PatchCustomer).RequirePermission("customers:edit", "organization:manage");
 

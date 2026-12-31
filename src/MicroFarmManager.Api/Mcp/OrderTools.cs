@@ -275,7 +275,14 @@ public sealed class OrderTools(McpFarm farm)
                    nullif(concat_ws(', ', c.delivery_address_line1, c.delivery_address_line2, c.delivery_city,
                                     c.delivery_state_province, c.delivery_postal_code), ''),
                    c.delivery_instructions, c.preferred_delivery_days, c.payment_terms::text, c.payment_terms_days,
-                   c.credit_limit, c.standard_discount_percent, c.tax_identifier, c.notes, c.is_active,
+                   c.credit_limit, c.standard_discount_percent, c.tax_identifier,
+                   coalesce(
+                       (select string_agg(n.created_at::date || ': ' || n.body, E'\n' order by n.created_at desc)
+                        from (select * from public.customer_notes
+                              where customer_id = c.id and organization_id = c.organization_id and removed_at is null
+                              order by created_at desc limit 20) n),
+                       c.notes),
+                   c.is_active,
                    lower(c.name) = lower(@name)
             from public.customers c
             where c.organization_id = @org

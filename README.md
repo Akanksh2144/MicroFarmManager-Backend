@@ -38,6 +38,11 @@ tests/
 - `POST /api/v1/customers`: Create customer with payment terms and delivery instructions.
 - `PATCH /api/v1/customers/{id}`: Partial update.
 - `DELETE /api/v1/customers/{id}`: Soft delete.
+- `GET /api/v1/customers/list`: A brand's customers with what each one bought and owes, groups, search by phone in any format, and paging.
+- `GET /api/v1/customers/{id}/page`: One customer with their numbers, unpaid orders, notes, history and offers answer.
+- `POST /api/v1/customers/{id}/notes`, `PATCH /api/v1/customers/{id}/notes/{noteId}`: Add a team note, or remove it and put it back.
+- `PUT /api/v1/customers/{id}/offers`: Record whether they agreed to get offers on WhatsApp, and how.
+- `GET|POST /api/v1/customers/downloads`: Rows for a customer file, with a record of who took it. Needs `customers:export`.
 
 ### 3. Sales Orders
 - `GET /api/v1/orders`: Search and filter orders by status, customer, date range.
