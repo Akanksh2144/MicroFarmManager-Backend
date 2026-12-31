@@ -633,6 +633,12 @@ public sealed record ProductSizeResponse(
 {
     /// <summary>The lowest price of the 30 days before its offer, or before today without one. Null when it had none.</summary>
     public decimal? LowestPrice30Days { get; init; }
+
+    /// <summary>The day the offer that runs today really began. Null without one.</summary>
+    public DateOnly? OfferBeganOn { get; init; }
+
+    /// <summary>What it cost each day, from 30 days before its offer, or before today without one. Only filled in for one product.</summary>
+    public IReadOnlyList<PriceStretch> PriceStretches { get; init; } = [];
     public int OpenOrders { get; init; }
     public int RepeatOrders { get; init; }
     public int UnitsInStock { get; init; }
@@ -645,6 +651,9 @@ public sealed record ProductSizeResponse(
     /// <summary>The day of the delivery that <c>UnitCost</c> came from. Null when someone typed it.</summary>
     public DateOnly? CostDeliveredOn { get; init; }
 }
+
+/// <summary>Days in a row with one price, both ends included. Days it wasn't for sale are in none.</summary>
+public sealed record PriceStretch(DateOnly From, DateOnly To, decimal Price);
 
 public sealed record ProductGroupResponse(
     Guid Id,

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -53,7 +54,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             publishShiso = true,
             optionNames = new[] { "Pack size" },
             images = new[] { new { publicUrl = "https://cdn.example/honey.jpg", storagePath = "honey.jpg" } },
-            sizes = new[] { "250 g", "500 g", "1 kg", "2 kg" }.Select(size => new { options = new[] { size }, unitPrice = 300m, mrp = 450m }),
+            sizes = new[] { "250 g", "500 g", "1 kg", "2 kg", "5 kg" }.Select(size => new { options = new[] { size }, unitPrice = 300m, mrp = 450m }),
         }, HttpStatusCode.Created);
         var ids = product.GetProperty("sizes").EnumerateArray().ToDictionary(s => s.GetProperty("options")[0].GetString()!, s => s.Id());
         async Task OfferAsync(string size, decimal offer, int startsInDays, params (int DaysAgo, decimal Price)[] before)
@@ -65,7 +66,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
                 """, ("id", ids[size]), ("offer", offer), ("starts", startsInDays));
             foreach (var (daysAgo, price) in before)
             {
-                // Older prices come first, so they need lower numbers than the ones already kept.
+                // Older prices come first, so they need lower numbers than the ones already kept. Give the newest first.
                 await IntegrationDatabase.ExecuteAsync("""
                     insert into public.product_price_history (id, organization_id, product_id, unit_price, changed_at)
                     overriding system value
@@ -81,6 +82,7 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         await OfferAsync("250 g", 270m, 0, (60, 300m));
         await OfferAsync("500 g", 300m, 0, (60, 300m));
         await OfferAsync("1 kg", 270m, 1, (60, 300m));
+        await OfferAsync("5 kg", 270m, 0, (10, 400m), (20, 250m), (60, 400m));
 
         using var client = shop.Client;
         var sizes = (await client.GetExpectingOkAsync($"/api/v1/app/{shop.Farm.OrganizationId}/shop?scope=shiso")).GetProperty("products")
@@ -96,9 +98,43 @@ public sealed class AppCheckoutTests(ApiFactory factory)
         Assert.Equal((400m, null), (sizes["1 kg"].GetProperty("price").GetDecimal(), Before(sizes["1 kg"])));
         Assert.Null(Before(sizes["2 kg"]));
 
+        // The normal price is the one to cross out, unless nobody paid it before the offer. The lowest always comes with it.
+        static decimal? Price(JsonElement size, string name) => size.GetProperty(name) is { ValueKind: JsonValueKind.Number } price ? price.GetDecimal() : null;
+        static (decimal?, decimal?) Shown(JsonElement size) => (Price(size, "priceCrossedOut"), Price(size, "lowestPriceBefore"));
+        Assert.Equal((400m, 250m), Shown(sizes["5 kg"]));
+        Assert.Null(Before(sizes["5 kg"]));
+        // At 400 for two days, after a month at 300. The lowest price beside it says so.
+        Assert.Equal((400m, 300m), Shown(sizes["250 g"]));
+        Assert.Equal((400m, 300m), Shown(sizes["500 g"]));
+        Assert.Equal((null, null), Shown(sizes["1 kg"]));
+        Assert.Equal((null, null), Shown(sizes["2 kg"]));
+
+        // The product's page has what each size cost day by day, and only this product's sizes.
+        var page = await client.GetExpectingOkAsync($"/api/v1/app/{shop.Farm.OrganizationId}/products/{product.Id()}?scope=shiso");
+        static string Days(JsonElement stretches)
+        {
+            var all = stretches.EnumerateArray().ToList();
+            var last = all.Count == 0 ? default : DateOnly.Parse(all[^1].Text("to"), CultureInfo.InvariantCulture);
+            int Ago(JsonElement stretch, string end) => last.DayNumber - DateOnly.Parse(stretch.Text(end), CultureInfo.InvariantCulture).DayNumber;
+            return string.Join(", ", all.Select(s => string.Create(CultureInfo.InvariantCulture, $"{Ago(s, "from")}-{Ago(s, "to")}: {s.GetProperty("price").GetDecimal():0}")));
+        }
+
+        // A day with two prices has the lower one.
+        Assert.Equal("30-21: 400, 20-10: 250, 9-1: 400, 0-0: 270", Days(page.GetProperty("sizePrices").GetProperty(ids["5 kg"].ToString())));
+        Assert.DoesNotContain(page.GetProperty("sizePrices").EnumerateObject(), size => !ids.ContainsValue(Guid.Parse(size.Name)));
+
         // The brand's own page works it out the same way.
-        var own = (await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/product-groups/{product.Id()}")).GetProperty("sizes").EnumerateArray();
+        var own = (await shop.Farm.Client.GetExpectingOkAsync($"/api/v1/product-groups/{product.Id()}")).GetProperty("sizes").EnumerateArray().ToList();
         Assert.Equal(300m, own.Single(s => s.Id() == ids["250 g"]).GetProperty("lowestPrice30Days").GetDecimal());
+        var five = own.Single(s => s.Id() == ids["5 kg"]);
+        Assert.Equal("30-21: 400, 20-10: 250, 9-1: 400, 0-0: 270", Days(five.GetProperty("priceStretches")));
+        Assert.Equal(five.GetProperty("priceStretches")[3].Text("from"), five.Text("offerBeganOn"));
+        Assert.Equal(JsonValueKind.Null, own.Single(s => s.Id() == ids["2 kg"]).GetProperty("offerBeganOn").ValueKind);
+
+        // Hidden, it isn't in the shop at all, and those days don't count as a price.
+        await IntegrationDatabase.ExecuteAsync("update public.product_groups set status = 'hidden' where id = @id", ("id", product.Id()));
+        Assert.False(await IntegrationDatabase.ScalarAsync<bool>(
+            "select was_on_sale from public.product_price_history where product_id = @id order by id desc limit 1", ids["5 kg"]));
     }
 
     [IntegrationFact]
