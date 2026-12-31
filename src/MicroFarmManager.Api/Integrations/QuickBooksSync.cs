@@ -407,6 +407,8 @@ public sealed class QuickBooksSync(
               and org.payments_sandbox = false
               and o.payment_status = 'paid'
               and o.total_amount > 0
+              -- Part of it went back, so the total isn't what came in.
+              and o.refunded_amount = 0
               and not exists (
                   select 1 from public.payments p
                   where p.organization_id = o.organization_id and p.reference_number = o.order_number and p.status = 'succeeded'

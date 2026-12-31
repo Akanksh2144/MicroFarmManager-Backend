@@ -19,6 +19,9 @@ internal static class PostgresProblems
     // Raised by the stock functions, with a message written for people.
     private const string StockRulePrefix = "ST";
 
+    // Raised by the refund functions, the same way.
+    private const string RefundRulePrefix = "RF";
+
     public const int MaxAuthoredMessageLength = 300;
 
     public const string ForeignKeyMessage = "Referenced record not found or belongs to another organization.";
@@ -107,12 +110,13 @@ internal static class PostgresProblems
                     title: "Busy, please retry",
                     detail: "Someone else was changing the same records. Nothing was saved; try again.",
                     statusCode: StatusCodes.Status409Conflict),
-            var state when state.StartsWith(StockRulePrefix, StringComparison.Ordinal) =>
+            var state when state.StartsWith(StockRulePrefix, StringComparison.Ordinal)
+                || state.StartsWith(RefundRulePrefix, StringComparison.Ordinal) =>
                 Results.Problem(
                     title: "Not saved",
                     detail: AuthoredMessage(postgres.MessageText),
                     statusCode: StatusCodes.Status409Conflict,
-                    extensions: new Dictionary<string, object?> { ["code"] = StockRuleCode(state) }),
+                    extensions: new Dictionary<string, object?> { ["code"] = RuleCode(state) }),
             PlanLimitReached => Problem("Plan limit reached", AuthoredMessage(postgres.MessageText), StatusCodes.Status402PaymentRequired),
             _ => null!,
         };
@@ -125,13 +129,17 @@ internal static class PostgresProblems
         return result is not null;
     }
 
-    private static string StockRuleCode(string sqlState) => sqlState switch
+    private static string RuleCode(string sqlState) => sqlState switch
     {
         "ST001" => "already_undone",
         "ST002" => "already_sold",
         "ST003" => "not_that_many",
         "ST004" => "not_counted",
         "ST006" => "counts_stock",
+        "RF001" => "refund_too_much",
+        "RF002" => "past_best_before",
+        "RF003" => "refund_not_possible",
+        "RF004" => "already_gone_back",
         _ => "cannot_undo",
     };
 

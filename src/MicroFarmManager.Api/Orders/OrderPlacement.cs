@@ -70,6 +70,9 @@ internal sealed record NewOrder
 
     public required OrderPaymentStatus PaymentStatus { get; init; }
 
+    /// <summary>What an online store had already given back. The order is worth that much less.</summary>
+    public decimal Refunded { get; init; }
+
     public string? PaymentMethod { get; init; }
 
     public required DateOnly OrderDate { get; init; }
@@ -297,7 +300,7 @@ internal static class OrderPlacement
                         id, organization_id, facility_id, customer_id, customer_location_id, order_number,
                         status, payment_status, payment_method, channel,
                         order_date, target_delivery_date, delivery_route_code, currency,
-                        subtotal_amount, discount_amount, tax_amount, total_amount,
+                        subtotal_amount, discount_amount, tax_amount, total_amount, refunded_amount, reduced_amount,
                         delivery_recipient_name, delivery_phone, delivery_email,
                         delivery_address_line1, delivery_address_line2, delivery_city, delivery_state_province, delivery_postal_code,
                         delivery_country, delivery_instructions, delivery_latitude, delivery_longitude, delivery_geocoded_address,
@@ -306,7 +309,7 @@ internal static class OrderPlacement
                         @id, @org_id, @facility_id, @customer_id, @location_id, coalesce(@number, public.next_order_number(@org_id, @prefix)),
                         @status, @payment_status, @method, @channel,
                         @order_date, @delivery_date, @route, @currency,
-                        @subtotal, @discount, @tax, @total,
+                        @subtotal, @discount, @tax, @total, @refunded, @refunded,
                         @recipient, @phone, @email,
                         @line1, @line2, @city, @state, @postal,
                         @country, @instructions, @lat, @lng, @geocoded,
@@ -332,6 +335,7 @@ internal static class OrderPlacement
                 insert.Parameters.AddWithValue("discount", header.Discount);
                 insert.Parameters.AddWithValue("tax", header.Tax);
                 insert.Parameters.AddWithValue("total", header.Total);
+                insert.Parameters.AddWithValue("refunded", order.Refunded);
                 insert.Parameters.AddWithValue("recipient", address.Recipient);
                 insert.Parameters.AddTyped("phone", NpgsqlDbType.Varchar, address.Phone);
                 insert.Parameters.AddTyped("email", NpgsqlDbType.Varchar, address.Email);

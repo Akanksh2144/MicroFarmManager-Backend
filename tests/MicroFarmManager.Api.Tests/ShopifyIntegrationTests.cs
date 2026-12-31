@@ -108,6 +108,24 @@ public sealed class ShopifyOrderTests
     }
 
     [Fact]
+    public void APartRefundKeepsTheOrderPaidAndSaysHowMuchWentBack()
+    {
+        // Two went through. One failed, one is still on its way, and one is only the payment itself.
+        var part = ShopifyOrder.Parse(Json("""
+            { "id": 1, "total_price": "500.00", "financial_status": "partially_refunded", "line_items": [], "refunds": [
+                { "transactions": [ { "kind": "refund", "status": "success", "amount": "50.00" }, { "kind": "refund", "status": "failure", "amount": "10.00" } ] },
+                { "transactions": [ { "kind": "refund", "status": "success", "amount": "25.50" }, { "kind": "refund", "status": "pending", "amount": "5.00" }, { "kind": "sale", "status": "success", "amount": "500.00" } ] },
+                { "transactions": [] } ] }
+            """));
+        Assert.Equal(OrderPaymentStatus.Paid, part.PaymentStatus);
+        Assert.Equal(75.50m, part.Refunded);
+
+        var all = ShopifyOrder.Parse(Json("""{ "id": 2, "financial_status": "refunded", "line_items": [] }"""));
+        Assert.Equal(OrderPaymentStatus.Refunded, all.PaymentStatus);
+        Assert.Equal(0m, all.Refunded);
+    }
+
+    [Fact]
     public void DeliveryIsWhatTheShopperPaidForItWithItsTax()
     {
         // 50 less 10 off, with 18% on top, and a second parcel that was free after an offer on the basket.

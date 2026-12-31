@@ -103,6 +103,9 @@ public static class MemberAccess
         new(DispatchArea, "Assign deliveries", "Give delivery stops to drivers",
             [],
             ["deliveries:view", "deliveries:assign"]),
+        new(RefundsArea, "Refund orders", "Give customers their money back",
+            [],
+            ["orders:view", "orders:refund"]),
     ];
 
     /// <summary>The area shown as the "Can manage team" toggle: off or edit only.</summary>
@@ -110,6 +113,9 @@ public static class MemberAccess
 
     /// <summary>The area shown as the "Can assign deliveries" toggle: off or edit only.</summary>
     public const string DispatchArea = "dispatch";
+
+    /// <summary>The area shown as the "Can refund orders" toggle: off or edit only.</summary>
+    public const string RefundsArea = "refunds";
 
     /// <summary>Each area at the highest level <paramref name="permissions"/> fully covers.</summary>
     public static Dictionary<string, string> LevelsOf(IReadOnlySet<string> permissions) =>

@@ -318,6 +318,10 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         var stockChangeId = await IntegrationDatabase.ScalarAsync<Guid>(
             "insert into public.stock_changes (organization_id, kind) values (@org_id, 'counted') returning id",
             ("org_id", farm.OrganizationId));
+        // Nothing is paid on this order, so its refund comes from the database too.
+        var refundId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "insert into public.order_refunds (organization_id, sales_order_id, amount, reduced_by) values (@org_id, @order_id, 10, 10) returning id",
+            ("org_id", farm.OrganizationId), ("order_id", orderId));
 
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
@@ -355,6 +359,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["purchaseId"] = subscriptionPurchaseId,
             ["sizeId"] = catalogSizeId,
             ["cardId"] = catalogCardId,
+            ["refundId"] = refundId,
         };
 
         var segments = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)

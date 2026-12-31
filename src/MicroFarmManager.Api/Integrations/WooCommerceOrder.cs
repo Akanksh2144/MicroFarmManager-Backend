@@ -59,6 +59,8 @@ public static class WooCommerceOrder
             Fees = Each(order, "fee_lines").Select(line => ReadCharge(line, "name", "Fee")).ToList(),
             CashOnDelivery = Text(order, "payment_method") is "cod",
             Total = OptionalDecimal(order, "total"),
+            // WooCommerce writes a refund as a total below zero.
+            Refunded = Each(order, "refunds").Sum(refund => Math.Abs(Decimal(refund, "total"))),
         };
     }
 

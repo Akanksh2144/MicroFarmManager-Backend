@@ -1513,7 +1513,7 @@ public static partial class AppCheckoutEndpoints
     {
         decimal due;
         await using (var dueCmd = EndpointHelpers.Sql(conn, tx, $"""
-            select so.total_amount - {OrderPayments.PaidSql("so")}
+            select {OrderPayments.DueSql("so")}
             from public.sales_orders so
             where so.id = @id and so.organization_id = @org_id
             """))

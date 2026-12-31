@@ -18,7 +18,8 @@ public static partial class OrderEndpoints
         IReadOnlyDictionary<Guid, string> Photos,
         IReadOnlyList<DeliveryProofResponse> Proofs,
         IReadOnlyList<OrderEventResponse> History,
-        OrderItemsChange ItemsChange);
+        OrderItemsChange ItemsChange,
+        OrderRefundAccess Refund);
 
     private static async Task<OrderExtras> LoadExtrasAsync(
         NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
@@ -30,7 +31,8 @@ public static partial class OrderEndpoints
                     from auth.users u
                     left join public.organization_memberships m on m.user_id = u.id and m.organization_id = so.organization_id
                     where u.id = so.assigned_driver_user_id),
-                   {ItemsLockedSql}, {ItemsVersionSql}, coupon.code, coupon.percent, coupon.amount, coupon.max_discount, coupon.min_amount
+                   {ItemsLockedSql}, {ItemsVersionSql}, coupon.code, coupon.percent, coupon.amount, coupon.max_discount, coupon.min_amount,
+                   {RefundLockedSql}
             from public.sales_orders so
             {OrderChannels.ImportJoin}
             {OrderCouponJoin}
@@ -70,7 +72,8 @@ public static partial class OrderEndpoints
             new Dictionary<Guid, string>(),
             [],
             [],
-            new OrderItemsChange(false, Text(reader, 6), reader.GetString(7), ReadCoupon(reader, 8)));
+            new OrderItemsChange(false, Text(reader, 6), reader.GetString(7), ReadCoupon(reader, 8)),
+            new OrderRefundAccess(false, Text(reader, 13)));
 
         var photos = new Dictionary<Guid, string>();
         await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
@@ -110,7 +113,9 @@ public static partial class OrderEndpoints
     private static string? Text(NpgsqlDataReader reader, int at) => reader.IsDBNull(at) ? null : reader.GetString(at);
 
     /// <summary>What this person may do with a brand's order now, so the page only shows buttons that work.</summary>
-    private static OrderActions ActionsFor(SalesOrderRecord order, OrderExtras extras, bool canEdit, bool canFulfill)
+    /// <param name="hasRefundedItems">Refunded after it was sent, so it can't be packed again.</param>
+    private static OrderActions ActionsFor(
+        SalesOrderRecord order, OrderExtras extras, bool canEdit, bool canFulfill, bool hasRefundedItems)
     {
         var step = extras.Step;
         var open = order.Status is not (SalesOrderStatus.Delivered or SalesOrderStatus.Cancelled);
@@ -126,6 +131,11 @@ public static partial class OrderEndpoints
         var back = canFulfill && !isBox && step != OrderSteps.Plan
             ? StepBefore(order.Status, extras.History.FirstOrDefault(e => e is { Kind: "moved", ToStatus: "delivered" })?.FromStatus)
             : null;
+        if (hasRefundedItems && back is not SalesOrderStatus.OutForDelivery)
+        {
+            back = null;
+        }
+
         return new OrderActions(
             NextStatus: next is { } to ? PgEnum.Label(to) : null,
             BackStatus: back is { } earlier ? PgEnum.Label(earlier) : null,
@@ -140,11 +150,21 @@ public static partial class OrderEndpoints
 /// <param name="CanEdit">May change the address, the date, the notes and the courier.</param>
 public sealed record OrderActions(string? NextStatus, string? BackStatus, bool CanCancel, bool CanEdit);
 
-/// <param name="Kind">placed, moved, cancelled, came_back, paid or changed.</param>
+/// <param name="CanRefund">This person may give money back on it now.</param>
+/// <param name="Locked">
+/// Why nobody can refund it here: shop, spreadsheet, subscription, step, link or invoice. Null when it's open.
+/// </param>
+public sealed record OrderRefundAccess(bool CanRefund, string? Locked);
+
+/// <param name="Kind">
+/// placed, moved, cancelled, came_back, paid, changed, refunded, refund_failed, refund_taken_back or returned.
+/// </param>
 /// <param name="Detail">
 /// The rest: <c>reason</c> or <c>not_paid_in_time</c> for cancelled, <c>courier</c> and <c>tracking_number</c> when sent,
 /// <c>amount</c>, <c>currency</c>, <c>method</c>, <c>gateway</c> and <c>test</c> for paid, <c>fields</c> and dates for changed,
-/// with <c>items</c>, <c>from_total</c>, <c>to_total</c> and <c>coupon_off</c> when what's on it changed.
+/// with <c>items</c>, <c>from_total</c>, <c>to_total</c> and <c>coupon_off</c> when what's on it changed. For a refund,
+/// <c>refund_id</c>, <c>amount</c>, <c>currency</c>, <c>reduced_by</c>, <c>reason</c>, <c>items</c>, <c>by_hand</c>, <c>test</c>,
+/// <c>again</c> for another try, <c>source</c> when it was made in Razorpay, and <c>error</c> when it failed.
 /// </param>
 /// <param name="By">The staff member who did it; null when the customer, an import or the system did.</param>
 public sealed record OrderEventResponse(

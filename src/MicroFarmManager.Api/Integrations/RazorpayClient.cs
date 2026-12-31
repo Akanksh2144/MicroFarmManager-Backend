@@ -45,6 +45,14 @@ public sealed record RazorpayOrder(
     public bool IsOurCheckout => OurOrderId is { } id && Receipt == id.ToString("N");
 }
 
+/// <param name="Receipt">What we wrote on it: the id of our own record, without hyphens. Null when it was made in Razorpay itself.</param>
+/// <param name="Status">pending, processed or failed.</param>
+public sealed record RazorpayRefund(string Id, string PaymentId, decimal Amount, string Status, string? Receipt)
+{
+    /// <summary>Our own record of it, when we made it.</summary>
+    public Guid? OurId => Guid.TryParseExact(Receipt, "N", out var id) ? id : null;
+}
+
 public sealed record RazorpayLinkRequest(
     decimal Amount,
     string Currency,
@@ -86,6 +94,18 @@ public interface IRazorpayClient
     Task<RazorpayOrder> GetOrderAsync(RazorpayCredentials credentials, string orderId, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<RazorpayPayment>> GetOrderPaymentsAsync(RazorpayCredentials credentials, string orderId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Sends money back at Razorpay's normal speed, which is free. Asking again with the same <paramref name="ourId"/>,
+    /// payment and amount gives the same refund, never a second one.
+    /// </summary>
+    Task<RazorpayRefund> CreateRefundAsync(
+        RazorpayCredentials credentials, string paymentId, decimal amount, Guid ourId, Guid orderId, CancellationToken cancellationToken);
+
+    Task<RazorpayRefund> GetRefundAsync(RazorpayCredentials credentials, string refundId, CancellationToken cancellationToken);
+
+    /// <summary>The newest refunds of a payment, at most 100.</summary>
+    Task<IReadOnlyList<RazorpayRefund>> GetPaymentRefundsAsync(RazorpayCredentials credentials, string paymentId, CancellationToken cancellationToken);
 }
 
 public sealed class RazorpayClient(HttpClient http) : IRazorpayClient
@@ -185,12 +205,45 @@ public sealed class RazorpayClient(HttpClient http) : IRazorpayClient
             : [];
     }
 
+    public async Task<RazorpayRefund> CreateRefundAsync(
+        RazorpayCredentials credentials, string paymentId, decimal amount, Guid ourId, Guid orderId, CancellationToken cancellationToken)
+    {
+        // The same words every time: Razorpay refuses a known key that comes with a different body.
+        var body = new Dictionary<string, object?>
+        {
+            ["amount"] = RazorpayAmounts.ToMinor(amount),
+            ["speed"] = "normal",
+            ["receipt"] = ourId.ToString("N"),
+            ["notes"] = new Dictionary<string, string> { ["order_id"] = orderId.ToString() },
+        };
+        using var document = await SendAsync(
+            credentials, HttpMethod.Post, $"payments/{Uri.EscapeDataString(paymentId)}/refund", body, cancellationToken, refundKey: ourId.ToString("N"));
+        return RazorpayJson.ParseRefund(document.RootElement);
+    }
+
+    public async Task<RazorpayRefund> GetRefundAsync(RazorpayCredentials credentials, string refundId, CancellationToken cancellationToken)
+    {
+        using var document = await SendAsync(credentials, HttpMethod.Get, $"refunds/{Uri.EscapeDataString(refundId)}", null, cancellationToken);
+        return RazorpayJson.ParseRefund(document.RootElement);
+    }
+
+    public async Task<IReadOnlyList<RazorpayRefund>> GetPaymentRefundsAsync(
+        RazorpayCredentials credentials, string paymentId, CancellationToken cancellationToken)
+    {
+        using var document = await SendAsync(
+            credentials, HttpMethod.Get, $"payments/{Uri.EscapeDataString(paymentId)}/refunds?count=100", null, cancellationToken);
+        return document.RootElement.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array
+            ? [.. items.EnumerateArray().Select(RazorpayJson.ParseRefund)]
+            : [];
+    }
+
     private async Task<JsonDocument> SendAsync(
         RazorpayCredentials credentials,
         HttpMethod method,
         string path,
         object? body,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? refundKey = null)
     {
         using var request = new HttpRequestMessage(method, new Uri(BaseUri, path));
         request.Headers.Authorization = new AuthenticationHeaderValue(
@@ -198,6 +251,11 @@ public sealed class RazorpayClient(HttpClient http) : IRazorpayClient
         if (body is not null)
         {
             request.Content = JsonContent.Create(body);
+        }
+
+        if (refundKey is not null)
+        {
+            request.Headers.Add("X-Refund-Idempotency", refundKey);
         }
 
         HttpResponseMessage response;
@@ -314,6 +372,13 @@ public static class RazorpayJson
         Text(order, "status") ?? "created",
         Text(order, "receipt"),
         OurOrderId(order));
+
+    public static RazorpayRefund ParseRefund(JsonElement refund) => new(
+        Text(refund, "id") ?? throw new JsonException("Refund has no id."),
+        Text(refund, "payment_id") ?? throw new JsonException("Refund has no payment."),
+        RazorpayAmounts.FromMinor(Long(refund, "amount")),
+        Text(refund, "status") ?? "pending",
+        Text(refund, "receipt"));
 
     /// <summary>The <c>order_id</c> we write in an order's or a link's notes. Razorpay sends an empty list when there are none.</summary>
     public static Guid? OurOrderId(JsonElement entity) =>

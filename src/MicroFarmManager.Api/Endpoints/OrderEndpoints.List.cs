@@ -176,13 +176,14 @@ public static partial class OrderEndpoints
                        btrim(so.currency), so.total_amount, lines.units, lines.lines, so.target_delivery_date,
                        m.step in ('{OrderSteps.ToConfirm}', '{OrderSteps.ToPack}', '{OrderSteps.Packed}', '{OrderSteps.Sent}')
                            and so.target_delivery_date < private.brand_today(@org_id),
-                       so.pay_by, m.never_paid, case when m.step in ('{OrderSteps.ToPack}', '{OrderSteps.Packed}') then lines.short else 0 end
+                       so.pay_by, m.never_paid, case when m.step in ('{OrderSteps.ToPack}', '{OrderSteps.Packed}') then lines.short else 0 end,
+                       so.refunded_amount, so.reduced_amount
                 from matched m
                 join public.sales_orders so on so.id = m.id
                 join public.customers c on c.id = so.customer_id and c.organization_id = so.organization_id
                 {OrderChannels.ImportJoin}
                 cross join lateral (
-                    select coalesce(sum(l.quantity_ordered), 0)::int as units, count(*)::int as lines,
+                    select coalesce(sum(l.quantity_ordered - l.refunded_quantity), 0)::int as units, count(*)::int as lines,
                            coalesce(sum(l.quantity_ordered - l.quantity_allocated)
                                filter (where p.counts_stock and l.quantity_allocated < l.quantity_ordered), 0)::int as short
                     from public.sales_order_lines l
@@ -244,7 +245,9 @@ public static partial class OrderEndpoints
                 reader.GetBoolean(25),
                 reader.IsDBNull(26) ? null : reader.GetFieldValue<DateTimeOffset>(26),
                 reader.GetBoolean(27),
-                reader.GetInt32(28)));
+                reader.GetInt32(28),
+                reader.GetDecimal(29),
+                reader.GetDecimal(30)));
         }
 
         return Results.Ok(new OrderListResponse(items, total, counts, hasSubscriptions));
@@ -335,6 +338,8 @@ public sealed record OrderListResponse(IReadOnlyList<OrderListItem> Items, int T
 /// <param name="PayBy">When an unpaid app order cancels itself.</param>
 /// <param name="NeverPaid">It was cancelled because nobody paid for it in time.</param>
 /// <param name="UnitsShort">Items it still waits for, of the sizes the brand counts.</param>
+/// <param name="RefundedAmount">Money given back, with what is on its way.</param>
+/// <param name="ReducedAmount">How much less it's worth than <paramref name="TotalAmount"/>.</param>
 public sealed record OrderListItem(
     Guid Id,
     string OrderNumber,
@@ -355,4 +360,6 @@ public sealed record OrderListItem(
     bool Late,
     DateTimeOffset? PayBy,
     bool NeverPaid,
-    int UnitsShort);
+    int UnitsShort,
+    decimal RefundedAmount,
+    decimal ReducedAmount);

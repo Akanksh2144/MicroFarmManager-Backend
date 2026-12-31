@@ -60,6 +60,9 @@ public sealed record StorefrontOrder(
     /// <summary>What the store says the whole order costs. Null when it doesn't say.</summary>
     public decimal? Total { get; init; }
 
+    /// <summary>What the store had given back when the order came in.</summary>
+    public decimal Refunded { get; init; }
+
     /// <summary>The SKU in product code form when it is one, else <paramref name="fallbackKey"/>, else the title.</summary>
     public static string LineKey(string? sku, string? fallbackKey, string title)
     {
