@@ -15,6 +15,7 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     private readonly ConcurrentDictionary<string, TimeSpan> _orderDelays = new();
     private readonly ConcurrentDictionary<string, string> _receipts = new();
     private readonly ConcurrentDictionary<string, bool> _unreachable = new();
+    private readonly ConcurrentDictionary<string, Func<Task>> _duringLinks = new();
     private int _failCreates;
 
     private static string NewId() => Guid.NewGuid().ToString("N")[..14];
@@ -23,6 +24,13 @@ public sealed class FakeRazorpayClient : IRazorpayClient
 
     /// <summary>Razorpay takes this long to create orders for the key, so overlapping requests reach it together.</summary>
     public void SlowOrders(string keyId, TimeSpan delay) => _orderDelays[keyId] = delay;
+
+    /// <summary>Something else happens while Razorpay is making this key's next link.</summary>
+    public void DuringNextLink(string keyId, Func<Task> happens) => _duringLinks[keyId] = happens;
+
+    /// <summary>Every link made for one of our orders, whatever became of it.</summary>
+    public IEnumerable<RazorpayPaymentLink> LinksFor(Guid orderId) =>
+        _linkRequests.Where(r => r.Value.Notes["order_id"] == orderId.ToString()).Select(r => _links[r.Key]);
 
     public RazorpayLinkRequest LinkRequest(string linkId) => _linkRequests[linkId];
 
@@ -84,14 +92,19 @@ public sealed class FakeRazorpayClient : IRazorpayClient
             ? Task.CompletedTask
             : throw new RazorpayApiException("Razorpay did not accept the Key ID and Key Secret.");
 
-    public Task<RazorpayPaymentLink> CreatePaymentLinkAsync(RazorpayCredentials credentials, RazorpayLinkRequest request, CancellationToken cancellationToken)
+    public async Task<RazorpayPaymentLink> CreatePaymentLinkAsync(RazorpayCredentials credentials, RazorpayLinkRequest request, CancellationToken cancellationToken)
     {
         Verify(credentials);
+        if (_duringLinks.TryRemove(credentials.KeyId, out var happens))
+        {
+            await happens();
+        }
+
         var id = $"plink_{NewId()}";
         var link = new RazorpayPaymentLink(id, $"https://rzp.io/i/{id}", "created", request.Amount, 0, request.Currency, request.ExpiresAt, []);
         _links[id] = link;
         _linkRequests[id] = request;
-        return Task.FromResult(link);
+        return link;
     }
 
     public Task<RazorpayPaymentLink> GetPaymentLinkAsync(RazorpayCredentials credentials, string linkId, CancellationToken cancellationToken)

@@ -17,7 +17,8 @@ public static partial class OrderEndpoints
         string? DriverName,
         IReadOnlyDictionary<Guid, string> Photos,
         IReadOnlyList<DeliveryProofResponse> Proofs,
-        IReadOnlyList<OrderEventResponse> History);
+        IReadOnlyList<OrderEventResponse> History,
+        OrderItemsChange ItemsChange);
 
     private static async Task<OrderExtras> LoadExtrasAsync(
         NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
@@ -28,9 +29,11 @@ public static partial class OrderEndpoints
                    (select coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1))
                     from auth.users u
                     left join public.organization_memberships m on m.user_id = u.id and m.organization_id = so.organization_id
-                    where u.id = so.assigned_driver_user_id)
+                    where u.id = so.assigned_driver_user_id),
+                   {ItemsLockedSql}, {ItemsVersionSql}, coupon.code, coupon.percent, coupon.amount, coupon.max_discount, coupon.min_amount
             from public.sales_orders so
             {OrderChannels.ImportJoin}
+            {OrderCouponJoin}
             where so.id = @id and so.organization_id = @org_id;
 
             select distinct on (p.id) p.id, i.public_url
@@ -66,7 +69,8 @@ public static partial class OrderEndpoints
             Text(reader, 5),
             new Dictionary<Guid, string>(),
             [],
-            []);
+            [],
+            new OrderItemsChange(false, Text(reader, 6), reader.GetString(7), ReadCoupon(reader, 8)));
 
         var photos = new Dictionary<Guid, string>();
         await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
@@ -139,7 +143,8 @@ public sealed record OrderActions(string? NextStatus, string? BackStatus, bool C
 /// <param name="Kind">placed, moved, cancelled, came_back, paid or changed.</param>
 /// <param name="Detail">
 /// The rest: <c>reason</c> or <c>not_paid_in_time</c> for cancelled, <c>courier</c> and <c>tracking_number</c> when sent,
-/// <c>amount</c>, <c>currency</c>, <c>method</c>, <c>gateway</c> and <c>test</c> for paid, <c>fields</c> and dates for changed.
+/// <c>amount</c>, <c>currency</c>, <c>method</c>, <c>gateway</c> and <c>test</c> for paid, <c>fields</c> and dates for changed,
+/// with <c>items</c>, <c>from_total</c>, <c>to_total</c> and <c>coupon_off</c> when what's on it changed.
 /// </param>
 /// <param name="By">The staff member who did it; null when the customer, an import or the system did.</param>
 public sealed record OrderEventResponse(

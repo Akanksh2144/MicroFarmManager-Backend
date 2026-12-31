@@ -131,26 +131,26 @@ internal static class StorefrontCouponPricing
             return (EndpointHelpers.Invalid("couponCode", "min_amount"), null, 0m);
         }
 
-        var discount = coupon.Percent is { } percent
-            ? OrderAmounts.Money(productGross * percent / 100m)
-            : OrderAmounts.Money(coupon.Amount!.Value);
-        if (coupon.MaxDiscount is { } cap && discount > cap)
-        {
-            discount = OrderAmounts.Money(cap);
-        }
-
-        if (discount > productGross)
-        {
-            discount = productGross;
-        }
-
+        var (discount, percentOff) = Worth(coupon.Percent, coupon.Amount, coupon.MaxDiscount, productGross);
         if (discount <= 0m)
         {
             return (EndpointHelpers.Invalid("couponCode", "not_found"), null, 0m);
         }
 
-        var percentOff = OrderAmounts.Money(discount / productGross * 100m);
         return (null, new AppliedCoupon(coupon.Id, coupon.Code, discount), percentOff);
+    }
+
+    /// <summary>What a coupon takes off items that add up to <paramref name="gross"/>, in money and as the percent each line gets.</summary>
+    internal static (decimal Discount, decimal Percent) Worth(int? percent, decimal? amount, decimal? maxDiscount, decimal gross)
+    {
+        if (gross <= 0m)
+        {
+            return (0m, 0m);
+        }
+
+        var discount = OrderAmounts.Money(percent is { } off ? gross * off / 100m : amount ?? 0m);
+        discount = Math.Min(Math.Min(discount, OrderAmounts.Money(maxDiscount ?? discount)), gross);
+        return (discount, OrderAmounts.Money(discount / gross * 100m));
     }
 
     /// <summary>
