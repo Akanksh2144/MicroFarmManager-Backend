@@ -809,4 +809,200 @@ public sealed class ProductGroupTests(ApiFactory factory)
         }, HttpStatusCode.Created);
         Assert.Equal(280m, order.GetProperty("totalAmount").GetDecimal());
     }
+
+    private static string Day(int fromNow) => DateOnly.FromDateTime(DateTime.UtcNow.AddDays(fromNow)).ToString("yyyy-MM-dd");
+
+    private static object Offer(JsonElement size, decimal? salePrice, string? starts = null, string? ends = null, decimal? seen = null) => new
+    {
+        id = size.Id(),
+        salePrice,
+        saleStartsOn = starts,
+        saleEndsOn = ends,
+        priceSeen = salePrice is null ? (decimal?)null : seen ?? size.GetProperty("unitPrice").GetDecimal(),
+    };
+
+    private static Task<JsonElement> ChangeOffersAsync(HttpClient client, params object[] offers) =>
+        client.PostExpectingAsync($"{Path}/changes", new { changes = new[] { new { offers } } }, HttpStatusCode.OK);
+
+    /// <summary>Every size's offer as saved, so an undo can be compared to the letter.</summary>
+    private static Task<string> OffersAsync(TestFarm brand) => IntegrationDatabase.ScalarAsync<string>("""
+        select string_agg(concat_ws(' ', name, coalesce(sale_price::text, '-'), coalesce(sale_starts_on::text, '-'), coalesce(sale_ends_on::text, '-')), E'\n' order by name, id)
+        from public.products where organization_id = @id
+        """, brand.OrganizationId);
+
+    [IntegrationFact]
+    public async Task ManySizesGoOnOfferTogetherAndUndoPutsThemBack()
+    {
+        var brand = await factory.CreateFarmAsync("offers");
+        var honey = await HoneyAsync(brand);
+        var ghee = await HoneyAsync(brand, "Ghee", Size("500 g", 650m));
+        var before = await OffersAsync(brand);
+
+        var changed = await ChangeOffersAsync(
+            brand.Client,
+            Offer(SizeOf(honey, "250 g"), 269m, Day(2), Day(9)),
+            Offer(SizeOf(honey, "500 g"), 494m, Day(2), Day(9)),
+            Offer(SizeOf(ghee, "500 g"), 585.004m));
+        Assert.Equal((2, 3), (changed.GetProperty("changed").GetInt32(), changed.GetProperty("offers").GetInt32()));
+        Assert.Empty(changed.GetProperty("skipped").EnumerateArray());
+
+        var now = await brand.Client.GetExpectingOkAsync($"{Path}/{honey.Id()}");
+        Assert.Equal((Day(2), Day(9)), (SizeOf(now, "250 g").Text("saleStartsOn"), SizeOf(now, "250 g").Text("saleEndsOn")));
+        Assert.Equal(299m, SizeOf(now, "250 g").GetProperty("priceToday").GetDecimal());
+        Assert.Equal(JsonValueKind.Null, SizeOf(now, "1 kg").GetProperty("salePrice").ValueKind);
+        // With no start it begins today, like an offer set on the product's own page.
+        var onNow = SizeOf(await brand.Client.GetExpectingOkAsync($"{Path}/{ghee.Id()}"), "500 g");
+        Assert.Equal(585m, onNow.GetProperty("priceToday").GetDecimal());
+        Assert.NotEqual(JsonValueKind.Null, onNow.GetProperty("saleStartsOn").ValueKind);
+        // Someone with the product open is told it changed, instead of saving over the offer.
+        Assert.NotEqual(honey.Text("version"), now.Text("version"));
+
+        var on = await OffersAsync(brand);
+        var ended = await ChangeOffersAsync(brand.Client, Offer(SizeOf(honey, "250 g"), null), Offer(SizeOf(honey, "500 g"), null), Offer(SizeOf(honey, "1 kg"), null));
+        // The third had no offer to end.
+        Assert.Equal((1, 2), (ended.GetProperty("changed").GetInt32(), ended.GetProperty("offers").GetInt32()));
+        await brand.Client.PostExpectingAsync($"{Path}/changes", new { changes = ended.GetProperty("undo") }, HttpStatusCode.OK);
+        Assert.Equal(on, await OffersAsync(brand));
+
+        await brand.Client.PostExpectingAsync($"{Path}/changes", new { changes = changed.GetProperty("undo") }, HttpStatusCode.OK);
+        Assert.Equal(before, await OffersAsync(brand));
+    }
+
+    [IntegrationFact]
+    public async Task AnOfferIsLeftOffWhatItNoLongerFits()
+    {
+        var brand = await factory.CreateFarmAsync("offers-skip");
+        var honey = await HoneyAsync(brand);
+        var ghee = await HoneyAsync(brand, "Ghee", Size("250 g", 350m), Size("500 g", 650m));
+
+        // Someone changed the price while the offer was being worked out. The rest is still saved.
+        var moved = await ChangeOffersAsync(brand.Client, Offer(SizeOf(honey, "250 g"), 249m, seen: 279m), Offer(SizeOf(honey, "500 g"), 494m), Offer(SizeOf(ghee, "500 g"), 650m));
+        Assert.Equal(1, moved.GetProperty("offers").GetInt32());
+        Assert.Equal(["Forest honey, 250 g", "Ghee, 500 g"], moved.GetProperty("skipped").EnumerateArray().Select(s => s.Text("name")).Order());
+
+        // One product keeps one pair of dates.
+        var other = await ChangeOffersAsync(brand.Client, Offer(SizeOf(honey, "1 kg"), 899m, Day(5), Day(9)), Offer(SizeOf(ghee, "250 g"), 299m, Day(5), Day(9)));
+        Assert.Equal(1, other.GetProperty("offers").GetInt32());
+        var left = Assert.Single(other.GetProperty("skipped").EnumerateArray());
+        Assert.Equal((honey.Id(), "Forest honey"), (left.Id(), left.Text("name")));
+
+        // Changing both together is fine.
+        var both = await ChangeOffersAsync(brand.Client, Offer(SizeOf(honey, "1 kg"), 899m, Day(5), Day(9)), Offer(SizeOf(honey, "500 g"), 499m, Day(5), Day(9)));
+        Assert.Equal(2, both.GetProperty("offers").GetInt32());
+        Assert.Empty(both.GetProperty("skipped").EnumerateArray());
+    }
+
+    [IntegrationFact]
+    public async Task AnOldOfferOnAnotherSizeGivesWayAndUndoBringsItBack()
+    {
+        var brand = await factory.CreateFarmAsync("offers-old");
+        var honey = await HoneyAsync(brand);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.products set sale_price = 900, sale_starts_on = current_date - 30, sale_ends_on = current_date - 20 where id = @id",
+            ("id", SizeOf(honey, "1 kg").Id()));
+        var before = await OffersAsync(brand);
+
+        var changed = await ChangeOffersAsync(brand.Client, Offer(SizeOf(honey, "250 g"), 269m, ends: Day(9)));
+        Assert.Empty(changed.GetProperty("skipped").EnumerateArray());
+        var now = await brand.Client.GetExpectingOkAsync($"{Path}/{honey.Id()}");
+        Assert.Equal(JsonValueKind.Null, SizeOf(now, "1 kg").GetProperty("saleEndsOn").ValueKind);
+
+        // The old offer is over, and still comes back as it was.
+        await brand.Client.PostExpectingAsync($"{Path}/changes", new { changes = changed.GetProperty("undo") }, HttpStatusCode.OK);
+        Assert.Equal(before, await OffersAsync(brand));
+    }
+
+    [IntegrationFact]
+    public async Task OffersThatMakeNoSenseAreRefusedWhole()
+    {
+        var brand = await factory.CreateFarmAsync("offers-wrong");
+        var honey = await HoneyAsync(brand);
+        var size = SizeOf(honey, "250 g");
+        var before = await OffersAsync(brand);
+        object[] wrong =
+        [
+            new { offers = Array.Empty<object>() },
+            new { offers = new[] { Offer(size, 0m) } },
+            new { offers = new[] { Offer(size, 0.004m) } },
+            new { offers = new[] { Offer(size, 269m, Day(9), Day(5)) } },
+            new { offers = new[] { Offer(size, 269m, Day(-9), Day(-5)) } },
+            new { offers = new[] { Offer(size, null, Day(1)) } },
+            new { offers = new[] { new { id = size.Id(), salePrice = 269m } } },
+            new { offers = new[] { Offer(size, 269m), Offer(size, 259m) } },
+            new { offers = new[] { Offer(size, 269m) }, status = "hidden" },
+            new { offers = new[] { Offer(size, 269m) }, ids = new[] { honey.Id() } },
+        ];
+        foreach (var change in wrong)
+        {
+            // A good change beside it isn't saved either.
+            await brand.Client.PostExpectingAsync($"{Path}/changes", new
+            {
+                changes = new[] { new { offers = new[] { Offer(SizeOf(honey, "500 g"), 494m) } }, change },
+            }, HttpStatusCode.BadRequest);
+        }
+
+        Assert.Equal(before, await OffersAsync(brand));
+    }
+
+    [IntegrationFact]
+    public async Task OnlyTheBrandsOwnPeopleWhoManageProductsChangeOffers()
+    {
+        var owner = await factory.CreateFarmAsync("offers-own");
+        var other = await factory.CreateFarmAsync("offers-nosy");
+        var honey = await HoneyAsync(owner);
+        var size = SizeOf(honey, "250 g");
+        await ChangeOffersAsync(owner.Client, Offer(size, 269m));
+        var before = await OffersAsync(owner);
+
+        foreach (var offer in new[] { Offer(size, 1m), Offer(size, null) })
+        {
+            var changed = await ChangeOffersAsync(other.Client, offer);
+            Assert.Equal((0, 0), (changed.GetProperty("changed").GetInt32(), changed.GetProperty("offers").GetInt32()));
+            // Nothing in the answer gives away that it exists.
+            Assert.Empty(changed.GetProperty("skipped").EnumerateArray());
+            Assert.Empty(changed.GetProperty("undo").EnumerateArray());
+        }
+
+        // An undo is only a change, so it can't be used to get around that.
+        await other.Client.PostExpectingAsync(
+            $"{Path}/changes", new { changes = new[] { new { offers = new[] { Offer(size, 1m) }, undo = true } } }, HttpStatusCode.OK);
+
+        using var viewer = await factory.MemberAsync(owner, "catalog", "view");
+        await viewer.PostExpectingAsync($"{Path}/changes", new { changes = new[] { new { offers = new[] { Offer(size, null) } } } }, HttpStatusCode.Forbidden);
+        Assert.Equal(before, await OffersAsync(owner));
+    }
+
+    [IntegrationFact]
+    public async Task MoreThan500ProductsGoOnOfferInOneGo()
+    {
+        var brand = await factory.CreateFarmAsync("offers-many");
+        // Each has a second size with an old offer, which gives way. So undo has twice as many sizes as were asked for.
+        await IntegrationDatabase.ExecuteAsync("""
+            with made as (
+                insert into public.product_groups (organization_id, name, option_names)
+                select @org, 'Jar ' || n, array['Pack size'] from generate_series(1, 2100) n
+                returning id, name)
+            insert into public.products (organization_id, group_id, name, sku, product_type, option1, unit_price, currency, sale_price, sale_starts_on, sale_ends_on)
+            select @org, made.id, made.name || ', ' || size.name, lower(replace(made.name || ' ' || size.name, ' ', '-')), 'other', size.name, size.price, 'INR',
+                   size.offer, size.starts, size.ends
+            from made, (values
+                ('250 g', 200, null::numeric, null::date, null::date),
+                ('500 g', 400, 350, current_date - 30, current_date - 20)) as size(name, price, offer, starts, ends)
+            """, ("org", brand.OrganizationId));
+        var before = await OffersAsync(brand);
+        var ids = (await IntegrationDatabase.ScalarAsync<Guid[]>(
+            "select array_agg(id) from public.products where organization_id = @id and unit_price = 200", brand.OrganizationId))!;
+
+        // One request, in parts of up to 2,000.
+        var changed = await brand.Client.PostExpectingAsync($"{Path}/changes", new
+        {
+            changes = ids.Chunk(2000).Select(part => new { offers = part.Select(id => new { id, salePrice = 180m, priceSeen = 200m }) }),
+        }, HttpStatusCode.OK);
+        Assert.Equal((2100, 2100), (changed.GetProperty("changed").GetInt32(), changed.GetProperty("offers").GetInt32()));
+        Assert.Equal(2100, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.products where organization_id = @id and sale_price = 180", brand.OrganizationId));
+
+        await brand.Client.PostExpectingAsync($"{Path}/changes", new { changes = changed.GetProperty("undo") }, HttpStatusCode.OK);
+        Assert.Equal(before, await OffersAsync(brand));
+    }
 }

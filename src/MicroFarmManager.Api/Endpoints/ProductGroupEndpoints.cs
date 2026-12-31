@@ -450,8 +450,25 @@ public static partial class ProductGroupEndpoints
             var changed = new HashSet<Guid>();
             var skipped = new List<ProductGroupSkipped>();
             var undo = new List<ProductGroupChange>();
+            var offers = 0;
             foreach (var change in changes)
             {
+                if (change.Offers is not null)
+                {
+                    var done = await ChangeOffersAsync(connection, transaction, orgId, change, cancellationToken);
+                    if (done.Problem is not null)
+                    {
+                        return done.Problem;
+                    }
+
+                    changed.UnionWith(done.Products);
+                    skipped.AddRange(done.Skipped);
+                    offers += done.Count;
+                    // Clearing old offers can add sizes nobody asked for, so this can be more than one change holds.
+                    undo.InsertRange(0, done.Undo.Chunk(MaxOffers).Select(part => new ProductGroupChange { Offers = part, Undo = true }));
+                    continue;
+                }
+
                 var before = await ReadBeforeAsync(connection, transaction, orgId, change.Ids!.Distinct().ToArray(), cancellationToken);
                 var ready = new List<Before>();
                 foreach (var product in before)
@@ -480,12 +497,17 @@ public static partial class ProductGroupEndpoints
                 undo.InsertRange(0, UndoOf(change, ready));
             }
 
-            return Results.Ok(new ProductGroupChangesResponse(changed.Count, skipped, undo));
+            return Results.Ok(new ProductGroupChangesResponse(changed.Count, skipped, undo, offers));
         }, cancellationToken);
     }
 
     private static (string Field, string Message)? CheckChange(ProductGroupChange change)
     {
+        if (change.Offers is not null)
+        {
+            return CheckOffers(change);
+        }
+
         if (change.Ids is not { Count: > 0 and <= MaxChangedProducts })
         {
             return (nameof(change.Ids), $"Pick 1 to {MaxChangedProducts} products.");
