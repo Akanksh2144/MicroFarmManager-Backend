@@ -154,7 +154,8 @@ public sealed class MicroFarmDbContext : DbContext
             entity.HasKey(record => record.Id);
             entity.Property(record => record.Currency).HasColumnType("character(3)");
             entity.Property(record => record.DeliveryCountry).HasColumnType("character(2)");
-            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value);
+            // One that was joined into another is empty, and nothing points at it.
+            entity.HasQueryFilter(record => record.OrganizationId == _tenant.FarmId.Value && record.JoinedInto == null);
         });
 
         modelBuilder.Entity<SalesOrderRecord>(entity =>
