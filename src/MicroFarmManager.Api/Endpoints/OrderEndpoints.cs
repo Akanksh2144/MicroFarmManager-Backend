@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -21,7 +22,6 @@ public static partial class OrderEndpoints
     private const int DefaultListLimit = 200;
     private const int MaxListLimit = 500;
     private const int MaxOpenListLimit = 2000;
-    private const int MaxOrderNumberAttempts = 5;
 
     private static readonly string[] OrderListSorts = ["-targetDeliveryDate", "targetDeliveryDate", "-createdAt", "createdAt"];
     private static readonly string[] OrderListViews = ["all", "open"];
@@ -326,8 +326,6 @@ public static partial class OrderEndpoints
                 ? today.AddDays(7)
                 : request.TargetDeliveryDate;
 
-            var generatedNumber = string.IsNullOrWhiteSpace(request.OrderNumber);
-
             var currency = string.IsNullOrWhiteSpace(request.Currency) ? customer.Currency.Trim() : request.Currency.Trim().ToUpperInvariant();
             if (!CurrencyPattern().IsMatch(currency))
             {
@@ -369,202 +367,104 @@ public static partial class OrderEndpoints
             }
 
             var orgId = tenant.FarmId.Value;
-            var productIds = request.Lines.Select(l => l.ProductId).Distinct().ToArray();
-            var products = (await db.Database
-                    .SqlQuery<ProductPricingRow>($"""
-                        select id as "Id", name as "Name", sku as "Sku", unit_price as "UnitPrice",
-                               tax_rate_percent as "TaxRatePercent", currency::text as "Currency", is_active as "IsActive",
-                               price_includes_tax as "PriceIncludesTax",
-                               private.product_price_on(unit_price, sale_price, sale_starts_on, sale_ends_on, {today}) as "PriceToday"
-                        from public.products
-                        where organization_id = {orgId} and id = any({productIds})
-                        """)
-                    .ToListAsync(cancellationToken)
-                    .ConfigureAwait(false))
-                .ToDictionary(p => p.Id, p => p.ToPricing());
             var canOverridePrice = await permissions.HasAnyPermissionAsync(["orders:edit"], cancellationToken);
             if (ValidateOrderMoney(request, canOverridePrice) is { } wrongMoney)
             {
                 return wrongMoney;
             }
 
+            var outstanding = outlet?.CreditLimit is null
+                ? 0m
+                : await OrderOutlets.OutstandingAsync(dataSource, orgId, request.CustomerId, outlet, cancellationToken).ConfigureAwait(false);
+            var usualDiscount = request.DiscountPercent ?? outlet?.DefaultDiscount ?? customer.StandardDiscountPercent;
             var orderId = Guid.NewGuid();
-            var lineRecords = new List<SalesOrderLineRecord>();
-            var lineAmounts = new List<OrderLineAmounts>();
-
-            for (short i = 0; i < request.Lines.Count; i++)
+            PricedOrder? placed = null;
+            var saved = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
             {
-                var lineReq = request.Lines[i];
-                if (lineReq.QuantityOrdered <= 0)
+                var products = await OrderPlacement.ProductsAsync(
+                    connection, transaction, orgId, request.Lines.Select(l => l.ProductId), today, cancellationToken).ConfigureAwait(false);
+                var (error, items) = PriceLines(request.Lines, products, currency, usualDiscount, canOverridePrice);
+                if (error is not null)
                 {
-                    return EndpointHelpers.Invalid($"Lines[{i}].QuantityOrdered", "Quantity must be greater than zero.");
+                    return error;
                 }
 
-                if (lineReq.DiscountPercent is < 0 or > 100)
+                var priced = OrderPlacement.Total(items!, request.DeliveryFee ?? 0m);
+                if (request.ExpectedTotal is { } expected && expected != priced.Total)
                 {
-                    return EndpointHelpers.Invalid($"Lines[{i}].DiscountPercent", "Discount must be between 0 and 100.");
+                    return TotalChanged(priced.Total);
                 }
 
-                var pricing = OrderLinePricing.Resolve(lineReq, products.GetValueOrDefault(lineReq.ProductId), currency, canOverridePrice);
-                if (pricing.Forbidden)
+                placed = priced;
+                // A free order, such as a sample, has nothing left to pay.
+                var isFree = request.PaymentMethod is not null && priced.Total == 0m;
+                return await OrderPlacement.SaveAsync(connection, transaction, new NewOrder
                 {
-                    return Results.Problem(title: "Forbidden", detail: pricing.Error, statusCode: StatusCodes.Status403Forbidden);
-                }
-
-                if (pricing.Line is not { } priced)
-                {
-                    return EndpointHelpers.Invalid($"Lines[{i}].ProductId", pricing.Error!);
-                }
-
-                var discount = lineReq.DiscountPercent ?? request.DiscountPercent ?? outlet?.DefaultDiscount ?? customer.StandardDiscountPercent;
-                var amounts = OrderAmounts.Line(lineReq.QuantityOrdered, priced.UnitPrice, priced.TaxRatePercent, discount, priced.PriceIncludesTax);
-                lineAmounts.Add(amounts);
-
-                lineRecords.Add(new SalesOrderLineRecord
-                {
-                    Id = Guid.NewGuid(),
+                    Id = orderId,
                     OrganizationId = orgId,
-                    SalesOrderId = orderId,
-                    ProductId = lineReq.ProductId,
-                    LineNumber = (short)(i + 1),
-                    ProductName = priced.ProductName,
-                    ProductSku = priced.ProductSku,
-                    QuantityOrdered = lineReq.QuantityOrdered,
-                    QuantityAllocated = 0,
-                    QuantityFulfilled = 0,
-                    UnitPrice = amounts.UnitPrice,
-                    TaxRatePercent = amounts.TaxRatePercent,
-                    PriceIncludesTax = amounts.PriceIncludesTax,
-                    DiscountPercent = amounts.DiscountPercent,
-                    LineSubtotal = amounts.Subtotal,
-                    LineTax = amounts.Tax,
-                    LineTotal = amounts.Total,
-                    Notes = lineReq.Notes?.Trim(),
-                    UpdatedByUserId = userId != Guid.Empty ? userId : null,
+                    FacilityId = facilityId,
+                    CustomerId = request.CustomerId,
+                    CustomerLocationId = outlet?.Id,
+                    NumberPrefix = OrderNumbers.Farm,
+                    Number = EndpointHelpers.TrimOrNull(request.OrderNumber)?.ToLowerInvariant(),
+                    Channel = OrderSources.Staff,
+                    Status = initialStatus,
+                    PaymentStatus = isFree ? OrderPaymentStatus.Paid : OrderPaymentStatus.Pending,
+                    PaymentMethod = request.PaymentMethod,
+                    OrderDate = today,
+                    DeliveryDate = targetDeliveryDate,
+                    RouteCode = request.DeliveryRouteCode ?? customer.DeliveryRouteCode,
+                    Currency = currency,
+                    Address = new OrderAddress(
+                        recipientName,
+                        request.DeliveryPhone ?? customer.Phone,
+                        request.DeliveryEmail ?? customer.Email,
+                        address1,
+                        address2,
+                        city,
+                        state,
+                        postal,
+                        country.Length == 2 ? country : "US",
+                        request.DeliveryInstructions ?? (site is null ? customer.DeliveryInstructions : site.Instructions)),
+                    CustomerNotes = request.CustomerNotes?.Trim(),
+                    InternalNotes = request.InternalNotes?.Trim(),
+                    UserId = userId != Guid.Empty ? userId : null,
+                    Priced = priced,
+                }, cancellationToken).ConfigureAwait(false) ?? Results.Ok();
+            }, cancellationToken).ConfigureAwait(false);
+            if (placed is null || !EndpointHelpers.IsSuccess(saved))
+            {
+                return saved;
+            }
+
+            PublishOrder(realtime, orgId, OrderCreated, orderId, facilityId);
+
+            // The money is already in hand. If saving that fails, the order still stands and says it's due.
+            var paymentFailed = false;
+            if (request.PaymentMethod == "by_hand" && placed.Total > 0m)
+            {
+                var payment = new RecordPaymentRequest(placed.Total, request.PaidBy, request.PaymentReference, null);
+                paymentFailed = await OrderPayments
+                    .RecordAsync(dataSource, realtime, orgId, orderId, userId, payment, [PgEnum.Label(SalesOrderStatus.Confirmed)], cancellationToken)
+                    .ConfigureAwait(false) is not Ok<OrderPaymentsResponse>;
+            }
+
+            // The order kept its stock as it was saved, so it is read back to say what it got.
+            var order = await db.SalesOrders.AsNoTracking().FirstAsync(o => o.Id == orderId, cancellationToken).ConfigureAwait(false);
+            var lines = await db.SalesOrderLines.AsNoTracking()
+                .Where(l => l.SalesOrderId == orderId)
+                .OrderBy(l => l.LineNumber)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            var counted = await CountedProductsAsync(db, orderId, cancellationToken).ConfigureAwait(false);
+            var warnings = outlet is null ? [] : OrderOutlets.Warnings(outlet, targetDeliveryDate, placed.Total, outstanding, currency);
+            return Results.Created(
+                $"/api/v1/orders/{orderId}",
+                OrderDetailResponse.From(order, customer.Name, lines, counted) with
+                {
+                    Warnings = warnings.Count > 0 ? warnings : null,
+                    PaymentFailed = paymentFailed,
                 });
-            }
-
-            if (request.DeliveryFee is > 0)
-            {
-                var fee = OrderAmounts.DeliveryFee(request.DeliveryFee.Value);
-                lineAmounts.Add(fee);
-                lineRecords.Add(DeliveryFeeLine(orgId, orderId, lineRecords.Count + 1, fee, userId));
-            }
-
-            var header = OrderAmounts.Header(lineAmounts);
-            if (request.ExpectedTotal is { } expected && expected != header.Total)
-            {
-                return TotalChanged(header.Total);
-            }
-
-            // A free order, such as a sample, has nothing left to pay.
-            var isFree = request.PaymentMethod is not null && header.Total == 0m;
-            var orderNumber = generatedNumber
-                ? await OrderNumbers.NextAsync(db, orgId, OrderNumbers.Farm, cancellationToken).ConfigureAwait(false)
-                : request.OrderNumber!.Trim().ToLowerInvariant();
-            var order = new SalesOrderRecord
-            {
-                Id = orderId,
-                OrganizationId = tenant.FarmId.Value,
-                FacilityId = facilityId,
-                CustomerId = request.CustomerId,
-                CustomerLocationId = outlet?.Id,
-                OrderNumber = orderNumber,
-                Status = initialStatus,
-                FulfillmentStatus = OrderFulfillmentStatus.Unfulfilled,
-                PaymentStatus = isFree ? OrderPaymentStatus.Paid : OrderPaymentStatus.Pending,
-                PaymentMethod = request.PaymentMethod,
-                OrderDate = today,
-                TargetDeliveryDate = targetDeliveryDate,
-                DeliveryRouteCode = request.DeliveryRouteCode ?? customer.DeliveryRouteCode,
-                Currency = currency,
-                SubtotalAmount = header.Subtotal,
-                DiscountAmount = header.Discount,
-                TaxAmount = header.Tax,
-                TotalAmount = header.Total,
-                DeliveryRecipientName = recipientName,
-                DeliveryPhone = request.DeliveryPhone ?? customer.Phone,
-                DeliveryEmail = request.DeliveryEmail ?? customer.Email,
-                DeliveryAddressLine1 = address1,
-                DeliveryAddressLine2 = address2,
-                DeliveryCity = city,
-                DeliveryStateProvince = state,
-                DeliveryPostalCode = postal,
-                DeliveryCountry = country.Length == 2 ? country : "US",
-                DeliveryInstructions = request.DeliveryInstructions ?? (site is null ? customer.DeliveryInstructions : site.Instructions),
-                CustomerNotes = request.CustomerNotes?.Trim(),
-                InternalNotes = request.InternalNotes?.Trim(),
-                Channel = OrderSources.Staff,
-                UpdatedByUserId = userId != Guid.Empty ? userId : null,
-            };
-
-            List<string>? warnings = null;
-            if (outlet is not null)
-            {
-                var outstanding = outlet.CreditLimit is null
-                    ? 0m
-                    : await OrderOutlets.OutstandingAsync(dataSource, orgId, request.CustomerId, outlet, cancellationToken).ConfigureAwait(false);
-                warnings = OrderOutlets.Warnings(outlet, targetDeliveryDate, header.Total, outstanding, currency);
-            }
-
-            db.SalesOrders.Add(order);
-            db.SalesOrderLines.AddRange(lineRecords);
-
-            async Task<IResult> CreatedAsync()
-            {
-                PublishOrder(realtime, orgId, OrderCreated, order.Id, order.FacilityId);
-
-                // The money is already in hand. If saving that fails, the order still stands and says it's due.
-                var isRecorded = false;
-                if (request.PaymentMethod == "by_hand" && header.Total > 0m)
-                {
-                    var payment = new RecordPaymentRequest(header.Total, request.PaidBy, request.PaymentReference, null);
-                    isRecorded = await OrderPayments
-                        .RecordAsync(dataSource, realtime, orgId, order.Id, userId, payment, [PgEnum.Label(SalesOrderStatus.Confirmed)], cancellationToken)
-                        .ConfigureAwait(false) is Ok<OrderPaymentsResponse>;
-                    if (isRecorded)
-                    {
-                        order.PaymentStatus = OrderPaymentStatus.Paid;
-                    }
-                }
-
-                // The order kept its stock as it was saved, so the lines are read back to say what it got.
-                var counted = await CountedProductsAsync(db, order.Id, cancellationToken).ConfigureAwait(false);
-                var saved = counted.Count == 0
-                    ? lineRecords
-                    : await db.SalesOrderLines.AsNoTracking()
-                        .Where(l => l.SalesOrderId == order.Id)
-                        .OrderBy(l => l.LineNumber)
-                        .ToListAsync(cancellationToken)
-                        .ConfigureAwait(false);
-                return Results.Created(
-                    $"/api/v1/orders/{order.Id}",
-                    OrderDetailResponse.From(order, customer.Name, saved, counted) with
-                    {
-                        Warnings = warnings is { Count: > 0 } ? warnings : null,
-                        PaymentFailed = request.PaymentMethod == "by_hand" && header.Total > 0m && !isRecorded,
-                    });
-            }
-
-            for (var attempt = 1; generatedNumber && attempt < MaxOrderNumberAttempts; attempt++)
-            {
-                try
-                {
-                    await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                    return await CreatedAsync().ConfigureAwait(false);
-                }
-                catch (DbUpdateException exception) when (IsOrderNumberCollision(exception))
-                {
-                    order.OrderNumber = await OrderNumbers.NextAsync(db, orgId, OrderNumbers.Farm, cancellationToken).ConfigureAwait(false);
-                }
-                catch (DbUpdateException exception) when (exception.InnerException is PostgresException postgres)
-                {
-                    return EndpointHelpers.DatabaseProblem(postgres);
-                }
-            }
-
-            var result = await EndpointHelpers.SaveAsync(db, () => Results.Ok(), cancellationToken).ConfigureAwait(false);
-            return result is Ok ? await CreatedAsync().ConfigureAwait(false) : result;
         })
         .WithName("CreateOrder")
         .RequirePermission("orders:create")
@@ -1171,13 +1071,6 @@ public static partial class OrderEndpoints
     [GeneratedRegex("^[A-Z]{3}$")]
     private static partial Regex CurrencyPattern();
 
-    private static bool IsOrderNumberCollision(DbUpdateException exception) =>
-        exception.InnerException is PostgresException
-        {
-            SqlState: PostgresErrorCodes.UniqueViolation,
-            ConstraintName: "uq_sales_orders_org_number",
-        };
-
     private static IResult? ValidateOrderUpdate(UpdateOrderRequest request, DateOnly orderDate)
     {
         if (request.TargetDeliveryDate is { } target && target < orderDate)
@@ -1270,6 +1163,7 @@ public sealed record CreateOrderLineItem
 }
 
 /// <param name="PriceToday">The offer while one runs, otherwise <paramref name="UnitPrice"/>. Null means no offer.</param>
+/// <param name="SoldOut">Someone switched it to sold out by hand. Only apps refuse it.</param>
 public sealed record ProductPricing(
     Guid Id,
     string Name,
@@ -1279,7 +1173,10 @@ public sealed record ProductPricing(
     string Currency,
     bool IsActive,
     bool PriceIncludesTax = false,
-    decimal? PriceToday = null);
+    decimal? PriceToday = null,
+    bool SoldOut = false,
+    bool OnShiso = false,
+    bool OnBranded = false);
 
 public sealed record PricedOrderLine(string ProductName, string ProductSku, decimal UnitPrice, decimal TaxRatePercent, bool PriceIncludesTax = false);
 
@@ -1418,22 +1315,6 @@ public static class OrderAmounts
 
         return new(subtotal, discount, tax, total, shown, included);
     }
-}
-
-internal sealed class ProductPricingRow
-{
-    public Guid Id { get; set; }
-    public string Name { get; set; } = string.Empty;
-    public string Sku { get; set; } = string.Empty;
-    public decimal UnitPrice { get; set; }
-    public decimal TaxRatePercent { get; set; }
-    public string Currency { get; set; } = string.Empty;
-    public bool IsActive { get; set; }
-
-    public bool PriceIncludesTax { get; set; }
-    public decimal PriceToday { get; set; }
-
-    public ProductPricing ToPricing() => new(Id, Name, Sku, UnitPrice, TaxRatePercent, Currency, IsActive, PriceIncludesTax, PriceToday);
 }
 
 public sealed record CreateOrderRequest
