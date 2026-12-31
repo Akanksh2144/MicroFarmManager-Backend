@@ -106,6 +106,9 @@ public static class MemberAccess
         new(RefundsArea, "Refund orders", "Give customers their money back",
             [],
             ["orders:view", "orders:refund"]),
+        new(DownloadsArea, "Download customers", "Save the customer list as a file",
+            [],
+            ["customers:view", "customers:export"]),
     ];
 
     /// <summary>The area shown as the "Can manage team" toggle: off or edit only.</summary>
@@ -116,6 +119,9 @@ public static class MemberAccess
 
     /// <summary>The area shown as the "Can refund orders" toggle: off or edit only.</summary>
     public const string RefundsArea = "refunds";
+
+    /// <summary>The area shown as the "Can download customers" toggle: off or edit only.</summary>
+    public const string DownloadsArea = "customer_downloads";
 
     /// <summary>Each area at the highest level <paramref name="permissions"/> fully covers.</summary>
     public static Dictionary<string, string> LevelsOf(IReadOnlySet<string> permissions) =>
