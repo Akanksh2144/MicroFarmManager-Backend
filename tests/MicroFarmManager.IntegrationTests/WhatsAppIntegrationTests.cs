@@ -193,6 +193,29 @@ public sealed class WhatsAppIntegrationTests(ApiFactory factory)
 
     private static string NewPhoneNumberId() => Random.Shared.NextInt64(100_000_000_000_000, 999_999_999_999_999).ToString();
 
+    [IntegrationFact]
+    public async Task StopAndStartTurnOffersOffAndOnForTheirNumber()
+    {
+        var farm = await factory.CreateFarmAsync("wa-stop");
+        var waId = NewWaId();
+        var customerId = await CreateCustomerWithPhoneAsync(farm, $"{waId[2..7]} {waId[7..]}");
+        var phoneNumberId = NewPhoneNumberId();
+        await ConnectAsync(farm, phoneNumberId);
+        var connectionId = await ConnectionIdAsync(farm);
+
+        using var anonymous = factory.CreateClient();
+        foreach (var (text, how) in new[] { (" stop ", "stop"), ("START", "whatsapp") })
+        {
+            Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(
+                anonymous, connectionId, Webhook(phoneNumberId, waId, $"wamid.{how}.1", text), AppSecret));
+            var offers = (await farm.Client.GetExpectingOkAsync($"/api/v1/customers/{customerId}/page")).GetProperty("offers");
+            Assert.Equal((how != "stop", how), (offers.GetProperty("agreed").GetBoolean(), offers.Text("how")));
+        }
+
+        // Neither is an order.
+        Assert.Empty((await farm.Client.GetExpectingOkAsync("/api/v1/integrations/whatsapp/requests")).EnumerateArray());
+    }
+
     private static string NewWaId() => "91" + Random.Shared.NextInt64(6_000_000_000, 9_999_999_999);
 
     private static Task<JsonElement> ConnectAsync(TestFarm farm, string phoneNumberId, bool acknowledge = true) =>
