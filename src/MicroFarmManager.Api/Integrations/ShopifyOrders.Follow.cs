@@ -225,9 +225,11 @@ internal sealed partial class ShopifyOrders
                 await tx.CommitAsync(cancellationToken);
                 if (work.HasChanged)
                 {
-                    await OrderBills.FollowAsync(
-                        dataSource, logger, connection.OrganizationId, here.OrderId, userId,
-                        work.ItemsChanged ? OrderBills.ItemsChanged : work.HasRefund ? OrderBills.ItemsRefunded : OrderBills.DetailsChanged, work.ItemsChanged);
+                    if (!work.IsWaiting)
+                    {
+                        await OrderBills.FollowAsync(dataSource, logger, connection.OrganizationId, here.OrderId, userId, work.BillReason, work.ItemsChanged);
+                    }
+
                     OrderEndpoints.PublishOrder(realtime, connection.OrganizationId, OrderEndpoints.OrderUpdated, here.OrderId, here.FacilityId);
                 }
 
@@ -266,6 +268,18 @@ internal sealed partial class ShopifyOrders
         public bool ItemsChanged { get; private set; }
 
         public bool HasRefund { get; private set; }
+
+        private bool HasMoved { get; set; }
+
+        /// <summary>A person still has to say what goes in the parcel, or whether it's cancelled here too. Its bill stays as it is until then.</summary>
+        public bool IsWaiting => _look is { Kind: ShopLook.Changed or ShopLook.Cancelled };
+
+        /// <summary>What a bill that no longer fits says about why.</summary>
+        public string BillReason =>
+            _now.Order.Cancelled ? CreditNotes.OrderCancelled
+            : ItemsChanged ? OrderBills.ItemsChanged
+            : HasRefund ? OrderBills.ItemsRefunded
+            : HasMoved ? OrderBills.DetailsChanged : CreditNotes.PriceLowered;
 
         public bool StockMoved => _shifts.Count > 0;
 
@@ -820,7 +834,7 @@ internal sealed partial class ShopifyOrders
             change.Parameters.AddWithValue("postal", to.PostalCode);
             change.Parameters.AddWithValue("country", to.Country);
             await change.ExecuteNonQueryAsync(cancellationToken);
-            HasChanged = true;
+            HasMoved = HasChanged = true;
         }
 
         private async Task FollowNoteAsync(Guid orderId, string? before)

@@ -273,6 +273,91 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
         Assert.Equal(("delivered", 0), ((await HereAsync(store, order)).Text("step"), store.Shopify.Asked));
     }
 
+    /// <summary>A brand can choose to bill its Shopify orders here. Then the bill follows what happens to the order there.</summary>
+    [IntegrationTheory]
+    [InlineData("registered")]
+    [InlineData("unregistered")]
+    public async Task ABillMadeHereFollowsItsShopifyOrder(string gstType)
+    {
+        var store = await StoreAsync($"same-bill-{gstType[..3]}");
+        await store.Client.SendExpectingAsync(
+            HttpMethod.Put, "/api/v1/gst-settings", new
+            {
+                gstType, gstNumber = gstType == "registered" ? "36ABCDE1234F1Z1" : null, usualTaxRatePercent = 5, billShopOrders = true,
+            }, HttpStatusCode.OK);
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.product_groups set hsn_sac_code = '0409' where organization_id = @id;
+            update public.facilities set address_line1 = '4 Mill Road', city = 'Hyderabad', state_province = 'Telangana', postal_code = '500001' where organization_id = @id;
+            """, ("id", store.Brand.OrganizationId));
+        var order = store.Shopify.Place(paid: true, (Honey, 3))!;
+        await RoundAsync(store);
+        Assert.Equal("at_packing", await BillAsync());
+        await MoveAsync(store, order, "packed");
+        Assert.Equal("made, 300", await BillAsync());
+
+        // Nothing changes until someone says so.
+        store.Shopify.TakeOff(order, Honey, 1);
+        await RoundAsync(store);
+        Assert.Equal("made, 300", await BillAsync());
+
+        // It goes back a step, and the old bill goes with it.
+        await ChooseAsync(store, order, "update");
+        Assert.Equal("at_packing, cancelled 300 Items changed", await BillAsync());
+        await MoveAsync(store, order, "packed");
+        Assert.Equal("made, 200, cancelled 300 Items changed", await BillAsync());
+
+        // Once it's sent, a credit note takes off what was refunded there.
+        await MoveAsync(store, order, "out_for_delivery");
+        await RoundAsync(store);
+        store.Shopify.GiveBack(order, null, back: true, items: (Honey, 1));
+        await RoundAsync(store);
+        Assert.Equal("made, 200, note 100 Items refunded, cancelled 300 Items changed", await BillAsync());
+
+        // Left as it was packed, it only costs less.
+        order = store.Shopify.Place(paid: true, (Honey, 2))!;
+        await RoundAsync(store);
+        await MoveAsync(store, order, "packed");
+        store.Shopify.TakeOff(order, Honey, 1);
+        await RoundAsync(store);
+        Assert.Equal("made, 200", await BillAsync());
+        await ChooseAsync(store, order, "leave");
+        Assert.Equal("made, 100, cancelled 200 Price lowered", await BillAsync());
+
+        // Cancelled there after it was sent, it has its bill until someone decides.
+        order = store.Shopify.Place(paid: true, (Honey, 2))!;
+        await RoundAsync(store);
+        await MoveAsync(store, order, "packed");
+        await MoveAsync(store, order, "out_for_delivery");
+        await RoundAsync(store);
+        store.Shopify.Cancel(order, back: false);
+        await RoundAsync(store);
+        Assert.Equal("made, 200", await BillAsync());
+        await ChooseAsync(store, order, "leave");
+        Assert.Equal("made, 200, note 200 Order cancelled", await BillAsync());
+
+        // Cancelled there before it was sent, its bill goes too.
+        order = store.Shopify.Place(paid: true, (Honey, 2))!;
+        await RoundAsync(store);
+        await MoveAsync(store, order, "packed");
+        store.Shopify.Cancel(order, back: true);
+        await RoundAsync(store);
+        Assert.Equal("none, cancelled 200 Order cancelled", await BillAsync());
+
+        async Task<string> BillAsync()
+        {
+            var state = (await HereAsync(store, order)).GetProperty("bill");
+            string?[] parts =
+            [
+                state.Text("when"),
+                .. state.GetProperty("problems").EnumerateArray().Select(p => $"needs {p.Text("code")}"),
+                state.GetProperty("bill") is { ValueKind: not JsonValueKind.Null } bill ? $"{bill.Money("total"):0.##}" : null,
+                .. state.GetProperty("notes").EnumerateArray().Select(n => $"note {n.Money("total"):0.##} {n.Text("reason")}"),
+                .. state.GetProperty("cancelled").EnumerateArray().Select(b => $"cancelled {b.Money("total"):0.##} {b.Text("reason")}"),
+            ];
+            return string.Join(", ", parts.OfType<string>());
+        }
+    }
+
     /// <summary>
     /// One is lost and one more is added before we read the order, so it looks the same to us. The lost one only
     /// shows in Shopify's count, and that is followed a minute later.
