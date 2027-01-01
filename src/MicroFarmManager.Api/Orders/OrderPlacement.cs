@@ -89,6 +89,9 @@ internal sealed record NewOrder
 
     public string? InternalNotes { get; init; }
 
+    /// <summary>Set when a business buys and wants its GST number on the bill.</summary>
+    public BillBuyerBusiness? Business { get; init; }
+
     /// <summary>Who saved it: the shopper in an app, otherwise the staff member.</summary>
     public Guid? UserId { get; init; }
 
@@ -287,6 +290,11 @@ internal static class OrderPlacement
 
         await InsertOrderAsync(conn, tx, order, cancellationToken);
         await InsertLinesAsync(conn, tx, order, cancellationToken);
+        if (order.Business is { } business)
+        {
+            await RememberBusinessAsync(conn, tx, order, business, cancellationToken);
+        }
+
         if (coupon is not null)
         {
             await StorefrontCouponPricing.InsertRedemptionAsync(
@@ -323,6 +331,23 @@ internal static class OrderPlacement
     private static Guid Shopper(NewOrder order) =>
         order.ShopperId ?? throw new InvalidOperationException("Only a shopper's order can use a coupon or replace an unpaid one.");
 
+    /// <summary>So nobody types it again for this customer. What's already kept for them stays.</summary>
+    private static async Task RememberBusinessAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, NewOrder order, BillBuyerBusiness business, CancellationToken cancellationToken)
+    {
+        await using var save = EndpointHelpers.Sql(conn, tx, """
+            update public.customers
+            set tax_identifier = @gst_number, company_name = coalesce(nullif(btrim(company_name), ''), @business), updated_at = now()
+            where id = @customer_id and organization_id = @org_id and nullif(btrim(tax_identifier), '') is null
+            """);
+        save.Parameters
+            .AddTyped("gst_number", NpgsqlDbType.Varchar, business.GstNumber)
+            .AddTyped("business", NpgsqlDbType.Varchar, business.Name)
+            .AddTyped("customer_id", NpgsqlDbType.Uuid, order.CustomerId)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, order.OrganizationId);
+        await save.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private static async Task InsertOrderAsync(
         NpgsqlConnection conn, NpgsqlTransaction tx, NewOrder order, CancellationToken cancellationToken)
     {
@@ -340,7 +365,8 @@ internal static class OrderPlacement
                         delivery_recipient_name, delivery_phone, delivery_email,
                         delivery_address_line1, delivery_address_line2, delivery_city, delivery_state_province, delivery_postal_code,
                         delivery_country, delivery_instructions, delivery_latitude, delivery_longitude, delivery_geocoded_address,
-                        assigned_driver_user_id, customer_notes, internal_notes, updated_by_user_id, consumer_user_id, app_scope, client_request_id, pay_by)
+                        assigned_driver_user_id, customer_notes, internal_notes, updated_by_user_id, consumer_user_id, app_scope, client_request_id, pay_by,
+                        billing_name, billing_tax_identifier)
                     values (
                         @id, @org_id, @facility_id, @customer_id, @location_id, coalesce(@number, public.next_order_number(@org_id, @prefix)),
                         @status, @payment_status, @method, @channel,
@@ -349,7 +375,8 @@ internal static class OrderPlacement
                         @recipient, @phone, @email,
                         @line1, @line2, @city, @state, @postal,
                         @country, @instructions, @lat, @lng, @geocoded,
-                        @driver_id, @customer_notes, @internal_notes, @user_id, @shopper_id, @scope, @request_id, now() + @pay_within)
+                        @driver_id, @customer_notes, @internal_notes, @user_id, @shopper_id, @scope, @request_id, now() + @pay_within,
+                        @business, @gst_number)
                     """);
                 var (header, address) = (order.Priced.Header, order.Address);
                 insert.Parameters.AddWithValue("id", order.Id);
@@ -393,6 +420,8 @@ internal static class OrderPlacement
                 insert.Parameters.AddTyped("scope", NpgsqlDbType.Text, order.AppScope);
                 insert.Parameters.AddTyped("request_id", NpgsqlDbType.Uuid, order.ClientRequestId);
                 insert.Parameters.AddTyped("pay_within", NpgsqlDbType.Interval, order.PayWithin);
+                insert.Parameters.AddTyped("business", NpgsqlDbType.Varchar, order.Business?.Name);
+                insert.Parameters.AddTyped("gst_number", NpgsqlDbType.Varchar, order.Business?.GstNumber);
                 await insert.ExecuteNonQueryAsync(cancellationToken);
                 return;
             }

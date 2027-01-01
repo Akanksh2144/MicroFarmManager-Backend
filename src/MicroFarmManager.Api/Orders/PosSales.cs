@@ -700,4 +700,5 @@ public sealed record PosSaleResponse(
 public sealed record PosSoldTo(Guid Id, string Name, string? Phone);
 
 /// <param name="Change">What they got back. Null when they didn't hand over more.</param>
-public sealed record PosPaid(string Method, decimal Amount, decimal? CashGiven, decimal? Change);
+/// <param name="PaidOn">Only on a bill.</param>
+public sealed record PosPaid(string Method, decimal Amount, decimal? CashGiven, decimal? Change, DateOnly? PaidOn = null);

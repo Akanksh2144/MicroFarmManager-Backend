@@ -44,7 +44,7 @@ public static partial class OrderEndpoints
               when so.channel = 'spreadsheet' then '{RefundLocks.Spreadsheet}'
               when {IsPartOfPlanSql} then '{RefundLocks.Subscription}'
               when so.status = 'draft' then '{RefundLocks.Step}'
-              when {HasBillSql} then '{RefundLocks.Invoice}'
+              when {HasFixedBillSql} then '{RefundLocks.Invoice}'
               when so.status <> 'cancelled' and {HasOpenLinkSql} then '{RefundLocks.Link}' end)
         """;
 
@@ -137,6 +137,7 @@ public static partial class OrderEndpoints
         [FromServices] IPermissionChecker permissions,
         [FromServices] IRealtimeEventService realtime,
         [FromServices] GatewayRefunds gateway,
+        [FromServices] ILoggerFactory logs,
         CancellationToken cancellationToken)
     {
         if (OrganizationAuthorization.CallerId(user) is not { } userId)
@@ -161,6 +162,7 @@ public static partial class OrderEndpoints
         Guid facilityId = default;
         Guid? refundId = null;
         var cancelled = false;
+        var itemsCameOff = false;
         var saved = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
         {
             // Two people refunding at once take turns here, and the second one is told that it changed.
@@ -225,6 +227,7 @@ public static partial class OrderEndpoints
                 }
             }
 
+            itemsCameOff = refund.Items.Count > 0;
             refundId = await SaveRefundAsync(
                 connection, transaction, orgId, id, order, refund, request.Reason!, request.Note, request.HandMethod, cancellationToken);
             return Results.Ok();
@@ -236,6 +239,8 @@ public static partial class OrderEndpoints
         }
 
         await SendRefundAsync(dataSource, gateway, orgId, refundId);
+        // Before it's sent, the parcel gets a bill for what's left in it.
+        await OrderBills.FollowAsync(dataSource, logs.CreateLogger("OrderBills"), orgId, id, userId, OrderBills.ItemsRefunded, itemsCameOff);
         return await FinishRefundAsync(dataSource, realtime, orgId, facilityId, id, refundId, cancelled);
     }
 
@@ -394,6 +399,7 @@ public static partial class OrderEndpoints
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
         [FromServices] IRealtimeEventService realtime,
+        [FromServices] ILoggerFactory logs,
         CancellationToken cancellationToken)
     {
         if (OrganizationAuthorization.CallerId(user) is not { } userId)
@@ -422,9 +428,13 @@ public static partial class OrderEndpoints
             return await undo.ExecuteScalarAsync(cancellationToken) is null ? EndpointHelpers.NotFound("Refund not found.") : Results.Ok();
         }, cancellationToken);
 
-        return EndpointHelpers.IsSuccess(saved)
-            ? await FinishRefundAsync(dataSource, realtime, orgId, facilityId, id, refundId, cancelled: false)
-            : saved;
+        if (!EndpointHelpers.IsSuccess(saved))
+        {
+            return saved;
+        }
+
+        await OrderBills.FollowAsync(dataSource, logs.CreateLogger("OrderBills"), orgId, id, userId, OrderBills.ItemsRefunded);
+        return await FinishRefundAsync(dataSource, realtime, orgId, facilityId, id, refundId, cancelled: false);
     }
 
     /// <summary>

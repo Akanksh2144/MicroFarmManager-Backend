@@ -17,7 +17,7 @@ namespace MicroFarmManager.Api.Endpoints;
 public static partial class OrderEndpoints
 {
     /// <summary>An order aliased <c>so</c> sold a subscription, or is one of its boxes.</summary>
-    private const string IsPartOfPlanSql = """
+    internal const string IsPartOfPlanSql = """
         (so.channel = 'subscription' or so.subscription_delivery_purchase_id is not null
          or exists (select 1 from public.customer_subscription_purchases plan
                     where plan.sales_order_id = so.id and plan.organization_id = so.organization_id)
@@ -34,9 +34,19 @@ public static partial class OrderEndpoints
                   and (link.kind = 'link' or link.created_at > now() - interval '30 minutes'))
         """;
 
-    private const string HasBillSql = """
+    /// <summary>An order aliased <c>so</c> has an invoice, or the bill of a counter. Neither can be cancelled here.</summary>
+    private const string HasFixedBillSql = """
         exists (select 1 from public.invoices bill
-                where bill.sales_order_id = so.id and bill.organization_id = so.organization_id and bill.status <> 'void')
+                where bill.sales_order_id = so.id and bill.organization_id = so.organization_id and bill.status <> 'void'
+                  and (bill.bill_type is null or so.channel = 'pos'))
+        """;
+
+    /// <summary>An order aliased <c>so</c> has a bill that stays. Our own bill from this month is cancelled when items change.</summary>
+    private const string HasBillThatStaysSql = $"""
+        ({HasFixedBillSql}
+         or exists (select 1 from public.invoices bill
+                    where bill.sales_order_id = so.id and bill.organization_id = so.organization_id and bill.status <> 'void'
+                      and date_trunc('month', bill.invoice_date) <> date_trunc('month', private.brand_today(so.organization_id))))
         """;
 
     /// <summary>Why what's on an order aliased <c>so</c> can't change, or null when it can: one of <see cref="ItemsLocks"/>.</summary>
@@ -49,7 +59,7 @@ public static partial class OrderEndpoints
               when {OrderPayments.PaidSql("so")} > 0
                 or not (so.payment_status = 'pending' or (so.payment_status = 'paid' and so.total_amount = 0)) then '{ItemsLocks.Paid}'
               when {HasOpenLinkSql} then '{ItemsLocks.Link}'
-              when {HasBillSql} then '{ItemsLocks.Invoice}'
+              when {HasBillThatStaysSql} then '{ItemsLocks.Invoice}'
               -- Last, because it's the one that taking the order back a step undoes.
               when so.status = 'packed' then '{ItemsLocks.Packed}' end)
         """;
@@ -164,6 +174,8 @@ public static partial class OrderEndpoints
 
             await SaveCouponAsync(connection, transaction, orgId, id, change, cancellationToken);
             await SaveItemsAsync(connection, transaction, orgId, id, change, cancellationToken);
+            // It was packed before and is back, so it may have a bill. Packing it again makes a new one.
+            await OrderBills.CancelAsync(connection, transaction, orgId, id, OrderBills.ItemsChanged, cancellationToken);
             changed = true;
             return Results.Ok();
         }, cancellationToken);
@@ -449,7 +461,7 @@ internal static class ItemsLocks
         Refunded => "Part of this order was refunded, so its total can't change.",
         Paid => "This order has a payment, so its total can't change.",
         Link => "The customer has been asked to pay this total. Cancel the payment link first.",
-        Invoice => "This order has a bill, so its total can't change.",
+        Invoice => "This order has a bill that can't be cancelled any more, so its total can't change.",
         _ => "What's on an order can only change while it's still to pack.",
     };
 }
