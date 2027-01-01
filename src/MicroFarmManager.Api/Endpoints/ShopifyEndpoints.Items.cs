@@ -818,8 +818,9 @@ public static partial class ShopifyEndpoints
 
             // Two items may be trading places, so they all let go before any takes a new one.
             await using (var release = EndpointHelpers.Sql(conn, tx, """
-                update public.integration_shop_items set product_id = null
-                where connection_id = @connection_id and variant_id = any(@variants) and product_id is not null
+                update public.integration_shop_items i set product_id = null
+                from unnest(@variants, @products) as l(variant_id, product_id)
+                where i.connection_id = @connection_id and i.variant_id = l.variant_id and i.product_id <> l.product_id
                 """))
             {
                 AddLinks(release);

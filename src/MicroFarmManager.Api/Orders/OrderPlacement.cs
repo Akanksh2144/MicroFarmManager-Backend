@@ -317,15 +317,20 @@ internal static class OrderPlacement
             return NotEnough(notEnough);
         }
 
-        // Together with the order, so what Shopify took and what we sold never disagree.
-        if (order.ShopTake is { } taken)
+        await TellShopAsync(conn, tx, order.ShopTake, cancellationToken);
+        return null;
+    }
+
+    /// <summary>Notes what Shopify took for an order, together with the order, so what it took and what we sold never disagree.</summary>
+    /// <param name="take">From <see cref="Integrations.ShopTake.RequestId"/>. Null when Shopify wasn't asked.</param>
+    public static async Task TellShopAsync(NpgsqlConnection conn, NpgsqlTransaction tx, Guid? take, CancellationToken cancellationToken)
+    {
+        if (take is { } requestId)
         {
             await using var tell = EndpointHelpers.Sql(conn, tx, "select private.tell_shop_take(@id)");
-            tell.Parameters.AddWithValue("id", taken);
+            tell.Parameters.AddWithValue("id", requestId);
             await tell.ExecuteNonQueryAsync(cancellationToken);
         }
-
-        return null;
     }
 
     public static IResult NotEnough(string detail) =>

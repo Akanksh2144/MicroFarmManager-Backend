@@ -86,6 +86,7 @@ public static partial class ShopifyEndpoints
             [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOAuth oauth,
             [FromServices] IConfiguration configuration,
+            [FromServices] ShopifyStock stock,
             [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
@@ -163,7 +164,7 @@ public static partial class ShopifyEndpoints
                 : new NewCredentials(CredentialTypes.ClientCredentials, clientId, null, apiSecret, null, null,
                     store is null ? null : Clip(string.Join(',', store.Granted), 500), location, store?.CustomerDetails);
             return await SaveConnectionAsync(
-                http, user, dataSource, secrets, shopify, tokens, oauth, configuration, loggerFactory,
+                http, user, dataSource, secrets, shopify, tokens, oauth, stock, configuration, loggerFactory,
                 orgId, domain, shop, token, facilityId.Value, request.AutoConfirm ?? true, credentials, cancellationToken);
         }).RequirePermission("apps:manage");
 
@@ -215,6 +216,7 @@ public static partial class ShopifyEndpoints
             [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOAuth oauth,
             [FromServices] IConfiguration configuration,
+            [FromServices] ShopifyStock stock,
             [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
@@ -290,7 +292,7 @@ public static partial class ShopifyEndpoints
             var credentials = new NewCredentials(
                 CredentialTypes.OAuth, null, granted.AccessToken, null, granted.RefreshToken, granted.ExpiresAt, Clip(granted.Scope, 500));
             return await SaveConnectionAsync(
-                http, user, dataSource, secrets, shopify, tokens, oauth, configuration, loggerFactory,
+                http, user, dataSource, secrets, shopify, tokens, oauth, stock, configuration, loggerFactory,
                 orgId, domain, shop, granted.AccessToken, facilityId.Value, state.AutoConfirm, credentials, cancellationToken);
         }).RequirePermission("apps:manage");
 
@@ -302,6 +304,7 @@ public static partial class ShopifyEndpoints
             [FromServices] IShopifyClient shopify,
             [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOAuth oauth,
+            [FromServices] ShopifyStock stock,
             CancellationToken cancellationToken) =>
         {
             var orgId = tenant.FarmId.Value;
@@ -340,6 +343,11 @@ public static partial class ShopifyEndpoints
                 {
                     return NoSuchLocation();
                 }
+
+                if (location.Id != connection.LocationId && !await stock.StopSharingAsync(connection, anyway: false, cancellationToken))
+                {
+                    return ShopifyNotTold();
+                }
             }
 
             await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
@@ -370,13 +378,20 @@ public static partial class ShopifyEndpoints
             [FromServices] IShopifyClient shopify,
             [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOAuth oauth,
+            [FromServices] ShopifyStock stock,
             [FromServices] ILoggerFactory loggerFactory,
-            CancellationToken cancellationToken) =>
+            CancellationToken cancellationToken,
+            bool anyway = false) =>
         {
             var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
             if (connection is null)
             {
                 return Results.NoContent();
+            }
+
+            if (!await stock.StopSharingAsync(connection, anyway, cancellationToken))
+            {
+                return ShopifyNotTold();
             }
 
             var credentials = new TokenSource(shopify, secrets, tokens, oauth, dataSource);
@@ -763,6 +778,7 @@ public static partial class ShopifyEndpoints
         IShopifyClient shopify,
         ShopifyAccessTokens tokens,
         ShopifyOAuth oauth,
+        ShopifyStock stock,
         IConfiguration configuration,
         ILoggerFactory loggerFactory,
         Guid orgId,
@@ -778,6 +794,12 @@ public static partial class ShopifyEndpoints
         var previous = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
         if (previous is not null)
         {
+            // Another store or location has its own count, so this one hears the last changes now. New codes work even when the old ones don't.
+            if (previous.ShopDomain != domain || previous.LocationId != credentials.Location?.Id)
+            {
+                await stock.StopSharingAsync(previous, anyway: true, cancellationToken, previous.ShopDomain == domain ? token : null);
+            }
+
             await RemoveWebhooksAsync(source, previous, loggerFactory, cancellationToken);
             if (previous.CredentialType == CredentialTypes.OAuth
                 && (previous.ShopDomain != domain || credentials.CredentialType != CredentialTypes.OAuth))

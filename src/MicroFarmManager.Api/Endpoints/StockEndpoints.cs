@@ -86,7 +86,8 @@ public static class StockEndpoints
                    p.counts_stock and coalesce(n.next_expiry <= private.brand_today(o.id) + {ExpiringWithinDays}, false) as is_expiring,
                    exists (
                        select 1 from public.integration_shop_items i join public.integration_connections c on c.id = i.connection_id
-                       where i.product_id = p.id and i.stock_told is not null and c.stock_shared_at is not null) as is_shared,
+                       where i.product_id = p.id and i.gone_at is null and i.stock_told is not null and i.stock_problem is null
+                         and c.stock_shared_at is not null) as is_shared,
                    n.held_back
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id

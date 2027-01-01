@@ -58,8 +58,11 @@ public static partial class ShopifyEndpoints
         group.MapPost("/stock/review", ReviewStockAsync).RequirePermission("apps:manage");
         group.MapPost("/stock/on", ShareStockAsync).RequirePermission("apps:manage");
 
-        group.MapPost("/stock/off", (StockCall call, CancellationToken cancellationToken) =>
-            call.RunAsync(connection => call.Stock.StopSharingAsync(connection, cancellationToken), cancellationToken)).RequirePermission("apps:manage");
+        // Shopify hears its last changes first. Anyway is for when it doesn't answer.
+        group.MapPost("/stock/off", (StockCall call, CancellationToken cancellationToken, bool anyway = false) =>
+            call.TryAsync(async connection =>
+                await call.Stock.StopSharingAsync(connection, anyway, cancellationToken) ? null : ShopifyNotTold(), cancellationToken))
+            .RequirePermission("apps:manage");
 
         group.MapPost("/stock/pause", (StockCall call, CancellationToken cancellationToken) =>
             call.RunAsync(connection => call.SetAsync(connection, "stock_paused_at = coalesce(stock_paused_at, now())", null, cancellationToken), cancellationToken))
@@ -118,7 +121,15 @@ public static partial class ShopifyEndpoints
                 services.GetRequiredService<ShopifyStock>()));
         }
 
-        public async Task<IResult> RunAsync(Func<ConnectionRow, Task> change, CancellationToken cancellationToken)
+        public Task<IResult> RunAsync(Func<ConnectionRow, Task> change, CancellationToken cancellationToken) =>
+            TryAsync(async connection =>
+            {
+                await change(connection);
+                return null;
+            }, cancellationToken);
+
+        /// <param name="change">Returns why it couldn't, or null.</param>
+        public async Task<IResult> TryAsync(Func<ConnectionRow, Task<IResult?>> change, CancellationToken cancellationToken)
         {
             if (!secrets.IsConfigured)
             {
@@ -135,7 +146,11 @@ public static partial class ShopifyEndpoints
                 return NotShared();
             }
 
-            await change(connection);
+            if (await change(connection) is { } problem)
+            {
+                return problem;
+            }
+
             var saved = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
             return Results.Ok(await StatusAsync(dataSource, secrets, oauth, saved, cancellationToken));
         }
@@ -360,7 +375,7 @@ public static partial class ShopifyEndpoints
         {
             await using var cmd = dataSource.CreateCommand("""
                 with items as materialized (
-                    select i.variant_id, i.shop_product_id, i.product_id, i.stock_told, i.stock_problem, i.sells_at_zero and not i.sells_at_zero_ok as at_zero,
+                    select i.variant_id, i.shop_product_id, i.product_id, i.stock_told is not null and i.stock_problem is null as is_shared, i.stock_problem, i.sells_at_zero and not i.sells_at_zero_ok as at_zero,
                            g.name as product, nullif(concat_ws(', ', p.option1, p.option2, p.option3), '') as label
                     from public.integration_shop_items i
                     join public.products p on p.id = i.product_id and p.is_active
@@ -380,13 +395,13 @@ public static partial class ShopifyEndpoints
                         order by so.created_at desc, so.id desc
                         limit 1
                     ) o on true
-                    where i.stock_told is not null and n.short > 0
+                    where i.is_shared and n.short > 0
                     union all
                     select 2, i.stock_problem, i.*, 0, null, null from items i where i.stock_problem is not null
                     union all
-                    select 3, 'sells_at_zero', i.*, 0, null, null from items i where i.stock_told is not null and i.at_zero
+                    select 3, 'sells_at_zero', i.*, 0, null, null from items i where i.is_shared and i.at_zero
                 )
-                select (select count(*) from items where stock_told is not null)::int, (select count(*) from needs)::int,
+                select (select count(*) from items where is_shared)::int, (select count(*) from needs)::int,
                        r.kind, r.variant_id, r.shop_product_id, r.product_id, r.product, r.label, r.units, r.order_id, r.order_number
                 from (select 1) one
                 left join (select * from needs order by place, lower(product), product_id limit @most) r on true
@@ -412,6 +427,13 @@ public static partial class ShopifyEndpoints
             connection.StockSharedAt is not null, connection.StockSharedAt, connection.StockPausedAt, connection.StockKeepBack,
             connection.StockLookedAt, connection.StockFailingSince, connection.StockError, sizes, needs, total - needs.Count);
     }
+
+    /// <summary>What was kept back for the counter would be gone from Shopify for good, so a person decides.</summary>
+    private static IResult ShopifyNotTold() => Results.Problem(
+        "Shopify isn't answering, so it can't get your last stock changes. Try again in a minute.",
+        statusCode: StatusCodes.Status409Conflict,
+        title: "Couldn't tell Shopify",
+        extensions: new Dictionary<string, object?> { ["code"] = "not_told" });
 
     private static IResult NotShared() => Results.Problem(
         "This store doesn't share its count.",

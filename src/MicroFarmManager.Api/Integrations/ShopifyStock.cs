@@ -55,13 +55,17 @@ internal static class ShopifyStockErrors
     public const string SignedOut = "signed_out";
     public const string Refused = "refused";
 
+    /// <summary>It was us, not Shopify.</summary>
+    public const string Trouble = "trouble";
+
     public static string Of(Exception exception) => exception switch
     {
         ShopifyRefusedStockException => Refused,
         CryptographicException => SignedOut,
         ShopifyApiException { Reason: not null } or ShopifyApiException { Status: HttpStatusCode.Unauthorized } => SignedOut,
         ShopifyApiException { Status: HttpStatusCode.Forbidden } => NoPermission,
-        _ => NotAnswering,
+        ShopifyApiException or OperationCanceledException or JsonException => NotAnswering,
+        _ => Trouble,
     };
 }
 
@@ -95,7 +99,12 @@ internal sealed class ShopifyStock(
     private const string ChangeReason = "correction";
     private const string OrderReason = "other";
 
+    private const int MostAttempts = 3;
+
     private static readonly TimeSpan OrdersBudget = TimeSpan.FromSeconds(60);
+
+    /// <summary>How long turning it off waits for Shopify.</summary>
+    private static readonly TimeSpan LastWords = TimeSpan.FromSeconds(20);
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
     // Checkout --------------------------------------------------------------------------------
@@ -109,64 +118,79 @@ internal sealed class ShopifyStock(
     public async Task<ShopTake> TakeAsync(
         Guid organizationId, Guid orderId, IReadOnlyCollection<ShopTakeLine> lines, Guid? shopperId, CancellationToken cancellationToken)
     {
-        if (!secrets.IsConfigured || lines.Count == 0
-            || await StartTakeAsync(organizationId, orderId, lines, shopperId, cancellationToken) is not { } asked)
+        if (!secrets.IsConfigured || lines.Count == 0)
         {
             return new(null, null);
         }
 
-        if (asked.NotEnough is { Count: > 0 } few)
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(LongestWait);
+        for (var attempt = 1; ; attempt++)
         {
-            return new(null, OrderPlacement.NotEnoughText(few.Select(item => (item.Name, item.Left))));
-        }
+            if (await StartTakeAsync(organizationId, orderId, lines, shopperId, cancellationToken) is not { } asked)
+            {
+                return new(null, null);
+            }
 
-        var (requestId, connectionId) = (asked.RequestId, asked.ConnectionId);
-        try
-        {
-            using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            limit.CancelAfter(LongestWait);
-            IReadOnlyList<TakeItem> gone;
+            if (asked.NotEnough is { Count: > 0 } few)
+            {
+                return new(null, OrderPlacement.NotEnoughText(few.Select(item => (item.Name, item.Left))));
+            }
+
+            var (requestId, connectionId) = (asked.RequestId, asked.ConnectionId);
             try
             {
-                if (await ShopifyConnections.LoadByIdAsync(dataSource, connectionId, limit.Token) is not { } connection)
+                ShopifyStockResult result;
+                try
                 {
-                    await GiveBackAsync(requestId);
-                    return new(null, null);
+                    if (await ShopifyConnections.LoadByIdAsync(dataSource, connectionId, limit.Token) is not { } connection)
+                    {
+                        await GiveBackAsync(requestId);
+                        return new(null, null);
+                    }
+
+                    var token = await TokenAsync(connection, limit.Token);
+                    result = await shopify.ChangeStockAsync(
+                        connection.ShopDomain, token, requestId, asked.LocationId, OrderReason,
+                        [.. Ordered(asked.Items, item => item.VariantId).Select(item => new ShopifyStockChange(item.VariantId, item.StockItemId, item.Units))],
+                        limit.Token);
+                }
+                catch (Exception exception) when (!cancellationToken.IsCancellationRequested && IsShopifys(exception))
+                {
+                    logger.LogWarning(exception, "Shopify didn't answer checkout {OrderId} in time. It goes by our own count.", orderId);
+                    await NoteFailureAsync(connectionId, exception);
+                    return new(requestId, null, bell);
                 }
 
-                var token = await TokenAsync(connection, limit.Token);
-                var result = await shopify.ChangeStockAsync(
-                    connection.ShopDomain, token, requestId, asked.LocationId, OrderReason,
-                    [.. Ordered(asked.Items, item => item.VariantId).Select(item => new ShopifyStockChange(item.VariantId, item.StockItemId, item.Units))],
-                    limit.Token);
                 await AnswerAsync(requestId, result);
+
+                // One item it can't count held back the others. That one isn't asked for again, and the rest still are.
+                if (attempt < MostAttempts && result.Answers.All(answer => !answer.IsTaken)
+                    && result.Answers.Any(answer => answer.Problem is not null) && result.Answers.Any(answer => answer.Problem is null))
+                {
+                    continue;
+                }
+
                 var answers = result.Answers.ToDictionary(answer => answer.VariantId);
-                gone = [.. asked.Items
+                IReadOnlyList<TakeItem> gone = [.. asked.Items
                     .Where(item => !item.ShortOk && answers.GetValueOrDefault(item.VariantId) is { IsTaken: true, CountAfter: < 0 })
                     .Select(item => item with { Left = answers[item.VariantId].CountAfter!.Value - item.Units + item.Own })];
-            }
-            catch (Exception exception) when (!cancellationToken.IsCancellationRequested && IsShopifys(exception))
-            {
-                logger.LogWarning(exception, "Shopify didn't answer checkout {OrderId} in time. It goes by our own count.", orderId);
-                await NoteFailureAsync(connectionId, exception);
-                return new(requestId, null, bell);
-            }
+                if (gone.Count == 0)
+                {
+                    return new(requestId, null, bell);
+                }
 
-            if (gone.Count == 0)
-            {
-                return new(requestId, null, bell);
+                // Shopify has sold some that we haven't heard about.
+                await GiveBackAsync(requestId);
+                await LookSoonAsync(connectionId, CancellationToken.None);
+                return new(null, OrderPlacement.NotEnoughText(gone.Select(item => (item.Name, item.Left))));
             }
-
-            // Shopify has sold some that we haven't heard about.
-            await GiveBackAsync(requestId);
-            await LookSoonAsync(connectionId, CancellationToken.None);
-            return new(null, OrderPlacement.NotEnoughText(gone.Select(item => (item.Name, item.Left))));
-        }
-        catch
-        {
-            await GiveBackAsync(requestId);
-            bell.Ring();
-            throw;
+            catch
+            {
+                await GiveBackAsync(requestId);
+                bell.Ring();
+                throw;
+            }
         }
     }
 
@@ -228,31 +252,71 @@ internal sealed class ShopifyStock(
         return followed;
     }
 
-    /// <summary>What was kept back goes to Shopify first, so it can sell everything again. Turns off even if Shopify doesn't answer.</summary>
-    public async Task StopSharingAsync(ShopifyConnection connection, CancellationToken cancellationToken)
+    /// <summary>
+    /// Turns one count off, or nothing when it is off. Shopify first gets what it hasn't heard and what was kept back for
+    /// the counter, even while it's paused, because nobody can tell it later.
+    /// </summary>
+    /// <param name="anyway">Turn it off even when Shopify doesn't answer.</param>
+    /// <param name="token">New codes that were just tried. Null for the store's own.</param>
+    /// <returns>False when Shopify couldn't be told, and it's still on.</returns>
+    public async Task<bool> StopSharingAsync(ShopifyConnection connection, bool anyway, CancellationToken cancellationToken, string? token = null)
     {
-        if (connection.StockPausedAt is null && connection.StockKeepBack > 0)
+        if (connection.StockSharedAt is null)
         {
-            try
-            {
-                await using (var nothingBack = dataSource.CreateCommand(
-                    "update public.integration_connections set stock_keep_back = 0 where id = @id and stock_shared_at is not null"))
-                {
-                    nothingBack.Parameters.AddWithValue("id", connection.Id);
-                    await nothingBack.ExecuteNonQueryAsync(cancellationToken);
-                }
+            return true;
+        }
 
-                await SendAsync(connection, await TokenAsync(connection, cancellationToken), null, cancellationToken);
-            }
-            catch (Exception exception) when (!cancellationToken.IsCancellationRequested && IsShopifys(exception))
-            {
-                logger.LogWarning(exception, "Shopify didn't hear about the last changes of connection {ConnectionId} before sharing stopped.", connection.Id);
-            }
+        // Kept at 0 from here, so the job can't take it off Shopify again.
+        await KeepBackAsync(0);
+        if (!await TellLastAsync(connection, token, cancellationToken) && !anyway)
+        {
+            await KeepBackAsync(connection.StockKeepBack);
+            bell.Ring();
+            return false;
         }
 
         await using var stop = dataSource.CreateCommand("update public.integration_connections set stock_shared_at = null where id = @id");
         stop.Parameters.AddWithValue("id", connection.Id);
-        await stop.ExecuteNonQueryAsync(cancellationToken);
+        await stop.ExecuteNonQueryAsync(CancellationToken.None);
+        return true;
+
+        async Task KeepBackAsync(int units)
+        {
+            if (connection.StockKeepBack > 0)
+            {
+                await using var keep = dataSource.CreateCommand(
+                    "update public.integration_connections set stock_keep_back = @units where id = @id and stock_shared_at is not null");
+                keep.Parameters.AddWithValue("id", connection.Id);
+                keep.Parameters.AddWithValue("units", units);
+                await keep.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+        }
+    }
+
+    private async Task<bool> TellLastAsync(ShopifyConnection connection, string? token, CancellationToken cancellationToken)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(LastWords);
+        try
+        {
+            token ??= await TokenAsync(connection, limit.Token);
+            foreach (var requestId in await UnansweredAsync(connection.Id, isLast: true, limit.Token))
+            {
+                await AskAsync(connection, token, requestId, limit.Token);
+            }
+
+            await SendAsync(connection, token, null, limit.Token, isLast: true);
+
+            // A checkout that's being saved right now holds on to what it took.
+            await using var rest = dataSource.CreateCommand("select not exists (select 1 from private.shop_stock(@id) where to_send > 0)");
+            rest.Parameters.AddWithValue("id", connection.Id);
+            return await rest.ExecuteScalarAsync(limit.Token) is true;
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested && IsShopifys(exception))
+        {
+            logger.LogWarning(exception, "Shopify didn't hear the last changes of connection {ConnectionId} before sharing stopped.", connection.Id);
+            return false;
+        }
     }
 
     /// <summary>Compares both counts at the next chance instead of in a few minutes.</summary>
@@ -315,7 +379,7 @@ internal sealed class ShopifyStock(
         try
         {
             var token = await TokenAsync(connection, cancellationToken);
-            foreach (var requestId in await UnansweredAsync(connection.Id, cancellationToken))
+            foreach (var requestId in await UnansweredAsync(connection.Id, isLast: false, cancellationToken))
             {
                 await AskAsync(connection, token, requestId, cancellationToken);
             }
@@ -337,6 +401,12 @@ internal sealed class ShopifyStock(
         {
             logger.LogWarning(exception, "One count with Shopify isn't working for connection {ConnectionId}.", connection.Id);
             await NoteFailureAsync(connection.Id, exception);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Their page says that it isn't working, whoever's fault it is.
+            await NoteFailureAsync(connection.Id, exception);
+            throw;
         }
     }
 
@@ -469,14 +539,16 @@ internal sealed class ShopifyStock(
     // Telling Shopify -------------------------------------------------------------------------
 
     /// <param name="productIds">Only these, or null for everything Shopify hasn't heard.</param>
-    private async Task SendAsync(ShopifyConnection connection, string token, Guid[]? productIds, CancellationToken cancellationToken)
+    /// <param name="isLast">Sharing is being turned off, so it's sent even while it's paused.</param>
+    private async Task SendAsync(
+        ShopifyConnection connection, string token, Guid[]? productIds, CancellationToken cancellationToken, bool isLast = false)
     {
         if (productIds is { Length: 0 })
         {
             return;
         }
 
-        while (await StartSendingAsync(connection.Id, productIds, cancellationToken) is { } requestId)
+        while (await StartSendingAsync(connection.Id, productIds, isLast, cancellationToken) is { } requestId)
         {
             var refused = await AskAsync(connection, token, requestId, cancellationToken);
             if (refused.Count == 0)
@@ -488,7 +560,7 @@ internal sealed class ShopifyStock(
             var error = refused.Count == 1 ? refused[0].Error : null;
             foreach (var one in refused.Count == 1 ? [] : refused)
             {
-                if (await StartSendingAsync(connection.Id, [one.ProductId], cancellationToken) is { } alone)
+                if (await StartSendingAsync(connection.Id, [one.ProductId], isLast, cancellationToken) is { } alone)
                 {
                     error = (await AskAsync(connection, token, alone, cancellationToken)).FirstOrDefault().Error ?? error;
                 }
@@ -553,23 +625,26 @@ internal sealed class ShopifyStock(
             : [.. changes.Where(change => refused.Contains(change.Change.VariantId)).Select(change => (change.ProductId, result.Error ?? "Refused"))];
     }
 
-    private async Task<Guid?> StartSendingAsync(Guid connectionId, Guid[]? productIds, CancellationToken cancellationToken)
+    private async Task<Guid?> StartSendingAsync(Guid connectionId, Guid[]? productIds, bool isLast, CancellationToken cancellationToken)
     {
-        await using var send = dataSource.CreateCommand("select private.send_shop_stock(@id, @product_ids)");
+        await using var send = dataSource.CreateCommand("select private.send_shop_stock(@id, @product_ids, @is_last)");
+        send.Parameters.AddWithValue("is_last", isLast);
         send.Parameters.AddWithValue("id", connectionId);
         send.Parameters.AddTyped("product_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, productIds);
         return await send.ExecuteScalarAsync(cancellationToken) as Guid?;
     }
 
     /// <summary>Its code works for a day. After that, the next look tells from Shopify's count whether it was heard.</summary>
-    private async Task<IReadOnlyList<Guid>> UnansweredAsync(Guid connectionId, CancellationToken cancellationToken)
+    /// <param name="isLast">All of them, whether it's time to ask again or not.</param>
+    private async Task<IReadOnlyList<Guid>> UnansweredAsync(Guid connectionId, bool isLast, CancellationToken cancellationToken)
     {
         var due = new List<Guid>();
         await using var find = dataSource.CreateCommand("""
             select id from public.integration_stock_requests
-            where connection_id = @id and try_at <= now() and created_at > now() - interval '23 hours'
+            where connection_id = @id and (try_at <= now() or (@is_last and try_at is not null)) and created_at > now() - interval '23 hours'
             order by created_at, id limit 100
             """);
+        find.Parameters.AddWithValue("is_last", isLast);
         find.Parameters.AddWithValue("id", connectionId);
         await using var reader = await find.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))

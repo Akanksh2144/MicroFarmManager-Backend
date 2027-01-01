@@ -46,13 +46,22 @@ public sealed class ShopifyStockWorker(
     WorkerHeartbeats heartbeats) : BackgroundService
 {
     private const string Name = "Shopify stock";
-    private const int StoresAtOnce = 3;
+    private const int StoresAtOnce = 4;
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(3);
 
     /// <summary>Nobody shares stock, so there's nothing to find until the bell rings.</summary>
     private static readonly TimeSpan QuietInterval = TimeSpan.FromMinutes(1);
 
-    private sealed record Due(Guid ConnectionId, DateTimeOffset? LookAt, Guid[] ProductIds);
+    /// <summary>What's being done now, by store. A store that answers slowly doesn't hold up the others.</summary>
+    private readonly Dictionary<Guid, Task> _busy = [];
+
+    /// <summary>What was found for a store that's still busy, or that has to wait for its turn.</summary>
+    private readonly Dictionary<Guid, Due> _next = [];
+
+    private sealed record Due(Guid ConnectionId, DateTimeOffset? LookAt, Guid[] ProductIds)
+    {
+        public Due And(Due later) => new(ConnectionId, later.LookAt ?? LookAt, [.. ProductIds.Union(later.ProductIds)]);
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -62,7 +71,8 @@ public sealed class ShopifyStockWorker(
             var isShared = true;
             try
             {
-                isShared = await RunDueAsync(scopeFactory, bell, logger, stoppingToken).ConfigureAwait(false);
+                (var due, isShared) = await FindAsync(scopeFactory, bell, stoppingToken).ConfigureAwait(false);
+                StartDue(due, stoppingToken);
                 heartbeats.Succeeded(Name);
             }
             catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
@@ -73,47 +83,74 @@ public sealed class ShopifyStockWorker(
 
             try
             {
-                await bell.WaitAsync(isShared ? Interval : QuietInterval, stoppingToken).ConfigureAwait(false);
+                await bell.WaitAsync(isShared || _next.Count > 0 ? Interval : QuietInterval, stoppingToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 break;
             }
         }
+
+        // They stop by themselves, and what wasn't done is still due in the database.
+        await Task.WhenAll(_busy.Values).ConfigureAwait(false);
     }
 
-    /// <summary>One round for every store that has something due. Returns whether any store shares its stock.</summary>
-    public static async Task<bool> RunDueAsync(IServiceScopeFactory scopeFactory, ShopifyStockBell bell, ILogger logger, CancellationToken cancellationToken)
+    private void StartDue(List<Due> due, CancellationToken stoppingToken)
     {
-        List<Due> due;
-        bool isShared;
-        using (var scope = scopeFactory.CreateScope())
+        foreach (var store in due)
         {
-            var stock = scope.ServiceProvider.GetRequiredService<ShopifyStock>();
-            while (bell.TryNextGivenBack(out var requestId))
-            {
-                await stock.GiveBackAsync(requestId).ConfigureAwait(false);
-            }
-
-            (due, isShared) = await FindDueAsync(scope.ServiceProvider.GetRequiredService<NpgsqlDataSource>(), cancellationToken).ConfigureAwait(false);
+            _next[store.ConnectionId] = _next.TryGetValue(store.ConnectionId, out var waiting) ? waiting.And(store) : store;
         }
 
-        var options = new ParallelOptions { MaxDegreeOfParallelism = StoresAtOnce, CancellationToken = cancellationToken };
-        await Parallel.ForEachAsync(due, options, async (store, token) =>
+        foreach (var done in _busy.Where(store => store.Value.IsCompleted).Select(store => store.Key).ToList())
         {
-            try
+            _busy.Remove(done);
+        }
+
+        foreach (var store in _next.Values.Where(store => !_busy.ContainsKey(store.ConnectionId)).Take(StoresAtOnce - _busy.Count).ToList())
+        {
+            _next.Remove(store.ConnectionId);
+            _busy.Add(store.ConnectionId, KeepInStepAsync(scopeFactory, store, logger, stoppingToken));
+        }
+    }
+
+    /// <summary>One round for every store that has something due, until all of them are done.</summary>
+    public static async Task RunDueAsync(IServiceScopeFactory scopeFactory, ShopifyStockBell bell, ILogger logger, CancellationToken cancellationToken)
+    {
+        var (due, _) = await FindAsync(scopeFactory, bell, cancellationToken).ConfigureAwait(false);
+        await Task.WhenAll(due.Select(store => KeepInStepAsync(scopeFactory, store, logger, cancellationToken))).ConfigureAwait(false);
+    }
+
+    /// <summary>Never throws, so one store's trouble doesn't stop the others.</summary>
+    private static async Task KeepInStepAsync(IServiceScopeFactory scopeFactory, Due store, ILogger logger, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<ShopifyStock>()
+                .KeepInStepAsync(store.ConnectionId, store.LookAt, store.ProductIds, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            if (!cancellationToken.IsCancellationRequested)
             {
-                using var scope = scopeFactory.CreateScope();
-                await scope.ServiceProvider.GetRequiredService<ShopifyStock>()
-                    .KeepInStepAsync(store.ConnectionId, store.LookAt, store.ProductIds, token).ConfigureAwait(false);
-            }
-            catch (Exception exception) when (!token.IsCancellationRequested)
-            {
-                // The others go on. This one is tried again once its two minutes are over.
                 logger.LogError(exception, "Keeping stock the same as in Shopify failed for connection {ConnectionId}.", store.ConnectionId);
             }
-        }).ConfigureAwait(false);
-        return isShared;
+        }
+    }
+
+    /// <summary>What's due, and whether any store shares its stock.</summary>
+    private static async Task<(List<Due> Due, bool IsShared)> FindAsync(
+        IServiceScopeFactory scopeFactory, ShopifyStockBell bell, CancellationToken cancellationToken)
+    {
+        using var scope = scopeFactory.CreateScope();
+        var stock = scope.ServiceProvider.GetRequiredService<ShopifyStock>();
+        while (bell.TryNextGivenBack(out var requestId))
+        {
+            await stock.GiveBackAsync(requestId).ConfigureAwait(false);
+        }
+
+        return await FindDueAsync(scope.ServiceProvider.GetRequiredService<NpgsqlDataSource>(), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

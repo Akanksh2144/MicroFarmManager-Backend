@@ -66,6 +66,15 @@ public sealed class ShopifyStockApiTests
         Assert.Throws<ShopifyApiException>(() => ShopifyStockApi.Changed(Json(answer), TwoItems));
 
     [Fact]
+    public void SaysWhoseFaultItIs()
+    {
+        Assert.Equal(ShopifyStockErrors.NotAnswering, ShopifyStockErrors.Of(new OperationCanceledException()));
+        Assert.Equal(ShopifyStockErrors.NotAnswering, ShopifyStockErrors.Of(new ShopifyApiException("Shopify did not answer in time. Try again.")));
+        Assert.Equal(ShopifyStockErrors.Refused, ShopifyStockErrors.Of(new ShopifyRefusedStockException("No")));
+        Assert.Equal(ShopifyStockErrors.Trouble, ShopifyStockErrors.Of(new InvalidOperationException()));
+    }
+
+    [Fact]
     public void ReadsCountsAndWhyAnItemHasNone()
     {
         var counts = ShopifyStockApi.Counts(Json("""

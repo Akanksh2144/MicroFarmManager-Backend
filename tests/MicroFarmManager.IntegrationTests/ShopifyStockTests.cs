@@ -486,7 +486,204 @@ public sealed class ShopifyStockTests(ApiFactory factory)
         Assert.False(moved.GetProperty("stock").GetProperty("isShared").GetBoolean());
     }
 
+    /// <summary>What's kept back for the counter isn't lost, whatever happens to the link.</summary>
+    [IntegrationFact]
+    public async Task LinkingAgainLosesNothing()
+    {
+        var store = await KeepingBackAsync("one-relink", 10, 3);
+        var (brand, shopify, productId) = (store.Brand, store.Shopify, store.Shop.ProductId);
+        var customer = await brand.CreateCustomerAsync();
+        var link = new { links = new[] { new { variantId = Honey, productId } } };
+
+        // The same link once more changes nothing.
+        var sent = await RequestsAsync(brand);
+        await brand.Client.PostExpectingAsync($"{Url}/items/link", link, HttpStatusCode.OK);
+        await SettleAsync(store);
+        Assert.Equal((sent, 7), (await RequestsAsync(brand), shopify[Honey]));
+        await AssertNumbersAsync(brand, productId, 10, 0, 10);
+
+        // Unlinked, Shopify can sell them all. What's sold here meanwhile is told when it's linked again.
+        await brand.Client.PostExpectingAsync($"{Url}/items/unlink", new { variantIds = new[] { Honey } }, HttpStatusCode.OK);
+        await RoundAsync();
+        Assert.Equal(10, shopify[Honey]);
+        await brand.Client.PostExpectingAsync("/api/v1/orders", StaffOrder(customer, productId, 1), HttpStatusCode.Created);
+        await SettleAsync(store);
+        Assert.Equal(10, shopify[Honey]);
+        await brand.Client.PostExpectingAsync($"{Url}/items/link", link, HttpStatusCode.OK);
+        await SettleAsync(store);
+        Assert.Equal(6, shopify[Honey]);
+        await AssertNumbersAsync(brand, productId, 10, 1, 9);
+    }
+
+    /// <summary>Nobody can tell Shopify anything once it's off, so it hears the last changes first, or a person decides.</summary>
+    [IntegrationFact]
+    public async Task TurningItOffTellsShopifyTheLast()
+    {
+        var store = await KeepingBackAsync("one-last", 10, 3);
+        var (brand, shopify, productId) = (store.Brand, store.Shopify, store.Shop.ProductId);
+        await ReceiveAsync(brand, productId, 2);
+
+        shopify.IsDown = true;
+        var refused = await brand.Client.PostExpectingAsync($"{Url}/stock/off", new { }, HttpStatusCode.Conflict);
+        Assert.Equal("not_told", refused.Text("code"));
+        Assert.Equal("not_told", (await brand.Client.SendExpectingAsync(HttpMethod.Delete, Url, null, HttpStatusCode.Conflict)).Text("code"));
+        var still = await StockAsync(brand);
+        Assert.Equal((true, 3), (still.GetProperty("isShared").GetBoolean(), still.GetProperty("keepBack").GetInt32()));
+
+        // Paused or not, it all arrives.
+        shopify.IsDown = false;
+        await brand.Client.PostExpectingAsync($"{Url}/stock/pause", new { }, HttpStatusCode.OK);
+        await brand.Client.PostExpectingAsync($"{Url}/stock/off", new { }, HttpStatusCode.OK);
+        Assert.Equal(12, shopify[Honey]);
+
+        // Another location, and disconnecting, do the same.
+        await TurnOnAsync(brand);
+        await KeepBackAsync(store, 4);
+        Assert.Equal(8, shopify[Honey]);
+        await brand.Client.SendExpectingAsync(HttpMethod.Patch, Url, new { locationId = "502" }, HttpStatusCode.OK);
+        Assert.Equal(12, shopify[Honey]);
+        await brand.Client.SendExpectingAsync(HttpMethod.Patch, Url, new { locationId = "501" }, HttpStatusCode.OK);
+        await TurnOnAsync(brand);
+        await KeepBackAsync(store, 5);
+        Assert.Equal(7, shopify[Honey]);
+        await brand.Client.SendExpectingAsync(HttpMethod.Delete, Url, null, HttpStatusCode.NoContent);
+        Assert.Equal(12, shopify[Honey]);
+    }
+
+    [IntegrationFact]
+    public async Task ItCanBeTurnedOffAnyway()
+    {
+        var store = await KeepingBackAsync("one-anyway", 10, 3);
+        store.Shopify.IsDown = true;
+        var off = (await store.Brand.Client.PostExpectingAsync($"{Url}/stock/off?anyway=true", new { }, HttpStatusCode.OK)).GetProperty("stock");
+        Assert.Equal((false, 0), (off.GetProperty("isShared").GetBoolean(), off.GetProperty("keepBack").GetInt32()));
+
+        store.Shopify.IsDown = false;
+        await TurnOnAsync(store.Brand);
+        store.Shopify.IsDown = true;
+        await store.Brand.Client.SendExpectingAsync(HttpMethod.Delete, $"{Url}?anyway=true", null, HttpStatusCode.NoContent);
+    }
+
+    /// <summary>Shopify refuses a whole basket when it can't count one thing in it. The last of the others still can't be sold twice.</summary>
+    [IntegrationFact]
+    public async Task OneItemShopifyWontCountDoesntLetTheOthersSellTwice()
+    {
+        var store = await SharedAsync("one-bad", 2);
+        var (brand, shopify, productId) = (store.Brand, store.Shopify, store.Shop.ProductId);
+        var oil = await LinkedAsync(store, "12", "Cold pressed oil", "1 L", 6);
+        await RoundAsync(store);
+        var customer = await brand.CreateCustomerAsync();
+        object Both(int honey) => new
+        {
+            customerId = customer,
+            status = "confirmed",
+            targetDeliveryDate = Today.AddDays(1),
+            lines = new[] { new { productId, quantityOrdered = honey }, new { productId = oil, quantityOrdered = 1 } },
+        };
+
+        shopify.DoesNotCount("12");
+        Assert.True(shopify.Sell(Honey));
+        var late = await brand.Client.PostExpectingAsync("/api/v1/orders", Both(2), HttpStatusCode.Conflict);
+        Assert.Equal("Only 1 of Forest honey, 500 g is left.", late.Text("detail"));
+        await RoundAsync();
+        Assert.Equal(1, shopify[Honey]);
+        await brand.Client.PostExpectingAsync("/api/v1/orders", Both(1), HttpStatusCode.Created);
+        Assert.Equal(0, shopify[Honey]);
+        Assert.Equal("not_counted", Assert.Single((await StockAsync(brand)).GetProperty("needs").EnumerateArray()).Text("kind"));
+    }
+
+    [IntegrationFact]
+    public async Task AddingToAnOrderAsksShopifyFirst()
+    {
+        var store = await SharedAsync("one-more", 5);
+        var (brand, shopify, productId) = (store.Brand, store.Shopify, store.Shop.ProductId);
+        var id = (await brand.Client.PostExpectingAsync(
+            "/api/v1/orders", StaffOrder(await brand.CreateCustomerAsync(), productId, 2), HttpStatusCode.Created)).Id();
+        Assert.Equal(3, shopify[Honey]);
+
+        // Shopify sells two, and we haven't heard yet.
+        Assert.True(shopify.Sell(Honey, 2));
+        var refused = await ChangeAsync(4, HttpStatusCode.Conflict);
+        Assert.Equal(("not_enough", "Only 1 of Forest honey, 500 g is left."), (refused.Text("code"), refused.Text("detail")));
+        await RoundAsync();
+        Assert.Equal(1, shopify[Honey]);
+
+        await ChangeAsync(3, HttpStatusCode.OK);
+        Assert.Equal(0, shopify[Honey]);
+        await ChangeAsync(4, HttpStatusCode.OK, acceptsShort: true);
+        Assert.Equal(-1, shopify[Honey]);
+
+        // Fewer go back by themselves.
+        await ChangeAsync(1, HttpStatusCode.OK);
+        await RoundAsync();
+        Assert.Equal(2, shopify[Honey]);
+
+        async Task<JsonElement> ChangeAsync(int quantity, HttpStatusCode expected, bool acceptsShort = false)
+        {
+            var order = await brand.Client.GetExpectingOkAsync($"/api/v1/orders/{id}");
+            return await brand.Client.SendExpectingAsync(HttpMethod.Patch, $"/api/v1/orders/{id}/items", new
+            {
+                version = order.GetProperty("itemsChange").Text("version"),
+                lines = new[] { new { lineId = order.GetProperty("lines")[0].Id(), quantity, acceptsShort } },
+            }, expected);
+        }
+    }
+
+    /// <summary>The job itself, with one store that takes its time.</summary>
+    [IntegrationFact]
+    public async Task ASlowStoreDoesntHoldUpAnother()
+    {
+        var slow = await SharedAsync("one-slow", 10);
+        var quick = await SharedAsync("one-quick", 10);
+        await ReceiveAsync(slow.Brand, slow.Shop.ProductId, 1);
+        slow.Shopify.Delay = TimeSpan.FromSeconds(12);
+
+        using var job = new ShopifyStockWorker(
+            NullLogger<ShopifyStockWorker>.Instance, factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            factory.Services.GetRequiredService<ShopifyStockBell>(), new(TimeProvider.System));
+        await job.StartAsync(default);
+        try
+        {
+            await ReachesAsync(slow, 11);
+            await ReceiveAsync(quick.Brand, quick.Shop.ProductId, 5);
+            await ReachesAsync(quick, 15);
+
+            // And what happens in the slow one meanwhile isn't forgotten.
+            await ReceiveAsync(slow.Brand, slow.Shop.ProductId, 1);
+            slow.Shopify.Delay = TimeSpan.Zero;
+            await ReachesAsync(slow, 12, seconds: 20);
+        }
+        finally
+        {
+            await job.StopAsync(default);
+        }
+
+        static async Task ReachesAsync(Store store, int count, int seconds = 9)
+        {
+            for (var i = 0; i < seconds * 10 && store.Shopify[Honey] != count; i++)
+            {
+                await Task.Delay(100);
+            }
+
+            Assert.Equal(count, store.Shopify[Honey]);
+        }
+    }
+
     // Helpers -------------------------------------------------------------------------------
+
+    private async Task<Store> KeepingBackAsync(string label, int units, int keepBack)
+    {
+        var store = await SharedAsync(label, units);
+        await KeepBackAsync(store, keepBack);
+        Assert.Equal(units - keepBack, store.Shopify[Honey]);
+        return store;
+    }
+
+    private async Task KeepBackAsync(Store store, int units)
+    {
+        await store.Brand.Client.SendExpectingAsync(HttpMethod.Put, $"{Url}/stock/keep-back", new { units }, HttpStatusCode.OK);
+        await RoundAsync(store);
+    }
 
     private async Task<Store> StoreAsync(string label, int shopify, int here)
     {
