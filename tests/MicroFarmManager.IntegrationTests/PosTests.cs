@@ -96,6 +96,7 @@ public sealed class PosTests(ApiFactory factory)
     public async Task ABillSaysWhatTheLawAsksAndNeverWhoTheCustomerIs()
     {
         var desk = await factory.DeskAsync("pos-bill");
+        await IntegrationDatabase.ExecuteAsync("update public.organizations set legal_name = 'Sunrise Foods LLP' where id = @id", ("id", desk.Brand.OrganizationId));
         var honey = await desk.Brand.ItemAsync("Forest honey", 450m, 5m, size: "500 g", hsn: "0409");
         var ghee = await desk.Brand.ItemAsync("Ghee", 600m, 12m, priceIncludesTax: false, hsn: "0405");
         var rice = await desk.Brand.ItemAsync("Rice", 80.50m);
@@ -119,6 +120,7 @@ public sealed class PosTests(ApiFactory factory)
         var seller = bill.GetProperty("seller");
         Assert.Equal((desk.NextBill, "4 Market Road", "Hyderabad", "Telangana", "36", Gstin, "10012022000123", "Counter 1"),
             (bill.Text("billNumber"), seller.Text("line1"), seller.Text("city"), seller.Text("state"), seller.Text("stateCode"), seller.Text("gstin"), seller.Text("fssai"), seller.Text("counter")));
+        Assert.Equal("Sunrise Foods LLP", seller.Text("legalName"));
         Assert.Equal((1800m, 74.50m, 0m, "SGST"), (Money(bill, "total"), Money(bill, "discount"), Money(bill, "roundedOff"), bill.Text("stateTaxName")));
         Assert.Equal(["Forest honey, 500 g|0409", "Ghee|0405", "Rice|"], bill.GetProperty("lines").EnumerateArray().Select(l => $"{l.Text("name")}|{l.Text("hsn")}"));
         Assert.Equal((672m, 1344m, 12m), (Money(bill.GetProperty("lines")[1], "price"), Money(bill.GetProperty("lines")[1], "amount"), Money(bill.GetProperty("lines")[1], "taxRatePercent")));
@@ -130,7 +132,7 @@ public sealed class PosTests(ApiFactory factory)
         // It stays as it was given, whatever the brand changes later.
         await IntegrationDatabase.ExecuteAsync("""
             update public.facilities set address_line1 = 'Somewhere else' where organization_id = @id;
-            update public.organizations set gst_type = 'unregistered', tax_id = null where id = @id;
+            update public.organizations set gst_type = 'unregistered', tax_id = null, legal_name = 'Someone else' where id = @id;
             update public.products set name = 'Renamed', unit_price = 1 where organization_id = @id;
             """, ("id", desk.Brand.OrganizationId));
         Assert.Equal(text, await anyone.GetStringAsync($"/api/v1/bills/{sold.Text("billCode")}"));
@@ -426,6 +428,30 @@ public sealed class PosTests(ApiFactory factory)
             Assert.Contains("Meera Nair", list, StringComparison.Ordinal);
             Assert.DoesNotContain("Walk-in", list, StringComparison.Ordinal);
         }
+    }
+
+    [IntegrationFact]
+    public async Task ACustomerCanSayYesToOffersAtTheCounter()
+    {
+        var desk = await factory.DeskAsync("pos-offers");
+        object[] bag = [new { name = "Bag", unitPrice = 5, quantity = 1 }];
+        async Task<string> OffersAsync(Guid customer) =>
+            (await desk.Brand.Client.GetExpectingOkAsync($"/api/v1/customers/{customer}/page")).GetProperty("offers") is { ValueKind: JsonValueKind.Object } offers
+                ? $"{offers.GetProperty("agreed").GetBoolean()} {offers.Text("how")}" : "nobody asked";
+
+        // Giving a number for the bill isn't a yes.
+        var sold = await desk.SellAsync(desk.Sale(desk.NextBill, 5m, bag, ("customer", new { phone = "9848012345", name = "Meera Nair" })));
+        var meera = sold.GetProperty("customer").Id();
+        Assert.Equal("nobody asked", await OffersAsync(meera));
+        sold = await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 5m, bag, ("customer", new { id = meera, wantsOffers = true })));
+        Assert.Equal("True shop", await OffersAsync(meera));
+        sold = await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 5m, bag, ("customer", new { id = meera })));
+        Assert.Equal("True shop", await OffersAsync(meera));
+
+        // After STOP only they can turn them on again, and the sale still goes through.
+        await IntegrationDatabase.ExecuteAsync("select private.record_offers_reply(@id, '919848012345', false)", ("id", desk.Brand.OrganizationId));
+        await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 5m, bag, ("customer", new { phone = "9848012345", wantsOffers = true })));
+        Assert.Equal("False stop", await OffersAsync(meera));
     }
 
     [IntegrationFact]

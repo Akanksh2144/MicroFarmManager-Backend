@@ -84,6 +84,18 @@ internal static class PosCustomers
     }
 
     /// <summary>
+    /// They said yes to offers at the counter. Someone who sent STOP stays off the list, because only they can turn
+    /// offers on again, and that's no reason to refuse the sale.
+    /// </summary>
+    public static async Task SaveYesToOffersAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid customerId, CancellationToken cancellationToken)
+    {
+        await using var save = EndpointHelpers.Sql(conn, tx, "select private.save_counter_offers_yes(@org_id, @customer_id)");
+        save.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, organizationId).AddTyped("customer_id", NpgsqlDbType.Uuid, customerId);
+        await save.ExecuteScalarAsync(cancellationToken);
+    }
+
+    /// <summary>
     /// They stood in the shop, so there's no address to keep. A brand's plan can limit how many customers it has, and
     /// that must not stop someone at the counter from paying.
     /// </summary>
@@ -311,6 +323,11 @@ internal static class PosSales
         }
 
         await OrderPayments.RefreshStatusAsync(conn, tx, organizationId, request.Id, cancellationToken);
+        if (request.Customer?.WantsOffers == true)
+        {
+            await PosCustomers.SaveYesToOffersAsync(conn, tx, organizationId, customer.Id, cancellationToken);
+        }
+
         return (Results.Ok(await LoadAsync(conn, tx, organizationId, request.Id, cancellationToken)), shop.FacilityId);
     }
 
@@ -496,7 +513,7 @@ internal static class PosSales
         var stateCode = Gstin.StateCode(shop.BillGstin);
         var seller = new BillSeller(
             shop.Brand, shop.ShopName, shop.CounterName, shop.Line1!, shop.Line2, shop.City!, shop.State, stateCode, shop.PostalCode!,
-            shop.CountryCode, shop.Phone, shop.BillGstin, shop.Fssai, shop.LogoUrl, shop.GstType);
+            shop.CountryCode, shop.Phone, shop.BillGstin, shop.Fssai, shop.LogoUrl, shop.GstType, shop.LegalName);
 
         await using var save = EndpointHelpers.Sql(conn, tx, """
             insert into public.invoices (
@@ -653,7 +670,8 @@ public sealed record PosSaleLine(Guid? ProductId, int Quantity, string? Name = n
 public sealed record PosDiscountRequest(decimal? Amount = null, decimal? Percent = null);
 
 /// <param name="Id">Someone found by their number. Otherwise the phone number, and they're added.</param>
-public sealed record PosSaleCustomer(Guid? Id = null, string? Phone = null, string? Name = null);
+/// <param name="WantsOffers">They said yes to offers on WhatsApp. Without it, what they said before stays.</param>
+public sealed record PosSaleCustomer(Guid? Id = null, string? Phone = null, string? Name = null, bool WantsOffers = false);
 
 /// <param name="Method">cash, upi or card.</param>
 /// <param name="CashGiven">What they handed over, when there's change.</param>
