@@ -143,6 +143,7 @@ public static partial class OrganizationEndpoints
         UpdateOrganizationRequest request,
         ClaimsPrincipal user,
         [FromServices] MicroFarmDbContext db,
+        [FromServices] IPermissionChecker permissions,
         CancellationToken cancellationToken)
     {
         var errors = OrganizationSettingsValidator.Validate(request);
@@ -190,9 +191,15 @@ public static partial class OrganizationEndpoints
             organization.HeroImageUrl = string.IsNullOrWhiteSpace(request.HeroImageUrl) ? null : request.HeroImageUrl.Trim();
         }
 
-        if (request.UpiId is not null)
+        // The form sends every box, so only a changed one needs the extra permission.
+        if (request.UpiId is not null && EndpointHelpers.TrimOrNull(request.UpiId) is var upiId && upiId != organization.UpiId)
         {
-            organization.UpiId = string.IsNullOrWhiteSpace(request.UpiId) ? null : request.UpiId.Trim();
+            if (!await permissions.HasPermissionAsync(MoneySettings.Payments, cancellationToken).ConfigureAwait(false))
+            {
+                return PermissionAuthorizationExtensions.PermissionDenied(MoneySettings.Payments);
+            }
+
+            organization.UpiId = upiId;
         }
 
         if (request.Tagline is not null)
@@ -210,9 +217,14 @@ public static partial class OrganizationEndpoints
             organization.ContactEmail = EndpointHelpers.TrimOrNull(request.ContactEmail)?.ToLowerInvariant();
         }
 
-        if (request.TaxId is not null)
+        if (request.TaxId is not null && EndpointHelpers.TrimOrNull(request.TaxId)?.ToUpperInvariant() is var taxId && taxId != organization.TaxId)
         {
-            organization.TaxId = EndpointHelpers.TrimOrNull(request.TaxId)?.ToUpperInvariant();
+            if (!await permissions.HasPermissionAsync(MoneySettings.Gst, cancellationToken).ConfigureAwait(false))
+            {
+                return PermissionAuthorizationExtensions.PermissionDenied(MoneySettings.Gst);
+            }
+
+            organization.TaxId = taxId;
         }
 
         if (request.Fssai is not null)
@@ -469,6 +481,9 @@ public static partial class OrganizationEndpoints
 
             await ReplaceFacilityAccessAsync(conn, transaction, orgId, membershipId, grant.FacilityIds, cancellationToken);
             await ReplaceAdjustmentsAsync(conn, transaction, orgId, membershipId, callerId, grants, [], cancellationToken);
+            await TeamHistory.AddPersonAsync(
+                conn, transaction, orgId, callerId, TeamEvents.PersonAdded, membershipId,
+                AccessChange.None with { RolesAfter = ownerRole is null ? [] : [ownerRole.Name], After = effective }, cancellationToken);
             var organizationName = await LoadOrganizationNameAsync(conn, transaction, orgId, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
 
@@ -704,6 +719,13 @@ public static partial class OrganizationEndpoints
                 await cmd.ExecuteNonQueryAsync(cancellationToken);
             }
 
+            if (status is not null && (status == "active") != (target!.Status == "active"))
+            {
+                await TeamHistory.AddPersonAsync(
+                    conn, transaction, orgId, callerId, status == "active" ? TeamEvents.PersonBroughtBack : TeamEvents.PersonPaused,
+                    id, AccessChange.None, cancellationToken);
+            }
+
             await transaction.CommitAsync(cancellationToken);
             return Results.Ok(new { message = "Member updated successfully." });
         }
@@ -743,14 +765,16 @@ public static partial class OrganizationEndpoints
                 .ToArray()));
     }
 
-    private static readonly string[] PresetOrder = ["manager", "grower", "harvester", "driver", "viewer"];
+    private static readonly string[] PresetOrder =
+        ["manager", "packer", "support", "products", "accountant", "grower", "harvester", "driver", "viewer"];
 
-    private static string PresetName(OrgRole role) => role.Grant.Code switch
+    /// <summary>Farms made before brands had their own roles still have the long names.</summary>
+    private static string PresetName(OrgRole role) => role.Name switch
     {
-        "manager" => "Manager",
-        "harvester" => "Harvest & pack",
-        "viewer" => "Viewer",
-        "driver" => "Delivery Partner",
+        "Operations Manager" => "Manager",
+        "Harvest & Pack Specialist" => "Harvest & pack",
+        "Auditor / Viewer" => "Viewer",
+        "Delivery Driver" => "Delivery Partner",
         _ => role.Name,
     };
 
@@ -797,6 +821,16 @@ public static partial class OrganizationEndpoints
             return areaViolation.ToResult();
         }
 
+        if (request.RoleIds is not null && (areas.Count > 0 || request.Owner is not null))
+        {
+            return EndpointHelpers.Invalid(nameof(request.RoleIds), "Choose roles, or tick what they can do. Not both.");
+        }
+
+        if (request.RoleIds is { Length: 0 })
+        {
+            return EndpointHelpers.Invalid(nameof(request.RoleIds), "Choose at least one role.");
+        }
+
         if (OrganizationAuthorization.CallerId(user) is not { } callerId)
         {
             return Results.Unauthorized();
@@ -815,7 +849,15 @@ public static partial class OrganizationEndpoints
                 return Results.NotFound();
             }
 
-            var roles = await LoadRolesAsync(conn, transaction, orgId, target.RoleCodes.Append(TeamAuthorization.OwnerRole).Distinct().ToArray(), cancellationToken);
+            var chosenCodes = request.RoleIds is null ? null : await HoldRolesAsync(conn, transaction, orgId, request.RoleIds, cancellationToken);
+            if (chosenCodes is not null && chosenCodes.Count != request.RoleIds!.Distinct().Count())
+            {
+                return EndpointHelpers.Invalid(nameof(request.RoleIds), "That role isn't there any more. Choose another.");
+            }
+
+            var roles = await LoadRolesAsync(
+                conn, transaction, orgId,
+                target.RoleCodes.Append(TeamAuthorization.OwnerRole).Concat(chosenCodes ?? []).Distinct().ToArray(), cancellationToken);
             if (!roles.TryGetValue(TeamAuthorization.OwnerRole, out var ownerRole))
             {
                 return EndpointHelpers.Invalid(nameof(request.Owner), "This organization has no owner role.");
@@ -825,7 +867,7 @@ public static partial class OrganizationEndpoints
             var callerPermissions = await TeamAuthorization.GetCallerPermissionsAsync(conn, transaction, orgId, callerId, cancellationToken);
             var isSelf = target.UserId == callerId;
             var isOwner = target.RoleCodes.Contains(TeamAuthorization.OwnerRole);
-            var becomesOwner = request.Owner ?? isOwner;
+            var becomesOwner = chosenCodes?.Contains(TeamAuthorization.OwnerRole) ?? request.Owner ?? isOwner;
 
             if (!isSelf && await EvaluateFacilityReachAsync(conn, transaction, orgId, callerId, target, cancellationToken) is { } reach)
             {
@@ -853,9 +895,12 @@ public static partial class OrganizationEndpoints
             var currentBase = PermissionsOf(target.RoleCodes.Where(roles.ContainsKey).Select(c => roles[c]));
             var currentEffective = MemberAccess.ComputeEffective(currentBase, currentGrants, currentDenies, new Dictionary<string, string>(), reset: false);
 
+            // Owners hold only the owner role. Without chosen roles, access is what's ticked.
+            List<string> newCodes = becomesOwner ? [TeamAuthorization.OwnerRole] : chosenCodes ?? [];
+
             // A demoted owner starts from nothing rather than keeping every permission.
-            var newEffective = becomesOwner
-                ? ownerRole.Grant.Permissions.ToHashSet(StringComparer.Ordinal)
+            var newEffective = becomesOwner || chosenCodes is not null
+                ? PermissionsOf(newCodes.Select(c => roles[c]))
                 : MemberAccess.ComputeEffective(isOwner ? new HashSet<string>() : currentEffective, [], [], areas, reset: false);
 
             var accessViolation = MemberAccess.EvaluateAccessChange(
@@ -870,16 +915,20 @@ public static partial class OrganizationEndpoints
                 return accessViolation.ToResult();
             }
 
-            var removed = target.RoleCodes.Where(c => !becomesOwner || c != TeamAuthorization.OwnerRole).ToList();
-            List<OrgRole> added = becomesOwner && !isOwner ? [ownerRole] : [];
-            string[] grants = becomesOwner ? [] : newEffective.Order(StringComparer.Ordinal).ToArray();
+            var removed = target.RoleCodes.Except(newCodes).ToList();
+            var added = newCodes.Except(target.RoleCodes).Select(c => roles[c]).ToList();
+            string[] grants = newCodes.Count > 0 ? [] : newEffective.Order(StringComparer.Ordinal).ToArray();
             await ApplyRoleChangesAsync(conn, transaction, orgId, id, removed, added, cancellationToken);
             await ReplaceAdjustmentsAsync(conn, transaction, orgId, id, callerId, grants, [], cancellationToken);
 
-            var updated = target with
+            string[] Names(IEnumerable<string> codes) => codes.Where(roles.ContainsKey).Select(c => roles[c].Name).Order(StringComparer.Ordinal).ToArray();
+            var change = new AccessChange(Names(target.RoleCodes), Names(newCodes), currentEffective, newEffective);
+            if (!change.IsNothing)
             {
-                RoleCodes = becomesOwner ? new HashSet<string>(StringComparer.Ordinal) { TeamAuthorization.OwnerRole } : new HashSet<string>(StringComparer.Ordinal),
-            };
+                await TeamHistory.AddPersonAsync(conn, transaction, orgId, callerId, TeamEvents.AccessChanged, id, change, cancellationToken);
+            }
+
+            var updated = target with { RoleCodes = newCodes.ToHashSet(StringComparer.Ordinal) };
             var response = await BuildAccessResponseAsync(conn, transaction, orgId, callerId, id, updated, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return Results.Ok(response);
@@ -1057,6 +1106,9 @@ public static partial class OrganizationEndpoints
             {
                 return denial;
             }
+
+            await TeamHistory.AddPersonAsync(
+                conn, transaction, orgId, callerId, TeamEvents.PersonRemoved, id, AccessChange.None, cancellationToken);
 
             // membership_roles rows go with the membership via ON DELETE CASCADE.
             await using (var cmd = conn.CreateCommand())
@@ -1291,6 +1343,31 @@ public static partial class OrganizationEndpoints
         }
 
         return roles;
+    }
+
+    /// <summary>
+    /// The codes of the chosen roles that are on. They stay as they are until this transaction
+    /// ends, so a role can't be switched off or changed while someone is being given it.
+    /// </summary>
+    private static async Task<List<string>> HoldRolesAsync(
+        NpgsqlConnection conn, NpgsqlTransaction transaction, Guid orgId, Guid[] roleIds, CancellationToken cancellationToken)
+    {
+        await using var cmd = EndpointHelpers.Sql(conn, transaction, """
+            select code::text from public.roles
+            where organization_id = @org_id and id = any (@ids) and is_active
+            order by id
+            for share;
+            """);
+        cmd.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId).AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, roleIds);
+
+        var codes = new List<string>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            codes.Add(reader.GetString(0));
+        }
+
+        return codes;
     }
 
     private static async Task InsertMembershipRolesAsync(
@@ -1718,9 +1795,11 @@ public static class DeliveryPayValidator
 
 /// <param name="Areas">Area code to off, view or edit. Areas left out keep their current access; ignored for owners.</param>
 /// <param name="Owner">True makes the member an owner, false makes an owner a regular member; owners only.</param>
+/// <param name="RoleIds">The roles the person has from now on, in place of anything ticked for them.</param>
 public sealed record ReplaceMemberAccessRequest(
     Dictionary<string, string>? Areas = null,
-    bool? Owner = null);
+    bool? Owner = null,
+    Guid[]? RoleIds = null);
 
 public sealed record AccessAreaResponse(string Code, string Label, string Description, string[] View, string[] Edit);
 

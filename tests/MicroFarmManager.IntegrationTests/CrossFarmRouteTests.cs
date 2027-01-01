@@ -343,6 +343,9 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             insert into public.pos_cash_entries (organization_id, day_id, staff_id, kind, amount, reason) values (@org_id, @day_id, @staff_id, 'in', 10, 'Change') returning id
             """, ("org_id", farm.OrganizationId), ("day_id", posDayId), ("staff_id", pos.GetProperty("staff")[0].Id()));
 
+        // TeamRolesTests has two brands try each other's roles with a real change.
+        var role = await farm.Client.PostExpectingAsync("/api/v1/organization/roles", new { name = "Evening shift", areas = new { orders = "view" } }, HttpStatusCode.Created);
+
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
             ["cropId"] = cropId,
@@ -382,6 +385,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["refundId"] = refundId,
             ["noteId"] = noteId,
             ["otherId"] = secondCustomerId,
+            ["roleId"] = role.Id(),
         };
 
         var segments = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
@@ -435,6 +439,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["pos-days"] = posDayId,
             ["days"] = posDayId,
             ["cash"] = posCashId,
+            ["roles"] = role.Id(),
         };
 
         var forbidden = ids.Values.Append(farm.OrganizationId).Append(farm.UserId).Append(farm.MembershipId).Distinct().ToArray();

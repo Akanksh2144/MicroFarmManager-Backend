@@ -17,10 +17,7 @@ public sealed class RequirePermissionFilter(params string[] anyOf) : IEndpointFi
         var allowed = await checker.HasAnyPermissionAsync(anyOf, context.HttpContext.RequestAborted).ConfigureAwait(false);
         if (!allowed)
         {
-            return Results.Problem(
-                title: "Permission denied",
-                detail: $"This action requires one of: {string.Join(", ", anyOf)}.",
-                statusCode: StatusCodes.Status403Forbidden);
+            return PermissionAuthorizationExtensions.PermissionDenied(anyOf);
         }
 
         return await next(context).ConfigureAwait(false);
@@ -111,9 +108,11 @@ public static class PermissionAuthorizationExtensions
     }
 
     /// <summary>403 problem for handlers that check a permission after loading the target.</summary>
-    public static IResult PermissionDenied(string permissionCode) => Results.Problem(
+    public static IResult PermissionDenied(params string[] anyOf) => Results.Problem(
         title: "Permission denied",
-        detail: $"This action requires: {permissionCode}.",
+        detail: anyOf.All(MoneySettings.Permissions.Contains)
+            ? MoneySettings.Denied
+            : anyOf.Length == 1 ? $"This action requires: {anyOf[0]}." : $"This action requires one of: {string.Join(", ", anyOf)}.",
         statusCode: StatusCodes.Status403Forbidden);
 
     /// <summary>403 problem when the caller's membership does not cover the facility.</summary>

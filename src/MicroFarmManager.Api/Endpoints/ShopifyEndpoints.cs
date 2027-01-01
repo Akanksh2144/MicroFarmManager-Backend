@@ -95,7 +95,7 @@ public static partial class ShopifyEndpoints
         {
             var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
             return Results.Ok(await StatusAsync(dataSource, secrets, oauth, connection, cancellationToken));
-        }).RequirePermission("orders:view", "organization:manage");
+        }).RequirePermission("orders:view", "organization:manage", "apps:manage");
 
         group.MapPut("/", async (
             HttpContext http,
@@ -169,7 +169,7 @@ public static partial class ShopifyEndpoints
             return await SaveConnectionAsync(
                 http, user, dataSource, secrets, shopify, tokens, oauth, configuration, loggerFactory,
                 orgId, domain, shop, token, facilityId.Value, request.AutoConfirm ?? true, credentials, cancellationToken);
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPost("/oauth/start", async (
             ClaimsPrincipal user,
@@ -206,7 +206,7 @@ public static partial class ShopifyEndpoints
 
             var state = oauth.SignState(orgId, callerId.Value, domain, facilityId, request.AutoConfirm ?? true, DateTimeOffset.UtcNow);
             return Results.Ok(new { authorizeUrl = oauth.AuthorizeUrl(domain, state) });
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPost("/oauth/complete", async (
             HttpContext http,
@@ -296,7 +296,7 @@ public static partial class ShopifyEndpoints
             return await SaveConnectionAsync(
                 http, user, dataSource, secrets, shopify, tokens, oauth, configuration, loggerFactory,
                 orgId, domain, shop, granted.AccessToken, facilityId.Value, state.AutoConfirm, credentials, cancellationToken);
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPatch("/", async (
             [FromBody] UpdateRequest request,
@@ -341,7 +341,7 @@ public static partial class ShopifyEndpoints
 
             var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
             return Results.Ok(await StatusAsync(dataSource, secrets, oauth, saved, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapDelete("/", async (
             [FromServices] ITenantContext tenant,
@@ -369,7 +369,7 @@ public static partial class ShopifyEndpoints
             tokens.Forget(connection.Id);
             await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
             return Results.NoContent();
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         // One page of the store's products, to choose from. Nothing is saved here.
         group.MapGet("/products", async (

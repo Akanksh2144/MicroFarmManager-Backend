@@ -314,7 +314,7 @@ public sealed partial class OrderBillTests
             insert into public.facilities (organization_id, name, code, country, timezone)
             select organization_id, 'Second shop', 'second-shop', country, timezone from public.facilities where id = @id returning id
             """, ("id", place));
-        using var here = await factory.MemberAsync(brand, new() { ["orders"] = "edit", ["bills"] = "edit" }, facilityIds: [place]);
+        using var here = await factory.MemberAsync(brand, new() { ["orders"] = "edit", ["bills"] = "edit", ["bill_downloads"] = "edit" }, facilityIds: [place]);
         using var there = await factory.MemberAsync(brand, new() { ["orders"] = "edit", ["bills"] = "edit" }, facilityIds: [elsewhere]);
         Assert.Equal((3, 1, false), (Counts(await ListAsync(here)).Bills, Counts(await ListAsync(here)).Waiting, (await ListAsync(here)).GetProperty("canDownload").GetBoolean()));
         Assert.Equal((0, 0), (Counts(await ListAsync(there)).Bills, Counts(await ListAsync(there)).Waiting));
@@ -333,8 +333,11 @@ public sealed partial class OrderBillTests
             await nobody.SendExpectingAsync(HttpMethod.Get, $"{Bills}/{path}", null, HttpStatusCode.Unauthorized);
         }
 
-        // Whoever may cancel bills can have the file.
-        using var keeps = await factory.MemberAsync(brand, "bills", "edit");
+        // Cancelling bills and having the file are two things.
+        using var cancels = await factory.MemberAsync(brand, "bills", "edit");
+        Assert.False((await ListAsync(cancels)).GetProperty("canDownload").GetBoolean());
+        await cancels.SendExpectingAsync(HttpMethod.Get, file, null, HttpStatusCode.Forbidden);
+        using var keeps = await factory.MemberAsync(brand, new() { ["bills"] = "edit", ["bill_downloads"] = "edit" });
         Assert.True((await ListAsync(keeps)).GetProperty("canDownload").GetBoolean());
         Assert.Equal((1, 0), await MakeAsync(keeps, waits));
         await FileAsync(keeps, ThisMonth);
