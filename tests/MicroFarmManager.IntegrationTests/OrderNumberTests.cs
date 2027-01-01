@@ -63,20 +63,27 @@ public sealed class OrderNumberTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task InvoicesCountPerFinancialYearFromAprilUnderTheFarmCode()
+    public async Task BillsCountPerTaxYearFromAprilUnderTheBrandsCode()
     {
         var farm = await factory.CreateFarmAsync("invnum");
         var code = await IntegrationDatabase.ScalarAsync<string>(
             "select order_code from public.organizations where id = @id", farm.OrganizationId);
         Assert.Matches("^[a-z][a-z0-9]{1,3}$", code);
 
-        Task<string> NextAsync(string date) => IntegrationDatabase.ScalarAsync<string>(
-            $"select public.next_invoice_number(@id, date '{date}')", farm.OrganizationId);
+        Task<string> NextAsync(string date, string kind = "bill") => IntegrationDatabase.ScalarAsync<string>(
+            $"select private.next_bill_number(@id, '{kind}', date '{date}')", farm.OrganizationId);
 
-        Assert.Equal($"{code}-26-27-0001", await NextAsync("2026-10-07"));
-        Assert.Equal($"{code}-26-27-0002", await NextAsync("2027-03-31"));
-        Assert.Equal($"{code}-27-28-0001", await NextAsync("2027-04-01"));
-        Assert.Equal($"{code}-26-27-0003", await NextAsync("2026-04-01"));
+        Assert.Equal($"{code}-2627-00001", await NextAsync("2026-10-07"));
+        Assert.Equal($"{code}-2627-00002", await NextAsync("2027-03-31"));
+        Assert.Equal($"{code}-2728-00001", await NextAsync("2027-04-01"));
+        Assert.Equal($"{code}-c2627-00001", await NextAsync("2027-03-31", "credit_note"));
+        Assert.Equal($"{code}-2627-00003", await NextAsync("2026-04-01"));
+
+        // A tax year keeps the letters it began with, so its bills are one unbroken run.
+        var fresh = $"z{Guid.NewGuid().ToString("N")[..3]}";
+        await farm.Client.SendExpectingAsync(HttpMethod.Patch, "/api/v1/organization", new { orderCode = fresh }, HttpStatusCode.OK);
+        Assert.Equal($"{code}-2627-00004", await NextAsync("2026-12-01"));
+        Assert.Equal($"{fresh}-2829-00001", await NextAsync("2028-04-01"));
     }
 
     [IntegrationFact]
@@ -97,6 +104,6 @@ public sealed class OrderNumberTests(ApiFactory factory)
             HttpMethod.Patch, "/api/v1/organization", new { orderCode = fresh.ToUpperInvariant() }, HttpStatusCode.OK);
         Assert.Equal(fresh, updated.Text("orderCode"));
         Assert.StartsWith($"{fresh}-", await IntegrationDatabase.ScalarAsync<string>(
-            "select public.next_invoice_number(@id, current_date)", second.OrganizationId));
+            "select private.next_bill_number(@id, 'bill', current_date)", second.OrganizationId));
     }
 }

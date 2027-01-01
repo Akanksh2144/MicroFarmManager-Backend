@@ -49,9 +49,15 @@ public static partial class ProductGroupEndpoints
         (s.sold_out or s.id in (select n.product_id from private.stock_numbers(@org_id) n where n.to_sell <= 0))
         """;
 
+    /// <summary>Nobody said what its GST is: it has no rate of its own, and the brand has no usual one.</summary>
+    internal const string NeedsTaxRateSql = """
+        (g.tax_rate_percent is null
+         and exists (select 1 from public.organizations b where b.id = g.organization_id and b.default_tax_rate_percent = 0))
+        """;
+
     /// <summary>What the list was narrowed to. The arrows on a product use it too, so the two always agree.</summary>
     private sealed record ListFilter(
-        Guid OrgId, string? Search, string? Status, string? SoldIn, Guid? CategoryId, bool NeedsPhoto, bool SoldOut, bool Newest)
+        Guid OrgId, string? Search, string? Status, string? SoldIn, Guid? CategoryId, bool NeedsPhoto, bool SoldOut, bool NeedsTaxRate, bool Newest)
     {
         public const string Sql = $"""
             g.organization_id = @org_id and g.removed_at is null
@@ -67,6 +73,7 @@ public static partial class ProductGroupEndpoints
             and (not @sold_out or exists (
                  select 1 from public.products s
                  where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active and {IsSoldOutSql}))
+            and (not @needs_tax_rate or {NeedsTaxRateSql})
             and (@search::text is null or g.name ilike @search or exists (
                  select 1 from public.products s
                  where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active
@@ -76,12 +83,12 @@ public static partial class ProductGroupEndpoints
         public string OrderSql => $"{(Newest ? "g.created_at desc" : "lower(g.name)")}, g.id";
 
         public static IResult? Read(
-            Guid orgId, string? search, string? status, string? soldIn, Guid? categoryId, bool? needsPhoto, bool? soldOut, string? sort,
+            Guid orgId, string? search, string? status, string? soldIn, Guid? categoryId, bool? needsPhoto, bool? soldOut, bool? needsTaxRate, string? sort,
             out ListFilter filter)
         {
             filter = new ListFilter(
                 orgId, search, EndpointHelpers.TrimOrNull(status)?.ToLowerInvariant(), EndpointHelpers.TrimOrNull(soldIn)?.ToLowerInvariant(),
-                categoryId, needsPhoto == true, soldOut == true, string.Equals(sort?.Trim(), "newest", StringComparison.OrdinalIgnoreCase));
+                categoryId, needsPhoto == true, soldOut == true, needsTaxRate == true, string.Equals(sort?.Trim(), "newest", StringComparison.OrdinalIgnoreCase));
             if (filter.Status is not (null or "on_sale" or "hidden"))
             {
                 return EndpointHelpers.Invalid(nameof(status), "Choose on_sale or hidden.");
@@ -102,6 +109,7 @@ public static partial class ProductGroupEndpoints
                 .AddTyped("category_id", NpgsqlDbType.Uuid, CategoryId)
                 .AddTyped("needs_photo", NpgsqlDbType.Boolean, NeedsPhoto)
                 .AddTyped("sold_out", NpgsqlDbType.Boolean, SoldOut)
+                .AddTyped("needs_tax_rate", NpgsqlDbType.Boolean, NeedsTaxRate)
                 .AddTyped("search", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(Search))
                 .AddTyped("code", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(code.Length > 1 ? code : null));
         }
@@ -116,13 +124,14 @@ public static partial class ProductGroupEndpoints
         Guid? categoryId,
         bool? needsPhoto,
         bool? soldOut,
+        bool? needsTaxRate,
         string? sort,
         int? page,
         int? pageSize,
         CancellationToken cancellationToken)
     {
         var orgId = tenant.FarmId.Value;
-        if (ListFilter.Read(orgId, search, status, soldIn, categoryId, needsPhoto, soldOut, sort, out var filter) is { } problem)
+        if (ListFilter.Read(orgId, search, status, soldIn, categoryId, needsPhoto, soldOut, needsTaxRate, sort, out var filter) is { } problem)
         {
             return problem;
         }

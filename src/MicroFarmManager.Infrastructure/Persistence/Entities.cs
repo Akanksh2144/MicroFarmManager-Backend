@@ -39,6 +39,9 @@ public sealed class OrganizationRecord
     /// <summary>GST rate for products without their own. 0 for a brand that isn't registered for GST.</summary>
     public decimal DefaultTaxRatePercent { get; set; }
 
+    /// <summary>registered, composition or unregistered; null until the brand says. Saved with the GST settings.</summary>
+    public string? GstType { get; set; }
+
     /// <summary>What the brand answered when it signed up, as JSON. Null for one that never answered.</summary>
     public string? OnboardingDetails { get; set; }
 

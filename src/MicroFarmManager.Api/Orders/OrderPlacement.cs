@@ -176,23 +176,29 @@ internal static class OrderPlacement
         note);
 
     /// <summary>
-    /// Adds up an order: its items, then the delivery charge, which is never discounted. We don't tax it, but an online
-    /// store may have: <paramref name="deliveryTaxPercent"/> is what is already inside the charge.
+    /// Adds up an order: its items, then the delivery charge, which is never discounted. A brand that charges GST has it
+    /// inside the charge, so nobody pays more. Goods with different rates then give it a line for each.
     /// </summary>
+    /// <param name="gstType">One of <see cref="GstTypes"/>, or null for a brand that hasn't said.</param>
+    /// <param name="deliveryTaxPercent">What an online store already has inside its charge.</param>
     public static PricedOrder Total(
         IReadOnlyList<OrderItem> items,
         decimal deliveryFee,
         decimal? subtotalBeforeCoupon = null,
         StorefrontCouponPricing.AppliedCoupon? coupon = null,
-        decimal deliveryTaxPercent = 0m)
+        decimal deliveryTaxPercent = 0m,
+        string? gstType = null)
     {
         var lines = items.ToList();
         var fee = 0m;
         if (deliveryFee > 0)
         {
-            var amounts = OrderAmounts.DeliveryFee(deliveryFee, deliveryTaxPercent);
-            fee = amounts.Total;
-            lines.Add(new OrderItem(null, SalesOrderLineKinds.DeliveryFee, SalesOrderLineKinds.DeliveryFeeName, string.Empty, 1, amounts, null));
+            var charges = gstType == GstTypes.Registered && items.Count > 0
+                ? GstSums.Delivery(items, deliveryFee)
+                : [OrderAmounts.DeliveryFee(deliveryFee, deliveryTaxPercent)];
+            fee = charges.Sum(c => c.Total);
+            lines.AddRange(charges.Select(amounts => new OrderItem(
+                null, SalesOrderLineKinds.DeliveryFee, SalesOrderLineKinds.DeliveryFeeName, string.Empty, 1, amounts, null)));
         }
 
         return new PricedOrder(
@@ -239,6 +245,7 @@ internal static class OrderPlacement
         Guid organizationId,
         IReadOnlyList<OrderItem> items,
         decimal deliveryFee,
+        string? gstType,
         CouponRequest request,
         CancellationToken cancellationToken)
     {
@@ -260,7 +267,7 @@ internal static class OrderPlacement
         }
 
         var discounted = applied is null ? items : TakeOff(items, applied.DiscountAmount, applied.Percent);
-        return (null, Total(discounted, deliveryFee, items.Sum(i => i.Amounts.Shown), applied));
+        return (null, Total(discounted, deliveryFee, items.Sum(i => i.Amounts.Shown), applied, gstType: gstType));
     }
 
     /// <summary>
@@ -371,7 +378,7 @@ internal static class OrderPlacement
                 insert.Parameters.AddWithValue("line1", address.Line1);
                 insert.Parameters.AddTyped("line2", NpgsqlDbType.Varchar, address.Line2);
                 insert.Parameters.AddWithValue("city", address.City);
-                insert.Parameters.AddTyped("state", NpgsqlDbType.Varchar, address.StateProvince);
+                insert.Parameters.AddTyped("state", NpgsqlDbType.Varchar, StateOf(address));
                 insert.Parameters.AddWithValue("postal", address.PostalCode);
                 insert.Parameters.AddWithValue("country", address.Country);
                 insert.Parameters.AddTyped("instructions", NpgsqlDbType.Text, address.Instructions);
@@ -399,6 +406,14 @@ internal static class OrderPlacement
             }
         }
     }
+
+    /// <summary>
+    /// The state decides which GST an order has, and apps don't ask for it, so the PIN code says. An address that's
+    /// already on the map is left as it was found, or it would be looked up again.
+    /// </summary>
+    private static string? StateOf(OrderAddress address) =>
+        EndpointHelpers.TrimOrNull(address.StateProvince)
+        ?? (address is { Country: "IN", Geocoded: null } ? IndianStates.ForPin(address.PostalCode) : null);
 
     private static async Task InsertLinesAsync(
         NpgsqlConnection conn, NpgsqlTransaction tx, NewOrder order, CancellationToken cancellationToken)
