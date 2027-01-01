@@ -477,16 +477,25 @@ public static partial class OrderEndpoints
             db.SalesOrders.Add(order);
             db.SalesOrderLines.AddRange(lineRecords);
 
-            IResult CreatedResult() => Results.Created(
-                $"/api/v1/orders/{order.Id}",
-                OrderDetailResponse.From(order, customer.Name, lineRecords) with { Warnings = warnings is { Count: > 0 } ? warnings : null });
+            async Task<IResult> CreatedResultAsync()
+            {
+                if (initialStatus == SalesOrderStatus.Confirmed)
+                {
+                    // Confirmation can move the order directly to Ready in the database.
+                    await db.Entry(order).ReloadAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                return Results.Created(
+                    $"/api/v1/orders/{order.Id}",
+                    OrderDetailResponse.From(order, customer.Name, lineRecords) with { Warnings = warnings is { Count: > 0 } ? warnings : null });
+            }
 
             for (var attempt = 1; generatedNumber && attempt < MaxOrderNumberAttempts; attempt++)
             {
                 try
                 {
                     await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                    return CreatedResult();
+                    return await CreatedResultAsync().ConfigureAwait(false);
                 }
                 catch (DbUpdateException exception) when (IsOrderNumberCollision(exception))
                 {
@@ -498,7 +507,8 @@ public static partial class OrderEndpoints
                 }
             }
 
-            return await EndpointHelpers.SaveAsync(db, CreatedResult, cancellationToken).ConfigureAwait(false);
+            var saved = await EndpointHelpers.SaveAsync(db, Results.NoContent, cancellationToken).ConfigureAwait(false);
+            return saved is NoContent ? await CreatedResultAsync().ConfigureAwait(false) : saved;
         })
         .WithName("CreateOrder")
         .RequirePermission("orders:create")
@@ -837,9 +847,8 @@ public static partial class OrderEndpoints
     /// <summary>
     /// Delivers under the order row lock that allocate_sales_order_line also
     /// takes: reserved stock is consumed by fulfill_sales_order, stock shipped
-    /// through packaged-stock dispatch counts as fulfilled, spreadsheet imports
-    /// (no inventory) mark delivered without set-aside, and any other order that
-    /// no stock has left for cannot be delivered.
+    /// through packaged-stock dispatch counts as fulfilled. Orders that bypass packing,
+    /// spreadsheet imports, and recurring delivery stops can be delivered without allocations.
     /// </summary>
 
     internal static async Task<IResult> DeliverViaDatabaseAsync(
@@ -864,8 +873,14 @@ public static partial class OrderEndpoints
             string? lockedStatus;
             string? internalNotes;
             bool subscriptionDelivery;
+            bool readyWithoutPacking;
             await using (var lockOrder = new NpgsqlCommand(
-                "select status::text, internal_notes, subscription_delivery_purchase_id is not null, subscription_delivery_hidden from public.sales_orders where id = @id and organization_id = @org_id for update",
+                """
+                select status::text, internal_notes, subscription_delivery_purchase_id is not null,
+                    subscription_delivery_hidden,
+                    coalesce((to_jsonb(so)->>'ready_without_packing')::boolean, false)
+                from public.sales_orders so where id = @id and organization_id = @org_id for update
+                """,
                 connection, transaction))
             {
                 lockOrder.Parameters.AddWithValue("id", orderId);
@@ -879,6 +894,7 @@ public static partial class OrderEndpoints
                 lockedStatus = locked.GetString(0);
                 internalNotes = locked.IsDBNull(1) ? null : locked.GetString(1);
                 subscriptionDelivery = locked.GetBoolean(2);
+                readyWithoutPacking = locked.GetBoolean(4);
                 if (locked.GetBoolean(3))
                 {
                     return Results.Problem(
@@ -932,7 +948,7 @@ public static partial class OrderEndpoints
 
             var sql = hasAllocations
                 ? "select public.fulfill_sales_order(@org_id, @id, @notes)"
-                : hasDispatches || spreadsheetImport || subscriptionDelivery
+                : hasDispatches || spreadsheetImport || subscriptionDelivery || readyWithoutPacking
                     ? StatusOnlyDeliver
                     : null;
 

@@ -270,7 +270,7 @@ public sealed class AppCouponTests(ApiFactory factory)
         Assert.Equal(0m, placed.GetProperty("total").GetDecimal());
         Assert.Equal(500m, placed.GetProperty("discount").GetDecimal());
         Assert.Equal("FREE100", placed.Text("appliedCouponCode"));
-        Assert.Equal("confirmed", placed.Text("status"));
+        Assert.Equal("packed", placed.Text("status"));
         Assert.Equal("paid", placed.Text("paymentStatus"));
         Assert.Equal(JsonValueKind.Null, placed.GetProperty("payment").ValueKind);
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""
@@ -309,7 +309,7 @@ public sealed class AppCouponTests(ApiFactory factory)
         var placed = await client.PostExpectingAsync(
             "/api/v1/app/prepaid-checkout", PrepaidCheckout(shop, variantId, 1, key, "CARDFREE"), HttpStatusCode.Created);
         Assert.Equal(0m, placed.GetProperty("total").GetDecimal());
-        Assert.Equal("confirmed", placed.Text("status"));
+        Assert.Equal("packed", placed.Text("status"));
         Assert.Equal("paid", placed.Text("paymentStatus"));
         Assert.Equal(JsonValueKind.Null, placed.GetProperty("payment").ValueKind);
         Assert.Equal(1L, await IntegrationDatabase.ScalarAsync<long>("""

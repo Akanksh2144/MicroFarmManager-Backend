@@ -14,7 +14,7 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
     public async Task OrderIsPackedFromStockAndDelivered()
     {
         var farm = await factory.CreateFarmAsync("fulfil");
-        var (order, productId) = await CreateOrderAsync(farm, quantity: 10);
+        var (order, productId) = await CreateOrderAsync(farm, quantity: 10, orderNumber: "shopify-fulfil");
         var orderId = order.Id();
         var lineId = order.GetProperty("lines")[0].Id();
 
@@ -193,7 +193,7 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
     public async Task AnOrderCannotBePackedWithoutStock()
     {
         var farm = await factory.CreateFarmAsync("pack-empty");
-        var (order, productId) = await CreateOrderAsync(farm, quantity: 3);
+        var (order, productId) = await CreateOrderAsync(farm, quantity: 3, orderNumber: "shopify-pack-empty");
         var orderId = order.Id();
         await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "confirmed" }, HttpStatusCode.OK);
         await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "in_preparation" }, HttpStatusCode.OK);
@@ -216,7 +216,7 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
     public async Task AnOrderIsReadyOnlyWhenEveryItemHasPacks()
     {
         var farm = await factory.CreateFarmAsync("pack-partial");
-        var (order, productId) = await CreateOrderAsync(farm, quantity: 4);
+        var (order, productId) = await CreateOrderAsync(farm, quantity: 4, orderNumber: "shopify-pack-partial");
         var orderId = order.Id();
         var lineId = order.GetProperty("lines")[0].Id();
         await farm.Client.PostExpectingAsync($"/api/v1/orders/{orderId}/status", new { status = "confirmed" }, HttpStatusCode.OK);
@@ -287,10 +287,8 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
         using var sellReserved = await farm.Client.PostAsJsonAsync($"/api/v1/packaged-stock/{lotId}/dispatch", new { unitsDispatched = 15 });
         await sellReserved.AssertStatusAsync(HttpStatusCode.BadRequest);
 
-        foreach (var status in new[] { "in_preparation", "packed", "out_for_delivery" })
-        {
-            await farm.Client.PostExpectingAsync($"/api/v1/orders/{shipped.Id()}/status", new { status }, HttpStatusCode.OK);
-        }
+        await farm.Client.PostExpectingAsync($"/api/v1/orders/{shipped.Id()}/status",
+            new { status = "out_for_delivery" }, HttpStatusCode.OK);
 
         var afterShipping = await LotAsync(farm, lotId);
         Assert.Equal(20, afterShipping.GetProperty("unitsOnHand").GetInt32());
@@ -385,7 +383,8 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
         int quantity,
         decimal unitPrice = 150m,
         decimal discountPercent = 0m,
-        decimal taxRatePercent = 0m)
+        decimal taxRatePercent = 0m,
+        string? orderNumber = null)
     {
         var customerId = await farm.CreateCustomerAsync();
         var productId = await farm.CreateProductAsync(
@@ -395,6 +394,7 @@ public sealed class OrderFulfillmentTests(ApiFactory factory)
         {
             customerId,
             facilityId = farm.RequireFacility(),
+            orderNumber,
             targetDeliveryDate = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(3)),
             lines = new[]
             {
