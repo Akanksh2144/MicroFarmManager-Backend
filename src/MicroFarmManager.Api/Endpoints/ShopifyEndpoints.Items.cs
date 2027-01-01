@@ -145,7 +145,7 @@ public static partial class ShopifyEndpoints
             {
                 return Rejected(exception);
             }
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapGet("/locations", async (
             [FromServices] ITenantContext tenant,
@@ -175,7 +175,7 @@ public static partial class ShopifyEndpoints
             {
                 return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Couldn't read your Shopify locations");
             }
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPost("/items/refresh", RefreshItemsAsync).RequirePermission("crops:manage");
         group.MapGet("/items", ListItemsAsync).RequirePermission("crops:manage");
