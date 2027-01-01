@@ -52,7 +52,7 @@ public sealed class PosTests(ApiFactory factory)
             (start.Text("counter"), start.Text("currency"), Money(start, "sellerDiscountPercent"), start.GetProperty("lockAfterMinutes").GetInt32(), start.Text("gstType")));
         Assert.Equal(JsonValueKind.Null, start.GetProperty("upiId").ValueKind);
         var asha = Assert.Single(start.GetProperty("staff").EnumerateArray());
-        Assert.Equal(["id", "kind", "name"], asha.EnumerateObject().Select(p => p.Name).Order());
+        Assert.Equal(["id", "kind", "name", "pinMark"], asha.EnumerateObject().Select(p => p.Name).Order());
         var bill = start.Text("nextBillNumber");
         Assert.Matches("^[A-Z][A-Z0-9]{1,3}A-[0-9]{4}-00001$", bill);
 

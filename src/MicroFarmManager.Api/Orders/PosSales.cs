@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -135,8 +137,10 @@ internal static class PosCustomers
 /// <summary>
 /// A sale at a counter. The order, its payments, its stock and its bill are saved in one step: all of it or none.
 /// The device names the sale and its bill number, so a sale it sends again because the internet dropped is the same sale.
+/// One it made without internet comes later. Its customer has paid and left, so it's saved as it was sold and never
+/// refused for something that changed since; the owner gets a note instead.
 /// </summary>
-internal static class PosSales
+internal static partial class PosSales
 {
     public const decimal MostMoney = 10_000_000m;
 
@@ -144,6 +148,9 @@ internal static class PosSales
     private const int MaxQuantity = 10_000;
     private const int MaxPayments = 10;
     private const int MaxName = 100;
+
+    /// <summary>A product's name with its size.</summary>
+    private const int MaxKeptName = 400;
 
     private const string CodeAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     private const int CodeLength = 22;
@@ -179,9 +186,15 @@ internal static class PosSales
                 return EndpointHelpers.Invalid(nameof(line.Name), "An item that isn't in the list needs a name and a price.");
             }
 
-            if (line.ProductId is not null && line.UnitPrice is not null)
+            if (line.ProductId is not null && request.Offline is null && line.UnitPrice is not null)
             {
                 return EndpointHelpers.Invalid(nameof(line.UnitPrice), "The price of an item in the list can't be typed. Use a discount.");
+            }
+
+            if (line.ProductId is not null && request.Offline is not null
+                && (EndpointHelpers.TrimOrNull(line.Name) is not { Length: <= MaxKeptName } || !IsMoney(line.UnitPrice)))
+            {
+                return EndpointHelpers.Invalid(nameof(line.UnitPrice), "A sale made without internet says what each item was called and cost.");
             }
 
             if (BadDiscount(line.Discount))
@@ -209,6 +222,11 @@ internal static class PosSales
             return EndpointHelpers.Invalid(nameof(request.Customer), "Enter the customer's whole phone number.");
         }
 
+        if (request.BillCode is { } code && !CodePattern().IsMatch(code))
+        {
+            return EndpointHelpers.Invalid(nameof(request.BillCode), "The bill's address isn't right.");
+        }
+
         return PosBillNumber.Parse(request.BillNumber) is null
             ? EndpointHelpers.Invalid(nameof(request.BillNumber), "The bill number isn't right.")
             : null;
@@ -232,9 +250,16 @@ internal static class PosSales
         PosSaleRequest request,
         CancellationToken cancellationToken)
     {
-        if (await AlreadySoldAsync(conn, tx, organizationId, counterId, request.Id, cancellationToken) is { } already)
+        // A device that was set up at another counter since may send again what it sold at the one before.
+        var isOffline = request.Offline is not null;
+        if (await AlreadySoldAsync(conn, tx, organizationId, isOffline ? null : counterId, request.Id, cancellationToken) is { } already)
         {
             return (already, null);
+        }
+
+        if (request.Offline is { } offline)
+        {
+            return await SellOfflineAsync(conn, tx, organizationId, deviceId, counterId, request, offline, cancellationToken);
         }
 
         if ((await PosShop.LoadAsync(conn, tx, organizationId, counterId, cancellationToken)).SingleOrDefault() is not { } shop)
@@ -244,8 +269,7 @@ internal static class PosSales
 
         if (shop.Missing.Count > 0)
         {
-            return (PosProblems.Conflict(
-                "not_ready", "This counter isn't ready", "The owner has something to fill in under Settings, POS.", ("missing", shop.Missing)), null);
+            return (NotReady(shop), null);
         }
 
         if (await SellerAsync(conn, tx, organizationId, deviceId, request.UnlockId, longestUnlockHours, cancellationToken) is not { } seller)
@@ -312,31 +336,141 @@ internal static class PosSales
             return (PosProblems.Conflict("customer_gone", "That customer isn't there", "Find them again by their phone number."), null);
         }
 
-        await SaveOrderAsync(conn, tx, shop, request, number, totals, seller, customer, cancellationToken);
-        await SaveBillAsync(conn, tx, shop, request.Id, number, totals, lines, customer, cancellationToken);
+        return await SaveAsync(conn, tx, shop, request, number, totals, lines, seller, customer, null, cancellationToken);
+    }
+
+    /// <summary>
+    /// A sale made while there was no internet. It's saved at the time it was sold, at the price the customer paid, with
+    /// the next number of that day's tax year. What's different by now goes in a note for the owner.
+    /// </summary>
+    private static async Task<(IResult Answer, Guid? NewAt)> SellOfflineAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid organizationId,
+        Guid deviceId,
+        Guid counterId,
+        PosSaleRequest request,
+        PosOfflineSale offline,
+        CancellationToken cancellationToken)
+    {
+        if (await OfflineSellerAsync(conn, tx, organizationId, offline, cancellationToken) is not { } sold)
+        {
+            return (EndpointHelpers.Invalid(nameof(offline.StaffId), "Say who sold it."), null);
+        }
+
+        var (seller, soldAt) = sold;
+
+        if ((await PosShop.LoadAsync(conn, tx, organizationId, counterId, cancellationToken, soldAt)).SingleOrDefault() is not { } shop)
+        {
+            return (Results.Unauthorized(), null);
+        }
+
+        // Whoever sold it may have been taken off the list since, and that's no reason to lose the sale.
+        if (shop.Missing.Any(missing => missing != PosMissing.Staff))
+        {
+            return (NotReady(shop), null);
+        }
+
+        var (lines, notes) = await OfflineLinesAsync(conn, tx, shop, request, cancellationToken);
+        var totals = PosBill.Total(lines, Discount(request.Discount));
+        if (request.ExpectedTotal != totals.Total || request.Payments!.Sum(p => p.Amount!.Value) != totals.Total)
+        {
+            return (EndpointHelpers.Invalid(
+                nameof(request.ExpectedTotal), $"The bill comes to {EndpointHelpers.MoneyText(totals.Total, shop.Currency)}, and that isn't what was paid."), null);
+        }
+
+        if (!seller.IsManager
+            && !totals.IsWithin(shop.SellerDiscountPercent)
+            && !await IsApprovedAsync(conn, tx, organizationId, null, request.Id, totals.Discount, cancellationToken))
+        {
+            notes.Add(new PosOfflineNote(PosOfflineNote.Discount, Amount: totals.Discount));
+        }
+
+        // The counter waits here. Another device may have used the number since, and a bill keeps its place in the series.
+        var wanted = PosBillNumber.Parse(request.BillNumber)!;
+        var isSeries = wanted.Prefix == shop.BillPrefix && wanted.Year == shop.BillYear;
+        var (next, taken) = await TakeNumberAsync(conn, tx, shop, isSeries ? wanted : wanted with { Year = shop.BillYear, Number = 0 }, cancellationToken);
+        if (!taken)
+        {
+            // The same sale, sent twice at once: the first one has just been saved.
+            if (await AlreadySoldAsync(conn, tx, organizationId, null, request.Id, cancellationToken) is { } first)
+            {
+                return (first, null);
+            }
+
+            await TakeNumberAsync(conn, tx, shop, new PosBillNumber(shop.BillPrefix, shop.BillYear, next), cancellationToken);
+            notes.Add(new PosOfflineNote(PosOfflineNote.BillNumber, Was: wanted.Shown));
+        }
+
+        // Someone they picked who is gone by now is found again by their number, or added.
+        var customer = await PosCustomers.ForSaleAsync(conn, tx, shop, request.Customer, cancellationToken)
+            ?? await PosCustomers.ForSaleAsync(
+                conn, tx, shop, WhatsAppNumbers.Normalize(request.Customer?.Phone) is null ? null : request.Customer! with { Id = null }, cancellationToken);
+
+        var saved = await SaveAsync(
+            conn, tx, shop, request, new PosBillNumber(shop.BillPrefix, shop.BillYear, next), totals, lines, seller, customer!.Value, soldAt, cancellationToken);
+
+        await using var mark = EndpointHelpers.Sql(conn, tx, """
+            insert into public.pos_offline_sales (sales_order_id, organization_id, device_id, sold_at, notes)
+            values (@id, @org_id, @device_id, @sold_at, @notes)
+            """);
+        mark.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, request.Id)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
+            .AddTyped("device_id", NpgsqlDbType.Uuid, deviceId)
+            .AddTyped("sold_at", NpgsqlDbType.TimestampTz, soldAt)
+            .AddTyped("notes", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(notes, Json));
+        await mark.ExecuteNonQueryAsync(cancellationToken);
+        return saved;
+    }
+
+    private static IResult NotReady(PosShop shop) => PosProblems.Conflict(
+        "not_ready", "This counter isn't ready", "The owner has something to fill in under Settings, POS.", ("missing", shop.Missing));
+
+    /// <summary>The order, its bill and its payments.</summary>
+    /// <param name="soldAt">When it was sold without internet. Null for now.</param>
+    private static async Task<(IResult Answer, Guid? NewAt)> SaveAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        PosShop shop,
+        PosSaleRequest request,
+        PosBillNumber number,
+        PosTotals totals,
+        IReadOnlyList<PosLine> lines,
+        PosPerson seller,
+        (Guid Id, string Name, string? Phone) customer,
+        DateTimeOffset? soldAt,
+        CancellationToken cancellationToken)
+    {
+        await SaveOrderAsync(conn, tx, shop, request, number, totals, seller, customer, soldAt, cancellationToken);
+        await SaveBillAsync(conn, tx, shop, request, number, totals, lines, customer, cancellationToken);
         foreach (var payment in request.Payments!)
         {
             await OrderPayments.SavePaymentAsync(
-                conn, tx, organizationId, request.Id, payment.Method!, payment.Amount!.Value,
+                conn, tx, shop.OrganizationId, request.Id, payment.Method!, payment.Amount!.Value,
                 EndpointHelpers.TrimOrNull(payment.Reference) is { } reference ? $"Ref {reference}" : null,
-                userId: null, payment.CashGiven, cancellationToken);
+                userId: null, payment.CashGiven, cancellationToken, soldAt);
         }
 
-        await OrderPayments.RefreshStatusAsync(conn, tx, organizationId, request.Id, cancellationToken);
+        await OrderPayments.RefreshStatusAsync(conn, tx, shop.OrganizationId, request.Id, cancellationToken);
         if (request.Customer?.WantsOffers == true)
         {
-            await PosCustomers.SaveYesToOffersAsync(conn, tx, organizationId, customer.Id, cancellationToken);
+            await PosCustomers.SaveYesToOffersAsync(conn, tx, shop.OrganizationId, customer.Id, cancellationToken);
         }
 
-        return (Results.Ok(await LoadAsync(conn, tx, organizationId, request.Id, cancellationToken)), shop.FacilityId);
+        return (Results.Ok(await LoadAsync(conn, tx, shop.OrganizationId, request.Id, cancellationToken)), shop.FacilityId);
     }
 
     /// <summary>The answer it had the first time. An id that belongs to something else is refused, and says nothing about it.</summary>
+    /// <param name="counterId">Where it has to have been sold. Null for any counter of the brand.</param>
     private static async Task<IResult?> AlreadySoldAsync(
-        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid counterId, Guid saleId, CancellationToken cancellationToken)
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid? counterId, Guid saleId, CancellationToken cancellationToken)
     {
         await using var find = EndpointHelpers.Sql(conn, tx,
-            "select organization_id = @org_id and pos_counter_id is not distinct from @counter_id from public.sales_orders where id = @id");
+            """
+            select organization_id = @org_id and pos_counter_id is not null and pos_counter_id = coalesce(@counter_id, pos_counter_id)
+            from public.sales_orders where id = @id
+            """);
         find.Parameters
             .AddTyped("id", NpgsqlDbType.Uuid, saleId)
             .AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
@@ -370,13 +504,35 @@ internal static class PosSales
             : null;
     }
 
+    /// <summary>
+    /// Who sold it without internet, and when. Their PIN was checked by the device. A clock that's ahead can't put a sale
+    /// in the future, and one that lost its date can't put it years back.
+    /// </summary>
+    private static async Task<(PosPerson Seller, DateTimeOffset SoldAt)?> OfflineSellerAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, PosOfflineSale offline, CancellationToken cancellationToken)
+    {
+        await using var find = EndpointHelpers.Sql(conn, tx, """
+            select id, name, kind, case when @sold_at < now() - interval '1 year' then now() else least(@sold_at, now()) end
+            from public.pos_staff where id = @id and organization_id = @org_id
+            """);
+        find.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, offline.StaffId)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
+            .AddTyped("sold_at", NpgsqlDbType.TimestampTz, offline.SoldAt.ToUniversalTime());
+        await using var reader = await find.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? (new PosPerson(reader.GetGuid(0), reader.GetString(1).Trim(), reader.GetString(2)), reader.GetFieldValue<DateTimeOffset>(3))
+            : null;
+    }
+
+    /// <param name="deviceId">Where the manager agreed. Null for any device of the brand.</param>
     private static async Task<bool> IsApprovedAsync(
-        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid deviceId, Guid saleId, decimal discount, CancellationToken cancellationToken)
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid? deviceId, Guid saleId, decimal discount, CancellationToken cancellationToken)
     {
         await using var find = EndpointHelpers.Sql(conn, tx, """
             select exists (
                 select 1 from public.pos_approvals a
-                where a.sale_id = @sale_id and a.device_id = @device_id and a.organization_id = @org_id
+                where a.sale_id = @sale_id and a.device_id = coalesce(@device_id, a.device_id) and a.organization_id = @org_id
                   and a.kind = 'discount' and a.amount >= @discount)
             """);
         find.Parameters
@@ -427,6 +583,48 @@ internal static class PosSales
         return (null, lines);
     }
 
+    /// <summary>Each item at the price the customer paid, and what's different about it now.</summary>
+    private static async Task<(IReadOnlyList<PosLine> Lines, List<PosOfflineNote> Notes)> OfflineLinesAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, PosShop shop, PosSaleRequest request, CancellationToken cancellationToken)
+    {
+        // At the prices of the day it was sold, so an offer that ended since isn't a difference.
+        var products = await OrderPlacement.ProductsAsync(
+            conn, tx, shop.OrganizationId, request.Lines!.Select(l => l.ProductId).OfType<Guid>(), shop.Today, cancellationToken);
+        var lines = new List<PosLine>();
+        var notes = new List<PosOfflineNote>();
+        foreach (var line in request.Lines!)
+        {
+            var (name, paid) = (line.Name!.Trim(), line.UnitPrice!.Value);
+            if (line.ProductId is not { } productId || !products.TryGetValue(productId, out var product))
+            {
+                if (line.ProductId is not null)
+                {
+                    notes.Add(new PosOfflineNote(PosOfflineNote.Gone, name));
+                }
+
+                lines.Add(new PosLine(
+                    null, name, string.Empty, null, line.Quantity, paid, PosBill.RateFor(shop.GstType, shop.DefaultTaxRate), Discount(line.Discount)));
+                continue;
+            }
+
+            var now = PosBill.CounterPrice(product.PriceToday ?? product.UnitPrice, product.TaxRatePercent, product.PriceIncludesTax, shop.GstType);
+            if (!product.IsActive)
+            {
+                notes.Add(new PosOfflineNote(PosOfflineNote.Gone, name));
+            }
+            else if (now != paid)
+            {
+                notes.Add(new PosOfflineNote(PosOfflineNote.Price, name, Paid: paid, Now: now));
+            }
+
+            lines.Add(new PosLine(
+                productId, product.Name.Trim(), product.Sku.Trim(), product.Hsn, line.Quantity, paid,
+                PosBill.RateFor(shop.GstType, product.TaxRatePercent), Discount(line.Discount)));
+        }
+
+        return (lines, notes);
+    }
+
     private static PosDiscount? Discount(PosDiscountRequest? discount) =>
         discount is null ? null : new PosDiscount(discount.Amount, discount.Percent);
 
@@ -458,6 +656,7 @@ internal static class PosSales
         PosTotals totals,
         PosPerson seller,
         (Guid Id, string Name, string? Phone) customer,
+        DateTimeOffset? soldAt,
         CancellationToken cancellationToken)
     {
         var priced = OrderPlacement.Total(totals.Lines, 0m);
@@ -483,7 +682,8 @@ internal static class PosSales
 
         await using var hand = EndpointHelpers.Sql(conn, tx, """
             update public.sales_orders
-            set status = 'delivered', delivered_at = now(), pos_counter_id = @counter_id, pos_staff_id = @staff_id, rounded_off = @rounded
+            set status = 'delivered', delivered_at = coalesce(@sold_at, now()), confirmed_at = coalesce(@sold_at, confirmed_at),
+                created_at = coalesce(@sold_at, created_at), pos_counter_id = @counter_id, pos_staff_id = @staff_id, rounded_off = @rounded
             where id = @id and organization_id = @org_id
             """);
         hand.Parameters
@@ -491,7 +691,8 @@ internal static class PosSales
             .AddTyped("org_id", NpgsqlDbType.Uuid, shop.OrganizationId)
             .AddTyped("counter_id", NpgsqlDbType.Uuid, shop.CounterId)
             .AddTyped("staff_id", NpgsqlDbType.Uuid, seller.Id)
-            .AddTyped("rounded", NpgsqlDbType.Numeric, totals.RoundedOff);
+            .AddTyped("rounded", NpgsqlDbType.Numeric, totals.RoundedOff)
+            .AddTyped("sold_at", NpgsqlDbType.TimestampTz, soldAt);
         await hand.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -503,7 +704,7 @@ internal static class PosSales
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         PosShop shop,
-        Guid orderId,
+        PosSaleRequest request,
         PosBillNumber number,
         PosTotals totals,
         IReadOnlyList<PosLine> lines,
@@ -522,7 +723,8 @@ internal static class PosSales
                 billing_name, billing_address_line1, billing_city, billing_state_province, billing_postal_code, billing_country)
             values (
                 @id, @org_id, @facility_id, @customer_id, @order_id, @number, 'draft', @today, @today, @currency,
-                @subtotal, @discount, @tax, @total, @rounded, @bill_type, @seller, @code,
+                @subtotal, @discount, @tax, @total, @rounded, @bill_type, @seller,
+                case when exists (select 1 from public.invoices where public_code = @wanted_code) then @code else coalesce(@wanted_code, @code) end,
                 @name, '', '', @state, '', @country);
 
             insert into public.invoice_lines (
@@ -549,7 +751,7 @@ internal static class PosSales
             .AddTyped("org_id", NpgsqlDbType.Uuid, shop.OrganizationId)
             .AddTyped("facility_id", NpgsqlDbType.Uuid, shop.FacilityId)
             .AddTyped("customer_id", NpgsqlDbType.Uuid, customer.Id)
-            .AddTyped("order_id", NpgsqlDbType.Uuid, orderId)
+            .AddTyped("order_id", NpgsqlDbType.Uuid, request.Id)
             .AddTyped("number", NpgsqlDbType.Varchar, number.ToString())
             .AddTyped("today", NpgsqlDbType.Date, shop.Today)
             .AddTyped("currency", NpgsqlDbType.Text, shop.Currency)
@@ -560,6 +762,7 @@ internal static class PosSales
             .AddTyped("rounded", NpgsqlDbType.Numeric, totals.RoundedOff)
             .AddTyped("bill_type", NpgsqlDbType.Text, BillTypes.For(shop.GstType!, lines.Select(l => l.TaxRatePercent).ToList()))
             .AddTyped("seller", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(seller, Json))
+            .AddTyped("wanted_code", NpgsqlDbType.Text, request.BillCode)
             .AddTyped("code", NpgsqlDbType.Text, RandomNumberGenerator.GetString(CodeAlphabet, CodeLength))
             .AddTyped("name", NpgsqlDbType.Varchar, customer.Name)
             .AddTyped("state", NpgsqlDbType.Varchar, shop.State)
@@ -621,6 +824,9 @@ internal static class PosSales
         return sale with { Payments = await ReadPaymentsAsync(reader, cancellationToken) };
     }
 
+    [GeneratedRegex("^[A-Za-z0-9]{22,40}$")]
+    private static partial Regex CodePattern();
+
     /// <summary>Reads rows of how it was paid, how much, and the cash they handed over.</summary>
     internal static async Task<List<PosPaid>> ReadPaymentsAsync(NpgsqlDataReader reader, CancellationToken cancellationToken)
     {
@@ -660,10 +866,46 @@ public sealed record PosSaleRequest
 
     /// <summary>The total staff saw. Another total is refused with <c>total_changed</c>, so nobody pays a price they weren't told.</summary>
     public decimal? ExpectedTotal { get; init; }
+
+    /// <summary>
+    /// The part of the bill's web address that can't be guessed: 22 letters and numbers the device makes at random, so the
+    /// QR it shows is right even before the sale reaches us. Without one, the server makes it.
+    /// </summary>
+    public string? BillCode { get; init; }
+
+    /// <summary>
+    /// Set for a sale made without internet, or whose first try got no answer. Each item then carries the name and price
+    /// the customer was told, and the sale is saved at those.
+    /// </summary>
+    public PosOfflineSale? Offline { get; init; }
+}
+
+/// <param name="StaffId">Who sold it. The device checked their PIN.</param>
+/// <param name="SoldAt">When the customer paid. The order and its bill have that day.</param>
+public sealed record PosOfflineSale(Guid StaffId, DateTimeOffset SoldAt);
+
+/// <summary>Something the owner should know about a sale made without internet. Kept in <c>pos_offline_sales.notes</c>.</summary>
+/// <param name="Kind">
+/// price (<paramref name="Item"/> cost <paramref name="Now"/> by the time it was saved, and the customer paid
+/// <paramref name="Paid"/>), gone (it wasn't for sale any more), discount (<paramref name="Amount"/> off is over the limit
+/// and no manager agreed) or bill_number (the device had given out <paramref name="Was"/>).
+/// </param>
+public sealed record PosOfflineNote(
+    string Kind,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Item = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? Paid = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? Now = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? Amount = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Was = null)
+{
+    public const string Price = "price";
+    public const string Gone = "gone";
+    public const string Discount = "discount";
+    public const string BillNumber = "bill_number";
 }
 
 /// <param name="ProductId">Null for an item that isn't in the list, which then needs a name and a price.</param>
-/// <param name="UnitPrice">Only for an item that isn't in the list, with GST in it.</param>
+/// <param name="UnitPrice">Only for an item that isn't in the list, or in a sale made without internet. With GST in it.</param>
 public sealed record PosSaleLine(Guid? ProductId, int Quantity, string? Name = null, decimal? UnitPrice = null, PosDiscountRequest? Discount = null);
 
 /// <summary>In rupees or in percent, never both.</summary>

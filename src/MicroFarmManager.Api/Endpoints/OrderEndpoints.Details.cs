@@ -38,7 +38,8 @@ public static partial class OrderEndpoints
                    {RefundLockedSql}, counter.name, seller.name, so.rounded_off, bill.invoice_number, bill.public_code,
                    org.gst_type, org.tax_id, main.state_province, main.postal_code, so.delivery_state_province, so.delivery_postal_code,
                    so.pos_counter_id is null and so.status not in ('delivered', 'cancelled') and upper(so.delivery_country) = 'IN',
-                   buyer.account_number is not distinct from '{PosCustomers.WalkInAccount}'
+                   buyer.account_number is not distinct from '{PosCustomers.WalkInAccount}',
+                   offline.sold_at, offline.saved_at, offline.notes::text
             from public.sales_orders so
             join public.organizations org on org.id = so.organization_id
             left join lateral (
@@ -52,6 +53,7 @@ public static partial class OrderEndpoints
             {OrderCouponJoin}
             left join public.pos_counters counter on counter.id = so.pos_counter_id and counter.organization_id = so.organization_id
             left join public.pos_staff seller on seller.id = so.pos_staff_id and seller.organization_id = so.organization_id
+            left join public.pos_offline_sales offline on offline.sales_order_id = so.id and offline.organization_id = so.organization_id
             left join public.customers buyer on buyer.id = so.customer_id and buyer.organization_id = so.organization_id
             left join public.invoices bill
                 on bill.sales_order_id = so.id and bill.organization_id = so.organization_id and bill.public_code is not null
@@ -95,7 +97,12 @@ public static partial class OrderEndpoints
             new OrderRefundAccess(false, Text(reader, 13)),
             Text(reader, 14) is { } counter
                 ? new OrderPosSale(
-                    counter.Trim(), Text(reader, 15)?.Trim(), reader.GetDecimal(16), Text(reader, 17)?.ToUpperInvariant(), Text(reader, 18), reader.GetBoolean(26))
+                    counter.Trim(), Text(reader, 15)?.Trim(), reader.GetDecimal(16), Text(reader, 17)?.ToUpperInvariant(), Text(reader, 18), reader.GetBoolean(26),
+                    Text(reader, 29) is { } notes
+                        ? new OrderOfflineSale(
+                            reader.GetFieldValue<DateTimeOffset>(27), reader.GetFieldValue<DateTimeOffset>(28),
+                            JsonSerializer.Deserialize<List<PosOfflineNote>>(notes, JsonSerializerOptions.Web)!)
+                        : null)
                 : null,
             reader.GetBoolean(25)
                 ? OrderOtherState.For(
@@ -182,7 +189,14 @@ public sealed record OrderActions(string? NextStatus, string? BackStatus, bool C
 /// <param name="RoundedOff">Paise left off the bill. The total is already without them.</param>
 /// <param name="BillCode">The part of the bill's web address that can't be guessed.</param>
 /// <param name="IsWalkIn">Nobody gave a phone number, so there's no customer to open.</param>
-public sealed record OrderPosSale(string Counter, string? SoldBy, decimal RoundedOff, string? BillNumber, string? BillCode, bool IsWalkIn);
+/// <param name="Offline">Null when there was internet.</param>
+public sealed record OrderPosSale(
+    string Counter, string? SoldBy, decimal RoundedOff, string? BillNumber, string? BillCode, bool IsWalkIn, OrderOfflineSale? Offline = null);
+
+/// <summary>A counter sale made while the shop had no internet.</summary>
+/// <param name="SavedAt">When it reached us.</param>
+/// <param name="Notes">What had changed by then. Usually nothing.</param>
+public sealed record OrderOfflineSale(DateTimeOffset SoldAt, DateTimeOffset SavedAt, IReadOnlyList<PosOfflineNote> Notes);
 
 /// <summary>An order going where the brand may not sell to: only a brand registered for GST in the usual way sells to other states.</summary>
 /// <param name="GstType">composition or unregistered.</param>
