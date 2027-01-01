@@ -19,6 +19,9 @@ internal enum ExcelLook
     TotalText,
     TotalMoney,
     TotalNumber,
+
+    /// <summary>A heading over numbers, which stand on the right. Sheets ask for <see cref="Heading"/>, and get this one there.</summary>
+    NumberHeading,
 }
 
 /// <param name="Value">Text, a number, a <see cref="DateOnly"/>, or nothing.</param>
@@ -27,6 +30,9 @@ internal sealed record ExcelCell(object? Value, ExcelLook Look = ExcelLook.Plain
     public static ExcelCell Money(decimal? amount, bool isTotal = false) => new(amount, isTotal ? ExcelLook.TotalMoney : ExcelLook.Money);
 
     public static ExcelCell Count(decimal? count, bool isTotal = false) => new(count, isTotal ? ExcelLook.TotalNumber : ExcelLook.Number);
+
+    /// <summary>Even while it's empty, as the amounts of a cancelled bill are.</summary>
+    public bool IsNumber => Look is ExcelLook.Money or ExcelLook.Number or ExcelLook.Rate or ExcelLook.TotalMoney or ExcelLook.TotalNumber;
 }
 
 /// <param name="Widths">How wide each column is, in letters.</param>
@@ -69,7 +75,7 @@ internal static class ExcelFile
         <border><left/><right/><top style="thin"><color rgb="FF8C8C8C"/></top><bottom/></border>
         </borders>
         <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-        <cellXfs count="11">
+        <cellXfs count="12">
         <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
         <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
         <xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
@@ -81,6 +87,7 @@ internal static class ExcelFile
         <xf numFmtId="0" fontId="2" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1"/>
         <xf numFmtId="165" fontId="2" fillId="0" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1"/>
         <xf numFmtId="0" fontId="2" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1"/>
+        <xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center" wrapText="1"/></xf>
         </cellXfs>
         <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
         </styleSheet>
@@ -173,7 +180,9 @@ internal static class ExcelFile
             xml.WriteAttributeString("r", Whole(row + 1));
             for (var column = 0; column < sheet.Rows[row].Count; column++)
             {
-                Cell(xml, $"{Letters(column)}{Whole(row + 1)}", sheet.Rows[row][column]);
+                var cell = sheet.Rows[row][column];
+                var isOverNumbers = cell.Look == ExcelLook.Heading && row + 1 < sheet.Rows.Count && sheet.Rows[row + 1].ElementAtOrDefault(column) is { IsNumber: true };
+                Cell(xml, $"{Letters(column)}{Whole(row + 1)}", isOverNumbers ? cell with { Look = ExcelLook.NumberHeading } : cell);
             }
 
             xml.WriteEndElement();

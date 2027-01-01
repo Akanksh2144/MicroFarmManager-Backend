@@ -320,8 +320,6 @@ public sealed partial class OrderBillTests
         Assert.Equal((0, 0), (Counts(await ListAsync(there)).Bills, Counts(await ListAsync(there)).Waiting));
         Assert.Empty(Items(await WaitingAsync(there)));
         Assert.Equal((0, 0), await MakeAsync(there, waits));
-        await there.SendExpectingAsync(HttpMethod.Get, $"{Bills}/list?facilityId={place}", null, HttpStatusCode.Forbidden);
-        Assert.Equal(0, Counts(await ListAsync(brand.Client, $"facilityId={elsewhere}")).Bills);
         await here.SendExpectingAsync(HttpMethod.Get, file, null, HttpStatusCode.Forbidden);
 
         // Another brand sees none of it.

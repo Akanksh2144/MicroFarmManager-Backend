@@ -46,7 +46,6 @@ public static partial class BillEndpoints
         string? month,
         string? kind,
         string? q,
-        Guid? facilityId,
         int? offset,
         int? limit,
         HttpContext http,
@@ -82,11 +81,6 @@ public static partial class BillEndpoints
         }
 
         var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken);
-        if (facilityId is { } requested && !scope.Allows(requested))
-        {
-            return FacilityAccess.Denied();
-        }
-
         var search = OrderEndpoints.OrderSearch.From(q);
         await using var command = dataSource.CreateCommand($"""
             with day as materialized (
@@ -162,7 +156,7 @@ public static partial class BillEndpoints
         command.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value)
             .AddTyped("month", NpgsqlDbType.Date, month is null ? null : first)
-            .AddTyped("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, facilityId is { } one ? [one] : scope.AllFacilities ? null : scope.FacilityIds)
+            .AddTyped("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, scope.AllFacilities ? null : scope.FacilityIds)
             .AddTyped("kind", NpgsqlDbType.Text, kind)
             .AddTyped("search", NpgsqlDbType.Text, search.Term)
             .AddTyped("compact", NpgsqlDbType.Text, search.Compact)
