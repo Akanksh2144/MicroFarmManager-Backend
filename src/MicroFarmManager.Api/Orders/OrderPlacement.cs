@@ -9,12 +9,17 @@ namespace MicroFarmManager.Api.Orders;
 internal sealed record OrderItem(Guid? ProductId, string Kind, string Name, string Sku, int Quantity, OrderLineAmounts Amounts, string? Note);
 
 /// <param name="ProductSubtotalBeforeCoupon">What the items add up to as the shopper sees them, before a coupon.</param>
+/// <param name="Coupon">The one it gets: a code they typed, or an offer that started by itself.</param>
+/// <param name="CodeNotUsed">Why a good code they typed was left out.</param>
+/// <param name="NextOffer">What to add for an offer, when they have nothing off yet.</param>
 internal sealed record PricedOrder(
     decimal ProductSubtotalBeforeCoupon,
     decimal DeliveryFee,
     OrderHeaderAmounts Header,
     IReadOnlyList<OrderItem> Lines,
-    StorefrontCouponPricing.AppliedCoupon? Coupon)
+    StorefrontCouponPricing.AppliedCoupon? Coupon,
+    string? CodeNotUsed = null,
+    StorefrontCouponPricing.NextOffer? NextOffer = null)
 {
     public decimal Total => Header.Total;
 
@@ -247,13 +252,20 @@ internal static class OrderPlacement
         return [.. items.Select(item => reach.Covers(item) ? covered.Dequeue() : WithDiscount(item, 0m))];
     }
 
+    /// <summary>Takes its own amount off each item.</summary>
+    public static IReadOnlyList<OrderItem> TakeOff(IReadOnlyList<OrderItem> items, IReadOnlyList<decimal> off) =>
+        [.. items.Select((item, i) => WithDiscount(item, OrderAmounts.PercentOff(off[i], item.Amounts.Gross)))];
+
     private static OrderItem WithDiscount(OrderItem item, decimal percent) => item with
     {
         Amounts = OrderAmounts.Line(
             item.Quantity, item.Amounts.UnitPrice, item.Amounts.TaxRatePercent, percent, item.Amounts.PriceIncludesTax),
     };
 
-    /// <summary>Adds up an order with a coupon, which comes off the items and never off the delivery charge.</summary>
+    /// <summary>
+    /// Adds up an order with its one discount: their code, or the best offer that starts by itself. It comes off the
+    /// items and never off the delivery charge.
+    /// </summary>
     public static async Task<(IResult? Error, PricedOrder? Order)> TotalWithCouponAsync(
         NpgsqlConnection conn,
         Guid organizationId,
@@ -263,25 +275,15 @@ internal static class OrderPlacement
         CouponRequest request,
         CancellationToken cancellationToken)
     {
-        var (error, applied) = await StorefrontCouponPricing.TryApplyAsync(
-            conn,
-            tx: null,
-            organizationId,
-            request.Scope,
-            request.Today,
-            request.UserId,
-            request.Code,
-            items,
-            request.PaymentMethod,
-            cancellationToken,
-            request.ReplacesUnpaid);
-        if (error is not null)
+        var used = await StorefrontCouponPricing.FindAsync(conn, organizationId, request, items, cancellationToken);
+        if (used.Error is not null)
         {
-            return (error, null);
+            return (used.Error, null);
         }
 
-        var discounted = applied is null ? items : TakeOff(items, applied.DiscountAmount, applied.Percent, applied.Reach);
-        return (null, Total(discounted, deliveryFee, items.Sum(i => i.Amounts.Shown), applied, gstType: gstType));
+        var priced = Total(
+            used.Applied?.Rule.TakeOff(items) ?? items, deliveryFee, items.Sum(i => i.Amounts.Shown), used.Applied, gstType: gstType);
+        return (null, priced with { CodeNotUsed = used.CodeNotUsed, NextOffer = used.Next });
     }
 
     /// <summary>

@@ -374,6 +374,71 @@ public sealed partial class OrderBillTests
     }
 
     [IntegrationFact]
+    public async Task AFreeItemIsOnTheBillAtNothingAndGivesNothingBack()
+    {
+        var shop = await factory.ShopAsync("note-offer");
+        var brand = shop.Brand;
+        await RegisterAsync(brand, usualRate: 5m);
+        var honey = await ItemAsync(brand, "Wild honey", 315m, 5m);
+        var ghee = await ItemAsync(brand, "Ghee", 700m, 5m);
+        foreach (var (size, free) in new[] { (honey, honey), (honey, ghee) })
+        {
+            await IntegrationDatabase.ExecuteAsync("""
+                with offer as (
+                    insert into public.storefront_coupons
+                        (organization_id, percent, publish_shiso, publish_branded, applies_to, buy_quantity, get_quantity, get_from, max_sets)
+                    values (@id, 100, true, true, 'only', 2, 1, case when @size = @free then 'same' else 'other' end, 1)
+                    returning id),
+                bought as (
+                    insert into public.storefront_coupon_products (coupon_id, organization_id, group_id)
+                    select offer.id, @id, p.group_id from offer, public.products p where p.id = @size)
+                insert into public.storefront_coupon_get_products (coupon_id, organization_id, group_id)
+                select offer.id, @id, p.group_id from offer, public.products p where p.id = @free and @size <> @free
+                """, ("id", brand.OrganizationId), ("size", size), ("free", free));
+        }
+
+        var who = await factory.ShopperAsync();
+        async Task<Guid> PaidAsync(params (Guid Product, int Quantity)[] lines)
+        {
+            var placed = await who.Client.PostExpectingAsync("/api/v1/app/checkout", new
+            {
+                scope = "shiso",
+                organizationId = brand.OrganizationId,
+                addressId = who.AddressId,
+                deliveryDate = Today.AddDays(1),
+                lines = lines.Select(l => new { productId = l.Product, quantity = l.Quantity }),
+                method = "cod",
+                clientRequestId = Guid.NewGuid(),
+            }, HttpStatusCode.Created);
+            var id = placed.GetProperty("orderId").GetGuid();
+            await SentAsync(brand, id);
+            await brand.Client.PostExpectingAsync($"{Orders}/{id}/payments", new { amount = placed.GetProperty("total").GetDecimal(), method = "cash" }, HttpStatusCode.OK);
+            return id;
+        }
+
+        // Three honeys for the price of two are 210 each, so one that comes back gives 210.
+        var three = await PaidAsync((honey, 3));
+        var bill = (await GetAsync(brand, three)).GetProperty("bill").GetProperty("bill");
+        Assert.Equal(630m, Money(bill, "total"));
+        var quote = await QuoteAsync(brand, three, honey, 1);
+        Assert.Equal((210m, 10m), (Money(quote, "back"), Money(quote.GetProperty("creditNote"), "gst")));
+        var made = Assert.Single((await RefundAsync(brand, three, quote, honey, 1)).GetProperty("creditNotes").EnumerateArray());
+        Assert.Equal(210m, Money(made, "total"));
+
+        // The ghee was free: it's on the bill with no GST, and there's nothing to give back for it.
+        var withGhee = await PaidAsync((honey, 2), (ghee, 1));
+        bill = (await GetAsync(brand, withGhee)).GetProperty("bill").GetProperty("bill");
+        Assert.Equal(630m, Money(bill, "total"));
+        var opened = await OpenAsync(bill.Text("code"));
+        Assert.Contains("Ghee", opened.ToString(), StringComparison.Ordinal);
+        // They live in another state, so it's all IGST, and it's GST on what they paid.
+        Assert.Equal((5m, 600m, 0m, 0m, 30m), Tax(Assert.Single(opened.GetProperty("taxes").EnumerateArray())));
+        Assert.Equal(0m, Money(await QuoteAsync(brand, withGhee, ghee, 1), "back"));
+        Assert.Equal(315m, Money(await QuoteAsync(brand, withGhee, honey, 1), "back"));
+        await AssertBillsAddUpAsync(brand);
+    }
+
+    [IntegrationFact]
     public async Task ARefundMadeOnRazorpaysOwnPageGetsItsCreditNoteToo()
     {
         var shop = await factory.ShopAsync("note-razorpay");

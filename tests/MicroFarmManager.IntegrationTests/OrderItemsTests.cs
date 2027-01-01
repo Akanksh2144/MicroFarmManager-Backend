@@ -202,6 +202,55 @@ public sealed class OrderItemsTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AnOfferGrowsShrinksAndComesOffWithTheItems()
+    {
+        var shop = await factory.ShopAsync("items-offer");
+        var dal = await SizeAsync(shop.Brand, "Black dal", null);
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.storefront_coupons (organization_id, percent, publish_shiso, publish_branded, buy_quantity, get_quantity, get_from, max_uses)
+            values (@id, 100, true, true, 2, 1, 'same', 1)
+            """, ("id", shop.Brand.OrganizationId));
+        var who = await factory.ShopperAsync();
+        var id = (await who.Client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, who, 3, "cod", Guid.NewGuid()), HttpStatusCode.Created)).GetProperty("orderId").GetGuid();
+        // They already have it, so its last day and its limit don't take it away.
+        await IntegrationDatabase.ExecuteAsync("update public.storefront_coupons set ends_on = @day where organization_id = @id",
+            ("day", Today.AddDays(-1)), ("id", shop.Brand.OrganizationId));
+
+        async Task<decimal> UsedAsync() => await IntegrationDatabase.ScalarAsync<decimal>(
+            "select coalesce(sum(discount_amount), 0) from public.storefront_coupon_redemptions where sales_order_id = @id", id);
+
+        var order = await GetAsync(shop.Brand, id);
+        Assert.Equal((200m, 100m), (Money(order, "totalAmount"), await UsedAsync()));
+        var coupon = Change(order).GetProperty("coupon");
+        Assert.Equal((JsonValueKind.Null, "Buy 2, get 1 free", JsonValueKind.Null, 2, 1, 100, "same"),
+            (coupon.GetProperty("code").ValueKind, coupon.Text("offer"), coupon.GetProperty("percent").ValueKind, coupon.GetProperty("buyGet").GetProperty("buyQuantity").GetInt32(),
+             coupon.GetProperty("buyGet").GetProperty("getQuantity").GetInt32(), coupon.GetProperty("buyGet").GetProperty("percent").GetInt32(), coupon.GetProperty("buyGet").Text("getFrom")));
+        await SendAsync(shop.Brand, order, HttpStatusCode.BadRequest, new() { ["discountPercent"] = 5 }, Keep(order, 0, 3));
+
+        // Six get two free, and a dal at 100 counts too: 7 is still two.
+        await ChangeAsync(shop.Brand, order, 400, Keep(order, 0, 6));
+        Assert.Equal(200m, await UsedAsync());
+        order = await GetAsync(shop.Brand, id);
+        await ChangeAsync(shop.Brand, order, 500, Keep(order, 0, 6), Add(dal, 1));
+        Assert.Equal(200m, await UsedAsync());
+
+        // Three get one.
+        order = await GetAsync(shop.Brand, id);
+        await ChangeAsync(shop.Brand, order, 200, Keep(order, 0, 3));
+        Assert.Equal(100m, await UsedAsync());
+
+        // Two get nothing, so it comes off and says which one it was.
+        order = await GetAsync(shop.Brand, id);
+        await ChangeAsync(shop.Brand, order, 200, Keep(order, 0, 2));
+        Assert.Equal(0m, await UsedAsync());
+        order = await GetAsync(shop.Brand, id);
+        Assert.Equal(JsonValueKind.Null, Change(order).GetProperty("coupon").ValueKind);
+        Assert.Equal("Buy 2, get 1 free", order.GetProperty("history")[0].GetProperty("detail").Text("coupon_off"));
+        Assert.Equal(0m, Money(order.GetProperty("lines")[0], "discountPercent"));
+    }
+
+    [IntegrationFact]
     public async Task ItSaysWhyAnOrderCantChange()
     {
         var shop = await factory.ShopAsync("items-locked");

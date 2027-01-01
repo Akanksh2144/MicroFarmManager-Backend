@@ -125,6 +125,11 @@ public sealed class ShopifyStockTests(ApiFactory factory)
         await RoundAsync();
         Assert.Equal(2, shopify[Honey]);
 
+        // A new total has to be seen first, so nothing is taken from Shopify for it.
+        var (asked, stale) = (shopify.Changes, Checkout(store.Shop, asha, 1, "cod", Guid.NewGuid(), expectedTotal: 1));
+        var changed = await asha.Client.PostExpectingAsync("/api/v1/app/checkout", stale, HttpStatusCode.Conflict);
+        Assert.Equal(("total_changed", asked, 2), (changed.Text("code"), shopify.Changes, shopify[Honey]));
+
         // More than there is: refused before Shopify hears anything.
         var tooMany = await asha.Client.PostExpectingAsync(
             "/api/v1/app/checkout", Checkout(store.Shop, asha, 3, "cod", Guid.NewGuid()), HttpStatusCode.Conflict);
