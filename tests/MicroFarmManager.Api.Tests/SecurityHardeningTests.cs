@@ -5,6 +5,8 @@ using MicroFarmManager.Api.Errors;
 using MicroFarmManager.Api.Hosting;
 using MicroFarmManager.Api.Security;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.HttpResults;
+using Npgsql;
 using Xunit;
 
 namespace MicroFarmManager.Api.Tests;
@@ -183,6 +185,21 @@ public sealed class PostgresProblemsTests
     public void BlankAuthoredMessageFallsBackToGenericText(string? text)
     {
         Assert.Equal("The request violates a business rule.", PostgresProblems.AuthoredMessage(text));
+    }
+
+    /// <summary>A till that sends its sales later has to know that this one is worth sending again.</summary>
+    [Theory]
+    [InlineData(PostgresErrorCodes.DeadlockDetected, "busy")]
+    [InlineData(PostgresErrorCodes.LockNotAvailable, "busy")]
+    [InlineData(PostgresErrorCodes.SerializationFailure, "busy")]
+    [InlineData(PostgresErrorCodes.UniqueViolation, null)]
+    public void AClashThatIsOverInAMomentSaysSo(string state, string? code)
+    {
+        Assert.True(PostgresProblems.TryMap(new PostgresException("clash", "ERROR", "ERROR", state), out var result));
+
+        var problem = Assert.IsType<ProblemHttpResult>(result);
+        Assert.Equal(StatusCodes.Status409Conflict, problem.StatusCode);
+        Assert.Equal(code, problem.ProblemDetails.Extensions.TryGetValue("code", out var said) ? said : null);
     }
 }
 

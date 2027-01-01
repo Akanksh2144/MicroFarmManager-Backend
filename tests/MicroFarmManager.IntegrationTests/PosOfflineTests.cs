@@ -21,12 +21,13 @@ public sealed class PosOfflineTests(ApiFactory factory)
         var ghee = await desk.Brand.ItemAsync("Ghee", 700m, 12m);
         await ReceiveAsync(desk.Brand, honey, 10);
         var soldAt = DateTimeOffset.UtcNow.AddDays(-2);
-        var sale = Offline(desk, desk.NextBill, soldAt, 1150m, [Kept(honey, "Forest honey", 450.40m), Kept(ghee, "Ghee", 700m)], ("billCode", Code));
+        var number = FirstOf(desk, soldAt);
+        var sale = Offline(desk, number, soldAt, 1150m, [Kept(honey, "Forest honey", 450.40m), Kept(ghee, "Ghee", 700m)], ("billCode", Code));
         sale["payments"] = new object[] { new { method = "cash", amount = 1000, cashGiven = 1000 }, new { method = "upi", amount = 150 } };
         await IntegrationDatabase.ExecuteAsync("update public.products set unit_price = 480 where id = @id", ("id", honey));
 
         var sold = await desk.SellAsync(sale);
-        Assert.Equal((desk.NextBill, Code, 1150m, "Asha"), (sold.Text("billNumber"), sold.Text("billCode"), Money(sold, "total"), sold.Text("soldBy")));
+        Assert.Equal((number, Code, 1150m, "Asha"), (sold.Text("billNumber"), sold.Text("billCode"), Money(sold, "total"), sold.Text("soldBy")));
         Assert.EndsWith("-00002", sold.Text("nextBillNumber"), StringComparison.Ordinal);
         Assert.InRange((sold.GetProperty("soldAt").GetDateTimeOffset() - soldAt).Duration(), TimeSpan.Zero, TimeSpan.FromMilliseconds(1));
         await AssertNumbersAsync(desk.Brand, honey, 9, 0, 9);
@@ -47,7 +48,7 @@ public sealed class PosOfflineTests(ApiFactory factory)
         // Its QR was shown before anyone had heard of it, and opens the right bill.
         using var anyone = factory.CreateClient();
         var bill = await anyone.GetExpectingOkAsync($"/api/v1/bills/{Code}");
-        Assert.Equal((desk.NextBill, 1150m, $"{day:yyyy-MM-dd}", 450.40m),
+        Assert.Equal((number, 1150m, $"{day:yyyy-MM-dd}", 450.40m),
             (bill.Text("billNumber"), Money(bill, "total"), bill.Text("date"), Money(bill.GetProperty("lines")[0], "price")));
 
         // The owner sees what changed, on the order and for a week in the list.
@@ -126,8 +127,8 @@ public sealed class PosOfflineTests(ApiFactory factory)
         var honey = await desk.Brand.ItemAsync("Honey", 100m);
         var jam = await desk.Brand.ItemAsync("Jam", 200m);
         var oil = await desk.Brand.ItemAsync("Oil", 300m);
-        var today = desk.NextBill;
         var at = DateTimeOffset.UtcNow.AddDays(-3);
+        var today = FirstOf(desk, at);
         var gone = await IntegrationDatabase.ScalarAsync<Guid>("""
             insert into public.customers (organization_id, name, phone, customer_type, currency, delivery_address_line1, delivery_city, delivery_postal_code, delivery_country, is_active)
             values (@id, 'Meera', '9848012345', 'direct_consumer', 'INR', '', '', '', 'IN', false) returning id
@@ -141,7 +142,12 @@ public sealed class PosOfflineTests(ApiFactory factory)
             update public.pos_staff set archived_at = now() where id = @asha;
             """, ("oil", oil), ("jam", jam), ("asha", desk.SellerId));
         var ravi = await desk.Device.PostExpectingAsync($"{Pos}/unlock", new { staffId = desk.ManagerId, pin = PosDesk.ManagerPin }, HttpStatusCode.OK);
-        await desk.SellAsync(desk.Sale(today, 100m, [Line(honey)], ("unlockId", ravi.GetProperty("unlockId").GetGuid())));
+        await desk.SellAsync(desk.Sale(desk.NextBill, 100m, [Line(honey)], ("unlockId", ravi.GetProperty("unlockId").GetGuid())));
+        if (today != desk.NextBill)
+        {
+            // In the first days of April, the sale is from the tax year before.
+            await desk.SellAsync(Offline(desk, today, at, 100m, [Kept(honey, "Honey", 100m)]));
+        }
 
         var sale = Offline(
             desk, today, at, 325m,
@@ -211,7 +217,106 @@ public sealed class PosOfflineTests(ApiFactory factory)
             var sold = await desk.SellAsync(Offline(desk, next, wrong, 100m, [Kept(honey, "Honey", 100m)]));
             next = sold.Text("nextBillNumber");
             Assert.InRange((DateTimeOffset.UtcNow - sold.GetProperty("soldAt").GetDateTimeOffset()).Duration(), TimeSpan.Zero, TimeSpan.FromMinutes(1));
+            // The owner hears that the day on the bill may be wrong.
+            var note = Assert.Single(await NotesAsync(desk, sold));
+            Assert.Equal(("date", wrong.ToUnixTimeSeconds()), (note.Text("kind"), note.GetProperty("was").GetDateTimeOffset().ToUnixTimeSeconds()));
         }
+
+        var late = await desk.SellAsync(Offline(desk, next, DateTimeOffset.UtcNow.AddDays(-12), 100m, [Kept(honey, "Honey", 100m)]));
+        Assert.Equal("date", (await NotesAsync(desk, late))[0].Text("kind"));
+        Assert.InRange((DateTimeOffset.UtcNow - late.GetProperty("soldAt").GetDateTimeOffset()).TotalDays, 11.9, 12.1);
+    }
+
+    [IntegrationFact]
+    public async Task SentTwiceAtOnceAfterTheNumbersMovedItsStillOneSale()
+    {
+        var desk = await factory.DeskAsync("off-moved");
+        var second = await factory.CounterAsync(desk.Brand, "Counter 2");
+        var honey = await desk.Brand.ItemAsync("Honey", 100m);
+        await ReceiveAsync(desk.Brand, honey, 50);
+        for (var i = 1; i <= 5; i++)
+        {
+            // The sale before it never arrived, so each asks for the number after the next one.
+            var sale = Offline(desk, $"{desk.NextBill[..^5]}{i + 1:00000}", DateTimeOffset.UtcNow.AddHours(-1), 100m, [Kept(honey, "Honey", 100m)]);
+            var answers = await Task.WhenAll(desk.SellAsync(sale), desk.SellAsync(sale), second.SellAsync(sale), second.SellAsync(sale));
+            Assert.Single(answers.Select(a => a.ToString()).Distinct());
+        }
+
+        Assert.Equal((5L, 5L, 5L), (await CountAsync(desk, "sales_orders"), await CountAsync(desk, "payments"), await CountAsync(desk, "invoices")));
+        await AssertNumbersAsync(desk.Brand, honey, 45, 0, 45);
+    }
+
+    [IntegrationFact]
+    public async Task ADeletedProductWithALongNameStillFitsOnTheBill()
+    {
+        var desk = await factory.DeskAsync("off-long");
+        var name = $"{new string('a', 150)}, {new string('b', 40)}, {new string('c', 40)}, 500 g";
+        var sold = await desk.SellAsync(Offline(desk, desk.NextBill, DateTimeOffset.UtcNow, 100m, [Kept(Guid.NewGuid(), name, 100m)]));
+        var line = (await desk.Brand.Client.GetExpectingOkAsync($"/api/v1/orders/{sold.Id()}")).GetProperty("lines")[0].Text("productName");
+        Assert.InRange(line.Length, 100, 150);
+        Assert.EndsWith(", 500 g", line, StringComparison.Ordinal);
+        Assert.Equal(name, Assert.Single(await NotesAsync(desk, sold)).Text("item"));
+    }
+
+    [IntegrationFact]
+    public async Task OnlyAManagerWeSawAtTheDeviceCanGiveMoreOffWithoutANote()
+    {
+        var desk = await factory.DeskAsync("off-manager");
+        var honey = await desk.Brand.ItemAsync("Honey", 1000m);
+        Dictionary<string, object?> ByRavi(string number) => Offline(
+            desk, number, DateTimeOffset.UtcNow, 500m, [Kept(honey, "Honey", 1000m)],
+            ("discount", new { percent = 50 }), ("offline", new { staffId = desk.ManagerId, soldAt = DateTimeOffset.UtcNow }));
+
+        // The device says it was the manager, and nobody ever checked a manager's PIN there.
+        var claimed = await desk.SellAsync(ByRavi(desk.NextBill));
+        Assert.Equal(("discount", 500m, "Ravi"), (Assert.Single(await NotesAsync(desk, claimed)).Text("kind"), Money((await NotesAsync(desk, claimed))[0], "amount"), claimed.Text("soldBy")));
+
+        // They had it open when the internet dropped.
+        await desk.Device.PostExpectingAsync($"{Pos}/unlock", new { staffId = desk.ManagerId, pin = PosDesk.ManagerPin }, HttpStatusCode.OK);
+        var seen = await desk.SellAsync(ByRavi(claimed.Text("nextBillNumber")));
+        Assert.Empty(await NotesAsync(desk, seen));
+    }
+
+    [IntegrationFact]
+    public async Task TheBillHasTheGstItWasSoldWith()
+    {
+        var desk = await factory.DeskAsync("off-gst");
+        var ghee = await desk.Brand.ItemAsync("Ghee", 1120m, 12m);
+        var line = new { productId = ghee, name = "Ghee", unitPrice = 1120m, quantity = 1, taxRatePercent = 12m };
+        await IntegrationDatabase.ExecuteAsync("update public.products set tax_rate_percent = 18 where id = @id", ("id", ghee));
+
+        var sold = await desk.SellAsync(Offline(desk, desk.NextBill, DateTimeOffset.UtcNow.AddHours(-2), 1120m, [line]));
+        Assert.Equal(120m, Money(sold, "tax"));
+        var note = Assert.Single(await NotesAsync(desk, sold));
+        Assert.Equal(("tax", "Ghee", 12m, 18m), (note.Text("kind"), note.Text("item"), Money(note, "paid"), Money(note, "now")));
+
+        // With internet, the GST rate is never the device's to say.
+        await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 1120m, [new { productId = ghee, quantity = 1, taxRatePercent = 0m }]), HttpStatusCode.BadRequest);
+        await desk.SellAsync(Offline(desk, sold.Text("nextBillNumber"), DateTimeOffset.UtcNow, 1120m, [line with { taxRatePercent = 101m }]), HttpStatusCode.BadRequest);
+
+        // A brand that isn't registered has none on its bills, so there's nothing to say.
+        var plain = await factory.DeskAsync("off-gst-none", "unregistered");
+        var jam = await plain.Brand.ItemAsync("Jam", 100m, 18m);
+        Assert.Empty(await NotesAsync(plain, await plain.SellAsync(
+            Offline(plain, plain.NextBill, DateTimeOffset.UtcNow, 100m, [new { productId = jam, name = "Jam", unitPrice = 100m, quantity = 1, taxRatePercent = 12m }]))));
+    }
+
+    [IntegrationFact]
+    public async Task ANoToOffersThatCameAfterTheSaleStays()
+    {
+        var desk = await factory.DeskAsync("off-offers");
+        var honey = await desk.Brand.ItemAsync("Honey", 100m);
+        var buyer = new { phone = "98480 54321", name = "Meera", wantsOffers = true };
+        var first = await desk.SellAsync(Offline(desk, desk.NextBill, DateTimeOffset.UtcNow.AddHours(-5), 100m, [Kept(honey, "Honey", 100m)], ("customer", buyer)));
+        var meera = first.GetProperty("customer").Id();
+        Assert.True(await AgreedAsync());
+
+        await desk.Brand.Client.SendExpectingAsync(HttpMethod.Put, $"/api/v1/customers/{meera}/offers", new { agreed = false }, HttpStatusCode.OK);
+        await desk.SellAsync(Offline(desk, first.Text("nextBillNumber"), DateTimeOffset.UtcNow.AddHours(-1), 100m, [Kept(honey, "Honey", 100m)], ("customer", buyer)));
+        Assert.False(await AgreedAsync());
+
+        Task<bool> AgreedAsync() => IntegrationDatabase.ScalarAsync<bool>(
+            "select agreed from private.customer_offers(@org, array[@id])", ("org", desk.Brand.OrganizationId), ("id", meera));
     }
 
     [IntegrationFact]
@@ -265,6 +370,18 @@ public sealed class PosOfflineTests(ApiFactory factory)
         sale.Remove("unlockId");
         return sale;
     }
+
+    /// <summary>The first number of the tax year it was sold in, which isn't always today's.</summary>
+    private static string FirstOf(PosDesk desk, DateTimeOffset soldAt)
+    {
+        var day = soldAt.ToOffset(TimeSpan.FromMinutes(330));
+        var year = day.Month >= 4 ? day.Year : day.Year - 1;
+        return $"{desk.NextBill.Split('-')[0]}-{year % 100:00}{(year + 1) % 100:00}-00001";
+    }
+
+    private static async Task<List<JsonElement>> NotesAsync(PosDesk desk, JsonElement sold) =>
+        (await desk.Brand.Client.GetExpectingOkAsync($"/api/v1/orders/{sold.Id()}")).GetProperty("pos").GetProperty("offline").GetProperty("notes")
+            .EnumerateArray().ToList();
 
     private static object Kept(Guid productId, string name, decimal unitPrice, int quantity = 1) => new { productId, name, unitPrice, quantity };
 
