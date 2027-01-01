@@ -97,6 +97,35 @@ public sealed class PosReturnTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task TheOwnerCanLetSellersDoItAlone()
+    {
+        var desk = await factory.DeskAsync("back-alone");
+        var honey = await desk.Brand.ItemAsync("Forest honey", 450m, taxRate: 5m, hsn: "0409");
+        var sold = await desk.SellAsync(desk.Sale(desk.NextBill, 900m, [Line(honey, 2)], ("payments", new[] { new { method = "cash", amount = 900 } })));
+        Assert.True((await desk.Brand.Client.GetExpectingOkAsync(Settings)).GetProperty("returnsNeedManager").GetBoolean());
+        var bill = await BillAsync(desk, sold.Id());
+        Assert.True(bill.GetProperty("needsManager").GetBoolean());
+        var back = Return(desk, bill, 450m, [new { lineId = bill.GetProperty("lines")[0].Id(), quantity = 1 }]);
+        await RefusedAsync(desk, back, HttpStatusCode.Forbidden, "approval_needed");
+
+        // Changing something else, as a page from before this does, leaves it as it was.
+        async Task<bool> SaveAsync(object rules) =>
+            (await desk.Brand.Client.SendExpectingAsync(HttpMethod.Put, Settings, rules, HttpStatusCode.OK)).GetProperty("returnsNeedManager").GetBoolean();
+        Assert.False(await SaveAsync(new { sellerDiscountPercent = 10, lockAfterMinutes = 5, returnsNeedManager = false }));
+        Assert.False(await SaveAsync(new { sellerDiscountPercent = 12, lockAfterMinutes = 5 }));
+
+        // The same return goes through now, and says who did it and that nobody else agreed.
+        Assert.False((await BillAsync(desk, sold.Id())).GetProperty("needsManager").GetBoolean());
+        var made = await ReturnAsync(desk, back);
+        Assert.Equal(("Asha", true, 450m), (made.Text("by"), IsNull(made, "approvedBy"), Money(made, "amount")));
+
+        // Back on, the next one needs a manager again, whatever the device had been told.
+        bill = await BillAsync(desk, sold.Id());
+        Assert.True(await SaveAsync(new { sellerDiscountPercent = 12, lockAfterMinutes = 5, returnsNeedManager = true }));
+        await RefusedAsync(desk, Return(desk, bill, 450m, All(bill)), HttpStatusCode.Forbidden, "approval_needed");
+    }
+
+    [IntegrationFact]
     public async Task BitByBitItComesToExactlyWhatTheyPaid()
     {
         foreach (var (label, gst) in new[] { ("back-gst", "registered"), ("back-none", "unregistered") })
