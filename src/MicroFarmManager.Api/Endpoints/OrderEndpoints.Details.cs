@@ -74,7 +74,7 @@ public static partial class OrderEndpoints
             order by captured_at;
 
             select e.id, e.kind, e.from_status::text, e.to_status::text, e.detail::text, e.created_at,
-                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1))
+                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1), btrim(e.detail ->> 'staff'))
             from public.sales_order_events e
             left join auth.users u on u.id = e.actor_user_id
             left join public.organization_memberships m on m.user_id = u.id and m.organization_id = e.organization_id

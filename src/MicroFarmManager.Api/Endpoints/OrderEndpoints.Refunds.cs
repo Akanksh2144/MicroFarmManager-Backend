@@ -56,13 +56,13 @@ public static partial class OrderEndpoints
              where item.sales_order_id = so.id and item.organization_id = so.organization_id)))
         """;
 
-    private sealed record RefundableLine(RefundLine Line, Guid? ProductId, string Name, string Sku, DateOnly? BestBefore);
+    internal sealed record RefundableLine(RefundLine Line, Guid? ProductId, string Name, string Sku, DateOnly? BestBefore);
 
     /// <param name="Method">How the customer paid: cash, upi, card, bank_transfer, cheque or other.</param>
     /// <param name="WhyByHand">Why Razorpay can't send back a payment it took. Null for one it can, and for one staff took.</param>
-    private sealed record RefundablePayment(Guid Id, decimal Left, string Method, bool? Live, bool ByRazorpay, string? WhyByHand);
+    internal sealed record RefundablePayment(Guid Id, decimal Left, string Method, bool? Live, bool ByRazorpay, string? WhyByHand);
 
-    private sealed record RefundableOrder(
+    internal sealed record RefundableOrder(
         Guid FacilityId,
         SalesOrderStatus Status,
         string? Locked,
@@ -77,12 +77,12 @@ public static partial class OrderEndpoints
         public bool IsUnsent => Status is SalesOrderStatus.Confirmed or SalesOrderStatus.InPreparation or SalesOrderStatus.Packed;
     }
 
-    private sealed record ChosenItem(RefundableLine Line, int Quantity, RefundShare Share, bool CameBack, bool PutInStock);
+    internal sealed record ChosenItem(RefundableLine Line, int Quantity, RefundShare Share, bool CameBack, bool PutInStock);
 
     /// <param name="Suggested">What to offer for the chosen items.</param>
     /// <param name="CancelsOrder">Nothing would be left to send.</param>
     /// <param name="Header">The order's totals afterwards.</param>
-    private sealed record WorkedOutRefund(
+    internal sealed record WorkedOutRefund(
         IReadOnlyList<ChosenItem> Items,
         decimal ItemsAmount,
         decimal Suggested,
@@ -554,7 +554,7 @@ public static partial class OrderEndpoints
         return await OrderSummaryAsync(db, orderId, CancellationToken.None);
     }
 
-    private static async Task<Guid?> HoldOrderAsync(
+    internal static async Task<Guid?> HoldOrderAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid orderId, CancellationToken cancellationToken)
     {
         await using var hold = EndpointHelpers.Sql(connection, transaction, """
@@ -565,7 +565,7 @@ public static partial class OrderEndpoints
     }
 
     /// <param name="keyId">The brand's Razorpay key. Null when it isn't connected.</param>
-    private static async Task<RefundableOrder?> LoadRefundableAsync(
+    internal static async Task<RefundableOrder?> LoadRefundableAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid orgId, Guid orderId, string? keyId, CancellationToken cancellationToken)
     {
         await using var load = new NpgsqlCommand($"""
@@ -655,7 +655,7 @@ public static partial class OrderEndpoints
     }
 
     /// <summary>What was chosen, worked out: its price, the money that goes back, and which payments it goes back to.</summary>
-    private static (IResult? Error, WorkedOutRefund? Refund) WorkOut(RefundableOrder order, RefundQuoteRequest request)
+    internal static (IResult? Error, WorkedOutRefund? Refund) WorkOut(RefundableOrder order, RefundQuoteRequest request)
     {
         var chosen = request.Lines ?? [];
         if (chosen.Count > 0 && order.Status == SalesOrderStatus.Cancelled)
@@ -755,7 +755,8 @@ public static partial class OrderEndpoints
             .ToList();
     }
 
-    private static async Task<Guid> SaveRefundAsync(
+    /// <param name="counter">Who makes it at a counter, where nobody is signed in. Null on the order's page.</param>
+    internal static async Task<Guid> SaveRefundAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid orgId,
@@ -765,7 +766,8 @@ public static partial class OrderEndpoints
         string reason,
         string? note,
         string? handMethod,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        RefundAtCounter? counter = null)
     {
         // A cancelled order is worth only what the brand keeps on purpose.
         var isCancelled = refund.CancelsOrder || order.Status == SalesOrderStatus.Cancelled;
@@ -803,6 +805,17 @@ public static partial class OrderEndpoints
                 ["live"] = p.ByRazorpay ? p.Payment?.Live : null,
             }).ToArray(),
         };
+        if (counter is not null)
+        {
+            body["counter"] = new Dictionary<string, object?>
+            {
+                ["id"] = counter.Id,
+                ["counter_id"] = counter.CounterId,
+                ["staff_id"] = counter.StaffId,
+                ["approved_by"] = counter.ApprovedBy,
+            };
+        }
+
         await using var save = EndpointHelpers.Sql(connection, transaction, "select private.save_order_refund(@org_id, @id, @refund)");
         save.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
@@ -1024,6 +1037,10 @@ public static partial class OrderEndpoints
         statusCode: StatusCodes.Status409Conflict,
         extensions: new Dictionary<string, object?> { ["code"] = "cancels_order" });
 }
+
+/// <param name="Id">Made by the device, so a return it sends again is the same one.</param>
+/// <param name="ApprovedBy">The manager who agreed to it. Null when a manager makes it.</param>
+internal sealed record RefundAtCounter(Guid Id, Guid CounterId, Guid StaffId, Guid? ApprovedBy);
 
 /// <summary>Why an order can't be refunded here.</summary>
 internal static class RefundLocks

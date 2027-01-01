@@ -440,6 +440,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["days"] = posDayId,
             ["cash"] = posCashId,
             ["roles"] = role.Id(),
+            ["bills"] = orderId,
         };
 
         var forbidden = ids.Values.Append(farm.OrganizationId).Append(farm.UserId).Append(farm.MembershipId).Distinct().ToArray();

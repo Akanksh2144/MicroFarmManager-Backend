@@ -345,10 +345,14 @@ public static class OrderPayments
     {
         await using var load = new NpgsqlCommand("""
             select r.id, r.amount, r.reduced_by, r.source, r.reason, r.note, r.created_at,
-                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1)), private.can_undo_refund(r.id),
+                   coalesce(btrim(s.name), nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1)), private.can_undo_refund(r.id),
                    (select upper(n.credit_note_number) from public.credit_notes n
-                    where n.refund_id = r.id and n.organization_id = r.organization_id and n.status = 'issued')
+                    where n.refund_id = r.id and n.organization_id = r.organization_id and n.status = 'issued'),
+                   btrim(c.name), btrim(a.name)
             from public.order_refunds r
+            left join public.pos_staff s on s.id = r.pos_staff_id and s.organization_id = r.organization_id
+            left join public.pos_staff a on a.id = r.pos_approved_by and a.organization_id = r.organization_id
+            left join public.pos_counters c on c.id = r.pos_counter_id and c.organization_id = r.organization_id
             left join auth.users u on u.id = r.created_by
             left join public.organization_memberships m on m.organization_id = r.organization_id and m.user_id = u.id
             -- One that was undone never happened. The order's history still has it.
@@ -382,6 +386,8 @@ public static class OrderPayments
             {
                 CanUndo = reader.GetBoolean(8),
                 CreditNote = Text(9),
+                Counter = Text(10),
+                ApprovedBy = Text(11),
             });
         }
 
@@ -591,6 +597,12 @@ public sealed record OrderRefundResponse(
 
     /// <summary>The number of the credit note that was made for it.</summary>
     public string? CreditNote { get; init; }
+
+    /// <summary>The counter it was made at. Null when it was made on the order's page.</summary>
+    public string? Counter { get; init; }
+
+    /// <summary>The manager who approved it at the counter. Null when nobody had to.</summary>
+    public string? ApprovedBy { get; init; }
 }
 
 /// <param name="LineId">Null once the whole line came off the order.</param>

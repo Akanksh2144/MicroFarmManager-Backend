@@ -381,10 +381,18 @@ public static class PosDayEndpoints
         await using var find = EndpointHelpers.Sql(conn, tx, """
             select exists (select 1 from public.sales_orders o
                            where o.pos_counter_id = @counter_id and o.organization_id = @org_id and o.created_at >= @at)
+                -- Something was given back since, or the owner said that one of the day's returns never was.
+                or exists (select 1 from public.order_refunds r
+                           where r.pos_counter_id = @counter_id and r.organization_id = @org_id and r.created_at >= @opened_at
+                             and (r.created_at >= @at
+                                  or exists (select 1 from public.order_refund_payments m
+                                             where m.refund_id = r.id and m.organization_id = r.organization_id
+                                               and m.status = 'taken_back' and m.settled_at >= @at)))
             """);
         find.Parameters
             .AddTyped("counter_id", NpgsqlDbType.Uuid, day.CounterId)
             .AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
+            .AddTyped("opened_at", NpgsqlDbType.TimestampTz, day.OpenedAt.ToUniversalTime())
             .AddTyped("at", NpgsqlDbType.TimestampTz, countedAt.ToUniversalTime());
         return await find.ExecuteScalarAsync(cancellationToken) is true;
     }
@@ -421,7 +429,7 @@ public static class PosDayEndpoints
                 limit @most + 1
             )
             select d.id, c.name, f.name, d.opened_at, s.name, d.closed_at, e.name, d.opening_cash, d.counted_cash, d.left_in_drawer,
-                   m.cash_in, m.cash_out, x.*
+                   m.cash_in, m.cash_out + b.cash, x.*
             from page d
             join public.pos_counters c on c.id = d.counter_id and c.organization_id = d.organization_id
             join public.facilities f on f.id = c.facility_id and f.organization_id = c.organization_id
@@ -431,6 +439,7 @@ public static class PosDayEndpoints
                 select coalesce(sum(t.amount) filter (where t.kind = 'in'), 0) as cash_in, coalesce(sum(t.amount) filter (where t.kind = 'out'), 0) as cash_out
                 from public.pos_cash_entries t where t.day_id = d.id and t.organization_id = d.organization_id and t.removed_at is null
             ) m
+            cross join lateral private.pos_counter_returns(d.organization_id, d.counter_id, d.opened_at, d.closed_at) b
             cross join lateral (
                 select coalesce(sum(w.sales), 0)::integer, coalesce(sum(w.taken), 0), coalesce(sum(w.cash), 0), coalesce(sum(w.upi), 0),
                        coalesce(sum(w.card), 0), coalesce(sum(w.discount), 0)
@@ -489,15 +498,21 @@ public static class PosDayEndpoints
             return EndpointHelpers.NotFound("That day isn't there.");
         }
 
-        // What was sold between the last day's count and this one's start is in no day, so the owner sees it here.
+        // What was sold or given back between the last day's count and this one's start is in no day, so the owner sees it here.
         await using var before = new NpgsqlCommand("""
-            select coalesce(sum(x.sales), 0)::integer, coalesce(sum(x.taken), 0), coalesce(sum(x.cash), 0), coalesce(sum(x.upi), 0),
-                   coalesce(sum(x.card), 0), coalesce(sum(x.discount), 0),
-                   (select d.left_in_drawer from public.pos_days d
-                    where d.counter_id = @counter_id and d.organization_id = @org_id and d.closed_at <= @opened_at order by d.opened_at desc limit 1)
-            from private.pos_counter_sales(@org_id, @counter_id,
-                (select max(d.closed_at) from public.pos_days d
-                 where d.counter_id = @counter_id and d.organization_id = @org_id and d.closed_at <= @opened_at), @opened_at) x
+            with last as (
+                select d.closed_at, d.left_in_drawer from public.pos_days d
+                where d.counter_id = @counter_id and d.organization_id = @org_id and d.closed_at <= @opened_at
+                order by d.opened_at desc
+                limit 1
+            ), sold as (
+                select coalesce(sum(x.sales), 0)::integer, coalesce(sum(x.taken), 0), coalesce(sum(x.cash), 0), coalesce(sum(x.upi), 0),
+                       coalesce(sum(x.card), 0), coalesce(sum(x.discount), 0)
+                from private.pos_counter_sales(@org_id, @counter_id, (select l.closed_at from last l), @opened_at) x
+            )
+            select s.*, b.*, (select l.left_in_drawer from last l)
+            from sold s
+            cross join private.pos_counter_returns(@org_id, @counter_id, (select l.closed_at from last l), @opened_at) b
             """, conn);
         before.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
@@ -507,7 +522,7 @@ public static class PosDayEndpoints
         await reader.ReadAsync(cancellationToken);
         return Results.Ok(new PosDayDetailsResponse(
             day.Counter, day.Shop, PosDayResponse.From(day, day.Counted), day.Cash, day.Counts, PosDays.ReadSales(reader, 0),
-            reader.IsDBNull(6) ? null : reader.GetDecimal(6)));
+            reader.IsDBNull(11) ? null : reader.GetDecimal(11), day.Returns, PosDays.ReadGivenBack(reader, 6)));
     }
 }
 
@@ -549,7 +564,9 @@ public sealed record PosCloseDayRequest(Guid CountId, decimal? Left, string? Not
 public sealed record PosOpenDayResponse(PosOpenDay? Day, PosLastClose? LastClose);
 
 /// <summary>A day added up. The device gets it once the cash is counted.</summary>
-/// <param name="Expected">What should be in the drawer: what it started with, cash sales, cash put in, less cash taken out.</param>
+/// <param name="Expected">
+/// What should be in the drawer: what it started with, cash sales, cash put in, less cash taken out and cash given back.
+/// </param>
 /// <param name="Difference">Counted less expected: below zero is short, above is over. Null before it's counted.</param>
 /// <param name="Left">What stays for the next day. Null until it's closed.</param>
 public sealed record PosDayResponse(
@@ -567,11 +584,12 @@ public sealed record PosDayResponse(
     decimal? Counted,
     decimal? Difference,
     decimal? Left,
-    string? Note)
+    string? Note,
+    PosDayGivenBack GivenBack)
 {
     internal static PosDayResponse From(PosDay day, decimal? counted) => new(
         day.Id, day.OpenedAt, day.OpenedBy, day.ClosedAt, day.ClosedBy, day.Sales, day.Sellers, day.OpeningCash, day.CashIn, day.CashOut,
-        day.Expected, counted, counted - day.Expected, day.LeftInDrawer, day.Note);
+        day.Expected, counted, counted - day.Expected, day.LeftInDrawer, day.Note, day.GivenBack);
 }
 
 public sealed record PosDayRow(
@@ -598,6 +616,8 @@ public sealed record PosDaysResponse(IReadOnlyList<PosDayRow> Items, bool HasMor
 /// <param name="Counts">Every count. More than one means somebody counted again.</param>
 /// <param name="Before">What was sold after the last day closed and before this one started. It's in no day.</param>
 /// <param name="LeftBefore">What the last day left in the drawer. Null on the first day.</param>
+/// <param name="Returns">Each return of the day.</param>
+/// <param name="GivenBackBefore">As <paramref name="Before"/>, for what was given back.</param>
 public sealed record PosDayDetailsResponse(
     string Counter,
     string Shop,
@@ -605,4 +625,6 @@ public sealed record PosDayDetailsResponse(
     IReadOnlyList<PosDayCash> Cash,
     IReadOnlyList<PosDayCount> Counts,
     PosDaySales Before,
-    decimal? LeftBefore);
+    decimal? LeftBefore,
+    IReadOnlyList<PosDayReturn> Returns,
+    PosDayGivenBack GivenBackBefore);
