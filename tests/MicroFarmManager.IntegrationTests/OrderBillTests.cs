@@ -576,7 +576,7 @@ public sealed partial class OrderBillTests(ApiFactory factory)
 
     /// <summary>
     /// Every bill's lines, GST and total agree, and so do its number and the run it's from. So do its credit notes, and what
-    /// they leave is what the order is worth, GST too.
+    /// they leave is what the order is worth, GST too. The list and the month's file say the same.
     /// </summary>
     private static async Task AssertBillsAddUpAsync(TestFarm brand)
     {
@@ -634,6 +634,8 @@ public sealed partial class OrderBillTests(ApiFactory factory)
             select coalesce(array_agg(right(credit_note_number, 5)::int order by credit_note_number), '{}') from public.credit_notes where organization_id = @id
             """, brand.OrganizationId);
         Assert.Equal(Enumerable.Range(1, notes.Length), notes);
+        await AssertWaitingIsRightAsync(brand);
+        await AssertMonthAddsUpAsync(brand, ThisMonth);
     }
 
     private static decimal Money(JsonElement element, string property) => element.GetProperty(property).GetDecimal();

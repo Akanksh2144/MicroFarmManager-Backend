@@ -134,6 +134,11 @@ internal static class BillProblems
 
     private const int ShortestHsn = 4;
 
+    /// <summary>What the brand itself has to fill in. Each keeps every order waiting.</summary>
+    public static readonly string[] OfBrand = [GstType, GstNumber, SellerAddress];
+
+    public static bool IsOfBrand(string code) => OfBrand.Contains(code);
+
     public static IReadOnlyList<OrderBillProblem> Of(OrderForBill order, RatedOrder rated)
     {
         if (order.GstType is not { } gstType)
@@ -464,6 +469,13 @@ internal static class OrderBills
             await hold.ExecuteScalarAsync(cancellationToken);
         }
 
+        return (await LoadManyAsync(connection, transaction, organizationId, [orderId], cancellationToken)).FirstOrDefault();
+    }
+
+    /// <summary>Reads many orders at once, in the order of their ids. It holds none of them.</summary>
+    public static async Task<List<OrderForBill>> LoadManyAsync(
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid organizationId, Guid[] orderIds, CancellationToken cancellationToken)
+    {
         await using var load = new NpgsqlCommand($"""
             select so.facility_id, so.customer_id, so.customer_location_id, so.status::text, so.channel, {OrderEndpoints.IsPartOfPlanSql},
                    '{Modules.Farm}' in (select private.organization_module_codes(so.organization_id)), btrim(so.currency),
@@ -472,7 +484,7 @@ internal static class OrderBills
                    so.delivery_state_province, so.delivery_postal_code, so.billing_name, so.billing_tax_identifier,
                    o.name, o.legal_name, o.logo_url, o.contact_phone, o.fssai, o.gst_type, o.tax_id, o.bill_shop_orders,
                    private.brand_today(o.id), f.address_line1, f.address_line2, f.city, f.state_province, f.postal_code,
-                   c.company_name, c.tax_identifier
+                   c.company_name, c.tax_identifier, so.id
             from public.sales_orders so
             join public.organizations o on o.id = so.organization_id
             left join public.customers c on c.id = so.customer_id and c.organization_id = so.organization_id
@@ -482,44 +494,120 @@ internal static class OrderBills
                 order by p.is_primary desc, p.created_at
                 limit 1
             ) f on true
-            where so.id = @id and so.organization_id = @org_id;
+            where so.id = any(@ids) and so.organization_id = @org_id;
 
             select l.id, l.product_id, l.line_kind, l.product_name, p.hsn_sac_code, l.quantity_ordered, l.refunded_quantity, l.unit_price,
                    l.tax_rate_percent, l.discount_percent, l.price_includes_tax,
                    coalesce(p.tax_rate_percent, o.default_tax_rate_percent),
                    case when g.id is null then coalesce(p.tax_rate_percent, o.default_tax_rate_percent) = 0 else {ProductGroupEndpoints.NeedsTaxRateSql} end,
-                   g.id
+                   g.id, l.sales_order_id
             from public.sales_order_lines l
             join public.organizations o on o.id = l.organization_id
             left join public.products p on p.id = l.product_id and p.organization_id = l.organization_id
             left join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
-            where l.sales_order_id = @id and l.organization_id = @org_id
+            where l.sales_order_id = any(@ids) and l.organization_id = @org_id
             order by l.line_number;
 
             select i.id, i.invoice_number, i.bill_type, i.invoice_date, i.total_amount, i.public_code, i.status = 'void', i.cancelled_at,
                    i.cancel_reason, coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1)),
                    i.billing_name, i.billing_tax_identifier, i.billing_address_line1, i.billing_address_line2, i.billing_city,
-                   i.billing_state_province, i.billing_postal_code, i.place_of_supply, i.rounded_off, i.tax_amount, i.amount_credited
+                   i.billing_state_province, i.billing_postal_code, i.place_of_supply, i.rounded_off, i.tax_amount, i.amount_credited, i.sales_order_id
             from public.invoices i
             left join auth.users u on u.id = i.cancelled_by
             left join public.organization_memberships m on m.user_id = u.id and m.organization_id = i.organization_id
-            where i.sales_order_id = @id and i.organization_id = @org_id and i.bill_type is not null and i.status <> 'draft'
+            where i.sales_order_id = any(@ids) and i.organization_id = @org_id and i.bill_type is not null and i.status <> 'draft'
             order by i.created_at desc, i.invoice_number desc;
 
             select n.invoice_id, n.refund_id, n.credit_note_number, n.credit_note_date, n.total_amount, n.tax_amount, n.lowers_gst, n.public_code,
-                   n.reason, n.status = 'void', n.cancelled_at, n.cancel_reason
+                   n.reason, n.status = 'void', n.cancelled_at, n.cancel_reason, i.sales_order_id
             from public.credit_notes n
             join public.invoices i on i.id = n.invoice_id and i.organization_id = n.organization_id
-            where i.sales_order_id = @id and i.organization_id = @org_id and n.public_code is not null and n.status <> 'draft'
+            where i.sales_order_id = any(@ids) and i.organization_id = @org_id and n.public_code is not null and n.status <> 'draft'
             order by n.created_at, n.credit_note_number;
             """, connection, transaction);
-        load.Parameters.AddTyped("id", NpgsqlDbType.Uuid, orderId).AddTyped("org_id", NpgsqlDbType.Uuid, organizationId);
+        load.Parameters.AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, orderIds).AddTyped("org_id", NpgsqlDbType.Uuid, organizationId);
         await using var reader = await load.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
+        string? Text(int i) => reader.IsDBNull(i) ? null : EndpointHelpers.TrimOrNull(reader.GetString(i));
+        var orders = new Dictionary<Guid, OrderForBill>();
+        while (await reader.ReadAsync(cancellationToken))
         {
-            return null;
+            var order = ReadOrder(reader, organizationId);
+            orders[order.Id] = order;
         }
 
+        var lines = new List<(Guid Order, BillableLine Line)>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            lines.Add((reader.GetGuid(14), new BillableLine(
+                reader.GetGuid(0),
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                Text(4),
+                reader.GetInt32(5),
+                reader.GetInt32(6),
+                reader.GetDecimal(7),
+                reader.GetDecimal(8),
+                reader.GetDecimal(9),
+                reader.GetBoolean(10),
+                reader.GetDecimal(11),
+                reader.GetBoolean(12))
+            {
+                ProductGroupId = reader.IsDBNull(13) ? null : reader.GetGuid(13),
+            }));
+        }
+
+        var bills = new List<(Guid Order, GivenBill Bill)>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            bills.Add((reader.GetGuid(21), new GivenBill(
+                reader.GetGuid(0),
+                reader.GetString(1).ToUpperInvariant(),
+                reader.GetString(2),
+                reader.GetFieldValue<DateOnly>(3),
+                reader.GetDecimal(4),
+                reader.GetString(5),
+                reader.GetBoolean(6),
+                reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7),
+                Text(8),
+                Text(9),
+                To(Text(10), Text(11), Text(12), Text(13), Text(14), Text(15), Text(16), Text(17)),
+                reader.GetDecimal(18),
+                reader.GetDecimal(19),
+                reader.GetDecimal(20))));
+        }
+
+        var notes = new List<(Guid Order, GivenNote Note)>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            notes.Add((reader.GetGuid(12), new GivenNote(
+                reader.GetGuid(0),
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.GetString(2).ToUpperInvariant(),
+                reader.GetFieldValue<DateOnly>(3),
+                reader.GetDecimal(4),
+                reader.GetDecimal(5),
+                reader.GetBoolean(6),
+                reader.GetString(7),
+                reader.GetString(8),
+                reader.GetBoolean(9),
+                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10),
+                Text(11))));
+        }
+
+        return [.. orderIds.Where(orders.ContainsKey).Select(id => orders[id] with
+        {
+            Lines = [.. lines.Where(l => l.Order == id).Select(l => l.Line)],
+            Bills = [.. bills.Where(b => b.Order == id).Select(b => b.Bill)],
+            Notes = [.. notes.Where(n => n.Order == id).Select(n => n.Note)],
+        })];
+    }
+
+    private static OrderForBill ReadOrder(NpgsqlDataReader reader, Guid organizationId)
+    {
         string? Text(int i) => reader.IsDBNull(i) ? null : EndpointHelpers.TrimOrNull(reader.GetString(i));
         PgEnum.TryParse<SalesOrderStatus>(reader.GetString(3), out var status);
         var channel = Text(4);
@@ -527,8 +615,8 @@ internal static class OrderBills
         var taxId = Text(24);
         var gstNumber = gstType is GstTypes.Registered or GstTypes.Composition && Gstin.IsValid(taxId) ? taxId : null;
         var homeState = Gstin.HomeState(gstType, taxId, Text(30), Text(31));
-        var order = new OrderForBill(
-            orderId,
+        return new OrderForBill(
+            reader.GetGuid(34),
             organizationId,
             reader.GetGuid(0),
             reader.GetGuid(1),
@@ -557,71 +645,6 @@ internal static class OrderBills
             [],
             [],
             []);
-
-        var lines = new List<BillableLine>();
-        await reader.NextResultAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            lines.Add(new BillableLine(
-                reader.GetGuid(0),
-                reader.IsDBNull(1) ? null : reader.GetGuid(1),
-                reader.GetString(2),
-                reader.GetString(3),
-                Text(4),
-                reader.GetInt32(5),
-                reader.GetInt32(6),
-                reader.GetDecimal(7),
-                reader.GetDecimal(8),
-                reader.GetDecimal(9),
-                reader.GetBoolean(10),
-                reader.GetDecimal(11),
-                reader.GetBoolean(12))
-            {
-                ProductGroupId = reader.IsDBNull(13) ? null : reader.GetGuid(13),
-            });
-        }
-
-        var bills = new List<GivenBill>();
-        await reader.NextResultAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            bills.Add(new GivenBill(
-                reader.GetGuid(0),
-                reader.GetString(1).ToUpperInvariant(),
-                reader.GetString(2),
-                reader.GetFieldValue<DateOnly>(3),
-                reader.GetDecimal(4),
-                reader.GetString(5),
-                reader.GetBoolean(6),
-                reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7),
-                Text(8),
-                Text(9),
-                To(Text(10), Text(11), Text(12), Text(13), Text(14), Text(15), Text(16), Text(17)),
-                reader.GetDecimal(18),
-                reader.GetDecimal(19),
-                reader.GetDecimal(20)));
-        }
-
-        var notes = new List<GivenNote>();
-        await reader.NextResultAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            notes.Add(new GivenNote(
-                reader.GetGuid(0),
-                reader.IsDBNull(1) ? null : reader.GetGuid(1),
-                reader.GetString(2).ToUpperInvariant(),
-                reader.GetFieldValue<DateOnly>(3),
-                reader.GetDecimal(4),
-                reader.GetDecimal(5),
-                reader.GetBoolean(6),
-                reader.GetString(7),
-                reader.GetString(8),
-                reader.GetBoolean(9),
-                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10),
-                Text(11)));
-        }
-
-        return order with { Lines = lines, Bills = bills, Notes = notes };
     }
 
     private static BillTo To(
