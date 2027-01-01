@@ -77,7 +77,7 @@ public static partial class OrderEndpoints
     private sealed record CouponOnOrder(string? Code, string? Offer, decimal? MinAmount, CouponRule Rule)
     {
         public OrderCoupon ToResponse() => new(
-            Code, Offer, Rule.Percent, Rule.Amount, Rule.MaxDiscount, MinAmount, Rule.Reach.AppliesTo, Rule.Reach.ProductIds, BuyGetRule.Of(Rule.BuyGet));
+            Code, Offer, Rule.Percent, Rule.Amount, Rule.MaxDiscount, MinAmount, Rule.Reach.AppliesTo, Rule.Reach.ProductIds, BuyGetRule.Of(Rule.BuyGet), PriceSetRule.Of(Rule.Set));
     }
 
     private static CouponOnOrder? ReadCoupon(NpgsqlDataReader reader, int at) => reader.IsDBNull(at) && reader.IsDBNull(at + 1)
@@ -534,6 +534,7 @@ public sealed record OrderItemsChange(bool CanChange, string? Locked, string Ver
 /// <param name="Code">What the shopper typed. Null for an offer that started by itself.</param>
 /// <param name="Offer">What such an offer said when they ordered. Null for a code.</param>
 /// <param name="BuyGet">Filled for a buy X, get Y, with or without a code. Then there's no percent or amount.</param>
+/// <param name="Set">Filled for a set at one price, the same way.</param>
 /// <param name="AppliesTo">all, only or except.</param>
 /// <param name="ProductIds">Every size of the products it works on, or leaves out.</param>
 public sealed record OrderCoupon(
@@ -545,4 +546,5 @@ public sealed record OrderCoupon(
     decimal? MinAmount,
     string AppliesTo,
     IReadOnlyCollection<Guid> ProductIds,
-    BuyGetRule? BuyGet);
+    BuyGetRule? BuyGet,
+    PriceSetRule? Set);

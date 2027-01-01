@@ -287,8 +287,11 @@ public static partial class AppCheckoutEndpoints
             offers = available.Where(c => c.Code is null).Select(c => new
             {
                 id = c.Id,
-                title = c.Rule.BuyGet!.Title,
+                title = c.Title,
                 description = c.Description,
+                percent = c.Rule.Percent,
+                amount = c.Rule.Amount,
+                maxDiscount = c.Rule.MaxDiscount,
                 minAmount = c.MinAmount,
                 paymentMethod = c.PaymentMethod,
                 endsOn = c.EndsOn,
@@ -296,6 +299,7 @@ public static partial class AppCheckoutEndpoints
                 appliesTo = c.Rule.Reach.AppliesTo,
                 productIds = c.Rule.Reach.ProductIds,
                 buyGet = BuyGetRule.Of(c.Rule.BuyGet),
+                set = PriceSetRule.Of(c.Rule.Set),
             }),
             coupons = available.Where(c => c.Code is not null).Select(c => new
             {
@@ -311,6 +315,7 @@ public static partial class AppCheckoutEndpoints
                 appliesTo = c.Rule.Reach.AppliesTo,
                 productIds = c.Rule.Reach.ProductIds,
                 buyGet = BuyGetRule.Of(c.Rule.BuyGet),
+                set = PriceSetRule.Of(c.Rule.Set),
             }),
         });
     }
@@ -840,7 +845,8 @@ public static partial class AppCheckoutEndpoints
             stripe,
             shopStock,
             realtime,
-            cancellationToken);
+            cancellationToken,
+            request.ExpectedTotal);
     }
 
     /// <summary>
@@ -3157,7 +3163,7 @@ public static partial class AppCheckoutEndpoints
         basket.Header.TaxIncluded,
         basket.Coupon?.Offer,
         basket.CodeNotUsed,
-        basket.NextOffer is { } next ? new AppNextOffer(next.Id, next.Title, next.BuyMore, next.GetMore) : null);
+        basket.NextOffer is { } next ? new AppNextOffer(next.Id, next.Title, next.BuyMore, next.GetMore, next.SpendMore) : null);
 
     private static AppOrderResponse ToResponse(PlacedOrder order, CheckoutPaymentResponse? payment) => new(
         order.Id,
@@ -3318,6 +3324,7 @@ public sealed record AppPrepaidQuoteRequest(
     string? CouponCode = null,
     List<AppPrepaidPlanRequest>? Plans = null);
 
+/// <param name="ExpectedTotal">As on <see cref="AppCheckoutRequest"/>: the total the shopper saw.</param>
 public sealed record AppPrepaidRequest(
     string? Scope,
     Guid OrganizationId,
@@ -3328,7 +3335,8 @@ public sealed record AppPrepaidRequest(
     Guid? ClientRequestId,
     string? Method,
     string? CouponCode = null,
-    List<AppPrepaidPlanRequest>? Plans = null);
+    List<AppPrepaidPlanRequest>? Plans = null,
+    decimal? ExpectedTotal = null);
 
 /// <param name="Subtotal">Products before the coupon, at the prices shoppers see. The delivery fee is separate.</param>
 /// <param name="Tax">Tax to add on top. Zero when every price already includes it.</param>
@@ -3356,8 +3364,8 @@ public sealed record AppQuoteResponse(
     string? CouponNotUsed = null,
     AppNextOffer? NextOffer = null);
 
-/// <summary>What to add to reach an offer: this many more to buy, and this many of what they get.</summary>
-public sealed record AppNextOffer(Guid Id, string Title, int BuyMore, int GetMore);
+/// <summary>What to add to reach an offer: this many more to buy, and this many of what they get. Or how much more to spend, and then no items.</summary>
+public sealed record AppNextOffer(Guid Id, string Title, int BuyMore, int GetMore, decimal SpendMore);
 
 /// <param name="Price">What it costs today: the offer while one runs. With GST when <paramref name="PriceIncludesTax"/>.</param>
 /// <param name="GroupId">The product this is a size of. Sizes of one product share it.</param>
