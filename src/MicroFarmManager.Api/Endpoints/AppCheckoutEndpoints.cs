@@ -335,7 +335,7 @@ public static partial class AppCheckoutEndpoints
             return NotInApp();
         }
 
-        var gateway = await GatewayReadyAsync(dataSource, secrets, organizationId, cancellationToken);
+        var gateway = await GatewayReadyAsync(conn, secrets, organizationId, cancellationToken);
         var products = new List<AppShopProduct>();
         await using (var cmd = new NpgsqlCommand($"""
             select p.id, p.name, p.sku,
@@ -583,7 +583,7 @@ public static partial class AppCheckoutEndpoints
 
         // Quote still returns amounts when under the minimum so the cart can
         // show progress; checkout rejects below.
-        var gateway = await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken);
+        var gateway = await GatewayReadyAsync(conn, secrets, farm.Id, cancellationToken);
         return Results.Ok(Quote(priced.Basket!, farm, gateway, priced.Resolution));
     }
 
@@ -596,6 +596,7 @@ public static partial class AppCheckoutEndpoints
         [FromServices] SecretBox secrets,
         [FromServices] IRazorpayClient razorpay,
         [FromServices] IStripeClient stripe,
+        [FromServices] ShopifyStock shopStock,
         [FromServices] IRealtimeEventService realtime,
         CancellationToken cancellationToken)
     {
@@ -663,7 +664,7 @@ public static partial class AppCheckoutEndpoints
         // ₹0 after a coupon (or free basket) places as paid with no gateway.
         if (priced.Basket!.Total >= 1m)
         {
-            var gateway = await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken);
+            var gateway = await GatewayReadyAsync(conn, secrets, farm.Id, cancellationToken);
             if (method == "online" && !(farm.OnlineFlag && gateway))
             {
                 return Conflict("This farm does not take payments in the app yet.");
@@ -686,7 +687,7 @@ public static partial class AppCheckoutEndpoints
             StorefrontCouponPricing.NormalizeCode(request.CouponCode));
         return await PlaceAsync(
             conn, userId, person, farm, address, intent, priced.Basket, request.ClientRequestId!.Value,
-            http, configuration, dataSource, secrets, razorpay, stripe, realtime, cancellationToken);
+            http, configuration, dataSource, secrets, razorpay, stripe, shopStock, realtime, cancellationToken);
     }
 
     private static async Task<IResult> PrepaidQuoteAsync(
@@ -727,7 +728,7 @@ public static partial class AppCheckoutEndpoints
             return loaded.Error;
         }
 
-        var gateway = await GatewayReadyAsync(dataSource, secrets, loaded.Farm!.Id, cancellationToken);
+        var gateway = await GatewayReadyAsync(conn, secrets, loaded.Farm!.Id, cancellationToken);
         return Results.Ok(Quote(loaded.Basket!, loaded.Farm, gateway, resolution: null));
     }
 
@@ -740,6 +741,7 @@ public static partial class AppCheckoutEndpoints
         [FromServices] SecretBox secrets,
         [FromServices] IRazorpayClient razorpay,
         [FromServices] IStripeClient stripe,
+        [FromServices] ShopifyStock shopStock,
         [FromServices] IRealtimeEventService realtime,
         CancellationToken cancellationToken)
     {
@@ -791,7 +793,7 @@ public static partial class AppCheckoutEndpoints
         }
 
         if (loaded.Basket!.Total >= 1m
-            && (!await GatewayReadyAsync(dataSource, secrets, loaded.Farm!.Id, cancellationToken) || !loaded.Farm.OnlineFlag))
+            && (!await GatewayReadyAsync(conn, secrets, loaded.Farm!.Id, cancellationToken) || !loaded.Farm.OnlineFlag))
         {
             return Conflict("This farm does not take payments in the app yet.");
         }
@@ -820,6 +822,7 @@ public static partial class AppCheckoutEndpoints
             secrets,
             razorpay,
             stripe,
+            shopStock,
             realtime,
             cancellationToken);
     }
@@ -952,7 +955,7 @@ public static partial class AppCheckoutEndpoints
             return (undeliverable, null, null, null, null, null, null);
         }
 
-        if (requireGateway && (!await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken) || !farm.OnlineFlag))
+        if (requireGateway && (!await GatewayReadyAsync(conn, secrets, farm.Id, cancellationToken) || !farm.OnlineFlag))
         {
             return (Conflict("This farm does not take payments in the app yet."), null, null, null, null, null, null);
         }
@@ -1111,7 +1114,7 @@ public static partial class AppCheckoutEndpoints
         IReadOnlyList<GatewayPayments.CapturedPayment> payments;
         if (provider == GatewayPayments.Stripe)
         {
-            if (await StripeEndpoints.CredentialsAsync(dataSource, secrets, placed.OrganizationId, cancellationToken) is not { } keys)
+            if (await StripeEndpoints.CredentialsAsync(conn, secrets, placed.OrganizationId, cancellationToken) is not { } keys)
             {
                 return StripeEndpoints.NotConnected();
             }
@@ -1128,7 +1131,7 @@ public static partial class AppCheckoutEndpoints
         }
         else
         {
-            if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, placed.OrganizationId, cancellationToken) is not { } keys)
+            if (await RazorpayEndpoints.CredentialsAsync(conn, secrets, placed.OrganizationId, cancellationToken) is not { } keys)
             {
                 return RazorpayEndpoints.NotConnected();
             }
@@ -1193,18 +1196,31 @@ public static partial class AppCheckoutEndpoints
         SecretBox secrets,
         IRazorpayClient razorpay,
         IStripeClient stripe,
+        ShopifyStock shopStock,
         IRealtimeEventService realtime,
         CancellationToken cancellationToken)
     {
         var replay = false;
         var created = false;
         var orderId = Guid.Empty;
+        var newOrderId = Guid.NewGuid();
         if (KeepsItems(intent, farm)
             && await EarlierPaymentOnItsWayAsync(
                 conn, userId, farm.Id, clientRequestId, razorpay, stripe, dataSource, secrets, cancellationToken))
         {
             return Conflict(PaymentOnItsWayMessage);
         }
+
+        // A second tap already has its items. Prepaid cards keep none.
+        ShopTakeLine[] takes = KeepsItems(intent, farm)
+            && await LoadPlacedAsync(conn, null, userId, null, clientRequestId, farm.Id, cancellationToken) is null or { Status: "cancelled", NotPaidInTime: true }
+                ? [.. basket.Lines.Where(l => l.ProductId is not null).Select(l => new ShopTakeLine(l.ProductId!.Value, l.Quantity))]
+                : [];
+
+        // Nobody else should wait for a connection while this one waits for Shopify.
+        await conn.CloseAsync();
+        using var take = await shopStock.TakeAsync(farm.Id, newOrderId, takes, userId, cancellationToken);
+        await conn.OpenAsync(cancellationToken);
 
         await using (var tx = await conn.BeginTransactionAsync(cancellationToken))
         {
@@ -1244,12 +1260,19 @@ public static partial class AppCheckoutEndpoints
                 {
                     orderId = open;
                 }
+                else if (take.NotEnough is { } notEnough)
+                {
+                    return OrderPlacement.NotEnough(notEnough);
+                }
                 else
                 {
                     await LockAsync(conn, tx, $"app_customer:{userId}:{farm.Id}", cancellationToken);
                     var customerId = await EnsureCustomerAsync(conn, tx, userId, person, farm, address, cancellationToken);
-                    orderId = Guid.NewGuid();
-                    var order = OrderFor(orderId, customerId, userId, person, farm, address, intent, basket, clientRequestId);
+                    orderId = newOrderId;
+                    var order = OrderFor(orderId, customerId, userId, person, farm, address, intent, basket, clientRequestId) with
+                    {
+                        ShopTake = take.RequestId,
+                    };
                     if (await OrderPlacement.SaveAsync(conn, tx, order, cancellationToken) is { } refused)
                     {
                         return refused;
@@ -1269,6 +1292,7 @@ public static partial class AppCheckoutEndpoints
                 }
 
                 await tx.CommitAsync(cancellationToken);
+                take.IsSaved = created;
             }
             catch (PostgresException exception) when (exception is { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "uq_sales_orders_client_request" })
             {
@@ -1408,11 +1432,12 @@ public static partial class AppCheckoutEndpoints
     }
 
     /// <summary>
-    /// What each counted size has left, plus what this shopper's own unpaid order keeps. That order is
-    /// replaced when they check out again, so it never stands in their way. Needs @org_id and @user_id.
+    /// What each counted size has left without what's kept back for the counter, plus what this shopper's own unpaid
+    /// order keeps. That order is replaced when they check out again, so it never stands in their way. Needs @org_id
+    /// and @user_id.
     /// </summary>
     private const string LeftToSellSql = """
-        select n.product_id, n.to_sell + coalesce((
+        select n.product_id, n.to_sell - n.held_back + coalesce((
                    select sum(l.quantity_allocated)
                    from public.sales_orders so
                    join public.sales_order_lines l on l.sales_order_id = so.id and l.organization_id = so.organization_id
@@ -1542,10 +1567,10 @@ public static partial class AppCheckoutEndpoints
         }
 
         var razorpayKeys = requested is null or GatewayPayments.Razorpay
-            ? await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.OrganizationId, cancellationToken)
+            ? await RazorpayEndpoints.CredentialsAsync(conn, secrets, order.OrganizationId, cancellationToken)
             : null;
         var stripeKeys = razorpayKeys is null && requested is null or GatewayPayments.Stripe
-            ? await StripeEndpoints.CredentialsAsync(dataSource, secrets, order.OrganizationId, cancellationToken)
+            ? await StripeEndpoints.CredentialsAsync(conn, secrets, order.OrganizationId, cancellationToken)
             : null;
         if (razorpayKeys is null && stripeKeys is null)
         {
@@ -2310,7 +2335,7 @@ public static partial class AppCheckoutEndpoints
             return false;
         }
 
-        if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, order.OrganizationId, cancellationToken) is not { } keys)
+        if (await RazorpayEndpoints.CredentialsAsync(conn, secrets, order.OrganizationId, cancellationToken) is not { } keys)
         {
             return true;
         }
@@ -2374,13 +2399,13 @@ public static partial class AppCheckoutEndpoints
             {
                 if (provider == GatewayPayments.Stripe)
                 {
-                    if (await StripeEndpoints.CredentialsAsync(dataSource, secrets, organizationId, cancellationToken) is { } stripeKeys
+                    if (await StripeEndpoints.CredentialsAsync(conn, secrets, organizationId, cancellationToken) is { } stripeKeys
                         && (await stripe.GetCheckoutSessionAsync(stripeKeys.Credentials, externalId, cancellationToken)).Status == "complete")
                     {
                         return true;
                     }
                 }
-                else if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, organizationId, cancellationToken) is { } keys)
+                else if (await RazorpayEndpoints.CredentialsAsync(conn, secrets, organizationId, cancellationToken) is { } keys)
                 {
                     var payments = await razorpay.GetOrderPaymentsAsync(keys.Credentials, externalId, cancellationToken);
                     if (payments.Any(p => p.Status is "authorized" or "captured"
@@ -2881,14 +2906,14 @@ public static partial class AppCheckoutEndpoints
     }
 
     private static async Task<bool> GatewayReadyAsync(
-        NpgsqlDataSource dataSource, SecretBox secrets, Guid organizationId, CancellationToken cancellationToken)
+        NpgsqlConnection conn, SecretBox secrets, Guid organizationId, CancellationToken cancellationToken)
     {
-        if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, organizationId, cancellationToken) is not null)
+        if (await RazorpayEndpoints.CredentialsAsync(conn, secrets, organizationId, cancellationToken) is not null)
         {
             return true;
         }
 
-        return await StripeEndpoints.CredentialsAsync(dataSource, secrets, organizationId, cancellationToken) is not null;
+        return await StripeEndpoints.CredentialsAsync(conn, secrets, organizationId, cancellationToken) is not null;
     }
 
     private static async Task<string> FarmNameAsync(

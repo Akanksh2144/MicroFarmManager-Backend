@@ -111,6 +111,9 @@ internal sealed record NewOrder
     /// </summary>
     public bool NeedsEveryItem { get; init; }
 
+    /// <summary>What its items already took from the brand's Shopify store. See <see cref="Integrations.ShopifyStock"/>.</summary>
+    public Guid? ShopTake { get; init; }
+
     /// <summary>The brand's own person who takes it, when that is already decided.</summary>
     public Guid? DriverId { get; init; }
 
@@ -309,9 +312,20 @@ internal static class OrderPlacement
                 conn, tx, order.OrganizationId, order.Id, Shopper(order), coupon, cancellationToken);
         }
 
-        return order.NeedsEveryItem && await KeepEveryItemAsync(conn, tx, order, cancellationToken) is { } notEnough
-            ? NotEnough(notEnough)
-            : null;
+        if (order.NeedsEveryItem && await KeepEveryItemAsync(conn, tx, order, cancellationToken) is { } notEnough)
+        {
+            return NotEnough(notEnough);
+        }
+
+        // Together with the order, so what Shopify took and what we sold never disagree.
+        if (order.ShopTake is { } taken)
+        {
+            await using var tell = EndpointHelpers.Sql(conn, tx, "select private.tell_shop_take(@id)");
+            tell.Parameters.AddWithValue("id", taken);
+            await tell.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        return null;
     }
 
     public static IResult NotEnough(string detail) =>
@@ -320,20 +334,25 @@ internal static class OrderPlacement
     /// <summary>Reads rows of name and how many are left. Null when there are none.</summary>
     public static async Task<string?> ReadNotEnoughAsync(NpgsqlCommand cmd, CancellationToken cancellationToken)
     {
-        var messages = new List<string>();
+        var items = new List<(string Name, int Left)>();
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            var name = reader.GetString(0).Trim();
-            messages.Add(reader.GetInt32(1) switch
-            {
-                <= 0 => $"{name} is sold out.",
-                1 => $"Only 1 of {name} is left.",
-                var left => $"Only {left} of {name} are left.",
-            });
+            items.Add((reader.GetString(0).Trim(), reader.GetInt32(1)));
         }
 
-        return messages.Count == 0 ? null : string.Join(" ", messages);
+        return NotEnoughText(items);
+    }
+
+    public static string? NotEnoughText(IEnumerable<(string Name, int Left)> items)
+    {
+        var text = string.Join(" ", items.Select(item => item.Left switch
+        {
+            <= 0 => $"{item.Name} is sold out.",
+            1 => $"Only 1 of {item.Name} is left.",
+            var left => $"Only {left} of {item.Name} are left.",
+        }));
+        return text.Length == 0 ? null : text;
     }
 
     private static Guid Shopper(NewOrder order) =>

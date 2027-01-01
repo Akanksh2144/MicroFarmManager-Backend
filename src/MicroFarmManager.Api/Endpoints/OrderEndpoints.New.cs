@@ -114,7 +114,7 @@ public static partial class OrderEndpoints
                    btrim(p.currency), p.unit_price,
                    private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, private.brand_today(@org_id)),
                    p.tax_rate_percent, p.price_includes_tax, p.sold_out,
-                   case when p.counts_stock then coalesce(n.to_sell, 0) end
+                   case when p.counts_stock then coalesce(n.to_sell - n.held_back, 0) end
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             left join private.stock_numbers(@org_id) n on n.product_id = p.id
@@ -205,6 +205,13 @@ public static partial class OrderEndpoints
         detail: $"A price changed while you were {doing} this order. Check the new total.",
         statusCode: StatusCodes.Status409Conflict,
         extensions: new Dictionary<string, object?> { ["code"] = "total_changed", ["total"] = total });
+
+    /// <summary>Somebody else took the last ones since the list was shown. Saying it's fine adds the order anyway.</summary>
+    private static IResult NotEnoughLeft(string detail) => Results.Problem(
+        title: "Not enough left",
+        detail: detail,
+        statusCode: StatusCodes.Status409Conflict,
+        extensions: new Dictionary<string, object?> { ["code"] = "not_enough" });
 
     /// <summary>Prices what staff typed. Each line's own discount wins, then <paramref name="usualDiscount"/>.</summary>
     private static (IResult? Error, List<OrderItem>? Items) PriceLines(

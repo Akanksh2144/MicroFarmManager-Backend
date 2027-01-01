@@ -66,6 +66,22 @@ public interface IShopifyClient
     /// <summary>Everything the store sells, one page at a time. Pass the previous page's cursor to continue.</summary>
     Task<ShopifyShopItemPage> ListShopItemsAsync(string shopDomain, string accessToken, string? cursor, CancellationToken cancellationToken);
 
+    /// <summary>
+    /// Adds to the store's counts or takes off them. The same <paramref name="code"/> counts once, for 24 hours. Throws when
+    /// it isn't known whether Shopify did it.
+    /// </summary>
+    /// <param name="reason">One of Shopify's own words for why.</param>
+    Task<ShopifyStockResult> ChangeStockAsync(
+        string shopDomain, string accessToken, Guid code, string locationId, string reason, IReadOnlyList<ShopifyStockChange> changes,
+        CancellationToken cancellationToken);
+
+    /// <summary>What the store has for sale of these items at one location, in the same order.</summary>
+    Task<IReadOnlyList<ShopifyStockCount>> ReadStockAsync(
+        string shopDomain, string accessToken, string locationId, IReadOnlyList<string> variantIds, CancellationToken cancellationToken);
+
+    /// <summary>What Shopify tells <paramref name="address"/> about. It drops them when we don't answer for hours.</summary>
+    Task<IReadOnlyList<ShopifyWebhook>> ListWebhooksAsync(string shopDomain, string accessToken, string address, CancellationToken cancellationToken);
+
     Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken);
 
     Task DeleteWebhookAsync(string shopDomain, string accessToken, long webhookId, CancellationToken cancellationToken);

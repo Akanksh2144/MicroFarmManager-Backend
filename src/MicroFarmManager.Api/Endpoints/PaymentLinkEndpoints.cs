@@ -268,7 +268,7 @@ public static class PaymentLinkEndpoints
             GatewayState state;
             if (link.Provider == GatewayPayments.Stripe)
             {
-                if (await StripeEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken) is not { } keys)
+                if (await StripeEndpoints.CredentialsAsync(conn, secrets, orgId, cancellationToken) is not { } keys)
                 {
                     return StripeEndpoints.NotConnected();
                 }
@@ -285,7 +285,7 @@ public static class PaymentLinkEndpoints
             }
             else
             {
-                if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken) is not { } keys)
+                if (await RazorpayEndpoints.CredentialsAsync(conn, secrets, orgId, cancellationToken) is not { } keys)
                 {
                     return RazorpayEndpoints.NotConnected();
                 }
@@ -345,7 +345,7 @@ public static class PaymentLinkEndpoints
             GatewayState state;
             if (link.Provider == GatewayPayments.Stripe)
             {
-                if (await StripeEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken) is not { } keys)
+                if (await StripeEndpoints.CredentialsAsync(conn, secrets, orgId, cancellationToken) is not { } keys)
                 {
                     return StripeEndpoints.NotConnected();
                 }
@@ -362,7 +362,7 @@ public static class PaymentLinkEndpoints
             }
             else
             {
-                if (await RazorpayEndpoints.CredentialsAsync(dataSource, secrets, orgId, cancellationToken) is not { } keys)
+                if (await RazorpayEndpoints.CredentialsAsync(conn, secrets, orgId, cancellationToken) is not { } keys)
                 {
                     return RazorpayEndpoints.NotConnected();
                 }

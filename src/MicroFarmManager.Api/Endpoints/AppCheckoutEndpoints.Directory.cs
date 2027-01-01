@@ -209,7 +209,7 @@ public static partial class AppCheckoutEndpoints
         foreach (var farm in candidates)
         {
             // A farm can take an order only with cash on delivery, or online pay that is connected.
-            var online = farm.OnlineFlag && await GatewayReadyAsync(dataSource, secrets, farm.Id, cancellationToken);
+            var online = farm.OnlineFlag && await GatewayReadyAsync(conn, secrets, farm.Id, cancellationToken);
             if (!farm.CodFlag && !online)
             {
                 continue;
