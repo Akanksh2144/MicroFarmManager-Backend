@@ -73,24 +73,9 @@ public static partial class OrderEndpoints
             return Results.NotFound();
         }
 
-        await using (var again = dataSource.CreateCommand("""
-            update public.integration_order_sends set tell_at = now(), tries = 0
-            where sales_order_id = @id and organization_id = @org_id and connection_id = @connection_id and error is not null
-            """))
-        {
-            again.Parameters.AddWithValue("id", id);
-            again.Parameters.AddWithValue("org_id", connection.OrganizationId);
-            again.Parameters.AddWithValue("connection_id", connection.Id);
-            await again.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        // While nothing gets through, only the next look at the whole store tries again.
-        if (connection.OrdersFailingSince is not null)
-        {
-            await orders.LookSoonAsync(connection.Id, cancellationToken);
-        }
-
-        return Results.NoContent();
+        return await orders.TellNowAsync(connection, id, cancellationToken) is { } told
+            ? Results.Ok(told)
+            : CantChoose("telling", "Already trying", "Shopify is being told right now. Look again in a moment.");
     }
 
     /// <summary>The store an order came from and its number there. Null when there's no such order, or the store isn't connected now.</summary>
@@ -139,8 +124,8 @@ public static partial class OrderEndpoints
     {
         await using var load = dataSource.CreateCommand($"""
             select c.shop_domain, m.external_order_id, c.location_id is not null and c.disconnected_at is null, c.tell_when_sent,
-                   m.look::text, m.shop_updated_at, case when m.look ->> 'address' = 'true' then m.payload::text end,
-                   so.status::text, case when {ShopifySendErrors.NeedsLookSql} then s.error end, s.tell_at is not null,
+                   case when {ShopLook.FitsSql("m", "so")} then m.look::text end, m.shop_updated_at, case when m.look ->> 'address' = 'true' then m.payload::text end,
+                   so.status::text, case when {ShopifySendErrors.NeedsLookSql} then s.error end, (m.followed ->> 'kept')::numeric,
                    (select jsonb_object_agg(p.id, photo.public_url)
                     from jsonb_array_elements(m.look -> 'items') item
                     join public.products p on p.id = (item ->> 'product_id')::uuid and p.organization_id = so.organization_id
@@ -149,7 +134,9 @@ public static partial class OrderEndpoints
                         where i.group_id = p.group_id and i.organization_id = p.organization_id
                         order by private.size_photo_rank(i.option_position, i.option_values, p.option1, p.option2, p.option3), i.sort_order
                         limit 1
-                    ) photo on true)::text
+                    ) photo on true)::text,
+                   (select coalesce(sum(l.quantity_ordered - l.refunded_quantity), 0)::integer from public.sales_order_lines l
+                    where l.sales_order_id = so.id and l.organization_id = so.organization_id and l.line_kind <> 'delivery_fee')
             from public.sales_orders so
             join public.integration_order_imports m on m.sales_order_id = so.id and m.organization_id = so.organization_id and m.status = 'imported'
             join public.integration_connections c on c.id = m.connection_id and c.organization_id = m.organization_id and c.provider = 'shopify'
@@ -164,15 +151,17 @@ public static partial class OrderEndpoints
         }
 
         var (domain, shopOrderId, follows) = (reader.GetString(0), reader.GetString(1), reader.GetBoolean(2));
+        decimal? kept = reader.IsDBNull(9) ? null : reader.GetDecimal(9);
         if (!follows)
         {
-            return new(domain, shopOrderId, false, null, null, false);
+            return new(domain, shopOrderId, kept, false, null, null);
         }
 
         OrderShopLook? shown = null;
         if (ShopLook.Read(Text(reader, 4)) is { } look)
         {
             var photos = Text(reader, 10) is { } found ? JsonSerializer.Deserialize<Dictionary<Guid, string>>(found)! : [];
+            var canUpdate = look.Kind == ShopLook.Changed && reader.GetString(7) == PgEnum.Label(SalesOrderStatus.Packed) && look.Items.All(item => item.Unlinked is not true);
             shown = new(
                 look.Kind,
                 [.. look.Items.Select(item => new OrderShopLookItem(
@@ -181,11 +170,11 @@ public static partial class OrderEndpoints
                 look.Total,
                 Text(reader, 6) is { } payload ? NewAddress(payload) : null,
                 reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5),
-                look.Kind == ShopLook.Changed && reader.GetString(7) == PgEnum.Label(SalesOrderStatus.Packed) && look.Items.All(item => item.Unlinked is not true));
+                canUpdate,
+                canUpdate && reader.GetInt32(11) + look.Items.Sum(item => item.To - item.From) <= 0);
         }
 
-        var error = Text(reader, 8);
-        return new(domain, shopOrderId, reader.GetBoolean(3), shown, error, error is not null && reader.GetBoolean(9));
+        return new(domain, shopOrderId, kept, reader.GetBoolean(3), shown, Text(reader, 8));
     }
 
     /// <summary>Where it goes now, in one line.</summary>
@@ -203,18 +192,22 @@ public sealed record ShopChoiceRequest(DateTimeOffset? Seen);
 
 /// <summary>An order's other half, in the brand's Shopify store.</summary>
 /// <param name="ShopDomain">With <paramref name="ShopOrderId"/>, where to open it in Shopify.</param>
+/// <param name="Kept">What Shopify has of the customer's money, when something came off the order. Otherwise it has the total, or nothing.</param>
 /// <param name="TellsWhenSent">Shopify hears it when this order is sent from here.</param>
 /// <param name="Look">What changed there and waits for a person. Null when nothing does.</param>
 /// <param name="TellError">Why Shopify doesn't know that it was sent, when a person should hear about it.</param>
-/// <param name="TellsAgain">It's tried again by itself.</param>
-public sealed record OrderShop(string ShopDomain, string ShopOrderId, bool TellsWhenSent, OrderShopLook? Look, string? TellError, bool TellsAgain);
+public sealed record OrderShop(string ShopDomain, string ShopOrderId, decimal? Kept, bool TellsWhenSent, OrderShopLook? Look, string? TellError);
+
+/// <param name="Error">Why Shopify still doesn't know that it was sent: one of <see cref="ShopifyErrors"/> or <see cref="ShopifySendErrors"/>. Null when it does.</param>
+public sealed record ShopTold(string? Error);
 
 /// <param name="Kind">changed (after it was packed, or something on it isn't linked), added (after it was sent or cancelled here) or cancelled (after it was sent).</param>
 /// <param name="Address">Where it goes now, when that changed.</param>
 /// <param name="Seen">When it had changed last in Shopify.</param>
 /// <param name="CanUpdate">The order here can be made the same. Otherwise it can only be left as it is.</param>
+/// <param name="Empties">Nothing is left on it in Shopify, so making it the same cancels it.</param>
 public sealed record OrderShopLook(
-    string Kind, IReadOnlyList<OrderShopLookItem> Items, ShopLookAmount? Delivery, ShopLookAmount? Total, string? Address, DateTimeOffset? Seen, bool CanUpdate);
+    string Kind, IReadOnlyList<OrderShopLookItem> Items, ShopLookAmount? Delivery, ShopLookAmount? Total, string? Address, DateTimeOffset? Seen, bool CanUpdate, bool Empties);
 
 /// <param name="From">How many are on the order here. <paramref name="To"/> is how many are on it in Shopify.</param>
 /// <param name="Unlinked">It isn't linked to a product here yet.</param>

@@ -26,7 +26,9 @@ public static partial class ShopifyEndpoints
                 select case when m.look ->> 'kind' = 'cancelled' then 1 else 2 end as place, coalesce(m.look ->> 'kind', 'not_followed') as kind,
                        m.sales_order_id, m.external_order_name as name, null as error
                 from public.integration_order_imports m
-                where m.connection_id = @id and m.status = 'imported' and m.unmatched_keys = '{"{}"}' and (m.look is not null or m.follow_tries >= 3)
+                join public.sales_orders so on so.id = m.sales_order_id and so.organization_id = m.organization_id
+                where m.connection_id = @id and m.status = 'imported' and m.unmatched_keys = '{"{}"}'
+                  and ((m.look is not null and {ShopLook.FitsSql("m", "so")}) or m.follow_tries >= 3)
                 union all
                 select 3, 'not_told', s.sales_order_id, m.external_order_name, s.error
                 from public.integration_order_sends s

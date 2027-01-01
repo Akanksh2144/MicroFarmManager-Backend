@@ -18,7 +18,9 @@ public sealed record ShopifyToSendLine(string Id, string? LineId, int Units);
 public sealed record ShopifyToSend(string Id, string LocationId, bool IsHeld, IReadOnlyList<ShopifyToSendLine> Lines);
 
 /// <summary>A parcel that was sent and not undone.</summary>
-public sealed record ShopifySent(string Id, DateTimeOffset CreatedAt, string? Courier, string? Number, string? Url);
+/// <param name="Units">By the order's line: how many are in it.</param>
+public sealed record ShopifySent(
+    string Id, DateTimeOffset CreatedAt, string? Courier, string? Number, string? Url, IReadOnlyDictionary<string, int> Units);
 
 public sealed record ShopifySending(bool IsCancelled, IReadOnlyList<ShopifyToSend> ToSend, IReadOnlyList<ShopifySent> Sent);
 
@@ -46,7 +48,11 @@ public static class ShopifyOrderApi
                 lineItems(first: 100) { nodes { id remainingQuantity lineItem { id } } }
               }
             }
-            fulfillments(first: 50) { id status createdAt trackingInfo(first: 10) { company number url } }
+            fulfillments(first: 50) {
+              id status createdAt
+              trackingInfo(first: 10) { company number url }
+              fulfillmentLineItems(first: 100) { nodes { quantity lineItem { id } } }
+            }
           }
         }
         """;
@@ -113,10 +119,8 @@ public static class ShopifyOrderApi
                 continue;
             }
 
-            var lines = Nodes(part, "lineItems").Select(line => new ShopifyToSendLine(
-                Number(line, "id")!,
-                line.TryGetProperty("lineItem", out var own) && own.ValueKind == JsonValueKind.Object ? Number(own, "id") : null,
-                line.TryGetProperty("remainingQuantity", out var left) && left.TryGetInt32(out var units) ? units : 0)).Where(line => line.Units > 0).ToList();
+            var lines = Nodes(part, "lineItems").Select(line => new ShopifyToSendLine(Number(line, "id")!, LineId(line), Units(line, "remainingQuantity")))
+                .Where(line => line.Units > 0).ToList();
             if (lines.Count > 0)
             {
                 var location = part.TryGetProperty("assignedLocation", out var assigned) && assigned.ValueKind == JsonValueKind.Object
@@ -133,10 +137,16 @@ public static class ShopifyOrderApi
                 parcel.TryGetProperty("createdAt", out var at) && at.TryGetDateTimeOffset(out var createdAt) ? createdAt.ToUniversalTime() : DateTimeOffset.MinValue,
                 tracking.Select(t => Text(t, "company")).FirstOrDefault(company => company is not null),
                 tracking.Select(t => Text(t, "number")).FirstOrDefault(number => number is not null),
-                tracking.Select(t => Text(t, "url")).FirstOrDefault(url => url is not null));
+                tracking.Select(t => Text(t, "url")).FirstOrDefault(url => url is not null),
+                Nodes(parcel, "fulfillmentLineItems").GroupBy(line => LineId(line) ?? "").ToDictionary(same => same.Key, same => same.Sum(line => Units(line, "quantity"))));
         });
         return new(Text(order, "cancelledAt") is not null, parts, [.. sent.OrderBy(parcel => parcel.CreatedAt)]);
     }
+
+    private static string? LineId(JsonElement item) =>
+        item.TryGetProperty("lineItem", out var line) && line.ValueKind == JsonValueKind.Object ? Number(line, "id") : null;
+
+    private static int Units(JsonElement item, string property) => item.TryGetProperty(property, out var value) && value.TryGetInt32(out var units) ? units : 0;
 
     /// <param name="field">The question that was asked, such as fulfillmentCreate.</param>
     public static string Done(JsonElement data, string field)

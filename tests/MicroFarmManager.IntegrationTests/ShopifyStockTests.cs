@@ -24,8 +24,7 @@ public sealed class ShopifyStockTests(ApiFactory factory)
 
     private static readonly string[] EveryTopic =
     [
-        "app/uninstalled", "fulfillments/create", "fulfillments/update", "inventory_levels/update", "orders/cancelled", "orders/create",
-        "orders/edited", "orders/updated", "refunds/create",
+        "app/uninstalled", "inventory_levels/update", "orders/cancelled", "orders/create", "orders/edited", "orders/updated", "refunds/create",
     ];
 
     /// <summary>A brand with honey on Shiso and in its own Shopify store.</summary>

@@ -30,10 +30,18 @@ internal sealed partial class ShopifyOrders(
 {
     private const int MaxPages = 10;
 
+    /// <summary>The next run goes on by itself for a brand. A farm has to ask for it.</summary>
+    public const string MoreWaiting = "More orders are waiting in Shopify; run Sync now again.";
+
+    /// <summary>After this many in a row that Shopify didn't answer, the others wouldn't get through either.</summary>
+    private const int MostTroubles = 3;
+
     /// <summary>A store that was just connected brings its orders of this long.</summary>
     private static readonly TimeSpan FirstWindow = TimeSpan.FromDays(7);
     private static readonly TimeSpan Overlap = TimeSpan.FromHours(1);
     private static readonly TimeSpan LookBudget = TimeSpan.FromSeconds(60);
+
+    private int _troubles;
 
     private Task<string> TokenAsync(ShopifyConnection connection, CancellationToken cancellationToken) =>
         ShopifyConnections.AccessTokenAsync(new ShopifyTokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken);
@@ -49,7 +57,9 @@ internal sealed partial class ShopifyOrders(
         ShopifyConnection connection, string token, long started, TimeSpan budget, CancellationToken cancellationToken)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        var since = (connection.LastSyncedAt ?? startedAt - FirstWindow) - Overlap;
+
+        // A brand's run that goes on where the last one stopped doesn't step back again, or a busy hour would never end.
+        var since = (connection.LastSyncedAt ?? startedAt - FirstWindow) - (connection is { Follows: true, LastError: MoreWaiting } ? TimeSpan.Zero : Overlap);
 
         // Something can happen to an order from long before they connected. That one was never ours.
         var oldest = (connection.LastSyncedAt ?? connection.ConnectedAt ?? startedAt) - FirstWindow - Overlap;
@@ -65,13 +75,14 @@ internal sealed partial class ShopifyOrders(
         var isComplete = false;
         var resumePoint = new SyncResumePoint(startedAt);
         string? pageInfo = null;
-        for (var page = 0; page < MaxPages && !isComplete && time.GetElapsedTime(started) <= budget; page++)
+        for (var pages = 0; pages < MaxPages && !isComplete && time.GetElapsedTime(started) <= budget;)
         {
             var result = connection.Follows
                 ? await shopify.ListChangedOrdersAsync(connection.ShopDomain, token, since, pageInfo, cancellationToken)
                 : await shopify.ListOrdersAsync(connection.ShopDomain, token, since, pageInfo, cancellationToken);
             var known = connection.Follows ? await KnownAsync(connection.Id, result.Orders, cancellationToken) : [];
             var outOfTime = false;
+            var hasNews = !connection.Follows;
             for (var i = 0; i < result.Orders.Count; i++)
             {
                 var order = result.Orders[i];
@@ -106,20 +117,27 @@ internal sealed partial class ShopifyOrders(
             pageInfo = result.NextPageInfo;
             isComplete = pageInfo is null;
 
+            // Reading past what's here already costs next to nothing, so only the time limits that.
+            pages += hasNews ? 1 : 0;
+
             bool IsNews(JsonElement order)
             {
                 if (OrderId(order) is not { } id || !known.TryGetValue(id, out var ours))
                 {
-                    return !(ShopifyOrder.ProviderCreatedAt(order) < oldest);
+                    var isNew = !(ShopifyOrder.ProviderCreatedAt(order) < oldest);
+                    hasNews |= isNew;
+                    return isNew;
                 }
 
-                if (ours.IsDone && ours.UpdatedAt is { } seen && !(ShopifyOrderNow.UpdatedAtOf(order) > seen))
+                if (ours.UpdatedAt is not { } seen || ShopifyOrderNow.UpdatedAtOf(order) > seen)
                 {
-                    alreadyImported++;
-                    return false;
+                    hasNews = true;
+                    return true;
                 }
 
-                return true;
+                // One that has to be read again is taken from here, but it's no reason to stop.
+                alreadyImported += ours.IsDone ? 1 : 0;
+                return !ours.IsDone;
             }
         }
 
@@ -127,7 +145,7 @@ internal sealed partial class ShopifyOrders(
             dataSource,
             connection.Id,
             isComplete ? startedAt : resumePoint.Value,
-            isComplete ? null : "More orders are waiting in Shopify; run Sync now again.",
+            isComplete ? null : MoreWaiting,
             cancellationToken);
         return new(counts, alreadyImported, isComplete);
     }
@@ -184,12 +202,16 @@ internal sealed partial class ShopifyOrders(
         return outcome;
     }
 
+    private Task TryFollowAsync(ShopifyConnection connection, string? token, string orderId, JsonElement order, CancellationToken cancellationToken) =>
+        TryAsync(connection, orderId, () => FollowAsync(connection, token, order, cancellationToken), cancellationToken);
+
     /// <summary>Trouble with one order doesn't hold up the others. It's tried again, and their page says so when that doesn't help.</summary>
-    private async Task TryFollowAsync(ShopifyConnection connection, string? token, string orderId, JsonElement order, CancellationToken cancellationToken)
+    private async Task TryAsync(ShopifyConnection connection, string orderId, Func<Task> follow, CancellationToken cancellationToken)
     {
         try
         {
-            await FollowAsync(connection, token, order, cancellationToken);
+            await follow();
+            _troubles = 0;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -202,12 +224,15 @@ internal sealed partial class ShopifyOrders(
             again.Parameters.AddWithValue("id", connection.Id);
             again.Parameters.AddWithValue("order_id", orderId);
             await again.ExecuteNonQueryAsync(CancellationToken.None);
-            if (ShopifyErrors.IsShopifys(exception))
+            if (ShopifyErrors.IsShopifys(exception) && IsForAll(exception))
             {
                 throw;
             }
         }
     }
+
+    /// <summary>It isn't about this one order: we're signed out, or nothing gets through.</summary>
+    private bool IsForAll(Exception exception) => ++_troubles >= MostTroubles || ShopifyErrors.Of(exception) == ShopifyErrors.SignedOut;
 
     /// <summary>Shopify says something happened to an order. Busy stores send many at once, so one look answers them all.</summary>
     public async Task HeardAsync(ShopifyConnection connection, CancellationToken cancellationToken)
@@ -233,6 +258,20 @@ internal sealed partial class ShopifyOrders(
             """);
         look.Parameters.AddWithValue("id", connectionId);
         await look.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>Someone asked for the orders by hand and Shopify answered, so nothing has to wait for it any more.</summary>
+    public async Task AnsweredAsync(Guid connectionId, CancellationToken cancellationToken)
+    {
+        await using var answered = dataSource.CreateCommand("""
+            update public.integration_connections set orders_looked_at = now(), orders_failing_since = null, orders_error = null
+            where id = @id and orders_failing_since is not null
+            """);
+        answered.Parameters.AddWithValue("id", connectionId);
+        if (await answered.ExecuteNonQueryAsync(cancellationToken) > 0)
+        {
+            await LookSoonAsync(connectionId, cancellationToken);
+        }
     }
 
     /// <summary>Items were linked, so orders that waited for them can change now. Ones that just came in catch up at once.</summary>
@@ -264,7 +303,7 @@ internal sealed partial class ShopifyOrders(
             var token = await TokenAsync(connection, cancellationToken);
             foreach (var orderId in await DueAsync("""
                 select external_order_id from public.integration_order_imports
-                where connection_id = @id and status = 'imported' and follow_at <= now()
+                where connection_id = @id and status = 'imported' and sales_order_id is not null and follow_at <= now()
                 order by follow_at limit 50
                 """, connection.Id, cancellationToken))
             {
@@ -310,11 +349,11 @@ internal sealed partial class ShopifyOrders(
         return due;
     }
 
-    private async Task ReadAgainAsync(ShopifyConnection connection, string token, string orderId, CancellationToken cancellationToken)
+    private Task ReadAgainAsync(ShopifyConnection connection, string token, string orderId, CancellationToken cancellationToken) => TryAsync(connection, orderId, async () =>
     {
         if (await shopify.ReadOrderAsync(connection.ShopDomain, token, orderId, cancellationToken) is { } order)
         {
-            await TryFollowAsync(connection, token, orderId, order, cancellationToken);
+            await FollowAsync(connection, token, order, cancellationToken);
             return;
         }
 
@@ -324,7 +363,7 @@ internal sealed partial class ShopifyOrders(
         stop.Parameters.AddWithValue("id", connection.Id);
         stop.Parameters.AddWithValue("order_id", orderId);
         await stop.ExecuteNonQueryAsync(cancellationToken);
-    }
+    }, cancellationToken);
 
     private async Task LookedAsync(Guid connectionId, DateTimeOffset lookAt, bool isComplete, CancellationToken cancellationToken)
     {

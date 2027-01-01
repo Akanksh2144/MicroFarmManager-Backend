@@ -66,6 +66,17 @@ internal sealed record ShopLook(
     /// <summary>After it was sent.</summary>
     public const string Cancelled = "cancelled";
 
+    /// <summary>
+    /// What's kept on the import <paramref name="m"/> still fits the order <paramref name="o"/>. When someone moves the
+    /// order it's read again within seconds, and until then it may not be true any more.
+    /// </summary>
+    public static string FitsSql(string m, string o) => $"""
+        (case {m}.look ->> 'kind'
+              when 'changed' then {o}.status = 'packed' or ({o}.status in ('draft', 'confirmed', 'in_preparation') and cardinality({m}.unmatched_keys) > 0)
+              when 'added' then {o}.status in ('out_for_delivery', 'delivered', 'cancelled')
+              else {o}.status in ('out_for_delivery', 'delivered') end)
+        """;
+
     public static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -99,7 +110,13 @@ internal sealed partial class ShopifyOrders
 
         /// <summary>Money given back without an item for it, so the order is worth that much less.</summary>
         public decimal Goodwill { get; set; }
+
+        /// <summary>What Shopify has of the customer's money, once something came off. Null when it has all of it, or none.</summary>
+        public decimal? Kept { get; set; }
     }
+
+    /// <summary>What only Shopify can say about the money, once something came off the order.</summary>
+    private sealed record OrderMoneyNow(decimal Goodwill, decimal? Kept);
 
     private sealed record Here(
         Guid ImportId,
@@ -153,24 +170,22 @@ internal sealed partial class ShopifyOrders
     private async Task FollowAsync(ShopifyConnection connection, string? token, JsonElement payload, CancellationToken cancellationToken)
     {
         var now = ShopifyOrderNow.Read(payload);
-        var money = now.HasMoneyBack
-            ? await shopify.ReadOrderMoneyAsync(
-                connection.ShopDomain, token ?? await TokenAsync(connection, cancellationToken), now.Order.Id, cancellationToken)
+        var money = now.Refunds.Count == 0 ? new OrderMoneyNow(0m, null)
+            : await shopify.ReadOrderMoneyAsync(
+                connection.ShopDomain, token ?? await TokenAsync(connection, cancellationToken), now.Order.Id, cancellationToken) is { } said && now.Worth is { } worth
+            ? new(now.HasMoneyBack ? Math.Max(0m, worth - (said.Kept + said.Due)) : 0m, said.Kept)
             : null;
-        decimal? goodwill = !now.HasMoneyBack ? 0m
-            : money is null || now.Worth is null ? null
-            : Math.Max(0m, now.Worth.Value - (money.Kept + money.Due));
-        await CarryOverAsync(connection, now.Order.Id, now, payload, goodwill, choice: null, seen: null, userId: null, cancellationToken);
+        await CarryOverAsync(connection, now.Order.Id, now, payload, money, choice: null, seen: null, userId: null, cancellationToken);
     }
 
     /// <summary>Does what a person decided, with what Shopify said last.</summary>
     /// <param name="seen">When the order had changed last in what they looked at.</param>
     public Task<ShopOrderProblem?> ChooseAsync(
         ShopifyConnection connection, string shopOrderId, ShopOrderChoice choice, DateTimeOffset? seen, Guid userId, CancellationToken cancellationToken) =>
-        CarryOverAsync(connection, shopOrderId, now: null, payload: null, goodwill: null, choice, seen, userId, cancellationToken);
+        CarryOverAsync(connection, shopOrderId, now: null, payload: null, money: null, choice, seen, userId, cancellationToken);
 
     private async Task<ShopOrderProblem?> CarryOverAsync(
-        ShopifyConnection connection, string shopOrderId, ShopifyOrderNow? now, JsonElement? payload, decimal? goodwill,
+        ShopifyConnection connection, string shopOrderId, ShopifyOrderNow? now, JsonElement? payload, OrderMoneyNow? money,
         ShopOrderChoice? choice, DateTimeOffset? seen, Guid? userId, CancellationToken cancellationToken)
     {
         for (var attempt = 1; ; attempt++)
@@ -201,7 +216,7 @@ internal sealed partial class ShopifyOrders
                     return ShopOrderProblem.ChangedAgain;
                 }
 
-                if (await work.RunAsync(here, now ?? ShopifyOrderNow.Read(saved.RootElement), saved.RootElement, goodwill, choice) is { } problem)
+                if (await work.RunAsync(here, now ?? ShopifyOrderNow.Read(saved.RootElement), saved.RootElement, money, choice) is { } problem)
                 {
                     return problem;
                 }
@@ -429,12 +444,18 @@ internal sealed partial class ShopifyOrders
 
         // Deciding ----------------------------------------------------------------------------
 
-        public async Task<ShopOrderProblem?> RunAsync(Here here, ShopifyOrderNow now, JsonElement before, decimal? goodwill, ShopOrderChoice? choice)
+        /// <param name="money">Null when it isn't known now, so what was known stays.</param>
+        public async Task<ShopOrderProblem?> RunAsync(Here here, ShopifyOrderNow now, JsonElement before, OrderMoneyNow? money, ShopOrderChoice? choice)
         {
             await SettingAsync("request.jwt.claim.sub", userId?.ToString() ?? "");
             _now = now;
             _followed = here.Followed;
-            _followed.Goodwill = goodwill ?? _followed.Goodwill;
+            if (money is not null)
+            {
+                HasChanged |= money.Kept != _followed.Kept;
+                (_followed.Goodwill, _followed.Kept) = (money.Goodwill, money.Kept);
+            }
+
             _lines = await ReadLinesAsync(here.OrderId);
             var (status, sentAt) = (here.Status, here.SentAt);
             if (choice == ShopOrderChoice.Update && status != SalesOrderStatus.Packed)

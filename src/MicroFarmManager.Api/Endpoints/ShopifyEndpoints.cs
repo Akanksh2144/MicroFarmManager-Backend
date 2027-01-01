@@ -483,6 +483,7 @@ public static partial class ShopifyEndpoints
             {
                 var token = await AccessTokenAsync(new TokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken);
                 var result = await orders.BringInAsync(connection, token, started, budget, cancellationToken);
+                await orders.AnsweredAsync(connection.Id, cancellationToken);
                 return Results.Ok(new
                 {
                     imported = result.Counts[ImportStatuses.Imported],
@@ -1027,7 +1028,9 @@ public static partial class ShopifyEndpoints
             autoConfirm = connection.AutoConfirm,
             webhookActive = connection.WebhookIds.Length > 0,
             lastSyncedAt = connection.LastSyncedAt,
-            lastError = connection.LastError,
+
+            // A brand's next look goes on by itself.
+            lastError = connection is { Follows: true, LastError: ShopifyOrders.MoreWaiting } ? null : connection.LastError,
             needsMappingCount = summary.NeedsMapping,
             failedCount = summary.Failed,
             importedCount = summary.Imported,

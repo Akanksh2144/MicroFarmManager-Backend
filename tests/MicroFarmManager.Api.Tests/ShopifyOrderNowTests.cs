@@ -106,12 +106,15 @@ public sealed class ShopifyOrderNowTests
                  "lineItems": {"nodes": [{"id": "gid://shopify/FulfillmentOrderLineItem/44", "remainingQuantity": 1, "lineItem": null}]}}]},
               "fulfillments": [
                 {"id": "gid://shopify/Fulfillment/71", "status": "CANCELLED", "createdAt": "2027-01-02T05:00:00Z", "trackingInfo": []},
-                {"id": "gid://shopify/Fulfillment/72", "status": "SUCCESS", "createdAt": "2027-01-02T06:00:00Z", "trackingInfo": [{"company": "DTDC", "number": "D2", "url": null}]}]}}
+                {"id": "gid://shopify/Fulfillment/72", "status": "SUCCESS", "createdAt": "2027-01-02T06:00:00Z", "trackingInfo": [{"company": "DTDC", "number": "D2", "url": null}],
+                 "fulfillmentLineItems": {"nodes": [{"quantity": 2, "lineItem": {"id": "gid://shopify/LineItem/1"}}, {"quantity": 1, "lineItem": {"id": "gid://shopify/LineItem/1"}}]}}]}}
             """))!;
         Assert.False(sending.IsCancelled);
         Assert.Equal([("31", "501", false), ("32", "", true)], sending.ToSend.Select(part => (part.Id, part.LocationId, part.IsHeld)));
         Assert.Equal(new ShopifyToSendLine("41", "1", 2), Assert.Single(sending.ToSend[0].Lines));
-        Assert.Equal(new ShopifySent("72", new(2027, 1, 2, 6, 0, 0, TimeSpan.Zero), "DTDC", "D2", null), Assert.Single(sending.Sent));
+        var sent = Assert.Single(sending.Sent);
+        Assert.Equal(("72", new DateTimeOffset(2027, 1, 2, 6, 0, 0, TimeSpan.Zero), "DTDC", "D2", (string?)null), (sent.Id, sent.CreatedAt, sent.Courier, sent.Number, sent.Url));
+        Assert.Equal(new Dictionary<string, int> { ["1"] = 3 }, sent.Units);
         Assert.Null(ShopifyOrderApi.Sending(Json("""{"order": null}""")));
     }
 

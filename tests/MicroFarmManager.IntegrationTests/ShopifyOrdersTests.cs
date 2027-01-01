@@ -273,6 +273,25 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
         Assert.Equal(("delivered", 0), ((await HereAsync(store, order)).Text("step"), store.Shopify.Asked));
     }
 
+    /// <summary>
+    /// One is lost and one more is added before we read the order, so it looks the same to us. The lost one only
+    /// shows in Shopify's count, and that is followed a minute later.
+    /// </summary>
+    [IntegrationFact]
+    public async Task ALostItemHiddenByANewOneIsRightAMinuteLater()
+    {
+        var store = await StoreAsync("same-hidden");
+        var order = store.Shopify.Place(paid: true, (Honey, 3))!;
+        await RoundAsync(store);
+        store.Shopify.TakeOff(order, Honey, 1, back: false);
+        store.Shopify.AddItem(order, Honey, 1);
+        await RoundAsync(store);
+        await AMinuteLaterAsync(store);
+        Assert.Equal([("Forest honey", 3)], Items(await HereAsync(store, order)));
+        Assert.Equal(16, store.Stock[Honey]);
+        await AssertBothAsync(store, honey: 16, oil: 20);
+    }
+
     [IntegrationFact]
     public async Task SomethingNewThatIsntLinkedWaitsForItsLink()
     {
@@ -427,20 +446,22 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
             "update public.integration_order_sends set tell_at = now() where sales_order_id = @id", ("id", (await HereAsync(store, two)).Id()));
         await RoundAsync(store, hurry: false);
 
-        var shop = (await HereAsync(store, one)).GetProperty("shop");
-        Assert.Equal(("refused", true), (shop.Text("tellError"), shop.GetProperty("tellsAgain").GetBoolean()));
+        Assert.Equal("refused", (await HereAsync(store, one)).GetProperty("shop").Text("tellError"));
         Assert.Equal("on_hold", (await HereAsync(store, two)).GetProperty("shop").Text("tellError"));
         Assert.Equal(
             [("not_told", two.Name, "on_hold"), ("not_told", one.Name, "refused")],
             (await StatusAsync(store)).GetProperty("needs").EnumerateArray().Select(n => (n.Text("kind"), n.Text("name"), n.Text("error"))));
 
+        // Asked again by hand, it says at once how that went.
+        Assert.Equal("on_hold", (await TellAgainAsync(store, two)).Text("error"));
+        Assert.Equal("on_hold", (await HereAsync(store, two)).GetProperty("shop").Text("tellError"));
         store.Shopify.Change(two, o => o.IsOnHold = false);
         foreach (var order in new[] { one, two })
         {
-            await store.Client.PostExpectingAsync($"/api/v1/orders/{(await HereAsync(store, order)).Id()}/shop/tell", new { }, HttpStatusCode.NoContent);
+            Assert.Equal(JsonValueKind.Null, (await TellAgainAsync(store, order)).GetProperty("error").ValueKind);
+            Assert.Equal(JsonValueKind.Null, (await HereAsync(store, order)).GetProperty("shop").GetProperty("tellError").ValueKind);
         }
 
-        await RoundAsync(store, hurry: false);
         Assert.Equal((1, 1), (one.Sent.Count, two.Sent.Count));
         Assert.Equal(0, (await StatusAsync(store)).GetProperty("needs").GetArrayLength());
     }
@@ -486,7 +507,169 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
         Assert.Empty(order.Sent);
     }
 
+    [IntegrationFact]
+    public async Task OnlyOneServerTellsShopifyAtATime()
+    {
+        var store = await StoreAsync("same-once");
+        var order = store.Shopify.Place(paid: true, (Honey, 1))!;
+        await RoundAsync(store);
+        await MoveAsync(store, order, "packed");
+        await MoveAsync(store, order, "out_for_delivery");
+        var answers = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reached = store.Shopify.HoldNext(answers.Task);
+        var first = RoundAsync(store);
+        await reached;
+
+        // Another server has its round, and someone presses Try again.
+        await ShopifyOrderWorker.RunDueAsync(factory.Services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, default);
+        var busy = await store.Client.PostExpectingAsync($"/api/v1/orders/{(await HereAsync(store, order)).Id()}/shop/tell", new { }, HttpStatusCode.Conflict);
+        Assert.Equal("telling", busy.Text("code"));
+        answers.SetResult();
+        await first;
+        await RoundAsync(store);
+        Assert.Equal((1, 1), (store.Shopify.Asked, order.Sent.Count));
+    }
+
+    [IntegrationFact]
+    public async Task ANewNumberReachesEveryParcelWhateverWentWrong()
+    {
+        var store = await StoreAsync("same-number");
+        var (held, lost) = (store.Shopify.Place(paid: true, (Honey, 1))!, store.Shopify.Place(paid: true, (Honey, 1))!);
+        store.Stock[Oil]--;
+        store.Shopify.Change(held, o => o.Lines.Add(new() { Id = 7_100, VariantId = Oil, Title = "Cold pressed oil", Price = 100m, Ordered = 1, Location = "502" }));
+        store.Shopify.Change(held, o => (o.Paid, o.HeldAt) = (200m, "502"));
+        await RoundAsync(store);
+
+        // One part went and the other is on hold. Then the number changes, and something is added there that didn't go.
+        await MoveAsync(store, held, "packed");
+        await MoveAsync(store, held, "out_for_delivery", new { courierName = "DTDC", trackingNumber = "H1" });
+        await RoundAsync(store);
+        Assert.Equal("H1", Assert.Single(held.Sent).Number);
+        await NumberAsync(store, held, "H2");
+        store.Shopify.AddItem(held, Honey, 1);
+        await RoundAsync(store);
+        Assert.Equal("H2", Assert.Single(held.Sent).Number);
+        Assert.Equal("on_hold", (await HereAsync(store, held)).GetProperty("shop").Text("tellError"));
+        store.Shopify.Change(held, o => o.HeldAt = null);
+        await RoundAsync(store);
+        Assert.Equal(["H2", "H2"], held.Sent.Select(p => p.Number));
+        Assert.Equal((1, 0), (held[Honey].ToSend, held[Oil].ToSend));
+
+        // The answer got lost, and the number changed before it was tried again.
+        store.Shopify.LosesAnswers = true;
+        await MoveAsync(store, lost, "packed");
+        await MoveAsync(store, lost, "out_for_delivery", new { courierName = "DTDC", trackingNumber = "L1" });
+        await RoundAsync(store);
+        store.Shopify.LosesAnswers = false;
+        await NumberAsync(store, lost, "L2");
+        await RoundAsync(store);
+        Assert.Equal("L2", Assert.Single(lost.Sent).Number);
+        await RoundAsync(store);
+        Assert.Equal("L2", (await HereAsync(store, lost)).Text("trackingNumber"));
+        await BackAsync(store, lost);
+        await RoundAsync(store);
+        Assert.Empty(lost.Sent);
+    }
+
+    [IntegrationFact]
+    public async Task WhatShopifyDoesntLetUsSendIsSaid()
+    {
+        var store = await StoreAsync("same-elsewhere");
+        var order = store.Shopify.Place(paid: true, (Honey, 1))!;
+        await RoundAsync(store);
+        store.Shopify.Change(order, o => o.IsElsewhere = true);
+        await MoveAsync(store, order, "packed");
+        await MoveAsync(store, order, "out_for_delivery");
+        await RoundAsync(store);
+        Assert.Equal((0, "refused"), (store.Shopify.Asked, (await HereAsync(store, order)).GetProperty("shop").Text("tellError")));
+
+        // They mark it sent there, so that's done. It's their parcel, so moving it back here leaves it alone.
+        store.Shopify.Send(order);
+        await RoundAsync(store);
+        Assert.Equal(JsonValueKind.Null, (await HereAsync(store, order)).GetProperty("shop").GetProperty("tellError").ValueKind);
+        await BackAsync(store, order);
+        await RoundAsync(store);
+        Assert.Single(order.Sent);
+    }
+
     // When, and who --------------------------------------------------------------------------
+
+    [IntegrationFact]
+    public async Task ABusyStoreIsReadToTheEnd()
+    {
+        var store = await StoreAsync("same-busy");
+        factory.Shopify.SetPaging(store.Domain, pageSize: 1, TimeSpan.Zero);
+        var orders = Enumerable.Range(0, 14).Select(_ => store.Shopify.Place(paid: true, (Honey, 1))!).ToList();
+        await RoundAsync(store);
+        var status = await store.Client.GetExpectingOkAsync(Url);
+        Assert.Equal(JsonValueKind.Null, status.GetProperty("lastError").ValueKind);
+        Assert.InRange(await CountAsync(store), 10, 13);
+        await RoundAsync(store);
+        Assert.Equal(14, await CountAsync(store));
+
+        // All of them change, and the same hour isn't started over each time.
+        foreach (var order in orders)
+        {
+            store.Shopify.Change(order, o => o.Note = "Ring the bell");
+        }
+
+        await RoundAsync(store);
+        await RoundAsync(store);
+        Assert.Equal(14, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.sales_orders where organization_id = @id and customer_notes = 'Ring the bell'", store.Brand.OrganizationId));
+        await AssertBothAsync(store, honey: 6);
+    }
+
+    [IntegrationFact]
+    public async Task OneBadOrderDoesntHoldUpTheOthers()
+    {
+        var store = await StoreAsync("same-bad");
+        var (bad, good, gone) = (store.Shopify.Place(paid: true, (Honey, 2))!, store.Shopify.Place(paid: true, (Honey, 2))!, store.Shopify.Place(paid: true, (Oil, 1))!);
+        await RoundAsync(store);
+        store.Shopify.Broken.Add(bad);
+        foreach (var order in new[] { bad, good })
+        {
+            store.Shopify.GiveBack(order, null, items: (Honey, 1));
+            await MoveAsync(store, order, "packed");
+        }
+
+        await RoundAsync(store);
+        Assert.Equal((2, 1), (Items(await HereAsync(store, bad)).Sum(i => i.Item2), (await HereAsync(store, good)).GetProperty("shop").GetProperty("look").GetProperty("items").GetArrayLength()));
+        Assert.Equal(JsonValueKind.Null, (await StatusAsync(store)).GetProperty("failingSince").ValueKind);
+        await RoundAsync(store);
+        await RoundAsync(store);
+        Assert.Contains(("not_followed", bad.Name), (await StatusAsync(store)).GetProperty("needs").EnumerateArray().Select(n => (n.Text("kind"), n.Text("name"))));
+        store.Shopify.Broken.Clear();
+        await RoundAsync(store);
+        Assert.Equal("changed", (await HereAsync(store, bad)).GetProperty("shop").GetProperty("look").Text("kind"));
+
+        // An order that was deleted here isn't asked about for ever.
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.integration_order_imports set sales_order_id = null where organization_id = @id and external_order_id = @order",
+            ("id", store.Brand.OrganizationId), ("order", gone.Key));
+        await RoundAsync(store);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.integration_order_imports set follow_at = case when external_order_id = @order then now() end where organization_id = @id",
+            ("id", store.Brand.OrganizationId), ("order", gone.Key));
+        var reads = store.Shopify.ReadOnes;
+        await RoundAsync(store);
+        Assert.Equal(reads, store.Shopify.ReadOnes);
+    }
+
+    [IntegrationFact]
+    public async Task AnAlertItWontSendDoesntCostTheOthers()
+    {
+        var store = await StoreAsync("same-topics");
+        await IntegrationDatabase.ExecuteAsync("update public.integration_connections set webhook_ids = '{}' where organization_id = @id", ("id", store.Brand.OrganizationId));
+        factory.Shopify.ForgetAlertsAndRefuse(store.Domain, "orders/edited");
+        await RoundAsync(store);
+        Assert.Equal(
+            ["app/uninstalled", "inventory_levels/update", "orders/cancelled", "orders/create", "orders/updated", "refunds/create"],
+            factory.Shopify.Webhooks(store.Domain).Select(alert => alert.Topic).Order(StringComparer.Ordinal));
+        Assert.Equal(6, await IntegrationDatabase.ScalarAsync<int>(
+            "select cardinality(webhook_ids) from public.integration_connections where organization_id = @id", store.Brand.OrganizationId));
+        Assert.Equal(JsonValueKind.Null, (await StatusAsync(store)).GetProperty("failingSince").ValueKind);
+    }
 
     [IntegrationFact]
     public async Task AlertsMakeItQuickAndNothingCountsOnThem()
@@ -536,7 +719,9 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
         var status = await StatusAsync(store);
         Assert.Equal(("not_answering", true), (status.Text("error"), status.GetProperty("failingSince").ValueKind != JsonValueKind.Null));
         store.Stock.IsDown = false;
-        await RoundAsync(store);
+
+        // Someone who presses Check again doesn't have to wait for its next look.
+        await store.Client.PostExpectingAsync($"{Url}/sync", new { }, HttpStatusCode.OK);
         Assert.Equal(JsonValueKind.Null, (await StatusAsync(store)).GetProperty("failingSince").ValueKind);
         Assert.Equal([("Forest honey", 1)], Items(await HereAsync(store, order)));
         await AssertBothAsync(store, honey: 19);
@@ -643,7 +828,8 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
                 var ours = Items(here).Where(i => i.Item2 > 0).GroupBy(i => i.Item1).ToDictionary(i => i.Key, i => i.Sum(x => x.Item2));
                 Assert.True(theirs.OrderBy(i => i.Key).SequenceEqual(ours.OrderBy(i => i.Key)), $"{why}\nthere {Show(theirs)}, here {Show(ours)}");
                 var money = await PaymentsAsync(store, order);
-                Assert.True(order.Now - order.Goodwill == here.Money("totalAmount") - here.Money("reducedAmount"), $"{why}\nworth {order.Now - order.Goodwill} there, {here.Money("totalAmount")} less {here.Money("reducedAmount")} here");
+                var worth = Math.Max(0m, order.Now - order.Goodwill);
+                Assert.True(worth == here.Money("totalAmount") - here.Money("reducedAmount"), $"{why}\nworth {worth} there, {here.Money("totalAmount")} less {here.Money("reducedAmount")} here");
                 Assert.True(order.GivenBack == here.Money("refundedAmount"), $"{why}\ngiven back {order.GivenBack} there, {here.Money("refundedAmount")} here");
 
                 // They paid in Shopify, so what goes back goes back there.
@@ -686,8 +872,17 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
         var what = random.Next(20);
         var isHeard = order is not null && await TryHereAsync(store, order) is not null;
 
-        // What was added and lost before we took it over only shows in the count, like something counted there.
+        // What was added and lost (or lost and added) before we took it over only shows in the count, like something
+        // counted there. "-" is an order that lost something.
         var mayLose = order is not null && !(isHeard && grown.Contains(order.Key));
+        void Lost(bool back)
+        {
+            if (!back && isHeard)
+            {
+                grown.Add("-" + order!.Key);
+            }
+        }
+
         if (order is null || what < 4)
         {
             var placed = shopify.Place(random.Next(4) > 0, random.Next(3) * 20m, random.Next(3) == 0
@@ -704,9 +899,10 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
                 var putBack = random.Next(3) > 0 || !mayLose;
                 shopify.TakeOff(order, variant, off, putBack);
                 unheard[variant] += putBack || isHeard ? 0 : off;
+                Lost(putBack);
                 log.Add($"{order.Name} there: {off} of {variant} off, back {putBack}");
                 break;
-            case 5 or 6:
+            case 5 or 6 when !(isHeard && grown.Contains("-" + order.Key)):
                 var more = random.Next(1, 3);
                 shopify.AddItem(order, variant, more);
                 if (isHeard)
@@ -723,6 +919,7 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
                 {
                     shopify.GiveBack(order, null, back: returned, items: (variant, some));
                     unheard[variant] += returned || isHeard ? 0 : some;
+                    Lost(returned);
                     log.Add($"{order.Name} there: {some} of {variant} refunded, back {returned}");
                 }
 
@@ -801,7 +998,7 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
                 {
                     foreach (var key in grown.ToList())
                     {
-                        var one = await HereAsync(store, shopify.All.Single(o => o.Key == key));
+                        var one = await HereAsync(store, shopify.All.Single(o => o.Key == key.TrimStart('-')));
                         if (one.GetProperty("shop").GetProperty("look").ValueKind == JsonValueKind.Null)
                         {
                             grown.Remove(key);
@@ -826,7 +1023,75 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
         }
     }
 
+    [IntegrationFact]
+    public async Task WhatIsShownAlwaysFitsTheOrder()
+    {
+        var store = await StoreAsync("same-fits");
+        var (one, two) = (store.Shopify.Place(paid: true, (Honey, 1), (Oil, 1))!, store.Shopify.Place(paid: true, (Honey, 1))!);
+        await RoundAsync(store);
+        foreach (var order in new[] { one, two })
+        {
+            await MoveAsync(store, order, "packed");
+            store.Shopify.TakeOff(order, Honey, 1);
+        }
+
+        await RoundAsync(store);
+        var look = (await HereAsync(store, one)).GetProperty("shop").GetProperty("look");
+        Assert.Equal((true, false), (look.GetProperty("canUpdate").GetBoolean(), look.GetProperty("empties").GetBoolean()));
+        look = (await HereAsync(store, two)).GetProperty("shop").GetProperty("look");
+        Assert.Equal((true, true), (look.GetProperty("canUpdate").GetBoolean(), look.GetProperty("empties").GetBoolean()));
+
+        // Nothing of it is left, so the same as there is cancelled.
+        await ChooseAsync(store, two, "update");
+        Assert.Equal("cancelled", (await HereAsync(store, two)).Text("step"));
+
+        // Sent meanwhile, so what was shown doesn't fit any more, and it's gone everywhere before Shopify is asked again.
+        await MoveAsync(store, one, "out_for_delivery");
+        Assert.Equal(JsonValueKind.Null, (await HereAsync(store, one)).GetProperty("shop").GetProperty("look").ValueKind);
+        Assert.DoesNotContain("changed", await LooksAsync(store));
+        Assert.Equal(0, (await StatusAsync(store)).GetProperty("needs").GetArrayLength());
+
+        // A store without a location isn't followed, so nothing can be answered there.
+        store.Shopify.AddItem(one, Oil, 1);
+        await RoundAsync(store);
+        Assert.Contains("added", await LooksAsync(store));
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.integration_connections set location_id = null, location_name = null, stock_shared_at = null where organization_id = @id", ("id", store.Brand.OrganizationId));
+        Assert.DoesNotContain("added", await LooksAsync(store));
+        Assert.Equal(JsonValueKind.Null, (await HereAsync(store, one)).GetProperty("shop").GetProperty("look").ValueKind);
+    }
+
+    [IntegrationFact]
+    public async Task WhatShopifyKeptIsKnownOnceSomethingCameOff()
+    {
+        var store = await StoreAsync("same-kept");
+        var order = store.Shopify.Place(paid: true, (Honey, 3))!;
+        await RoundAsync(store);
+        async Task<decimal?> KeptAsync() => (await HereAsync(store, order)).GetProperty("shop").GetProperty("kept") is { ValueKind: JsonValueKind.Number } kept ? kept.GetDecimal() : null;
+        Assert.Null(await KeptAsync());
+
+        // One came off and nobody gave the money back.
+        store.Shopify.TakeOff(order, Honey, 1);
+        await RoundAsync(store);
+        Assert.Equal((200m, 300m), ((await HereAsync(store, order)).Money("totalAmount"), await KeptAsync()));
+        store.Shopify.GiveBack(order, 100m);
+        await RoundAsync(store);
+        Assert.Equal(200m, await KeptAsync());
+    }
+
     // Helpers -------------------------------------------------------------------------------
+
+    private static Task<long> CountAsync(Store store) => IntegrationDatabase.ScalarAsync<long>(
+        "select count(*) from public.integration_order_imports where organization_id = @id and status = 'imported'", store.Brand.OrganizationId);
+
+    private static async Task<List<string?>> LooksAsync(Store store) =>
+        [.. (await store.Client.GetExpectingOkAsync("/api/v1/orders/list")).GetProperty("items").EnumerateArray().Select(row => row.GetProperty("shopLook").GetString())];
+
+    private static async Task<JsonElement> TellAgainAsync(Store store, Order order) =>
+        await store.Client.PostExpectingAsync($"/api/v1/orders/{(await HereAsync(store, order)).Id()}/shop/tell", new { }, HttpStatusCode.OK);
+
+    private static async Task NumberAsync(Store store, Order order, string number) => await store.Client.SendExpectingAsync(
+        HttpMethod.Patch, $"/api/v1/orders/{(await HereAsync(store, order)).Id()}", new { courierName = "DTDC", trackingNumber = number }, HttpStatusCode.OK);
 
     private async Task<Store> StoreAsync(string label, int units = 20)
     {

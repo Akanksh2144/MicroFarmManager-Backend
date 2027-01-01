@@ -101,9 +101,9 @@ public sealed class ShopifyOrderWorker(
                 returning c.id, c.orders_look_at
             ),
             due as (
-                select m.connection_id from public.integration_order_imports m where m.follow_at <= now() and m.status = 'imported'
+                select m.connection_id from public.integration_order_imports m where m.follow_at <= now() and m.status = 'imported' and m.sales_order_id is not null
                 union
-                select s.connection_id from public.integration_order_sends s where s.tell_at <= now()
+                select s.connection_id from public.integration_order_sends s where s.tell_at <= now() and coalesce(s.telling_until, now()) <= now()
             )
             select stores.id, looks.orders_look_at, due.connection_id is not null and stores.orders_failing_since is null
             from stores

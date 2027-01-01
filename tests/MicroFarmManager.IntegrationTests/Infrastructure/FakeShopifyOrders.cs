@@ -70,6 +70,12 @@ public sealed class FakeShopifyOrders(FakeShopifyStock stock)
         public string? CancelReason { get; set; }
         public bool IsOnHold { get; set; }
 
+        /// <summary>Only what's at this location is on hold.</summary>
+        public string? HeldAt { get; set; }
+
+        /// <summary>Someone else sends it, so our app doesn't see what's left.</summary>
+        public bool IsElsewhere { get; set; }
+
         /// <summary>Money that went back without an item for it.</summary>
         public decimal Goodwill { get; set; }
 
@@ -90,6 +96,40 @@ public sealed class FakeShopifyOrders(FakeShopifyStock stock)
 
     /// <summary>It says no to everything about sending, with these words.</summary>
     public string? Refuses { get; set; }
+
+    /// <summary>It doesn't answer anything about these orders.</summary>
+    public HashSet<Order> Broken { get; } = [];
+
+    /// <summary>How often a single order was read.</summary>
+    public int ReadOnes { get; private set; }
+
+    private (TaskCompletionSource Reached, Task Until)? _hold;
+
+    /// <summary>The next thing it's told waits until <paramref name="until"/>. Returns when it got there.</summary>
+    public Task HoldNext(Task until)
+    {
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _hold = (reached, until);
+        return reached.Task;
+    }
+
+    internal async Task HoldAsync()
+    {
+        if (_hold is var (reached, until))
+        {
+            _hold = null;
+            reached.SetResult();
+            await until;
+        }
+    }
+
+    internal void ThrowIfBroken(string orderId)
+    {
+        if (Broken.Any(order => order.Key == orderId))
+        {
+            throw new ShopifyApiException("Shopify did not answer in time. Try again.");
+        }
+    }
 
     /// <summary>How often it was asked to send, change or undo something.</summary>
     public int Asked { get; private set; }
@@ -235,6 +275,7 @@ public sealed class FakeShopifyOrders(FakeShopifyStock stock)
     {
         lock (_gate)
         {
+            ReadOnes++;
             return _orders.FirstOrDefault(o => o.Key == orderId) is { } order ? Write(order) : null;
         }
     }
@@ -343,10 +384,10 @@ public sealed class FakeShopifyOrders(FakeShopifyStock stock)
                         cancelledAt = order.CancelledAt,
                         fulfillmentOrders = new
                         {
-                            nodes = order.Lines.GroupBy(l => l.Location).Select(place => new
+                            nodes = order.Lines.Where(_ => !order.IsElsewhere).GroupBy(l => l.Location).Select(place => new
                             {
                                 id = $"gid://shopify/FulfillmentOrder/{order.Id}{place.Key}",
-                                status = place.Sum(l => l.ToSend) == 0 ? "CLOSED" : order.IsOnHold ? "ON_HOLD" : place.Any(l => l.Sent > 0) ? "IN_PROGRESS" : "OPEN",
+                                status = place.Sum(l => l.ToSend) == 0 ? "CLOSED" : order.IsOnHold || order.HeldAt == place.Key ? "ON_HOLD" : place.Any(l => l.Sent > 0) ? "IN_PROGRESS" : "OPEN",
                                 assignedLocation = new { location = new { id = $"gid://shopify/Location/{place.Key}" } },
                                 lineItems = new
                                 {
@@ -365,6 +406,7 @@ public sealed class FakeShopifyOrders(FakeShopifyStock stock)
                             status = p.IsUndone ? "CANCELLED" : "SUCCESS",
                             createdAt = p.At,
                             trackingInfo = p.Courier is null && p.Number is null ? [] : new[] { new { company = p.Courier, number = p.Number, url = p.Url } },
+                            fulfillmentLineItems = new { nodes = p.Items.Select(i => new { quantity = i.Units, lineItem = new { id = $"gid://shopify/LineItem/{i.Line.Id}" } }) },
                         }),
                     }
                     : null,
@@ -412,7 +454,7 @@ public sealed class FakeShopifyOrders(FakeShopifyStock stock)
     {
         var parts = asked.GetProperty("lineItemsByFulfillmentOrder").EnumerateArray().ToList();
         var order = _orders.Single(o => Number(parts[0], "fulfillmentOrderId").StartsWith(o.Key, StringComparison.Ordinal));
-        if (order.IsOnHold)
+        if (order.IsOnHold || parts.Any(part => Number(part, "fulfillmentOrderId") == $"{order.Id}{order.HeldAt}"))
         {
             return (null, "Fulfillment order is on hold and can't be fulfilled.");
         }
@@ -482,12 +524,21 @@ public sealed partial class FakeShopifyClient
         static DateTimeOffset At(JsonElement order) => order.TryGetProperty("updated_at", out var updated) ? updated.GetDateTimeOffset()
             : ShopifyOrder.ProviderCreatedAt(order) ?? DateTimeOffset.MinValue;
         var written = _orders.TryGetValue(shopDomain, out var stored) ? stored.ToArray().Where(o => At(o) >= updatedAtMin) : [];
-        return Task.FromResult(new ShopifyOrderPage([.. written.Concat(Orders(shopDomain).ListSince(updatedAtMin)).OrderBy(At)], null));
+        List<JsonElement> orders = [.. written.Concat(Orders(shopDomain).ListSince(updatedAtMin)).OrderBy(At)];
+        if (!_paging.TryGetValue(shopDomain, out var paging))
+        {
+            return Task.FromResult(new ShopifyOrderPage(orders, null));
+        }
+
+        var from = pageInfo is null ? 0 : int.Parse(pageInfo, CultureInfo.InvariantCulture);
+        var next = from + paging.PageSize;
+        return Task.FromResult(new ShopifyOrderPage([.. orders.Skip(from).Take(paging.PageSize)], next < orders.Count ? next.ToString(CultureInfo.InvariantCulture) : null));
     }
 
     public Task<JsonElement?> ReadOrderAsync(string shopDomain, string accessToken, string orderId, CancellationToken cancellationToken)
     {
         Stock(shopDomain).ThrowIfDown();
+        Orders(shopDomain).ThrowIfBroken(orderId);
         return Task.FromResult(
             Orders(shopDomain).Read(orderId)
             ?? (_orders.TryGetValue(shopDomain, out var stored) ? stored.ToArray().Where(o => o.GetProperty("id").GetRawText() == orderId).Select(o => (JsonElement?)o).LastOrDefault() : null));
@@ -496,12 +547,14 @@ public sealed partial class FakeShopifyClient
     public Task<ShopifyOrderMoney?> ReadOrderMoneyAsync(string shopDomain, string accessToken, string orderId, CancellationToken cancellationToken)
     {
         Stock(shopDomain).ThrowIfDown();
+        Orders(shopDomain).ThrowIfBroken(orderId);
         return Task.FromResult(Orders(shopDomain).ReadMoney(orderId));
     }
 
     public Task<ShopifySending?> ReadSendingAsync(string shopDomain, string accessToken, string orderId, CancellationToken cancellationToken)
     {
         Stock(shopDomain).ThrowIfDown();
+        Orders(shopDomain).ThrowIfBroken(orderId);
         return Task.FromResult(Orders(shopDomain).ReadSending(orderId));
     }
 
@@ -517,9 +570,10 @@ public sealed partial class FakeShopifyClient
     public Task UndoSendingAsync(string shopDomain, string accessToken, string parcelId, CancellationToken cancellationToken) =>
         TellAsync(shopDomain, "fulfillmentCancel", new { id = ShopifyOrderApi.Gid("Fulfillment", parcelId) });
 
-    private Task<string> TellAsync(string shopDomain, string field, object variables)
+    private async Task<string> TellAsync(string shopDomain, string field, object variables)
     {
         Stock(shopDomain).ThrowIfDown();
-        return Task.FromResult(Orders(shopDomain).Tell(field, variables));
+        await Orders(shopDomain).HoldAsync();
+        return Orders(shopDomain).Tell(field, variables);
     }
 }

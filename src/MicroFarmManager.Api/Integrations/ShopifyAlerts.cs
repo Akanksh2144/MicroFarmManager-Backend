@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using MicroFarmManager.Api.Endpoints;
 using Npgsql;
 
@@ -14,10 +15,10 @@ internal sealed class ShopifyAlerts(
 
     /// <summary>
     /// Something happened to an order. Shopify doesn't say what "updated" covers, so the ones it names are asked for too.
-    /// Which one it was doesn't matter here: the order is read again.
+    /// Which one it was doesn't matter here: the order is read again. The ones about parcels need a permission that brands
+    /// don't give, and a parcel updates its order anyway.
     /// </summary>
-    public static readonly string[] OrderChanges =
-        ["orders/updated", "orders/edited", "orders/cancelled", "refunds/create", "fulfillments/create", "fulfillments/update"];
+    public static readonly string[] OrderChanges = ["orders/updated", "orders/edited", "orders/cancelled", "refunds/create"];
 
     /// <summary>Shopify stops its alerts when we don't answer for hours, so once an hour they're put back.</summary>
     /// <param name="lookedAt">When this was last done.</param>
@@ -57,21 +58,33 @@ internal sealed class ShopifyAlerts(
         }
 
         var alerts = (await shopify.ListWebhooksAsync(connection.ShopDomain, token, address, cancellationToken)).ToList();
-        foreach (var topic in topics.Where(topic => alerts.TrueForAll(alert => alert.Topic != topic)))
+        ShopifyApiException? refused = null;
+        foreach (var topic in topics.Where(topic => alerts.TrueForAll(alert => alert.Topic != topic)).ToList())
         {
-            alerts.Add(new(await shopify.CreateWebhookAsync(connection.ShopDomain, token, topic, address, cancellationToken), topic));
+            try
+            {
+                alerts.Add(new(await shopify.CreateWebhookAsync(connection.ShopDomain, token, topic, address, cancellationToken), topic));
+            }
+            catch (ShopifyApiException exception) when (exception.Status is HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.UnprocessableEntity)
+            {
+                // It won't send this one. The others still help.
+                refused = exception;
+            }
         }
 
         var ids = alerts.Select(alert => alert.Id).Order().ToArray();
-        if (ids.SequenceEqual(connection.WebhookIds.Order()))
+        if (!ids.SequenceEqual(connection.WebhookIds.Order()))
         {
-            return;
+            await using var save = dataSource.CreateCommand(
+                "update public.integration_connections set webhook_ids = @ids where id = @id and disconnected_at is null");
+            save.Parameters.AddWithValue("id", connection.Id);
+            save.Parameters.AddWithValue("ids", ids);
+            await save.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        await using var save = dataSource.CreateCommand(
-            "update public.integration_connections set webhook_ids = @ids where id = @id and disconnected_at is null");
-        save.Parameters.AddWithValue("id", connection.Id);
-        save.Parameters.AddWithValue("ids", ids);
-        await save.ExecuteNonQueryAsync(cancellationToken);
+        if (refused is not null)
+        {
+            throw refused;
+        }
     }
 }
