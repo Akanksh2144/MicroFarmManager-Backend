@@ -1,3 +1,4 @@
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
@@ -95,6 +96,7 @@ public static partial class CustomerEndpoints
                    coalesce(n.orders, 0) as orders, coalesce(n.spent, 0) as spent, coalesce(n.owed, 0) as owed,
                    n.average_order, n.first_on, n.last_on, n.last_at,
                    case when not @sees_orders then null
+                        when c.created_from = 'shopify_file' then '{StorefrontProviders.Shopify}'
                         when n.first_channel is not null then n.first_channel
                         when c.created_from = 'app_signup' then
                             case when exists (
@@ -105,7 +107,8 @@ public static partial class CustomerEndpoints
                         else '{OrderSources.Staff}' end as source
             from public.customers c
             left join numbers n on n.customer_id = c.id
-            where c.organization_id = @org_id and c.account_number is distinct from @holder and c.account_number is distinct from @walk_in
+            where c.organization_id = @org_id and c.joined_into is null
+              and c.account_number is distinct from @holder and c.account_number is distinct from @walk_in
               and (@only::uuid[] is null or c.id = any(@only))
         )
         """;
@@ -125,6 +128,7 @@ public static partial class CustomerEndpoints
         group.MapPut("/{id:guid}/offers", SaveOffersAsync).WithName("SaveCustomerOffers").RequirePermission("customers:manage");
         group.MapGet("/downloads", ListDownloadsAsync).WithName("ListCustomerDownloads").RequirePermission("customers:export");
         group.MapPost("/downloads", DownloadAsync).WithName("DownloadCustomers").RequirePermission("customers:export");
+        MapJoinRoutes(group);
     }
 
     /// <summary>
@@ -235,7 +239,10 @@ public static partial class CustomerEndpoints
         return Results.Ok(new CustomerListResponse(items, total, archivedMatches, counts, seesOrders));
     }
 
-    /// <summary>Everything the page for one customer shows besides their orders, which come from the order list.</summary>
+    /// <summary>
+    /// Everything the page for one customer shows besides their orders, which come from the order list. For someone who
+    /// was joined into another record it answers with that one, so its id can differ from the one asked for.
+    /// </summary>
     private static async Task<IResult> GetPageAsync(
         Guid id,
         HttpContext http,
@@ -245,17 +252,28 @@ public static partial class CustomerEndpoints
         [FromServices] IPermissionChecker permissions,
         CancellationToken cancellationToken)
     {
-        var customer = await db.Customers.AsNoTracking()
+        var orgId = tenant.FarmId.Value;
+        Task<CustomerRecord?> FindAsync(Guid wanted) => db.Customers.AsNoTracking()
             .FirstOrDefaultAsync(
-                c => c.Id == id && (c.AccountNumber == null
+                c => c.Id == wanted && (c.AccountNumber == null
                     || (c.AccountNumber != DeliveryImport.RouteHolderAccount && c.AccountNumber != PosCustomers.WalkInAccount)),
                 cancellationToken);
+
+        var customer = await FindAsync(id);
+        if (customer is null
+            && await db.Customers.IgnoreQueryFilters().Where(c => c.Id == id && c.OrganizationId == orgId)
+                .Select(c => c.JoinedInto).FirstOrDefaultAsync(cancellationToken) is { } kept)
+        {
+            // An old link to someone who was joined opens the record that was kept.
+            customer = await FindAsync(kept);
+            id = kept;
+        }
+
         if (customer is null)
         {
             return EndpointHelpers.NotFound("No customer with that id.");
         }
 
-        var orgId = tenant.FarmId.Value;
         var seesOrders = await permissions.HasPermissionAsync("orders:view", cancellationToken);
         await using var command = dataSource.CreateCommand($"""
             with {PeopleSql}
@@ -349,14 +367,21 @@ public static partial class CustomerEndpoints
                 select c.organization_id, c.id, @body, auth.uid()
                 from public.customers c
                 where c.id = @customer_id and c.organization_id = @org_id
-                returning id
+                returning id, customer_id
                 """);
             insert.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value)
                 .AddTyped("customer_id", NpgsqlDbType.Uuid, id)
                 .AddTyped("body", NpgsqlDbType.Text, body);
-            if (await insert.ExecuteScalarAsync(cancellationToken) is not Guid noteId)
+            Guid noteId;
+            await using (var saved = await insert.ExecuteReaderAsync(cancellationToken))
             {
-                return EndpointHelpers.NotFound("No customer with that id.");
+                if (!await saved.ReadAsync(cancellationToken))
+                {
+                    return EndpointHelpers.NotFound("No customer with that id.");
+                }
+
+                // A note for someone who was joined a moment ago goes to the record that was kept.
+                (noteId, id) = (saved.GetGuid(0), saved.GetGuid(1));
             }
 
             await using var read = EndpointHelpers.Sql(connection, transaction, EntriesSql("@note_id"));
@@ -622,7 +647,7 @@ public static partial class CustomerEndpoints
     /// A team member's name, for <c>u</c> in auth.users and <c>m</c>, their membership. Someone who left still has
     /// one. A shopper's own change has none, so their email never shows as if they were on the team.
     /// </summary>
-    private const string TeamNameSql = """
+    internal const string TeamNameSql = """
         coalesce(nullif(btrim(m.display_name), ''),
                  case when m.user_id is not null or not exists (select 1 from public.shiso_customers p where p.user_id = u.id)
                       then split_part(u.email, '@', 1) end)
@@ -642,19 +667,22 @@ public static partial class CustomerEndpoints
 
     /// <summary>Notes and what happened to a customer in one list, newest first, or only the note <paramref name="noteId"/> names.</summary>
     private static string EntriesSql(string noteId) => $"""
-        select e.kind, e.note_id, e.at, e.body, e.fields, e.how, {TeamNameSql}
+        select e.kind, e.note_id, e.at, e.body, e.fields, e.how, {TeamNameSql}, e.past_orders, e.past_spent
         from (
             select 'note' as kind, n.id as note_id, n.created_at as at, 3 as rank, 0::bigint as entry, n.body, null::text[] as fields,
-                   null::text as how, n.created_by as actor
+                   null::text as how, n.created_by as actor, null::int as past_orders, null::numeric as past_spent
             from public.customer_notes n
             where n.customer_id = any(@only) and n.organization_id = @org_id and n.removed_at is null
               and ({noteId} is null or n.id = {noteId})
             union all
-            select h.kind, null, h.created_at, case h.kind when 'added' then 0 else 1 end, h.id, null, h.fields, null, h.actor_user_id
+            select h.kind, null, h.created_at, case h.kind when 'added' then 0 else 1 end, h.id, j.name, h.fields,
+                   case when h.kind = 'added' then c.created_from end, h.actor_user_id, h.past_orders, h.past_spent
             from public.customer_history h
+            join public.customers c on c.id = h.customer_id and c.organization_id = h.organization_id
+            left join public.customers j on j.id = h.joined_customer_id and j.organization_id = h.organization_id
             where h.customer_id = any(@only) and h.organization_id = @org_id and {noteId} is null
             union all
-            select case when k.agreed then 'agreed' else 'said_no' end, null, k.created_at, 2, k.id, null, null, k.how, k.recorded_by
+            select case when k.agreed then 'agreed' else 'said_no' end, null, k.created_at, 2, k.id, null, null, k.how, k.recorded_by, null, null
             from public.customer_consents k
             where k.customer_id = any(@only) and k.organization_id = @org_id and {noteId} is null
         ) e
@@ -676,7 +704,9 @@ public static partial class CustomerEndpoints
                 Text(reader, 3),
                 reader.IsDBNull(4) ? [] : reader.GetFieldValue<string[]>(4),
                 Text(reader, 5),
-                Text(reader, 6)));
+                Text(reader, 6),
+                reader.IsDBNull(7) ? null : reader.GetInt32(7),
+                reader.IsDBNull(8) ? null : reader.GetDecimal(8)));
         }
 
         return entries;
@@ -745,15 +775,25 @@ public sealed record CustomerOwingOrder(Guid Id, string OrderNumber, decimal Due
 public sealed record CustomerOtherAddress(
     string Name, string? AddressLine1, string? AddressLine2, string? City, string? StateProvince, string? PostalCode);
 
-/// <param name="How">shop, phone, whatsapp, form or app for a yes; told_us, stop or app for a no. After stop only they can turn it on.</param>
+/// <param name="How">shop, phone, whatsapp, form, file or app for a yes; told_us, stop, file, joined or app for a no. After stop only they can turn it on.</param>
 public sealed record CustomerOffers(bool Agreed, string How, DateTimeOffset Since, string? By);
 
-/// <param name="Kind">note, added, changed, archived, brought_back, agreed or said_no.</param>
+/// <param name="Kind">note, added, changed, archived, brought_back, joined, past_orders, agreed or said_no.</param>
+/// <param name="Body">What a note says, or for joined the name of the record that was joined into this one.</param>
 /// <param name="Fields">For changed: name, phone, email, address, billing_address, business, discount, terms, delivery_note.</param>
-/// <param name="How">For agreed and said_no, as in <see cref="CustomerOffers"/>.</param>
+/// <param name="How">For agreed and said_no, as in <see cref="CustomerOffers"/>. For added: app_signup, file or shopify_file, or null.</param>
 /// <param name="By">The team member who did it; null when the customer, an import or the system did.</param>
+/// <param name="PastOrders">For past_orders: how many a file says they had before. Never part of their numbers here.</param>
 public sealed record CustomerEntry(
-    string Kind, Guid? NoteId, DateTimeOffset At, string? Body, IReadOnlyList<string> Fields, string? How, string? By);
+    string Kind,
+    Guid? NoteId,
+    DateTimeOffset At,
+    string? Body,
+    IReadOnlyList<string> Fields,
+    string? How,
+    string? By,
+    int? PastOrders,
+    decimal? PastSpent);
 
 public sealed record AddCustomerNoteRequest(string? Body);
 

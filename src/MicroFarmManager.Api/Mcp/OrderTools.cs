@@ -237,7 +237,7 @@ public sealed class OrderTools(McpFarm farm)
                      where o.customer_id = c.id and o.organization_id = c.organization_id
                        and o.status not in ('delivered', 'cancelled') and {McpFarm.InScope("o.facility_id")})
             from public.customers c
-            where c.organization_id = @org
+            where c.organization_id = @org and c.joined_into is null
               and (@inactive or c.is_active)
               and (@search::text is null or c.name ilike @search::text or c.company_name ilike @search::text
                    or c.contact_name ilike @search::text or c.phone ilike @search::text or c.email ilike @search::text)
@@ -285,7 +285,7 @@ public sealed class OrderTools(McpFarm farm)
                    c.is_active,
                    lower(c.name) = lower(@name)
             from public.customers c
-            where c.organization_id = @org
+            where c.organization_id = @org and c.joined_into is null
               and (c.id = @id or (@id::uuid is null and (c.name ilike @like or c.company_name ilike @like)))
             order by lower(c.name) = lower(@name) desc, c.is_active desc, c.name
             limit 6

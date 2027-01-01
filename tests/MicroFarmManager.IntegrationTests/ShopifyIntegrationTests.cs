@@ -102,6 +102,49 @@ public sealed class ShopifyIntegrationTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AnOrderFindsItsCustomerByEmailThenPhone()
+    {
+        var farm = await factory.CreateFarmAsync("shopify-who");
+        await CreateProductWithSkuAsync(farm, "micro-mix");
+        var domain = NewDomain();
+        await ConnectAsync(farm, domain, autoConfirm: true);
+        var connectionId = await ConnectionIdAsync(farm);
+        var byEmail = await AddAsync("Meera", null, "meera@integration.test");
+        var byPhone = await AddAsync("Asha R", "98480 12345", null);
+
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(byPhone, await OrderFromAsync(2001, "Asha Rao", "asha@integration.test", "+919848012345"));
+        Assert.Equal(byPhone, await OrderFromAsync(2002, "Asha", null, "+919848012345"));
+        // The email counts before the phone.
+        Assert.Equal(byEmail, await OrderFromAsync(2003, "Asha Rao", "meera@integration.test", "+919848012345"));
+        // Two people in one home share a number, but not a name or an email.
+        await IntegrationDatabase.ExecuteAsync("update public.customers set email = 'asha.r@integration.test' where id = @id", ("id", byPhone));
+        var ravi = await OrderFromAsync(2004, "Ravi", "ravi@integration.test", "+919848012345");
+        Assert.DoesNotContain(ravi, new[] { byEmail, byPhone });
+        // A name alone never joins two people who have different numbers.
+        var namesake = await OrderFromAsync(2005, "Asha R", null, "+919000011111");
+        Assert.DoesNotContain(namesake, new[] { byEmail, byPhone, ravi });
+        Assert.Equal(byEmail, await OrderFromAsync(2006, "Meera", null, null));
+
+        async Task<Guid> AddAsync(string name, string? phone, string? email) => (await farm.Client.PostExpectingAsync(
+            "/api/v1/customers", new { name, phone, email, customerType = "direct_consumer", currency = "INR", deliveryCountry = "IN" }, HttpStatusCode.Created)).Id();
+
+        async Task<Guid> OrderFromAsync(long number, string name, string? email, string? phone)
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(Order(number, "Micro-Mix").GetRawText())!.AsObject();
+            (node["email"], node["phone"]) = (email, phone);
+            node["customer"] = new System.Text.Json.Nodes.JsonObject { ["first_name"] = name };
+            using var document = JsonDocument.Parse(node.ToJsonString());
+            Assert.Equal(HttpStatusCode.OK, await PostWebhookAsync(anonymous, connectionId, domain, document.RootElement, ApiSecret));
+            return await IntegrationDatabase.ScalarAsync<Guid>("""
+                select o.customer_id from public.sales_orders o
+                join public.integration_order_imports i on i.sales_order_id = o.id
+                where i.organization_id = @id and i.external_order_name = @name
+                """, ("id", farm.OrganizationId), ("name", $"#{number}"));
+        }
+    }
+
+    [IntegrationFact]
     public async Task AWebhookSecretThatNoLongerDecryptsIsUnauthorizedNotAServerError()
     {
         var farm = await factory.CreateFarmAsync("shopify-hook-key");

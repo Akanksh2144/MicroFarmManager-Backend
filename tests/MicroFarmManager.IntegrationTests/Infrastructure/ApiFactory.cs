@@ -101,6 +101,11 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(RefundCheckWorker)));
 
+            // Tests bring in the rows of a file themselves, so they can look at each step.
+            services.Remove(services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(CustomerImportWorker)));
+
             services.RemoveAll<IQuickBooksClient>();
             services.AddSingleton<IQuickBooksClient>(QuickBooks);
 

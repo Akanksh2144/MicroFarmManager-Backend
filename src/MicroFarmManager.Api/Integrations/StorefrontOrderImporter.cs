@@ -328,18 +328,28 @@ public sealed partial class StorefrontOrderImporter(
         var email = order.Email is { } e && EmailPattern().IsMatch(e) ? e.ToLowerInvariant() : null;
         var name = Clip(order.CustomerName ?? email ?? $"{connection.Label} customer {order.Name}", 150)!;
 
+        // By email, then by phone. A name alone is a weak sign, so it only counts for an order without an email, and
+        // never for someone who has another number.
         await using (var find = EndpointHelpers.Sql(conn, tx, """
-            select id from public.customers
-            where organization_id = @org_id
-              and (case when @email::text is not null then lower(email) = @email
-                        else customer_type = 'direct_consumer' and lower(name) = lower(@name) end)
-            order by is_active desc, created_at
-            limit 1
+            select coalesce(
+                private.find_customer(@org_id, null, @email, @name),
+                private.find_customer(@org_id, private.phone_key(@phone), @email, @name),
+                (select c.id from public.customers c
+                 where c.organization_id = @org_id and @email::text is null
+                   and c.customer_type = 'direct_consumer' and lower(c.name) = lower(@name)
+                   and c.joined_into is null
+                   and c.account_number is distinct from @walk_in and c.account_number is distinct from @holder
+                   and coalesce(private.phone_key(c.phone) = private.phone_key(@phone), true)
+                 order by c.is_active desc, c.created_at
+                 limit 1))
             """))
         {
             find.Parameters.AddWithValue("org_id", connection.OrganizationId);
             find.Parameters.AddTyped("email", NpgsqlDbType.Text, email);
-            find.Parameters.AddWithValue("name", name);
+            find.Parameters.AddTyped("phone", NpgsqlDbType.Text, order.Phone);
+            find.Parameters.AddTyped("name", NpgsqlDbType.Text, name);
+            find.Parameters.AddTyped("walk_in", NpgsqlDbType.Text, PosCustomers.WalkInAccount);
+            find.Parameters.AddTyped("holder", NpgsqlDbType.Text, DeliveryImport.RouteHolderAccount);
             if (await find.ExecuteScalarAsync(cancellationToken) is Guid existing)
             {
                 return existing;

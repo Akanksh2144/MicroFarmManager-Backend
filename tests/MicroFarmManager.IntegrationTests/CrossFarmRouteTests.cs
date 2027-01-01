@@ -330,6 +330,9 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
 
         var noteId = (await farm.Client.PostExpectingAsync(
             $"/api/v1/customers/{customerId}/notes", new { body = "Private note" }, HttpStatusCode.Created)).GetProperty("noteId").GetGuid();
+        var secondCustomerId = await farm.CreateCustomerAsync("Green Bowl Cafe 2");
+        var customerImport = await farm.Client.PostExpectingAsync(
+            "/api/v1/customers/imports", new { source = "spreadsheet", fileName = "customers.xlsx" }, HttpStatusCode.Created);
         await farm.Client.PostExpectingAsync("/api/v1/pos-settings/counters", new { name = "Counter 1" }, HttpStatusCode.OK);
         var pos = await farm.Client.PostExpectingAsync("/api/v1/pos-settings/staff", new { name = "Asha", pin = "4826" }, HttpStatusCode.OK);
 
@@ -371,6 +374,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["cardId"] = catalogCardId,
             ["refundId"] = refundId,
             ["noteId"] = noteId,
+            ["otherId"] = secondCustomerId,
         };
 
         var segments = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
@@ -381,6 +385,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["product"] = productId,
             ["product-groups"] = productGroupId,
             ["product-imports"] = productImport.Id(),
+            ["imports"] = customerImport.Id(),
             ["batches"] = batchId,
             ["batch"] = batchId,
             ["logs"] = harvestLogId,
