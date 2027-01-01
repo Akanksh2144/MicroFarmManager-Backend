@@ -184,7 +184,8 @@ public sealed class CustomerPageTests(ApiFactory factory)
         var asha = await AddAsync(brand, "Asha Rao", "9845012345");
         var url = $"{Customers}/{asha}/offers";
         Assert.Equal(JsonValueKind.Null, (await PageAsync(brand, asha)).GetProperty("offers").ValueKind);
-        await brand.Client.SendExpectingAsync(HttpMethod.Put, url, new { agreed = true }, HttpStatusCode.BadRequest);
+        var unsaid = await brand.Client.SendExpectingAsync(HttpMethod.Put, url, new { agreed = true }, HttpStatusCode.OK);
+        Assert.Equal((true, "unsaid", brand.Email.Split('@')[0]), (unsaid.GetProperty("agreed").GetBoolean(), unsaid.Text("how"), unsaid.Text("by")));
         await brand.Client.SendExpectingAsync(HttpMethod.Put, url, new { agreed = true, how = "stop" }, HttpStatusCode.BadRequest);
         var yes = await brand.Client.SendExpectingAsync(HttpMethod.Put, url, new { agreed = true, how = "form" }, HttpStatusCode.OK);
         Assert.Equal((true, "form", brand.Email.Split('@')[0]), (yes.GetProperty("agreed").GetBoolean(), yes.Text("how"), yes.Text("by")));
@@ -201,6 +202,9 @@ public sealed class CustomerPageTests(ApiFactory factory)
         await brand.Client.PostExpectingAsync(Customers, new { name = "No number", currency = "INR", deliveryCountry = "IN", offersAgreed = "shop" }, HttpStatusCode.BadRequest);
         await brand.Client.PostExpectingAsync(Customers, new { name = "Odd", phone = "9845012345", currency = "INR", deliveryCountry = "IN", offersAgreed = "guess" }, HttpStatusCode.BadRequest);
         Assert.Equal([asha], await IdsAsync(brand, ""));
+
+        var bala = await AddAsync(brand, "Bala", "9845067890", new() { ["offersAgreed"] = "unsaid" });
+        Assert.Equal("unsaid", (await PageAsync(brand, bala)).GetProperty("offers").Text("how"));
     }
 
     [IntegrationFact]

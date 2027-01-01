@@ -49,8 +49,10 @@ public static partial class CustomerEndpoints
         ["added"] = "p.created_at desc, p.id",
     };
 
-    /// <summary>For a yes, how they agreed. For a no, staff can only say that they were told.</summary>
-    private static readonly string[] AgreedHow = ["shop", "phone", "whatsapp", "form"];
+    /// <summary>For a yes, how they agreed, or that nobody said how. For a no, staff can only say that they were told.</summary>
+    private static readonly string[] AgreedHow = ["shop", "phone", "whatsapp", "form", HowUnsaid];
+
+    private const string HowUnsaid = "unsaid";
 
     private static readonly string[] DownloadChoices = ["all", "shown", "picked"];
 
@@ -425,9 +427,9 @@ public static partial class CustomerEndpoints
         [FromServices] ICallerContext caller,
         CancellationToken cancellationToken)
     {
-        if (request.Agreed && !AgreedHow.Contains(request.How))
+        if (request.Agreed && request.How is not null && !AgreedHow.Contains(request.How))
         {
-            return Task.FromResult(EndpointHelpers.Invalid(nameof(request.How), $"Say how they agreed: {string.Join(", ", AgreedHow)}."));
+            return Task.FromResult(EndpointHelpers.Invalid(nameof(request.How), $"Say how they agreed, or leave it out: {string.Join(", ", AgreedHow)}."));
         }
 
         return EndpointHelpers.ExecuteAsCallerAsync(dataSource, caller.UserId, async (connection, transaction) =>
@@ -460,7 +462,7 @@ public static partial class CustomerEndpoints
         save.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
             .AddTyped("customer_id", NpgsqlDbType.Uuid, customerId)
             .AddTyped("agreed", NpgsqlDbType.Boolean, agreed)
-            .AddTyped("how", NpgsqlDbType.Text, agreed ? how : "told_us");
+            .AddTyped("how", NpgsqlDbType.Text, agreed ? how ?? HowUnsaid : "told_us");
         return await save.ExecuteScalarAsync(cancellationToken) switch
         {
             "saved" => null,
