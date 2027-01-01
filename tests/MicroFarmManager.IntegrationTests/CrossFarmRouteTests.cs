@@ -336,6 +336,13 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         await farm.Client.PostExpectingAsync("/api/v1/pos-settings/counters", new { name = "Counter 1" }, HttpStatusCode.OK);
         var pos = await farm.Client.PostExpectingAsync("/api/v1/pos-settings/staff", new { name = "Asha", pin = "4826" }, HttpStatusCode.OK);
 
+        var posDayId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "insert into public.pos_days (organization_id, counter_id, opened_by, opening_cash) values (@org_id, @counter_id, @staff_id, 10) returning id",
+            ("org_id", farm.OrganizationId), ("counter_id", pos.GetProperty("counters")[0].Id()), ("staff_id", pos.GetProperty("staff")[0].Id()));
+        var posCashId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.pos_cash_entries (organization_id, day_id, staff_id, kind, amount, reason) values (@org_id, @day_id, @staff_id, 'in', 10, 'Change') returning id
+            """, ("org_id", farm.OrganizationId), ("day_id", posDayId), ("staff_id", pos.GetProperty("staff")[0].Id()));
+
         var ids = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
         {
             ["cropId"] = cropId,
@@ -425,6 +432,9 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["plans"] = catalogPlanId,
             ["counters"] = pos.GetProperty("counters")[0].Id(),
             ["staff"] = pos.GetProperty("staff")[0].Id(),
+            ["pos-days"] = posDayId,
+            ["days"] = posDayId,
+            ["cash"] = posCashId,
         };
 
         var forbidden = ids.Values.Append(farm.OrganizationId).Append(farm.UserId).Append(farm.MembershipId).Distinct().ToArray();

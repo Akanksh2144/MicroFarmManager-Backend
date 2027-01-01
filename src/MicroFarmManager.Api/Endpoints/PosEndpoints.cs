@@ -23,12 +23,13 @@ internal static class PosPairing
 
 /// <summary>
 /// What a POS device can do, and all it can do: show who can sell, check a PIN, list what's for sale, find a customer by
-/// their whole phone number, and sell. The sale itself is in <see cref="PosSales"/>.
+/// their whole phone number, and sell. The sale itself is in <see cref="PosSales"/>, and the shop's day is in
+/// <see cref="PosDayEndpoints"/>.
 /// </summary>
 public static class PosEndpoints
 {
     /// <summary>A device left open is locked by the POS itself after a few minutes. This is for one that never came back.</summary>
-    private const int LongestUnlockHours = 16;
+    internal const int LongestUnlockHours = 16;
 
     public static IEndpointRouteBuilder MapPosEndpoints(this IEndpointRouteBuilder app)
     {
@@ -113,6 +114,7 @@ public static class PosEndpoints
             }
         }
 
+        var (day, lastClose) = await PosDays.AtCounterAsync(conn, null, orgId, shop.CounterId, cancellationToken);
         return Results.Ok(new PosStartResponse(
             shop.Brand,
             shop.LogoUrl,
@@ -130,7 +132,10 @@ public static class PosEndpoints
             staff,
             shop.Missing,
             orgId,
-            DateTimeOffset.UtcNow));
+            DateTimeOffset.UtcNow,
+            shop.CounterId,
+            day,
+            lastClose));
     }
 
     private static async Task<IResult> UnlockAsync(
@@ -359,6 +364,8 @@ public sealed record PosPairingState(string State);
 /// <param name="Missing">What the owner has to fill in before this counter can sell. Empty when it can.</param>
 /// <param name="BrandId">So sales kept while there was no internet are only sent for the brand they were made for.</param>
 /// <param name="Now">The server's time. A device whose clock is wrong still writes the right time on what it sells without internet.</param>
+/// <param name="Day">The day that's open at this counter. Null when nobody started one.</param>
+/// <param name="LastClose">What the last closed day left in the drawer. Null before the first.</param>
 public sealed record PosStartResponse(
     string Brand,
     string? LogoUrl,
@@ -375,7 +382,10 @@ public sealed record PosStartResponse(
     IReadOnlyList<PosStaffChoice> Staff,
     IReadOnlyList<string> Missing,
     Guid BrandId,
-    DateTimeOffset Now);
+    DateTimeOffset Now,
+    Guid CounterId,
+    PosOpenDay? Day,
+    PosLastClose? LastClose);
 
 /// <param name="PinMark">Changes when their PIN does, so a device forgets what it kept about the old one. It says nothing about the PIN.</param>
 public sealed record PosStaffChoice(Guid Id, string Name, string Kind, string PinMark);

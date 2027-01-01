@@ -372,6 +372,7 @@ app.MapCustomerLocationEndpoints();
 app.MapPosSetupEndpoints();
 app.MapGstSettingsEndpoints();
 app.MapPosEndpoints();
+app.MapPosDayEndpoints();
 app.MapBillEndpoints();
 
 app.Run();
