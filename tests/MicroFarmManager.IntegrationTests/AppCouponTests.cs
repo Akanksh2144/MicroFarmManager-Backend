@@ -7,7 +7,7 @@ using Xunit;
 namespace MicroFarmManager.IntegrationTests;
 
 [Collection(ApiCollection.Name)]
-public sealed class AppCouponTests(ApiFactory factory)
+public sealed partial class AppCouponTests(ApiFactory factory)
 {
     [IntegrationFact]
     public async Task GstInsideThePriceNeverRaisesWhatTheShopperPays()
@@ -531,7 +531,7 @@ public sealed class AppCouponTests(ApiFactory factory)
 
         await panel.PostExpectingAsync(url, Code("HUNDRED", null, null), HttpStatusCode.NoContent);
         var full = await panel.PostExpectingAsync(url, Code("ONEMORE", Today.AddDays(3), null), HttpStatusCode.BadRequest);
-        Assert.Contains("100 codes on or scheduled", full.GetRawText());
+        Assert.Contains("100 codes and offers on or scheduled", full.GetRawText());
 
         var ids = (await panel.GetExpectingOkAsync(url)).EnumerateArray().ToDictionary(c => c.Text("code"), c => c.GetProperty("id").GetGuid());
         Assert.Equal(220, ids.Count);

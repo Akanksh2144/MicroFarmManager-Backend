@@ -63,30 +63,27 @@ public static partial class OrderEndpoints
          where item.sales_order_id = so.id and item.organization_id = so.organization_id)
         """;
 
-    /// <summary>The coupon used on an order aliased <c>so</c>.</summary>
+    /// <summary>The coupon or offer used on an order aliased <c>so</c>.</summary>
     private const string OrderCouponJoin = """
         left join public.storefront_coupon_redemptions used
             on used.sales_order_id = so.id and used.organization_id = so.organization_id
         left join public.storefront_coupons coupon on coupon.id = used.coupon_id and coupon.organization_id = used.organization_id
         """;
 
-    /// <summary>Which items that coupon works on. Read with <see cref="ReadCoupon"/>, wherever it is in the row.</summary>
-    private static readonly string OrderCouponReachSql = StorefrontCouponPricing.ReachSql("coupon");
+    /// <summary>What it's called and its rule. Read with <see cref="ReadCoupon"/>, wherever it is in the row.</summary>
+    private static readonly string OrderCouponSql = $"used.code, used.offer, coupon.min_amount, {StorefrontCouponPricing.RuleSql("coupon")}";
 
-    private static OrderCoupon? ReadCoupon(NpgsqlDataReader reader, int at, int reachAt)
+    private sealed record CouponOnOrder(string? Code, string? Offer, decimal? MinAmount, CouponRule Rule)
     {
-        decimal? Amount(int i) => reader.IsDBNull(i) ? null : reader.GetDecimal(i);
-        return reader.IsDBNull(at)
-            ? null
-            : new OrderCoupon(
-                reader.GetString(at),
-                reader.IsDBNull(at + 1) ? null : reader.GetInt16(at + 1),
-                Amount(at + 2),
-                Amount(at + 3),
-                Amount(at + 4),
-                reader.GetString(reachAt),
-                reader.GetFieldValue<Guid[]>(reachAt + 1));
+        public OrderCoupon ToResponse() => new(
+            Code, Offer, Rule.Percent, Rule.Amount, Rule.MaxDiscount, MinAmount, Rule.Reach.AppliesTo, Rule.Reach.ProductIds, BuyGetRule.Of(Rule.BuyGet));
     }
+
+    private static CouponOnOrder? ReadCoupon(NpgsqlDataReader reader, int at) => reader.IsDBNull(at) && reader.IsDBNull(at + 1)
+        ? null
+        : new CouponOnOrder(
+            Text(reader, at), Text(reader, at + 1), reader.IsDBNull(at + 2) ? null : reader.GetDecimal(at + 2),
+            StorefrontCouponPricing.ReadRule(reader, at + 3));
 
     private static async Task<IResult> ChangeItemsAsync(
         Guid id,
@@ -149,7 +146,9 @@ public static partial class OrderEndpoints
 
             if (request.DiscountPercent is not null && order.Coupon is not null)
             {
-                return EndpointHelpers.Invalid(nameof(request.DiscountPercent), $"This order uses the coupon {order.Coupon.Code}, so it can't have another discount.");
+                return EndpointHelpers.Invalid(nameof(request.DiscountPercent), order.Coupon.Code is { } code
+                    ? $"This order uses the coupon {code}, so it can't have another discount."
+                    : $"This order has the offer \"{order.Coupon.Offer}\", so it can't have another discount.");
             }
 
             if (IsAsItWas(request, order))
@@ -240,7 +239,7 @@ public static partial class OrderEndpoints
     }
 
     private sealed record ItemsOnOrder(
-        string? Locked, string Version, string Currency, DateOnly Today, OrderCoupon? Coupon, string? GstType, IReadOnlyList<LineOnOrder> Lines);
+        string? Locked, string Version, string Currency, DateOnly Today, CouponOnOrder? Coupon, string? GstType, IReadOnlyList<LineOnOrder> Lines);
 
     private sealed record LineOnOrder(
         Guid Id, string Kind, Guid? ProductId, string Name, string Sku, int Quantity, decimal Price, decimal Tax, bool TaxInside, decimal Discount);
@@ -250,9 +249,8 @@ public static partial class OrderEndpoints
     {
         await using var load = EndpointHelpers.Sql(connection, transaction, $"""
             select {ItemsLockedSql}, {ItemsVersionSql}, btrim(so.currency), private.brand_today(so.organization_id),
-                   coupon.code, coupon.percent, coupon.amount, coupon.max_discount, coupon.min_amount,
                    (select o.gst_type from public.organizations o where o.id = so.organization_id),
-                   {OrderCouponReachSql}
+                   {OrderCouponSql}
             from public.sales_orders so
             {OrderCouponJoin}
             where so.id = @id and so.organization_id = @org_id;
@@ -267,7 +265,7 @@ public static partial class OrderEndpoints
         await using var reader = await load.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         var order = new ItemsOnOrder(
-            Text(reader, 0), reader.GetString(1), reader.GetString(2), reader.GetFieldValue<DateOnly>(3), ReadCoupon(reader, 4, 10), Text(reader, 9), []);
+            Text(reader, 0), reader.GetString(1), reader.GetString(2), reader.GetFieldValue<DateOnly>(3), ReadCoupon(reader, 5), Text(reader, 4), []);
         var lines = new List<LineOnOrder>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -357,13 +355,9 @@ public static partial class OrderEndpoints
         {
             // They already used it, so it stays whatever its last day is, as long as all the items still reach its
             // minimum and it works on one of them.
-            var reach = new CouponReach(coupon.AppliesTo, coupon.ProductIds);
-            var discount = items.Sum(i => i.Amounts.Gross) < coupon.MinAmount
-                ? 0m
-                : StorefrontCouponPricing.Worth(
-                    coupon.Percent, coupon.Amount, coupon.MaxDiscount, items.Where(reach.Covers).Sum(i => i.Amounts.Gross));
-            (couponOff, couponDiscount) = discount > 0m ? (null, discount) : (coupon.Code, (decimal?)null);
-            items = [.. OrderPlacement.TakeOff(items, discount, discount > 0m ? coupon.Percent : null, reach)];
+            var discount = items.Sum(i => i.Amounts.Gross) < coupon.MinAmount ? 0m : coupon.Rule.Worth(items);
+            (couponOff, couponDiscount) = discount > 0m ? (null, discount) : (coupon.Code ?? coupon.Offer, (decimal?)null);
+            items = [.. discount > 0m ? coupon.Rule.TakeOff(items) : OrderPlacement.TakeOff(items, 0m, null)];
         }
 
         var total = OrderPlacement.Total(items, request.DeliveryFee ?? fees.Sum(f => f.Price * f.Quantity), gstType: order.GstType);
@@ -488,8 +482,19 @@ public sealed record ChangeOrderLine(Guid? LineId, Guid? ProductId, int Quantity
 /// <param name="Version">Send it back with a change.</param>
 public sealed record OrderItemsChange(bool CanChange, string? Locked, string Version, OrderCoupon? Coupon);
 
-/// <summary>The coupon on an order, with its rule, so the page can say what a change does to it.</summary>
+/// <summary>The coupon or offer on an order, with its rule, so the page can say what a change does to it.</summary>
+/// <param name="Code">What the shopper typed. Null for an offer that started by itself.</param>
+/// <param name="Offer">What such an offer said when they ordered. Null for a code.</param>
+/// <param name="BuyGet">Filled for a buy X, get Y, with or without a code. Then there's no percent or amount.</param>
 /// <param name="AppliesTo">all, only or except.</param>
 /// <param name="ProductIds">Every size of the products it works on, or leaves out.</param>
 public sealed record OrderCoupon(
-    string Code, int? Percent, decimal? Amount, decimal? MaxDiscount, decimal? MinAmount, string AppliesTo, IReadOnlyCollection<Guid> ProductIds);
+    string? Code,
+    string? Offer,
+    int? Percent,
+    decimal? Amount,
+    decimal? MaxDiscount,
+    decimal? MinAmount,
+    string AppliesTo,
+    IReadOnlyCollection<Guid> ProductIds,
+    BuyGetRule? BuyGet);
