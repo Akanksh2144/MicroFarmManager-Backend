@@ -236,6 +236,14 @@ internal static class OrderPlacement
         }).ToList();
     }
 
+    /// <summary>The same, off only the items the coupon works on. The others keep their place and their full price.</summary>
+    public static IReadOnlyList<OrderItem> TakeOff(
+        IReadOnlyList<OrderItem> items, decimal discount, int? percent, CouponReach reach)
+    {
+        var covered = new Queue<OrderItem>(TakeOff([.. items.Where(reach.Covers)], discount, percent));
+        return [.. items.Select(item => reach.Covers(item) ? covered.Dequeue() : WithDiscount(item, 0m))];
+    }
+
     private static OrderItem WithDiscount(OrderItem item, decimal percent) => item with
     {
         Amounts = OrderAmounts.Line(
@@ -260,7 +268,7 @@ internal static class OrderPlacement
             request.Today,
             request.UserId,
             request.Code,
-            items.Sum(i => i.Amounts.Gross),
+            items,
             request.PaymentMethod,
             cancellationToken,
             request.ReplacesUnpaid);
@@ -269,7 +277,7 @@ internal static class OrderPlacement
             return (error, null);
         }
 
-        var discounted = applied is null ? items : TakeOff(items, applied.DiscountAmount, applied.Percent);
+        var discounted = applied is null ? items : TakeOff(items, applied.DiscountAmount, applied.Percent, applied.Reach);
         return (null, Total(discounted, deliveryFee, items.Sum(i => i.Amounts.Shown), applied, gstType: gstType));
     }
 

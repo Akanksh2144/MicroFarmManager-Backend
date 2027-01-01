@@ -161,6 +161,47 @@ public sealed class OrderItemsTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ACouponForChosenProductsFollowsThoseOnly()
+    {
+        var shop = await factory.ShopAsync("items-coupon-products");
+        var dal = await SizeAsync(shop.Brand, "Black dal", null);
+        await IntegrationDatabase.ExecuteAsync("""
+            with code as (
+                insert into public.storefront_coupons (organization_id, code, percent, min_amount, publish_shiso, publish_branded, applies_to)
+                values (@id, 'HONEY10', 10, 300, true, true, 'only')
+                returning id
+            )
+            insert into public.storefront_coupon_products (coupon_id, organization_id, group_id)
+            select code.id, @id, p.group_id from code, public.products p where p.id = @honey
+            """, ("id", shop.Brand.OrganizationId), ("honey", shop.ProductId));
+        var who = await factory.ShopperAsync();
+        var id = (await who.Client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, who, 4, "cod", Guid.NewGuid(), "HONEY10"), HttpStatusCode.Created)).GetProperty("orderId").GetGuid();
+
+        var order = await GetAsync(shop.Brand, id);
+        Assert.Equal(360m, Money(order, "totalAmount"));
+        var coupon = Change(order).GetProperty("coupon");
+        Assert.Equal("only", coupon.Text("appliesTo"));
+        Assert.Equal(shop.ProductId, Assert.Single(coupon.GetProperty("productIds").EnumerateArray()).GetGuid());
+
+        // Dal is 100 each and never discounted: 10% comes off the 400 of honey.
+        await ChangeAsync(shop.Brand, order, 560, Keep(order, 0, 4), Add(dal, 2));
+        order = await GetAsync(shop.Brand, id);
+        Assert.Equal([10m, 0m], order.GetProperty("lines").EnumerateArray().Select(l => Money(l, "discountPercent")));
+
+        // One honey and two dal are 300, which is enough, because the whole order counts.
+        await ChangeAsync(shop.Brand, order, 290, Keep(order, 0, 1), Keep(order, 1, 2));
+        Assert.Equal(10m, await IntegrationDatabase.ScalarAsync<decimal>("select discount_amount from public.storefront_coupon_redemptions where sales_order_id = @id", id));
+
+        // Without honey there's nothing for it to work on.
+        order = await GetAsync(shop.Brand, id);
+        await ChangeAsync(shop.Brand, order, 500, Keep(order, 1, 5));
+        order = await GetAsync(shop.Brand, id);
+        Assert.Equal(JsonValueKind.Null, Change(order).GetProperty("coupon").ValueKind);
+        Assert.Equal("HONEY10", order.GetProperty("history")[0].GetProperty("detail").Text("coupon_off"));
+    }
+
+    [IntegrationFact]
     public async Task ItSaysWhyAnOrderCantChange()
     {
         var shop = await factory.ShopAsync("items-locked");

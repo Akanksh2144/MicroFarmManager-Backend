@@ -544,6 +544,138 @@ public sealed class AppCouponTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ACodeForChosenProductsTakesMoneyOffThoseOnly()
+    {
+        var shop = await ShopAsync("coupon-products", "shiso");
+        var (pickle, ghee) = await PickleAndGheeAsync(shop);
+        using var client = shop.Client;
+        var day = Today.AddDays(1);
+
+        async Task Saves(string code, string appliesTo, Guid product, int? percent, decimal? amount = null, decimal? minAmount = null, decimal? maxDiscount = null) =>
+            await shop.Farm.Client.PostExpectingAsync(
+                Coupons, Code(code, percent, amount, minAmount, maxDiscount, appliesTo, [product]), HttpStatusCode.NoContent);
+
+        async Task Takes(string code, decimal off, params (Guid, int)[] lines)
+        {
+            var quote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, code, lines), HttpStatusCode.OK);
+            Assert.Equal((code, off), (quote.Text("appliedCouponCode"), quote.GetProperty("discount").GetDecimal()));
+            Assert.Equal(lines.Sum(l => l.Item2 * (l.Item1 == pickle.Size ? 300m : 700m)) - off + quote.GetProperty("deliveryFee").GetDecimal(), quote.GetProperty("total").GetDecimal());
+        }
+
+        // Pickle is 300 and ghee is 700, and the code works only on pickle.
+        await Saves("PICKLE10", "only", pickle.Group, 10);
+        await Saves("PICKLE50", "only", pickle.Group, null, amount: 50m);
+        await Saves("PICKLE400", "only", pickle.Group, null, amount: 400m);
+        await Saves("PICKLEMIN", "only", pickle.Group, 10, minAmount: 500m);
+        await Saves("PICKLEMAX", "only", pickle.Group, 50, maxDiscount: 100m);
+        await Takes("PICKLE10", 30m, (pickle.Size, 1), (ghee.Size, 1));
+        await Takes("PICKLE50", 50m, (ghee.Size, 1), (pickle.Size, 2));
+        await Takes("PICKLE400", 300m, (pickle.Size, 1), (ghee.Size, 1));
+        await Takes("PICKLEMIN", 30m, (pickle.Size, 1), (ghee.Size, 1));
+        await Takes("PICKLEMAX", 100m, (pickle.Size, 1), (ghee.Size, 1));
+        await AssertCouponError(client, "/api/v1/app/quote", Basket(shop, day, "PICKLEMIN", (pickle.Size, 1)), "min_amount");
+        await AssertCouponError(client, "/api/v1/app/quote", Basket(shop, day, "PICKLE10", (ghee.Size, 1)), "products");
+        // Spending more on ghee can't help, so it doesn't say the order is too small.
+        await AssertCouponError(client, "/api/v1/app/quote", Basket(shop, day, "PICKLEMIN", (ghee.Size, 1)), "products");
+
+        // The other way round: everything but ghee.
+        await Saves("NOGHEE10", "except", ghee.Group, 10);
+        await Saves("NOGHEE400", "except", ghee.Group, null, amount: 400m);
+        await Saves("NOGHEEMIN", "except", ghee.Group, 10, minAmount: 500m);
+        await Takes("NOGHEE10", 30m, (pickle.Size, 1), (ghee.Size, 1));
+        await Takes("NOGHEE400", 300m, (pickle.Size, 1), (ghee.Size, 1));
+        await Takes("NOGHEEMIN", 30m, (pickle.Size, 1), (ghee.Size, 1));
+        await AssertCouponError(client, "/api/v1/app/quote", Basket(shop, day, "NOGHEE10", (ghee.Size, 1)), "products");
+
+        // The order keeps the discount on the pickle's line, and ghee at its full price.
+        var placed = await client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, day, "PICKLE10", (ghee.Size, 1), (pickle.Size, 1)), HttpStatusCode.Created);
+        var orderId = placed.GetProperty("orderId").GetGuid();
+        Assert.Equal(30m, placed.GetProperty("discount").GetDecimal());
+        Assert.Equal("10.00 270.00,0.00 700.00", await IntegrationDatabase.ScalarAsync<string>("""
+            select string_agg(round(discount_percent, 2) || ' ' || round(line_total, 2), ',' order by unit_price)
+            from public.sales_order_lines where sales_order_id = @id and line_kind = 'product'
+            """, orderId));
+        Assert.Equal(30m, await IntegrationDatabase.ScalarAsync<decimal>(
+            "select discount_amount from public.storefront_coupon_redemptions where sales_order_id = @id", orderId));
+    }
+
+    [IntegrationFact]
+    public async Task ACodeForChosenProductsIsSavedListedAndNeverWidens()
+    {
+        var shop = await ShopAsync("coupon-products-save", "shiso");
+        var (pickle, ghee) = await PickleAndGheeAsync(shop);
+        var other = await factory.CreateFarmAsync("coupon-products-other");
+        var theirs = await GroupOfAsync(await other.CreateProductAsync(await other.CreateCropAsync()));
+        using var client = shop.Client;
+        var panel = shop.Farm.Client;
+        var day = Today.AddDays(1);
+        var list = $"/api/v1/app/{shop.Farm.OrganizationId}/coupons?scope=shiso";
+
+        async Task<JsonElement> Saved() => Assert.Single((await panel.GetExpectingOkAsync(Coupons)).EnumerateArray());
+        async Task<JsonElement> Seen() => Assert.Single((await client.GetExpectingOkAsync(list)).GetProperty("coupons").EnumerateArray());
+
+        async Task Patch(HttpStatusCode expected, string? appliesTo, params Guid[] products) => await panel.SendExpectingAsync(
+            HttpMethod.Patch, $"{Coupons}/{(await Saved()).Id()}", Code("CHOSEN10", 10, appliesTo: appliesTo, products: products), expected);
+
+        // A brand's own products, and at least one.
+        await panel.PostExpectingAsync(Coupons, Code("CHOSEN10", 10, appliesTo: "some", products: [pickle.Group]), HttpStatusCode.BadRequest);
+        await panel.PostExpectingAsync(Coupons, Code("CHOSEN10", 10, appliesTo: "only"), HttpStatusCode.BadRequest);
+        await panel.PostExpectingAsync(Coupons, Code("CHOSEN10", 10, appliesTo: "only", products: [pickle.Group, theirs]), HttpStatusCode.BadRequest);
+        Assert.Empty((await panel.GetExpectingOkAsync(Coupons)).EnumerateArray());
+
+        // Without a choice it works on everything.
+        await panel.PostExpectingAsync(Coupons, Code("CHOSEN10", 10), HttpStatusCode.NoContent);
+        Assert.Equal(("all", 0), ((await Saved()).Text("appliesTo"), (await Saved()).GetProperty("products").GetArrayLength()));
+        Assert.Equal(("all", 0), ((await Seen()).Text("appliesTo"), (await Seen()).GetProperty("productIds").GetArrayLength()));
+
+        await Patch(HttpStatusCode.NoContent, "only", pickle.Group, ghee.Group, pickle.Group);
+        Assert.Equal(["Ghee", "Pickle"], (await Saved()).GetProperty("products").EnumerateArray().Select(p => p.Text("name")));
+        // The apps get the ids their baskets send.
+        Assert.Equal(new[] { pickle.Size, ghee.Size }.Order(), (await Seen()).GetProperty("productIds").EnumerateArray().Select(p => p.GetGuid()).Order());
+
+        // Nothing changes when a save is refused, or when an older page saves without the choice.
+        await Patch(HttpStatusCode.BadRequest, "except", theirs);
+        await Patch(HttpStatusCode.BadRequest, "only");
+        await Patch(HttpStatusCode.NoContent, null);
+        Assert.Equal(("only", 2), ((await Saved()).Text("appliesTo"), (await Saved()).GetProperty("products").GetArrayLength()));
+
+        // Deleting its products leaves a code that works on nothing, and it can still be ended.
+        await Patch(HttpStatusCode.NoContent, "only", pickle.Group);
+        await IntegrationDatabase.ExecuteAsync("delete from public.products where id = @id", ("id", pickle.Size));
+        await IntegrationDatabase.ExecuteAsync("delete from public.product_groups where id = @id", ("id", pickle.Group));
+        Assert.Equal(("only", 0), ((await Saved()).Text("appliesTo"), (await Saved()).GetProperty("products").GetArrayLength()));
+        await AssertCouponError(client, "/api/v1/app/quote", Basket(shop, day, "CHOSEN10", (ghee.Size, 1)), "products");
+        await Patch(HttpStatusCode.NoContent, null);
+        Assert.Equal("only", (await Saved()).Text("appliesTo"));
+
+        await Patch(HttpStatusCode.NoContent, "all");
+        var quote = await client.PostExpectingAsync("/api/v1/app/quote", Basket(shop, day, "CHOSEN10", (ghee.Size, 1)), HttpStatusCode.OK);
+        Assert.Equal(70m, quote.GetProperty("discount").GetDecimal());
+
+        await Patch(HttpStatusCode.NoContent, "except", ghee.Group);
+        await panel.SendExpectingAsync(HttpMethod.Delete, $"{Coupons}/{(await Saved()).Id()}", null, HttpStatusCode.NoContent);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.storefront_coupon_products where organization_id = @id", shop.Farm.OrganizationId));
+    }
+
+    [IntegrationFact]
+    public async Task APrepaidPlanIsNotAChosenProduct()
+    {
+        var shop = await ShopAsync("coupon-products-plan", "shiso");
+        var (pickle, _) = await PickleAndGheeAsync(shop);
+        var variantId = await CreatePrepaidCardAsync(shop, price: 800m, deliveryFee: 25m);
+        await ConnectRazorpayAsync(shop);
+        await shop.Farm.Client.PostExpectingAsync(Coupons, Code("ONLYPICKLE", 10, appliesTo: "only", products: [pickle.Group]), HttpStatusCode.NoContent);
+        await shop.Farm.Client.PostExpectingAsync(Coupons, Code("NOPICKLE", 10, appliesTo: "except", products: [pickle.Group]), HttpStatusCode.NoContent);
+        using var client = shop.Client;
+
+        await AssertCouponError(client, "/api/v1/app/prepaid-quote", PrepaidQuote(shop, variantId, 1, "ONLYPICKLE"), "products");
+        var quote = await client.PostExpectingAsync("/api/v1/app/prepaid-quote", PrepaidQuote(shop, variantId, 1, "NOPICKLE"), HttpStatusCode.OK);
+        Assert.Equal(80m, quote.GetProperty("discount").GetDecimal());
+    }
+
+    [IntegrationFact]
     public async Task ListReturnsOnlyActiveCouponsForThisFarmAndAppWithTheirRules()
     {
         if (!await RedemptionsReadyAsync() || !await MaxUsesPerUserReadyAsync())
@@ -804,6 +936,59 @@ public sealed class AppCouponTests(ApiFactory factory)
         method,
         clientRequestId = key,
         couponCode,
+    };
+
+    private const string Coupons = "/api/v1/storefront/coupons";
+
+    private static object Code(
+        string code, int? percent, decimal? amount = null, decimal? minAmount = null, decimal? maxDiscount = null,
+        string? appliesTo = null, Guid[]? products = null) => new
+    {
+        code, percent, amount, minAmount, maxDiscount, appliesTo, productIds = products, publishShiso = true, publishBranded = false,
+    };
+
+    /// <summary>Pickle at 300 and ghee at 700, without tax.</summary>
+    private static async Task<((Guid Size, Guid Group) Pickle, (Guid Size, Guid Group) Ghee)> PickleAndGheeAsync(Shop shop)
+    {
+        var ghee = await shop.Farm.CreateProductAsync(await shop.Farm.CreateCropAsync(), "Ghee", 700m);
+        var (pickleGroup, gheeGroup) = (await GroupOfAsync(shop.ProductId), await GroupOfAsync(ghee));
+        // The group first, because its sizes follow it.
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.product_groups
+            set name = case when id = @ghee then 'Ghee' else 'Pickle' end, publish_shiso = true
+            where id in (@ghee, @pickle)
+            """, ("ghee", gheeGroup), ("pickle", pickleGroup));
+        await IntegrationDatabase.ExecuteAsync("""
+            update public.products
+            set publish_shiso = true, tax_rate_percent = 0, unit_price = case when id = @ghee then 700 else 300 end
+            where id in (@ghee, @pickle)
+            """, ("ghee", ghee), ("pickle", shop.ProductId));
+        return ((shop.ProductId, pickleGroup), (ghee, gheeGroup));
+    }
+
+    private static Task<Guid> GroupOfAsync(Guid size) =>
+        IntegrationDatabase.ScalarAsync<Guid>("select group_id from public.products where id = @id", size);
+
+    private static object Basket(Shop shop, DateOnly day, string couponCode, params (Guid Size, int Quantity)[] lines) => new
+    {
+        scope = shop.Scope,
+        organizationId = shop.Farm.OrganizationId,
+        addressId = shop.AddressId,
+        deliveryDate = day,
+        couponCode,
+        lines = lines.Select(l => new { productId = l.Size, quantity = l.Quantity }),
+    };
+
+    private static object Checkout(Shop shop, DateOnly day, string couponCode, params (Guid Size, int Quantity)[] lines) => new
+    {
+        scope = shop.Scope,
+        organizationId = shop.Farm.OrganizationId,
+        addressId = shop.AddressId,
+        deliveryDate = day,
+        couponCode,
+        lines = lines.Select(l => new { productId = l.Size, quantity = l.Quantity }),
+        method = "cod",
+        clientRequestId = Guid.NewGuid(),
     };
 
     private static object PrepaidQuote(Shop shop, Guid variantId, int weekday, string? couponCode = null) => new

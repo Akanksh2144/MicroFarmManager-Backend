@@ -13,7 +13,7 @@ Paste this into farm-dashboard or consumer-app agents. Do not invent a second co
 
 Base API: `https://api.microfarmmanager.com` (local: farm env `API_URL`).
 
-The same farm code applies to **either** checkout path. Discount is on the merchandise amount (produce lines or prepaid card `price_total`). Delivery fee is never discounted.
+The same farm code applies to **either** checkout path. Discount is on the merchandise amount (produce lines or prepaid card `price_total`). Delivery fee is never discounted. A code for chosen products takes money off those only.
 
 ---
 
@@ -38,6 +38,19 @@ Auth: farm JWT with `farm_id`. Writes return **204 No Content**, not the created
 - Optional: `startsOn` (first day it works; null means from when it is saved), `endsOn` (last day; can't be before `startsOn`), `description` (≤80), `customerEligibility` (`all` \| `new` \| `existing`), `minAmount`, `paymentMethod` (`any` \| `online` \| `cod`), `maxDiscount` (percent coupons only), `maxUses`
 
 A farm can have 100 coupons on or scheduled at once. Ended ones don't count, and turning one back on counts it again. PATCH replaces every field, so send `startsOn` back or the code starts at once.
+
+### Which products it works on
+
+- `appliesTo` — `all` (default), `only` or `except`. `productIds` — the products for `only` or `except`, at least one. These are whole products (`product_groups` ids), so every size is included
+- Leaving `appliesTo` out of a PATCH keeps the saved choice and its products, so a page that doesn't know about them can't widen a code
+- The list returns `appliesTo` and `products` (`id` and `name`). An `only` code whose products were all deleted works on nothing. It never falls back to everything
+
+How the money works, in `CouponReach` and `OrderPlacement.TakeOff`:
+
+- The discount comes off the matching items only, and can't be more than they cost. An `amount` comes off once for the order
+- `minAmount` counts the whole basket, not only the matching items
+- A prepaid plan isn't a product: `only` never works on one, and `except` does
+- When staff change an order's items, the same rules run again, with the code's products as they are that day
 
 The panel's screen is the Discounts page (`/discounts`, `apps/web/src/components/discounts/`), which lists codes beside products on offer. Codes are made, edited and ended there. Adapt that page instead of adding another.
 
@@ -128,10 +141,13 @@ Read `errors.couponCode[0]`:
 | --- | --- |
 | `not_found` | Promo code not found. Also sent for a code that hasn't started, so a launch stays secret |
 | `expired` | This promo has ended |
+| `products` | This promo doesn't work on anything in your basket |
 | `min_amount` | Order does not meet the minimum for this code |
 | `eligibility` | This promo is not for your account |
 | `payment_method` | This promo needs a different payment method |
 | `max_uses` | This promo is no longer available |
+
+`GET /api/v1/app/{organizationId}/coupons` returns `appliesTo` and `productIds`. Those are the ids a basket line sends as `productId`, for every size of the chosen products.
 
 Do **not** invent client-side discount math. Always re-quote after apply/remove.
 
@@ -147,7 +163,7 @@ Do **not** invent client-side discount math. Always re-quote after apply/remove.
 
 ### Out of scope for client agents
 
-- Gift cards, free-shipping coupon type, product-scoped coupons, offer wallets, auto-applied deals
+- Gift cards, free-shipping coupon type, offer wallets, auto-applied deals
 - Treating Shiso demo `Promotion` models as the source of truth — use this API only
 
 ### OpenAPI

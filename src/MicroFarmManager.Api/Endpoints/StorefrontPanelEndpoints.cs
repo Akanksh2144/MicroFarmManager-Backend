@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
@@ -555,7 +556,12 @@ public static class StorefrontPanelEndpoints
                     where r.coupon_id = c.id and r.organization_id = c.organization_id and {StorefrontCouponPricing.UsedSql}) as total_sales,
                    (select count(distinct r.consumer_user_id)::int
                     from public.storefront_coupon_redemptions r
-                    where r.coupon_id = c.id and r.organization_id = c.organization_id and {StorefrontCouponPricing.UsedSql}) as client_count
+                    where r.coupon_id = c.id and r.organization_id = c.organization_id and {StorefrontCouponPricing.UsedSql}) as client_count,
+                   c.applies_to,
+                   (select coalesce(json_agg(json_build_object('id', g.id, 'name', btrim(g.name)) order by lower(g.name), g.id), '[]')::text
+                    from public.storefront_coupon_products chosen
+                    join public.product_groups g on g.id = chosen.group_id and g.organization_id = chosen.organization_id
+                    where chosen.coupon_id = c.id and chosen.organization_id = c.organization_id) as products
             from public.storefront_coupons c
             where c.organization_id = @org_id
             order by c.code, c.created_at desc, c.id desc
@@ -585,10 +591,41 @@ public static class StorefrontPanelEndpoints
                 reader.GetInt32(16),
                 reader.GetDecimal(17),
                 reader.GetDecimal(18),
-                reader.GetInt32(19)));
+                reader.GetInt32(19),
+                reader.GetString(20),
+                JsonSerializer.Deserialize<List<StorefrontCouponProduct>>(reader.GetString(21), JsonSerializerOptions.Web)!));
         }
 
         return Results.Ok(rows);
+    }
+
+    /// <summary>Replaces the products a coupon names. False when this brand doesn't have one of them.</summary>
+    private static async Task<bool> SaveCouponProductsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid couponId, Guid[] productIds, CancellationToken cancellationToken)
+    {
+        await using (var clear = EndpointHelpers.Sql(connection, transaction,
+            "delete from public.storefront_coupon_products where coupon_id = @id and organization_id = @org_id"))
+        {
+            clear.Parameters.AddTyped("id", NpgsqlDbType.Uuid, couponId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (productIds.Length == 0)
+        {
+            return true;
+        }
+
+        await using var add = EndpointHelpers.Sql(connection, transaction, """
+            insert into public.storefront_coupon_products (coupon_id, organization_id, group_id)
+            select @id, g.organization_id, g.id
+            from public.product_groups g
+            where g.organization_id = @org_id and g.id = any(@product_ids)
+            """);
+        add.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, couponId)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("product_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, productIds);
+        return await add.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == productIds.Length;
     }
 
     private static async Task<IResult> ListCouponRedemptionsAsync(
@@ -699,6 +736,19 @@ public static class StorefrontPanelEndpoints
             return EndpointHelpers.Invalid(nameof(request.EndsOn), "The last day can't be before the first day.");
         }
 
+        // A page that was open before this choice existed doesn't send it. Its code keeps the products it has.
+        var appliesTo = EndpointHelpers.TrimOrNull(request.AppliesTo)?.ToLowerInvariant();
+        if (appliesTo is not (null or "all" or "only" or "except"))
+        {
+            return EndpointHelpers.Invalid(nameof(request.AppliesTo), "Choose all products, only some, or all except some.");
+        }
+
+        var productIds = appliesTo is "only" or "except" ? request.ProductIds?.Distinct().ToArray() ?? [] : [];
+        if (appliesTo is "only" or "except" && productIds.Length == 0)
+        {
+            return EndpointHelpers.Invalid(nameof(request.ProductIds), "Choose at least one product.");
+        }
+
         var apps = AppsError(request.PublishShiso, request.PublishBranded);
         if (apps is not null) return apps;
 
@@ -761,16 +811,18 @@ public static class StorefrontPanelEndpoints
                 }
             }
 
+            Guid savedId;
             if (id is null)
             {
                 await using var insert = EndpointHelpers.Sql(connection, transaction, """
                     insert into public.storefront_coupons
                         (organization_id, code, percent, amount, publish_shiso, publish_branded, starts_on, ends_on,
                          description, customer_eligibility, min_amount, payment_method, max_discount, max_uses,
-                         max_uses_per_user)
+                         max_uses_per_user, applies_to)
                     values (@org_id, @code, @percent, @amount, @shiso, @branded, @starts_on, @ends_on,
                             @description, @eligibility, @min_amount, @payment, @max_discount, @max_uses,
-                            @max_uses_per_user)
+                            @max_uses_per_user, coalesce(@applies_to, 'all'))
+                    returning id
                     """);
                 insert.Parameters
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
@@ -787,8 +839,9 @@ public static class StorefrontPanelEndpoints
                     .AddTyped("payment", NpgsqlDbType.Text, payment)
                     .AddTyped("max_discount", NpgsqlDbType.Numeric, request.MaxDiscount)
                     .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses)
-                    .AddTyped("max_uses_per_user", NpgsqlDbType.Integer, request.MaxUsesPerUser);
-                await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    .AddTyped("max_uses_per_user", NpgsqlDbType.Integer, request.MaxUsesPerUser)
+                    .AddTyped("applies_to", NpgsqlDbType.Text, appliesTo);
+                savedId = (Guid)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
             }
             else
             {
@@ -800,7 +853,8 @@ public static class StorefrontPanelEndpoints
                         description = @description, customer_eligibility = @eligibility,
                         min_amount = @min_amount, payment_method = @payment,
                         max_discount = @max_discount, max_uses = @max_uses,
-                        max_uses_per_user = @max_uses_per_user, updated_at = now()
+                        max_uses_per_user = @max_uses_per_user,
+                        applies_to = coalesce(@applies_to, applies_to), updated_at = now()
                     where id = @id and organization_id = @org_id
                     """);
                 update.Parameters
@@ -819,14 +873,19 @@ public static class StorefrontPanelEndpoints
                     .AddTyped("payment", NpgsqlDbType.Text, payment)
                     .AddTyped("max_discount", NpgsqlDbType.Numeric, request.MaxDiscount)
                     .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses)
-                    .AddTyped("max_uses_per_user", NpgsqlDbType.Integer, request.MaxUsesPerUser);
+                    .AddTyped("max_uses_per_user", NpgsqlDbType.Integer, request.MaxUsesPerUser)
+                    .AddTyped("applies_to", NpgsqlDbType.Text, appliesTo);
                 if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
                 {
                     return EndpointHelpers.NotFound("Coupon not found.");
                 }
+
+                savedId = id.Value;
             }
 
-            return Results.NoContent();
+            return appliesTo is null || await SaveCouponProductsAsync(connection, transaction, orgId, savedId, productIds, cancellationToken).ConfigureAwait(false)
+                ? Results.NoContent()
+                : EndpointHelpers.Invalid(nameof(request.ProductIds), "One of these products was deleted. Choose them again.");
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -979,7 +1038,12 @@ public sealed record StorefrontCouponDto(
     int UsedCount,
     decimal TotalDiscount,
     decimal TotalSales,
-    int ClientCount);
+    int ClientCount,
+    string AppliesTo,
+    IReadOnlyList<StorefrontCouponProduct> Products);
+
+/// <summary>A product a coupon works on, or leaves out.</summary>
+public sealed record StorefrontCouponProduct(Guid Id, string Name);
 
 public sealed record StorefrontCouponRedemptionDto(
     Guid Id,
@@ -1002,4 +1066,6 @@ public sealed record StorefrontCouponWrite(
     string? PaymentMethod,
     decimal? MaxDiscount,
     int? MaxUses,
-    int? MaxUsesPerUser);
+    int? MaxUsesPerUser,
+    string? AppliesTo = null,
+    IReadOnlyList<Guid>? ProductIds = null);
