@@ -19,11 +19,22 @@ public static class MessagingApnsEndpoints
             .RequireAuthorization()
             .RequireActiveMember();
 
-        group.MapGet("/", Get).RequirePermission("organization:manage", "crops:manage");
-        group.MapPut("/", Put).RequirePermission("organization:manage", "crops:manage");
-        group.MapPut("/platforms", PutPlatforms).RequirePermission("organization:manage", "crops:manage");
+        group.MapGet("/", Get).RequirePermission("organization:manage", "crops:manage", MoneySettings.Apps);
+        group.MapPut("/", Put).AddEndpointFilter(MayChangeAsync);
+        group.MapPut("/platforms", PutPlatforms).AddEndpointFilter(MayChangeAsync);
 
         return app;
+    }
+
+    /// <summary>A farm's crop team set these up before apps had a permission of their own, so it still can.</summary>
+    private static async ValueTask<object?> MayChangeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var permissions = context.HttpContext.RequestServices.GetRequiredService<IPermissionChecker>();
+        var cancelled = context.HttpContext.RequestAborted;
+        return await permissions.HasPermissionAsync(MoneySettings.Apps, cancelled)
+            || (await permissions.IsModuleEnabledAsync(Modules.Farm, cancelled) && await permissions.HasPermissionAsync("crops:manage", cancelled))
+                ? await next(context)
+                : PermissionAuthorizationExtensions.PermissionDenied(MoneySettings.Apps);
     }
 
     private static async Task<IResult> Get(

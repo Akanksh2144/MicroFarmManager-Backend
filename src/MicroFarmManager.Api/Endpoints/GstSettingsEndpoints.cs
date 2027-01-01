@@ -21,8 +21,8 @@ public static class GstSettingsEndpoints
     public static IEndpointRouteBuilder MapGstSettingsEndpoints(this IEndpointRouteBuilder app)
     {
         var group = app.MapGroup("/api/v1/gst-settings").RequireAuthorization().RequireActiveMember();
-        group.MapGet("/", GetAsync).WithName("GetGstSettings").RequirePermission("organization:manage").Produces<GstSettingsResponse>();
-        group.MapPut("/", SaveAsync).WithName("SaveGstSettings").RequirePermission("organization:manage")
+        group.MapGet("/", GetAsync).WithName("GetGstSettings").RequirePermission("organization:manage", "gst:manage").Produces<GstSettingsResponse>();
+        group.MapPut("/", SaveAsync).WithName("SaveGstSettings").RequirePermission("gst:manage")
             .Produces<GstSettingsResponse>().ProducesValidationProblem().ProducesProblem(StatusCodes.Status409Conflict);
         return app;
     }
