@@ -367,6 +367,12 @@ public sealed class SalesOrderRecord
 
     public string? DeliveryInstructions { get; set; }
 
+    /// <summary>The business the bill is for, when a business buys.</summary>
+    public string? BillingName { get; set; }
+
+    /// <summary>That business's GST number.</summary>
+    public string? BillingTaxIdentifier { get; set; }
+
     public string? CustomerNotes { get; set; }
 
     public string? InternalNotes { get; set; }

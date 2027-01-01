@@ -207,6 +207,20 @@ public sealed class MemberAccessTests
     }
 
     [Fact]
+    public void Cancelling_bills_is_a_toggle_that_editing_orders_does_not_bring()
+    {
+        Assert.Equal(StatusCodes.Status400BadRequest, MemberAccess.ValidateAreas(Areas(("bills", "view")))?.StatusCode);
+
+        var editor = MemberAccess.ComputeEffective(new HashSet<string>(), [], [], Areas(("orders", "edit")), reset: true);
+        var on = MemberAccess.ComputeEffective(editor, [], [], Areas(("bills", "edit")), reset: false);
+        var off = MemberAccess.ComputeEffective(on, [], [], Areas(("bills", "off"), ("orders", "edit")), reset: false);
+
+        Assert.Equal(AccessLevels.Off, MemberAccess.LevelsOf(editor)["bills"]);
+        Assert.Equal(AccessLevels.Edit, MemberAccess.LevelsOf(on)["bills"]);
+        Assert.Equal(editor.Order(StringComparer.Ordinal), off.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public void Downloading_customers_is_a_toggle_that_editing_them_does_not_bring()
     {
         Assert.Equal(StatusCodes.Status400BadRequest, MemberAccess.ValidateAreas(Areas(("customer_downloads", "view")))?.StatusCode);
@@ -276,7 +290,7 @@ public sealed class MemberAccessTests
             "organization:view", "organization:manage", "billing:view", "roles:view",
             "production:batch_view", "production:tray_view", "production:batch_create", "production:batch_edit",
             "production:batch_terminate", "production:tray_move", "production:cull_record", "production:yield_record",
-            "orders:view", "orders:fulfill", "orders:create", "orders:edit", "orders:refund",
+            "orders:view", "orders:fulfill", "orders:create", "orders:edit", "orders:refund", "bills:manage",
             "inventory:view", "inventory:receive", "inventory:adjust", "inventory:consume",
             "customers:view", "customers:manage", "customers:export", "deliveries:view", "deliveries:complete", "deliveries:assign",
             "analytics:view", "analytics:production_view", "analytics:financial_view",

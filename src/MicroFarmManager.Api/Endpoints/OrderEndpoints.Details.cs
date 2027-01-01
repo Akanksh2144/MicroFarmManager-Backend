@@ -55,6 +55,7 @@ public static partial class OrderEndpoints
             left join public.customers buyer on buyer.id = so.customer_id and buyer.organization_id = so.organization_id
             left join public.invoices bill
                 on bill.sales_order_id = so.id and bill.organization_id = so.organization_id and bill.public_code is not null
+               and bill.status <> 'void' and so.pos_counter_id is not null
             where so.id = @id and so.organization_id = @org_id;
 
             select distinct on (p.id) p.id, i.public_url
@@ -201,14 +202,15 @@ public sealed record OrderOtherState(string GstType, string From, string To)
 public sealed record OrderRefundAccess(bool CanRefund, string? Locked);
 
 /// <param name="Kind">
-/// placed, moved, cancelled, came_back, paid, changed, refunded, refund_failed, refund_taken_back or returned.
+/// placed, moved, cancelled, came_back, paid, changed, refunded, refund_failed, refund_taken_back, returned, billed or bill_cancelled.
 /// </param>
 /// <param name="Detail">
 /// The rest: <c>reason</c> or <c>not_paid_in_time</c> for cancelled, <c>courier</c> and <c>tracking_number</c> when sent,
 /// <c>amount</c>, <c>currency</c>, <c>method</c>, <c>gateway</c> and <c>test</c> for paid, <c>fields</c> and dates for changed,
 /// with <c>items</c>, <c>from_total</c>, <c>to_total</c> and <c>coupon_off</c> when what's on it changed. For a refund,
 /// <c>refund_id</c>, <c>amount</c>, <c>currency</c>, <c>reduced_by</c>, <c>reason</c>, <c>items</c>, <c>by_hand</c>, <c>test</c>,
-/// <c>again</c> for another try, <c>source</c> when it was made in Razorpay, and <c>error</c> when it failed.
+/// <c>again</c> for another try, <c>source</c> when it was made in Razorpay, and <c>error</c> when it failed. For a bill,
+/// its <c>number</c>, <c>amount</c> and <c>currency</c>, and the <c>reason</c> it was cancelled.
 /// </param>
 /// <param name="By">The staff member who did it; null when the customer, an import or the system did.</param>
 public sealed record OrderEventResponse(

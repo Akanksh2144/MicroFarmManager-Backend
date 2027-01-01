@@ -450,7 +450,10 @@ public static class CustomerLocationEndpoints
         return Results.Ok(new CustomerStatementResponse(customerId, name, currency, billingMode, creditLimit, total, outlets));
     }
 
-    /// <summary>What each outlet owes: delivered or open orders not yet invoiced, plus unpaid invoices.</summary>
+    /// <summary>
+    /// What each outlet owes: delivered or open orders not yet invoiced, plus unpaid invoices. Money on an online order is
+    /// counted on the order, so its bill doesn't count here.
+    /// </summary>
     public static async Task<List<OutletStatement>> OutletBalancesAsync(
         NpgsqlConnection conn, NpgsqlTransaction? tx, Guid orgId, Guid customerId, CancellationToken cancellationToken)
     {
@@ -470,7 +473,8 @@ public static class CustomerLocationEndpoints
                 from public.sales_orders o
                 where o.customer_id = @customer_id and o.organization_id = @org_id
                   and o.status not in ('draft', 'cancelled') and o.payment_status in ('pending', 'partially_paid')
-                  and not exists (select 1 from public.invoices i where i.sales_order_id = o.id and i.status not in ('void', 'draft'))
+                  and not exists (select 1 from public.invoices i where i.sales_order_id = o.id and i.status not in ('void', 'draft')
+                                  and (i.bill_type is null or o.channel = 'pos'))
                 group by 1
             ),
             invoiced as (
@@ -480,7 +484,7 @@ public static class CustomerLocationEndpoints
                 from public.invoices i
                 left join public.sales_orders so on so.id = i.sales_order_id
                 where i.customer_id = @customer_id and i.organization_id = @org_id
-                  and i.status in ('issued', 'partially_paid', 'overdue')
+                  and i.status in ('issued', 'partially_paid', 'overdue') and (i.bill_type is null or so.channel = 'pos')
                 group by 1
             )
             select outlet.id, outlet.name, outlet.status, outlet.credit_limit,

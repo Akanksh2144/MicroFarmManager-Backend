@@ -238,6 +238,10 @@ public static partial class OrderEndpoints
             var canEdit = await permissions.HasPermissionAsync("orders:edit", cancellationToken).ConfigureAwait(false);
             var canFulfill = await permissions.HasPermissionAsync("orders:fulfill", cancellationToken).ConfigureAwait(false);
             var canRefund = await permissions.HasPermissionAsync("orders:refund", cancellationToken).ConfigureAwait(false);
+            var canManageBills = await permissions.HasPermissionAsync("bills:manage", cancellationToken).ConfigureAwait(false);
+            var bill = isBrand
+                ? await LoadBillAsync(dataSource, found.Order.OrganizationId, id, canFulfill, canManageBills, cancellationToken).ConfigureAwait(false)
+                : null;
             var response = OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines, found.Counted);
             return Results.Ok(response with
             {
@@ -259,6 +263,7 @@ public static partial class OrderEndpoints
                     : null,
                 ItemsChange = isBrand ? extras.ItemsChange with { CanChange = canEdit && extras.ItemsChange.Locked is null } : null,
                 Refund = isBrand ? extras.Refund with { CanRefund = canRefund && extras.Refund.Locked is null } : null,
+                Bill = bill,
             });
         })
         .WithName("GetOrder")
@@ -282,6 +287,11 @@ public static partial class OrderEndpoints
             if (request.CustomerId == Guid.Empty)
             {
                 return EndpointHelpers.Invalid(nameof(request.CustomerId), "Customer is required.");
+            }
+
+            if (BuyerBusiness.Check(request.BusinessName, request.BusinessGstNumber) is { } wrongBusiness)
+            {
+                return wrongBusiness;
             }
 
             var outlet = await OrderOutlets
@@ -437,6 +447,9 @@ public static partial class OrderEndpoints
                     CustomerNotes = request.CustomerNotes?.Trim(),
                     InternalNotes = request.InternalNotes?.Trim(),
                     UserId = userId != Guid.Empty ? userId : null,
+                    Business = BuyerBusiness.Tidy(request.BusinessGstNumber) is { } gstNumber
+                        ? new BillBuyerBusiness(request.BusinessName!.Trim(), gstNumber)
+                        : null,
                     Priced = priced,
                 }, cancellationToken).ConfigureAwait(false) ?? Results.Ok();
             }, cancellationToken).ConfigureAwait(false);
@@ -484,6 +497,8 @@ public static partial class OrderEndpoints
             ClaimsPrincipal user,
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ILoggerFactory logs,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
@@ -504,7 +519,7 @@ public static partial class OrderEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
-            if (ValidateOrderUpdate(request, order.OrderDate) is { } invalid)
+            if ((ValidateOrderUpdate(request, order.OrderDate) ?? BuyerBusiness.Check(request.BusinessName, request.BusinessGstNumber)) is { } invalid)
             {
                 return invalid;
             }
@@ -526,6 +541,11 @@ public static partial class OrderEndpoints
             if (request.CourierName is not null) order.CourierName = EndpointHelpers.TrimOrNull(request.CourierName);
             if (request.TrackingNumber is not null) order.TrackingNumber = EndpointHelpers.TrimOrNull(request.TrackingNumber);
             if (request.TrackingUrl is not null) order.TrackingUrl = EndpointHelpers.TrimOrNull(request.TrackingUrl);
+            if (request.BusinessName is not null || request.BusinessGstNumber is not null)
+            {
+                order.BillingName = EndpointHelpers.TrimOrNull(request.BusinessName);
+                order.BillingTaxIdentifier = BuyerBusiness.Tidy(request.BusinessGstNumber);
+            }
 
             if (Guid.TryParse(user.FindFirstValue("sub"), out var userId) && userId != Guid.Empty)
             {
@@ -538,8 +558,11 @@ public static partial class OrderEndpoints
                 return saved;
             }
 
+            // Who it's for or where it goes may be what its bill was waiting for, or what's wrong on it.
+            var bill = await OrderBills.FollowAsync(
+                dataSource, logs.CreateLogger("OrderBills"), order.OrganizationId, id, order.UpdatedByUserId).ConfigureAwait(false);
             PublishOrder(realtime, order.OrganizationId, OrderUpdated, id, order.FacilityId);
-            return await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false);
+            return await OrderSummaryAsync(db, id, cancellationToken, bill).ConfigureAwait(false);
         })
         .WithName("UpdateOrder")
         .RequirePermission("orders:edit");
@@ -696,11 +719,14 @@ public static partial class OrderEndpoints
                     return delivered;
                 }
 
+                var deliveredBill = grows
+                    ? null
+                    : await OrderBills.FollowAsync(dataSource, logs.CreateLogger("OrderBills"), orgId, id, userId).ConfigureAwait(false);
                 await MgmDeliveredWhatsApp.TryNotifyAsync(
                     whatsApp, email, dataSource, orgId, id, logs.CreateLogger("MgmDeliveredWhatsApp"), cancellationToken)
                     .ConfigureAwait(false);
                 PublishOrder(realtime, orgId, OrderUpdated, id, order.FacilityId);
-                return await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false);
+                return await OrderSummaryAsync(db, id, cancellationToken, deliveredBill).ConfigureAwait(false);
             }
 
             if (targetStatus == SalesOrderStatus.Packed && !grows)
@@ -749,8 +775,12 @@ public static partial class OrderEndpoints
                 return OrderChanged();
             }
 
+            // The step is saved, so the bill can't stop it. One that couldn't be made when it was packed is tried again.
+            var bill = grows || targetStatus is not (SalesOrderStatus.Packed or SalesOrderStatus.OutForDelivery)
+                ? null
+                : await OrderBills.FollowAsync(dataSource, logs.CreateLogger("OrderBills"), order.OrganizationId, id, userId).ConfigureAwait(false);
             PublishOrder(realtime, order.OrganizationId, OrderUpdated, id, order.FacilityId);
-            return await OrderSummaryAsync(db, id, cancellationToken).ConfigureAwait(false);
+            return await OrderSummaryAsync(db, id, cancellationToken, bill).ConfigureAwait(false);
         })
         .WithName("UpdateOrderStatus")
         .RequirePermission("orders:edit", "orders:fulfill")
@@ -805,6 +835,7 @@ public static partial class OrderEndpoints
         group.MapPost("/{id:guid}/back", BackAsync).WithName("MoveOrderBack").RequirePermission("orders:fulfill").WithIdempotency();
         group.MapPatch("/{id:guid}/items", ChangeItemsAsync).WithName("ChangeOrderItems").RequirePermission("orders:edit").WithIdempotency();
         MapRefundRoutes(group);
+        MapBillRoutes(group);
 
         return app;
     }
@@ -1045,7 +1076,8 @@ public static partial class OrderEndpoints
         }
     }
 
-    private static async Task<IResult> OrderSummaryAsync(MicroFarmDbContext db, Guid orderId, CancellationToken cancellationToken)
+    private static async Task<IResult> OrderSummaryAsync(
+        MicroFarmDbContext db, Guid orderId, CancellationToken cancellationToken, OrderBillNote? bill = null)
     {
         var order = await db.SalesOrders
             .AsNoTracking()
@@ -1084,6 +1116,7 @@ public static partial class OrderEndpoints
             Channel = channel?.Channel ?? OrderChannels.Farm,
             ExternalOrderName = channel?.ExternalOrderName,
             UnitsShort = unitsShort,
+            Bill = bill,
         });
     }
 
@@ -1384,6 +1417,10 @@ public sealed record CreateOrderRequest
     /// <summary>A UPI or bank reference.</summary>
     public string? PaymentReference { get; init; }
 
+    /// <summary>The business the bill is for, with its GST number. Leave both out for an ordinary customer.</summary>
+    public string? BusinessName { get; init; }
+    public string? BusinessGstNumber { get; init; }
+
     /// <summary>The total the person saw. Another total is refused with <c>total_changed</c>, so nobody is charged a price they weren't told.</summary>
     public decimal? ExpectedTotal { get; init; }
 
@@ -1410,6 +1447,10 @@ public sealed record UpdateOrderRequest
     public string? CourierName { get; init; }
     public string? TrackingNumber { get; init; }
     public string? TrackingUrl { get; init; }
+
+    /// <summary>The business the bill is for, with its GST number. Both blank makes it an ordinary customer's again.</summary>
+    public string? BusinessName { get; init; }
+    public string? BusinessGstNumber { get; init; }
 }
 
 public sealed record UpdateOrderStatusRequest
@@ -1500,6 +1541,9 @@ public sealed record OrderSummaryResponse(
 
     /// <summary>How much less it's worth than <c>TotalAmount</c>.</summary>
     public decimal ReducedAmount { get; init; }
+
+    /// <summary>Its bill, right after a step or an edit. Null everywhere else.</summary>
+    public OrderBillNote? Bill { get; init; }
 
     public static OrderSummaryResponse From(
         SalesOrderRecord record, string customerName, int lineCount = 0, decimal deliveryFee = 0m, int linesSetAside = 0) => new(
@@ -1684,6 +1728,9 @@ public sealed record OrderDetailResponse(
 
     /// <summary>Whether what's on it can still change, and what the page needs to work out the new total. Null for farms.</summary>
     public OrderItemsChange? ItemsChange { get; init; }
+
+    /// <summary>Its bill, or what it waits for. Null for farms and for sales at a counter.</summary>
+    public OrderBillResponse? Bill { get; init; }
 
     /// <summary>Money given back, with what is on its way. For a shop's order, what the shop had refunded when it came in.</summary>
     public decimal RefundedAmount { get; init; }

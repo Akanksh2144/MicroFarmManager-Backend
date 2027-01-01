@@ -55,7 +55,7 @@ public static partial class OrderEndpoints
                    coalesce(l.city, c.delivery_city), case when l.id is null then c.delivery_state_province else l.state_province end,
                    coalesce(l.postal_code, c.delivery_postal_code), btrim(c.currency),
                    coalesce(l.standard_discount_percent, nullif(c.standard_discount_percent, 0), g.standard_discount_percent, 0),
-                   coalesce(o.orders, 0)::int, o.last_at
+                   coalesce(o.orders, 0)::int, o.last_at, c.company_name, c.tax_identifier
             from found c
             left join public.customer_locations l
                 on l.customer_id = c.id and l.organization_id = c.organization_id and l.is_primary and nullif(btrim(l.address_line1), '') is not null
@@ -96,7 +96,8 @@ public static partial class OrderEndpoints
                 reader.GetString(9),
                 reader.GetDecimal(10),
                 reader.GetInt32(11),
-                reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12)));
+                reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12),
+                Text(14) is { } gstNumber && Gstin.IsValid(gstNumber) ? new OrderBusiness(Text(13) ?? string.Empty, gstNumber) : null));
         }
 
         return Results.Ok(items);
@@ -248,6 +249,7 @@ public static partial class OrderEndpoints
 
 /// <param name="DiscountPercent">What they usually get off: their own, else their group's.</param>
 /// <param name="Orders">How many orders they've had, without cancelled ones.</param>
+/// <param name="Business">Who their bills were for before, when it's a business.</param>
 public sealed record OrderCustomerChoice(
     Guid Id,
     string Name,
@@ -261,7 +263,8 @@ public sealed record OrderCustomerChoice(
     string Currency,
     decimal DiscountPercent,
     int Orders,
-    DateTimeOffset? LastOrderAt);
+    DateTimeOffset? LastOrderAt,
+    OrderBusiness? Business);
 
 public sealed record OrderProductChoice(Guid Id, string Name, string? ImageUrl, List<OrderSizeChoice> Sizes);
 
