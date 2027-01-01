@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -114,14 +115,28 @@ public static partial class OrganizationEndpoints
         CancellationToken cancellationToken)
     {
         // The global query filter already scopes this to the token's farm_id.
-        var organization = await db.Organizations
+        var found = await db.Organizations
             .AsNoTracking()
+            .Select(organization => new
+            {
+                Organization = organization,
+                Place = db.Facilities
+                    .Where(place => place.OrganizationId == organization.Id && place.IsActive)
+                    .OrderByDescending(place => place.IsPrimary)
+                    .ThenBy(place => place.CreatedAt)
+                    .Select(place => new { place.StateProvince, place.PostalCode })
+                    .FirstOrDefault(),
+            })
             .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        return organization is null
+        return found is null
             ? Results.NotFound()
-            : Results.Ok(OrganizationResponse.From(organization));
+            : Results.Ok(OrganizationResponse.From(found.Organization) with
+            {
+                HomeState = Gstin.HomeState(
+                    found.Organization.GstType, found.Organization.TaxId, found.Place?.StateProvince, found.Place?.PostalCode),
+            });
     }
 
     private static async Task<IResult> UpdateOrganizationAsync(
@@ -1529,8 +1544,12 @@ public sealed record OrganizationResponse(
     string BrandedAppStatus = "none",
     string? Fssai = null,
     decimal DefaultTaxRatePercent = 0,
-    IReadOnlyList<string>? Sells = null)
+    IReadOnlyList<string>? Sells = null,
+    string? GstType = null)
 {
+    /// <summary>The Indian state it sells from. Only when the brand is read, not after a change.</summary>
+    public string? HomeState { get; init; }
+
     public static OrganizationResponse From(OrganizationRecord record) => new(
         record.Id,
         record.Name,
@@ -1552,7 +1571,8 @@ public sealed record OrganizationResponse(
         record.BrandedAppStatus,
         record.Fssai,
         record.DefaultTaxRatePercent,
-        SellsIn(record.OnboardingDetails));
+        SellsIn(record.OnboardingDetails),
+        record.GstType);
 
     /// <summary>What the brand said it sells, such as food or beauty. Empty when it never said.</summary>
     internal static string[] SellsIn(string? details)

@@ -117,7 +117,9 @@ public static class PosSetupEndpoints
             string? orderCode = null;
             await using (var letters = EndpointHelpers.Sql(conn, tx, """
                 select o.order_code from public.organizations o where o.id = @org_id for no key update;
-                select letter, bill_prefix from public.pos_counters where organization_id = @org_id;
+                select letter, bill_prefix from public.pos_counters where organization_id = @org_id
+                union all
+                select prefix, prefix from public.invoice_number_counters where organization_id = @org_id;
                 """))
             {
                 letters.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);

@@ -252,6 +252,7 @@ public static partial class OrderEndpoints
                 NeverPaid = extras.NeverPaid,
                 DriverName = extras.DriverName,
                 Pos = extras.Pos,
+                OtherState = isBrand ? extras.OtherState : null,
                 History = extras.History,
                 Actions = isBrand
                     ? ActionsFor(found.Order, extras, canEdit, canFulfill, found.Lines.Any(l => l.RefundedQuantity > 0))
@@ -395,7 +396,8 @@ public static partial class OrderEndpoints
                     return error;
                 }
 
-                var priced = OrderPlacement.Total(items!, request.DeliveryFee ?? 0m);
+                var gstType = request.DeliveryFee > 0m ? await GstTypes.OfAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false) : null;
+                var priced = OrderPlacement.Total(items!, request.DeliveryFee ?? 0m, gstType: gstType);
                 if (request.ExpectedTotal is { } expected && expected != priced.Total)
                 {
                     return TotalChanged(priced.Total);
@@ -1659,7 +1661,7 @@ public sealed record OrderDetailResponse(
     /// <summary>When an unpaid app order cancels itself.</summary>
     public DateTimeOffset? PayBy { get; init; }
 
-    /// <summary>The part of <see cref="DeliveryFee"/> that is tax. Only online stores tax delivery; 0 for every other order.</summary>
+    /// <summary>The part of <see cref="DeliveryFee"/> that is tax. It's inside the charge, never on top.</summary>
     public decimal DeliveryTax { get; init; }
 
     /// <summary>It was cancelled because nobody paid for it in time.</summary>
@@ -1670,6 +1672,9 @@ public sealed record OrderDetailResponse(
 
     /// <summary>The counter, who sold it and the bill. Null unless it was sold at a counter.</summary>
     public OrderPosSale? Pos { get; init; }
+
+    /// <summary>Set while it's open and the brand may not sell to the state it goes to. A warning: nothing stops.</summary>
+    public OrderOtherState? OtherState { get; init; }
 
     /// <summary>What happened to it, newest first.</summary>
     public IReadOnlyList<OrderEventResponse> History { get; init; } = [];

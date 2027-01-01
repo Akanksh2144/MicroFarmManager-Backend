@@ -228,7 +228,7 @@ public static partial class OrderEndpoints
     }
 
     private sealed record ItemsOnOrder(
-        string? Locked, string Version, string Currency, DateOnly Today, OrderCoupon? Coupon, IReadOnlyList<LineOnOrder> Lines);
+        string? Locked, string Version, string Currency, DateOnly Today, OrderCoupon? Coupon, string? GstType, IReadOnlyList<LineOnOrder> Lines);
 
     private sealed record LineOnOrder(
         Guid Id, string Kind, Guid? ProductId, string Name, string Sku, int Quantity, decimal Price, decimal Tax, bool TaxInside, decimal Discount);
@@ -238,7 +238,8 @@ public static partial class OrderEndpoints
     {
         await using var load = EndpointHelpers.Sql(connection, transaction, $"""
             select {ItemsLockedSql}, {ItemsVersionSql}, btrim(so.currency), private.brand_today(so.organization_id),
-                   coupon.code, coupon.percent, coupon.amount, coupon.max_discount, coupon.min_amount
+                   coupon.code, coupon.percent, coupon.amount, coupon.max_discount, coupon.min_amount,
+                   (select o.gst_type from public.organizations o where o.id = so.organization_id)
             from public.sales_orders so
             {OrderCouponJoin}
             where so.id = @id and so.organization_id = @org_id;
@@ -253,7 +254,7 @@ public static partial class OrderEndpoints
         await using var reader = await load.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         var order = new ItemsOnOrder(
-            Text(reader, 0), reader.GetString(1), reader.GetString(2), reader.GetFieldValue<DateOnly>(3), ReadCoupon(reader, 4), []);
+            Text(reader, 0), reader.GetString(1), reader.GetString(2), reader.GetFieldValue<DateOnly>(3), ReadCoupon(reader, 4), Text(reader, 9), []);
         var lines = new List<LineOnOrder>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -350,10 +351,13 @@ public static partial class OrderEndpoints
             items = [.. OrderPlacement.TakeOff(items, discount, discount > 0m ? coupon.Percent : null)];
         }
 
-        var total = OrderPlacement.Total(items, request.DeliveryFee ?? fees.Sum(f => f.Price * f.Quantity));
+        var total = OrderPlacement.Total(items, request.DeliveryFee ?? fees.Sum(f => f.Price * f.Quantity), gstType: order.GstType);
+        // A charge stays the line it is while its GST rate does, because only its price can change.
+        var charges = total.Lines.Skip(items.Count).Select(charge => fees
+            .FirstOrDefault(f => f.Tax == charge.Amounts.TaxRatePercent && f.TaxInside == charge.Amounts.PriceIncludesTax)?.Id);
         return (null, new ItemsChange(
             total,
-            [.. request.Lines.Select(l => l.LineId), .. total.DeliveryFee > 0 ? new Guid?[] { fees.Count > 0 ? fees[0].Id : null } : []],
+            [.. request.Lines.Select(l => l.LineId), .. charges],
             couponOff,
             couponDiscount));
     }

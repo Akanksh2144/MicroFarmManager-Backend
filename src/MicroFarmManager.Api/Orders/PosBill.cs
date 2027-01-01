@@ -5,35 +5,6 @@ using MicroFarmManager.Infrastructure.Persistence;
 
 namespace MicroFarmManager.Api.Orders;
 
-/// <summary>What a brand is for GST, as <c>organizations.gst_type</c>.</summary>
-internal static class GstTypes
-{
-    public const string Registered = "registered";
-    public const string Composition = "composition";
-    public const string Unregistered = "unregistered";
-
-    public static readonly string[] All = [Registered, Composition, Unregistered];
-}
-
-/// <summary>What a bill is called by law, as <c>invoices.bill_type</c>.</summary>
-internal static class BillTypes
-{
-    public const string TaxInvoice = "tax_invoice";
-    public const string BillOfSupply = "bill_of_supply";
-    public const string Both = "invoice_cum_bill_of_supply";
-    public const string Receipt = "receipt";
-
-    /// <param name="rates">The GST rate of each item on it.</param>
-    public static string For(string gstType, IReadOnlyCollection<decimal> rates) => gstType switch
-    {
-        GstTypes.Unregistered => Receipt,
-        GstTypes.Composition => BillOfSupply,
-        _ when rates.All(r => r > 0m) => TaxInvoice,
-        _ when rates.All(r => r == 0m) => BillOfSupply,
-        _ => Both,
-    };
-}
-
 /// <summary>Something off, in rupees or in percent. Never both.</summary>
 internal sealed record PosDiscount(decimal? Amount, decimal? Percent)
 {
@@ -44,12 +15,6 @@ internal sealed record PosDiscount(decimal? Amount, decimal? Percent)
 /// <param name="Price">What one costs at the counter, with any GST in it.</param>
 internal sealed record PosLine(
     Guid? ProductId, string Name, string Sku, string? Hsn, int Quantity, decimal Price, decimal TaxRatePercent, PosDiscount? Discount);
-
-/// <summary>The GST of one rate on a bill.</summary>
-internal sealed record GstPart(decimal TaxRatePercent, decimal Taxable, decimal Cgst, decimal Sgst)
-{
-    public decimal Tax => Cgst + Sgst;
-}
 
 /// <param name="Lines">In the order they were added, each with its share of what came off the whole bill.</param>
 /// <param name="Gross">Before any discount.</param>
@@ -113,23 +78,8 @@ internal static class PosBill
 
         var sum = items.Sum(i => i.Amounts.Total);
         var total = Math.Floor(sum);
-        return new PosTotals(items, priced.Sum(p => p.Gross), priced.Sum(p => p.Gross) - sum, sum - total, total, Gst(items));
+        return new PosTotals(items, priced.Sum(p => p.Gross), priced.Sum(p => p.Gross) - sum, sum - total, total, GstSums.Of(items));
     }
-
-    /// <summary>
-    /// The GST for each rate. CGST and SGST have to be the same, so each is worked out once and what's left is the
-    /// taxable value. Together they always add up to what was charged.
-    /// </summary>
-    public static IReadOnlyList<GstPart> Gst(IReadOnlyList<OrderItem> items) => items
-        .GroupBy(i => i.Amounts.TaxRatePercent)
-        .OrderBy(g => g.Key)
-        .Select(g =>
-        {
-            var charged = g.Sum(i => i.Amounts.Total);
-            var half = OrderAmounts.Money(charged * g.Key / 2m / (100m + g.Key));
-            return new GstPart(g.Key, charged - half - half, half, half);
-        })
-        .ToList();
 }
 
 /// <summary>
@@ -161,21 +111,5 @@ internal sealed partial record PosBillNumber(string Prefix, string Year, int Num
     }
 
     [GeneratedRegex("^([a-z][a-z0-9]{2,4})-([0-9]{4})-([0-9]{5})$")]
-    private static partial Regex Pattern();
-}
-
-/// <summary>A GST number and the state it belongs to.</summary>
-internal static partial class Gstin
-{
-    /// <summary>Union territories without their own assembly, where the state's half is called UTGST.</summary>
-    private static readonly string[] UnionTerritories = ["04", "26", "31", "35", "38"];
-
-    public static bool IsValid(string? value) => value is not null && Pattern().IsMatch(value.Trim());
-
-    public static string? StateCode(string? value) => IsValid(value) ? value!.Trim()[..2] : null;
-
-    public static bool IsUnionTerritory(string? stateCode) => stateCode is not null && UnionTerritories.Contains(stateCode);
-
-    [GeneratedRegex("^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")]
     private static partial Regex Pattern();
 }
