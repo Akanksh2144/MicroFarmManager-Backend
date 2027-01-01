@@ -167,7 +167,8 @@ public static partial class ShopifyOrder
             OrderAmounts.Money(price),
             discountPercent,
             taxRate,
-            taxesIncluded);
+            taxesIncluded,
+            variantId);
     }
 
     private static StorefrontAddress? ReadAddress(JsonElement parent, string property)

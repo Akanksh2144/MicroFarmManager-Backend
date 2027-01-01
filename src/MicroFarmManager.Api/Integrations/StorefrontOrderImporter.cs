@@ -231,7 +231,7 @@ public sealed partial class StorefrontOrderImporter(
         }
 
         var products = await ResolveProductsAsync(conn, tx, connection, order, cancellationToken);
-        var unmatched = order.Lines.Select(l => l.Key).Where(k => !products.ContainsKey(k)).Distinct().ToArray();
+        var unmatched = order.Lines.Where(l => !products.ContainsKey(l.Match)).Select(l => l.Key).Distinct().ToArray();
         if (unmatched.Length > 0)
         {
             await UpsertImportAsync(conn, tx, connection, order, payload, ImportStatuses.NeedsMapping, null, unmatched, null, cancellationToken);
@@ -254,36 +254,43 @@ public sealed partial class StorefrontOrderImporter(
 
     private sealed record FacilityInfo(string? Line1, string? City, string? PostalCode, string Country, DateOnly Today);
 
-    private static async Task<Dictionary<string, FarmProduct>> ResolveProductsAsync(
+    private static async Task<Dictionary<(string Key, string? ItemId), FarmProduct>> ResolveProductsAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         StorefrontConnectionTarget connection,
         StorefrontOrder order,
         CancellationToken cancellationToken)
     {
-        var keys = order.Lines.Select(l => l.Key).Distinct().ToArray();
-        var result = new Dictionary<string, FarmProduct>(StringComparer.Ordinal);
+        var lines = order.Lines.Select(l => l.Match).Distinct().ToArray();
+        var result = new Dictionary<(string Key, string? ItemId), FarmProduct>();
 
-        // A remembered mapping wins over a SKU match, so a farm can point a
+        // What the item was linked to wins, because two items can share a SKU. One that somebody unlinked or
+        // skipped waits for them. Then a remembered mapping wins over a SKU match, so a farm can point a
         // store SKU at a different product than the one sharing its code.
         await using var cmd = EndpointHelpers.Sql(conn, tx, """
-            select k.key, p.id, p.sku
-            from unnest(@keys) as k(key)
+            select k.key, k.item_id, p.id, p.sku
+            from unnest(@keys, @item_ids) as k(key, item_id)
+            left join public.integration_shop_items s
+              on s.connection_id = @connection_id and s.variant_id = k.item_id
             left join public.integration_product_mappings m
               on m.connection_id = @connection_id and m.external_key = k.key
             join public.products p
               on p.organization_id = @org_id and p.is_active
-             and p.id = coalesce(m.product_id, (
-                   select p2.id from public.products p2
-                   where p2.organization_id = @org_id and p2.sku = k.key and p2.is_active))
+             and p.id = case
+                   when s.product_id is not null then s.product_id
+                   when s.decided and s.gone_at is null then null
+                   else coalesce(m.product_id, (
+                       select p2.id from public.products p2
+                       where p2.organization_id = @org_id and p2.sku = k.key and p2.is_active)) end
             """);
-        cmd.Parameters.AddWithValue("keys", keys);
+        cmd.Parameters.AddWithValue("keys", lines.Select(l => l.Key).ToArray());
+        cmd.Parameters.AddTyped("item_ids", NpgsqlDbType.Array | NpgsqlDbType.Text, lines.Select(l => l.ItemId).ToArray());
         cmd.Parameters.AddWithValue("connection_id", connection.Id);
         cmd.Parameters.AddWithValue("org_id", connection.OrganizationId);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            result[reader.GetString(0)] = new(reader.GetGuid(1), reader.GetString(2));
+            result[(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1))] = new(reader.GetGuid(2), reader.GetString(3));
         }
 
         return result;
@@ -385,16 +392,16 @@ public sealed partial class StorefrontOrderImporter(
         StorefrontOrder order,
         FacilityInfo facility,
         Guid customerId,
-        Dictionary<string, FarmProduct> products,
+        Dictionary<(string Key, string? ItemId), FarmProduct> products,
         CancellationToken cancellationToken)
     {
         var isWooCommerce = connection.Provider == StorefrontProviders.WooCommerce;
         var address = DeliveryAddress(order, facility);
         var items = order.Lines.Select(line => new OrderItem(
-            products[line.Key].Id,
+            products[line.Match].Id,
             SalesOrderLineKinds.Product,
             line.Title,
-            products[line.Key].Sku,
+            products[line.Match].Sku,
             line.Quantity,
             OrderAmounts.Line(line.Quantity, line.UnitPrice, line.TaxRatePercent, line.DiscountPercent, line.PriceIncludesTax),
             Note: null)).ToList();

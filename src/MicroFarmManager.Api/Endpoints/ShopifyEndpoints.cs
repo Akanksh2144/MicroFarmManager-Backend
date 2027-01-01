@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -28,15 +29,17 @@ public static partial class ShopifyEndpoints
 
     /// <param name="ClientId">Dev Dashboard app; <paramref name="ApiSecret"/> is then its client secret.</param>
     /// <param name="AccessToken">Admin-created custom app (legacy) instead of <paramref name="ClientId"/>.</param>
+    /// <param name="LocationId">The Shopify location a brand sells from. With it, the app needs every permission in <see cref="ShopifyPermissions"/>.</param>
     public sealed record ConnectRequest(
         string? ShopDomain,
         string? ClientId,
         string? AccessToken,
         string? ApiSecret,
         Guid? FacilityId,
-        bool? AutoConfirm);
+        bool? AutoConfirm,
+        string? LocationId = null);
 
-    public sealed record UpdateRequest(bool? AutoConfirm, Guid? FacilityId);
+    public sealed record UpdateRequest(bool? AutoConfirm, Guid? FacilityId, string? LocationId = null);
 
     public sealed record OAuthStartRequest(string? ShopDomain, Guid? FacilityId, bool? AutoConfirm);
 
@@ -60,7 +63,9 @@ public static partial class ShopifyEndpoints
         string? ApiSecret,
         string? RefreshToken,
         DateTimeOffset? AccessTokenExpiresAt,
-        string? GrantedScopes);
+        string? GrantedScopes,
+        ShopifyLocation? Location = null,
+        string? CustomerDetails = null);
 
     private sealed record ConnectionRow(
         Guid Id,
@@ -77,7 +82,13 @@ public static partial class ShopifyEndpoints
         DateTimeOffset? AccessTokenExpiresAt,
         long[] WebhookIds,
         DateTimeOffset? LastSyncedAt,
-        string? LastError)
+        string? LastError,
+        string? GrantedScopes,
+        string? LocationId,
+        string? LocationName,
+        string? CustomerDetails,
+        DateTimeOffset? ItemsReadAt,
+        DateTimeOffset? ConnectedAt)
     {
         public StorefrontConnectionTarget Target => new(Id, OrganizationId, FacilityId, AutoConfirm, StorefrontProviders.Shopify);
     }
@@ -149,23 +160,41 @@ public static partial class ShopifyEndpoints
                 return EndpointHelpers.Invalid("facilityId", "Choose an active facility for Shopify orders.");
             }
 
+            var locationId = clientId is null ? null : EndpointHelpers.TrimOrNull(request.LocationId);
             string token;
             ShopifyShop shop;
+            StoreCheck? store = null;
             try
             {
                 token = clientId is null
                     ? legacyToken!
                     : (await shopify.RequestAccessTokenAsync(domain, clientId, apiSecret, cancellationToken)).Token;
                 shop = await shopify.GetShopAsync(domain, token, cancellationToken);
+                if (locationId is not null)
+                {
+                    store = await CheckStoreAsync(shopify, domain, token, cancellationToken);
+                }
             }
             catch (ShopifyApiException exception)
             {
-                return Results.Problem(exception.Message, statusCode: StatusCodes.Status400BadRequest, title: "Shopify rejected the connection");
+                return Rejected(exception);
+            }
+
+            if (store?.Missing.Count > 0)
+            {
+                return MissingPermissions(store.Missing);
+            }
+
+            var location = store?.Locations.FirstOrDefault(l => l.Id == locationId);
+            if (store is not null && location is null)
+            {
+                return NoSuchLocation();
             }
 
             var credentials = clientId is null
                 ? new NewCredentials(CredentialTypes.CustomAppToken, null, legacyToken, apiSecret, null, null, null)
-                : new NewCredentials(CredentialTypes.ClientCredentials, clientId, null, apiSecret, null, null, null);
+                : new NewCredentials(CredentialTypes.ClientCredentials, clientId, null, apiSecret, null, null,
+                    store is null ? null : Clip(string.Join(',', store.Granted), 500), location, store?.CustomerDetails);
             return await SaveConnectionAsync(
                 http, user, dataSource, secrets, shopify, tokens, oauth, configuration, loggerFactory,
                 orgId, domain, shop, token, facilityId.Value, request.AutoConfirm ?? true, credentials, cancellationToken);
@@ -303,6 +332,8 @@ public static partial class ShopifyEndpoints
             [FromServices] ITenantContext tenant,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
+            [FromServices] IShopifyClient shopify,
+            [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOAuth oauth,
             CancellationToken cancellationToken) =>
         {
@@ -325,14 +356,36 @@ public static partial class ShopifyEndpoints
                 facilityId = resolved.Value;
             }
 
+            ShopifyLocation? location = null;
+            if (EndpointHelpers.TrimOrNull(request.LocationId) is { } locationId)
+            {
+                try
+                {
+                    var token = await AccessTokenAsync(new TokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken);
+                    location = (await shopify.ListLocationsAsync(connection.ShopDomain, token, cancellationToken)).FirstOrDefault(l => l.Id == locationId);
+                }
+                catch (ShopifyApiException exception)
+                {
+                    return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Couldn't read your Shopify locations");
+                }
+
+                if (location is null)
+                {
+                    return NoSuchLocation();
+                }
+            }
+
             await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
             await using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = """
                     update public.integration_connections
-                    set auto_confirm = @auto_confirm, facility_id = @facility_id
+                    set auto_confirm = @auto_confirm, facility_id = @facility_id,
+                        location_id = coalesce(@location_id, location_id), location_name = coalesce(@location_name, location_name)
                     where id = @id
                     """;
+                cmd.Parameters.AddTyped("location_id", NpgsqlDbType.Varchar, location?.Id);
+                cmd.Parameters.AddTyped("location_name", NpgsqlDbType.Varchar, location?.Name);
                 cmd.Parameters.AddWithValue("id", connection.Id);
                 cmd.Parameters.AddWithValue("auto_confirm", request.AutoConfirm ?? connection.AutoConfirm);
                 cmd.Parameters.AddWithValue("facility_id", facilityId);
@@ -367,7 +420,7 @@ public static partial class ShopifyEndpoints
             }
 
             tokens.Forget(connection.Id);
-            await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
+            await DisconnectAsync(dataSource, connection, removedInShop: false, cancellationToken);
             return Results.NoContent();
         }).RequirePermission("apps:manage");
 
@@ -527,6 +580,7 @@ public static partial class ShopifyEndpoints
         }).RequirePermission("orders:create");
 
         group.MapStorefrontImportRoutes(StorefrontProviders.Shopify);
+        MapStoreRoutes(group);
 
         app.MapPost("/api/v1/integrations/shopify/webhooks/{connectionId:guid}", async (
             Guid connectionId,
@@ -583,8 +637,17 @@ public static partial class ShopifyEndpoints
             var topic = http.Request.Headers["X-Shopify-Topic"].ToString();
             if (string.Equals(topic, UninstalledTopic, StringComparison.OrdinalIgnoreCase))
             {
+                // Shopify keeps trying for hours when we don't answer. By then the app may have been added again.
+                if (connection.ConnectedAt is { } connectedAt
+                    && DateTimeOffset.TryParse(http.Request.Headers["X-Shopify-Triggered-At"].ToString(), CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal, out var removedAt)
+                    && removedAt < connectedAt)
+                {
+                    return Results.Ok();
+                }
+
                 tokens.Forget(connection.Id);
-                await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
+                await DisconnectAsync(dataSource, connection, removedInShop: true, cancellationToken);
                 return Results.Ok();
             }
 
@@ -810,7 +873,8 @@ public static partial class ShopifyEndpoints
         if (previous is not null)
         {
             await RemoveWebhooksAsync(source, previous, loggerFactory, cancellationToken);
-            if (previous.CredentialType == CredentialTypes.OAuth && previous.ShopDomain != domain)
+            if (previous.CredentialType == CredentialTypes.OAuth
+                && (previous.ShopDomain != domain || credentials.CredentialType != CredentialTypes.OAuth))
             {
                 await RevokeAppAsync(source, previous, loggerFactory, cancellationToken);
             }
@@ -822,14 +886,29 @@ public static partial class ShopifyEndpoints
         try
         {
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
+            await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+
+            // Another store sells other items. The same store finds its links again, even after it was disconnected.
+            await using (var forget = EndpointHelpers.Sql(conn, tx, """
+                delete from public.integration_shop_items i
+                using public.integration_connections c
+                where c.organization_id = @org_id and c.provider = 'shopify' and c.shop_domain <> @domain and i.connection_id = c.id
+                """))
+            {
+                forget.Parameters.AddWithValue("org_id", orgId);
+                forget.Parameters.AddWithValue("domain", domain);
+                await forget.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await using var cmd = EndpointHelpers.Sql(conn, tx, """
                 insert into public.integration_connections
                     (organization_id, provider, shop_domain, shop_name, facility_id, credential_type, client_id,
                      access_token_ciphertext, api_secret_ciphertext, refresh_token_ciphertext, access_token_expires_at,
-                     granted_scopes, auto_confirm, webhook_ids, last_synced_at, last_error, created_by)
+                     granted_scopes, auto_confirm, webhook_ids, last_synced_at, last_error, created_by,
+                     location_id, location_name, customer_details, connected_at)
                 values (@org_id, 'shopify', @domain, @shop_name, @facility_id, @credential_type, @client_id,
-                        @token, @secret, @refresh, @expires_at, @scopes, @auto_confirm, '{}', null, null, @created_by)
+                        @token, @secret, @refresh, @expires_at, @scopes, @auto_confirm, '{}', null, null, @created_by,
+                        @location_id, @location_name, @customer_details, now())
                 on conflict (organization_id, provider) do update set
                     shop_domain = excluded.shop_domain,
                     shop_name = excluded.shop_name,
@@ -846,9 +925,20 @@ public static partial class ShopifyEndpoints
                     last_synced_at = case
                         when public.integration_connections.shop_domain = excluded.shop_domain
                         then public.integration_connections.last_synced_at end,
+                    items_read_at = case
+                        when public.integration_connections.shop_domain = excluded.shop_domain
+                        then public.integration_connections.items_read_at end,
+                    items_reading = null,
+                    items_reading_since = null,
+                    location_id = excluded.location_id,
+                    location_name = excluded.location_name,
+                    customer_details = excluded.customer_details,
+                    connected_at = excluded.connected_at,
+                    disconnected_at = null,
+                    removed_in_shop = false,
                     last_error = null
                 returning id
-                """;
+                """);
             cmd.Parameters.AddWithValue("org_id", orgId);
             cmd.Parameters.AddWithValue("domain", domain);
             cmd.Parameters.AddWithValue("shop_name", (object?)Clip(shop.Name, 200) ?? DBNull.Value);
@@ -865,7 +955,11 @@ public static partial class ShopifyEndpoints
             cmd.Parameters.AddTyped("scopes", NpgsqlDbType.Varchar, credentials.GrantedScopes);
             cmd.Parameters.AddWithValue("auto_confirm", autoConfirm);
             cmd.Parameters.AddTyped("created_by", NpgsqlDbType.Uuid, OrganizationAuthorization.CallerId(user));
+            cmd.Parameters.AddTyped("location_id", NpgsqlDbType.Varchar, credentials.Location?.Id);
+            cmd.Parameters.AddTyped("location_name", NpgsqlDbType.Varchar, credentials.Location?.Name);
+            cmd.Parameters.AddTyped("customer_details", NpgsqlDbType.Text, credentials.CustomerDetails);
             connectionId = (Guid)(await cmd.ExecuteScalarAsync(cancellationToken))!;
+            await tx.CommitAsync(cancellationToken);
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
@@ -915,13 +1009,25 @@ public static partial class ShopifyEndpoints
         return Results.Ok(await StatusAsync(dataSource, secrets, oauth, saved, cancellationToken));
     }
 
-    private static async Task DeleteConnectionAsync(NpgsqlDataSource dataSource, Guid connectionId, Guid organizationId, CancellationToken cancellationToken)
+    /// <summary>
+    /// The keys go at once. The links and what already came in wait 30 days, so connecting the same store again is
+    /// quick and doesn't bring last week's orders in twice. Then <c>private.forget_disconnected_shops</c> deletes them.
+    /// </summary>
+    private static async Task DisconnectAsync(
+        NpgsqlDataSource dataSource, ConnectionRow connection, bool removedInShop, CancellationToken cancellationToken)
     {
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "delete from public.integration_connections where id = @id and organization_id = @org_id";
-        cmd.Parameters.AddWithValue("id", connectionId);
-        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.CommandText = """
+            update public.integration_connections
+            set disconnected_at = now(), removed_in_shop = @removed, client_id = null, access_token_ciphertext = null,
+                api_secret_ciphertext = null, refresh_token_ciphertext = null, access_token_expires_at = null,
+                webhook_ids = '{}', items_reading = null, items_reading_since = null, last_error = null
+            where id = @id and organization_id = @org_id and disconnected_at is null
+            """;
+        cmd.Parameters.AddWithValue("id", connection.Id);
+        cmd.Parameters.AddWithValue("org_id", connection.OrganizationId);
+        cmd.Parameters.AddWithValue("removed", removedInShop);
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -954,12 +1060,20 @@ public static partial class ShopifyEndpoints
         CancellationToken cancellationToken)
     {
         var oauthAvailable = secrets.IsConfigured && oauth.IsConfigured;
+        var permissions = ShopifyPermissions.Needed;
         if (connection is null)
         {
-            return new { configured = secrets.IsConfigured, oauthAvailable, connected = false };
+            return new
+            {
+                configured = secrets.IsConfigured,
+                oauthAvailable,
+                connected = false,
+                permissions,
+            };
         }
 
         var summary = await StorefrontImportEndpoints.SummaryAsync(dataSource, connection.Id, cancellationToken);
+        var items = await CountItemsAsync(dataSource, connection, cancellationToken);
         return new
         {
             configured = secrets.IsConfigured,
@@ -977,6 +1091,14 @@ public static partial class ShopifyEndpoints
             failedCount = summary.Failed,
             importedCount = summary.Imported,
             recentOrders = summary.RecentOrders,
+            permissions,
+            missingPermissions = ShopifyPermissions.Missing(ShopifyPermissions.Split(connection.GrantedScopes)),
+            connection.LocationId,
+            connection.LocationName,
+            connection.CustomerDetails,
+            connection.ConnectedAt,
+            connection.ItemsReadAt,
+            items,
         };
     }
 
@@ -1012,10 +1134,10 @@ public static partial class ShopifyEndpoints
     }
 
     private static Task<ConnectionRow?> LoadByOrganizationAsync(NpgsqlDataSource dataSource, Guid organizationId, CancellationToken cancellationToken) =>
-        LoadAsync(dataSource, "organization_id = @key and provider = 'shopify'", organizationId, cancellationToken);
+        LoadAsync(dataSource, "organization_id = @key and provider = 'shopify' and disconnected_at is null", organizationId, cancellationToken);
 
     private static Task<ConnectionRow?> LoadByIdAsync(NpgsqlDataSource dataSource, Guid connectionId, CancellationToken cancellationToken) =>
-        LoadAsync(dataSource, "id = @key and provider = 'shopify'", connectionId, cancellationToken);
+        LoadAsync(dataSource, "id = @key and provider = 'shopify' and disconnected_at is null", connectionId, cancellationToken);
 
     private static async Task<ConnectionRow?> LoadAsync(NpgsqlDataSource dataSource, string where, Guid key, CancellationToken cancellationToken)
     {
@@ -1024,7 +1146,8 @@ public static partial class ShopifyEndpoints
         cmd.CommandText = $"""
             select id, organization_id, shop_domain, shop_name, facility_id, auto_confirm, credential_type, client_id,
                    access_token_ciphertext, api_secret_ciphertext, refresh_token_ciphertext, access_token_expires_at,
-                   webhook_ids, last_synced_at, last_error
+                   webhook_ids, last_synced_at, last_error, granted_scopes, location_id, location_name, customer_details,
+                   items_read_at, connected_at
             from public.integration_connections
             where {where}
             """;
@@ -1050,7 +1173,13 @@ public static partial class ShopifyEndpoints
             reader.IsDBNull(11) ? null : reader.GetFieldValue<DateTimeOffset>(11),
             reader.GetFieldValue<long[]>(12),
             reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
-            reader.IsDBNull(14) ? null : reader.GetString(14));
+            reader.IsDBNull(14) ? null : reader.GetString(14),
+            reader.IsDBNull(15) ? null : reader.GetString(15),
+            reader.IsDBNull(16) ? null : reader.GetString(16),
+            reader.IsDBNull(17) ? null : reader.GetString(17),
+            reader.IsDBNull(18) ? null : reader.GetString(18),
+            reader.IsDBNull(19) ? null : reader.GetFieldValue<DateTimeOffset>(19),
+            reader.IsDBNull(20) ? null : reader.GetFieldValue<DateTimeOffset>(20));
     }
 
     private static Task<string> AccessTokenAsync(TokenSource source, ConnectionRow connection, CancellationToken cancellationToken)
@@ -1089,7 +1218,7 @@ public static partial class ShopifyEndpoints
         await using (var select = EndpointHelpers.Sql(conn, tx, """
             select access_token_ciphertext, refresh_token_ciphertext, access_token_expires_at
             from public.integration_connections
-            where id = @id
+            where id = @id and disconnected_at is null
             for update
             """))
         {
@@ -1127,7 +1256,7 @@ public static partial class ShopifyEndpoints
             set access_token_ciphertext = @token,
                 refresh_token_ciphertext = coalesce(@refresh, refresh_token_ciphertext),
                 access_token_expires_at = @expires_at
-            where id = @id
+            where id = @id and disconnected_at is null
             """))
         {
             update.Parameters.AddWithValue("id", connection.Id);

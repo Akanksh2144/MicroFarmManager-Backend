@@ -56,6 +56,8 @@ public sealed class TeamRolesTests(ApiFactory factory)
             (HttpMethod.Put, "/api/v1/integrations/stripe"),
             (HttpMethod.Delete, "/api/v1/integrations/stripe"),
             (HttpMethod.Put, "/api/v1/integrations/shopify"),
+            (HttpMethod.Post, "/api/v1/integrations/shopify/check"),
+            (HttpMethod.Get, "/api/v1/integrations/shopify/locations"),
             (HttpMethod.Patch, "/api/v1/integrations/shopify"),
             (HttpMethod.Post, "/api/v1/integrations/shopify/oauth/start"),
             (HttpMethod.Delete, "/api/v1/integrations/shopify"),

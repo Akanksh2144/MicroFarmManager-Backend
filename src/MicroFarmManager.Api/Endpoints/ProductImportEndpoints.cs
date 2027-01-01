@@ -293,16 +293,19 @@ public static class ProductImportEndpoints
         IReadOnlyList<StoreItemLink> items,
         CancellationToken cancellationToken)
     {
+        Guid storeId;
         await using (var store = EndpointHelpers.Sql(connection, transaction,
-            "select 1 from public.integration_connections where organization_id = @org_id and provider = @provider"))
+            "select id from public.integration_connections where organization_id = @org_id and provider = @provider and disconnected_at is null"))
         {
             store.Parameters
                 .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                 .AddTyped("provider", NpgsqlDbType.Text, StorefrontProviders.Shopify);
-            if (await store.ExecuteScalarAsync(cancellationToken) is null)
+            if (await store.ExecuteScalarAsync(cancellationToken) is not Guid found)
             {
                 return StorefrontImportEndpoints.NotConnected("Shopify");
             }
+
+            storeId = found;
         }
 
         // The last one wins when two items share a key, as two Shopify variants with the same SKU do.
@@ -315,7 +318,7 @@ public static class ProductImportEndpoints
             insert into public.integration_product_mappings (connection_id, organization_id, external_key, external_title, product_id)
             select c.id, c.organization_id, link.key, link.title, p.id
             from unnest(@keys, @titles, @options) as link(key, title, options)
-            join public.integration_connections c on c.organization_id = @org_id and c.provider = @provider
+            join public.integration_connections c on c.id = @store_id
             join public.products p on p.group_id = @group_id and p.organization_id = @org_id and p.is_active
              and lower(concat_ws(chr(31), p.option1, p.option2, p.option3)) = lower(link.options)
             on conflict (connection_id, external_key) do update set
@@ -325,13 +328,17 @@ public static class ProductImportEndpoints
         insert.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
             .AddTyped("group_id", NpgsqlDbType.Uuid, groupId)
-            .AddTyped("provider", NpgsqlDbType.Text, StorefrontProviders.Shopify)
+            .AddTyped("store_id", NpgsqlDbType.Uuid, storeId)
             .AddTyped("keys", NpgsqlDbType.Array | NpgsqlDbType.Text, links.Select(l => l.Key).ToArray())
             .AddTyped("titles", NpgsqlDbType.Array | NpgsqlDbType.Text, links.Select(l => l.Title).ToArray())
             .AddTyped("options", NpgsqlDbType.Array | NpgsqlDbType.Text, links.Select(l => l.Options).ToArray());
-        return await insert.ExecuteNonQueryAsync(cancellationToken) == links.Count
-            ? null
-            : EndpointHelpers.Invalid(nameof(ImportProductRequest.StoreItems), "One of these store items is a size this product doesn't have.");
+        if (await insert.ExecuteNonQueryAsync(cancellationToken) != links.Count)
+        {
+            return EndpointHelpers.Invalid(nameof(ImportProductRequest.StoreItems), "One of these store items is a size this product doesn't have.");
+        }
+
+        await ShopItemLinks.FollowAsync(connection, transaction, storeId, [.. links.Select(l => l.Key)], null, cancellationToken);
+        return null;
     }
 
     private static string OptionKey(IReadOnlyList<string>? options) =>

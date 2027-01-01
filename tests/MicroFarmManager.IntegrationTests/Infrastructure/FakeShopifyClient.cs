@@ -13,9 +13,15 @@ public sealed class FakeShopifyClient : IShopifyClient
     private readonly ConcurrentDictionary<string, List<JsonElement>> _products = new(StringComparer.OrdinalIgnoreCase);
 
     public const string ValidClientId = "integration-client-id";
+    public const string NotInstalledClientId = "integration-not-installed";
 
     public Task<ShopifyAccessToken> RequestAccessTokenAsync(string shopDomain, string clientId, string clientSecret, CancellationToken cancellationToken)
     {
+        if (clientId == NotInstalledClientId)
+        {
+            throw new ShopifyApiException("Your app isn't installed on this store yet.", System.Net.HttpStatusCode.BadRequest, ShopifyRefusals.NotInstalled);
+        }
+
         if (clientId != ValidClientId)
         {
             throw new ShopifyApiException("Shopify did not accept the Client ID and secret.");
@@ -89,6 +95,48 @@ public sealed class FakeShopifyClient : IShopifyClient
                 nodes = products.Skip(at).Take(1),
             },
         })));
+    }
+
+    private readonly ConcurrentDictionary<string, string[]> _permissions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _customerDetails = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, IReadOnlyList<ShopifyLocation>> _locations = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, IReadOnlyList<ShopifyShopItem>> _items = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>A store that lets the app do everything has these two places.</summary>
+    public static readonly ShopifyLocation MainShop = new("501", "Main shop", "12 MG Road, Hyderabad, 500001", true);
+    public static readonly ShopifyLocation Warehouse = new("502", "Warehouse", null, false);
+
+    public void Allow(string shopDomain, params string[] permissions) => _permissions[shopDomain] = permissions;
+
+    public void SetCustomerDetails(string shopDomain, string value) => _customerDetails[shopDomain] = value;
+
+    public void SetLocations(string shopDomain, params ShopifyLocation[] locations) => _locations[shopDomain] = locations;
+
+    /// <summary>Everything the store sells now. Handed out two at a time.</summary>
+    public void Sells(string shopDomain, params ShopifyShopItem[] items) => _items[shopDomain] = items;
+
+    public Task<IReadOnlyList<string>> ListPermissionsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken) =>
+        Task.FromResult<IReadOnlyList<string>>(_permissions.GetValueOrDefault(shopDomain, ShopifyPermissions.Needed));
+
+    public Task<IReadOnlyList<ShopifyLocation>> ListLocationsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken) =>
+        Task.FromResult(_locations.GetValueOrDefault(shopDomain, [MainShop, Warehouse]));
+
+    public Task<string> CheckCustomerDetailsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken) =>
+        Task.FromResult(_customerDetails.GetValueOrDefault(shopDomain, ShopifyCustomerDetails.Yes));
+
+    public Task<ShopifyShopItemPage> ListShopItemsAsync(string shopDomain, string accessToken, string? cursor, CancellationToken cancellationToken)
+    {
+        if (accessToken != ValidToken)
+        {
+            throw new ShopifyApiException("Shopify did not accept the access token.");
+        }
+
+        const int size = 2;
+        var items = _items.GetValueOrDefault(shopDomain, []);
+        var at = cursor is null ? 0 : int.Parse(cursor, System.Globalization.CultureInfo.InvariantCulture);
+        return Task.FromResult(new ShopifyShopItemPage(
+            [.. items.Skip(at).Take(size)],
+            at + size < items.Count ? (at + size).ToString(System.Globalization.CultureInfo.InvariantCulture) : null));
     }
 
     public Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken) =>

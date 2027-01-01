@@ -202,7 +202,7 @@ public static class GstSettingsEndpoints
     {
         await using var load = new NpgsqlCommand($"""
             select o.gst_type, o.tax_id, o.legal_name, o.name, o.logo_url, o.contact_phone, o.fssai, o.default_tax_rate_percent, o.bill_shop_orders,
-                   exists (select 1 from public.integration_connections c where c.organization_id = o.id and c.provider in ('shopify', 'woocommerce')),
+                   exists (select 1 from public.integration_connections c where c.organization_id = o.id and c.provider in ('shopify', 'woocommerce') and c.disconnected_at is null),
                    coalesce(r.prefix, o.order_code), y.starts, coalesce(r.last_value, 0) + 1, coalesce(r.last_given, 0) + 1,
                    private.bill_number(coalesce(r.prefix, o.order_code), 'bill', y.starts, coalesce(r.last_value, 0) + 1), y.today,
                    (select count(*)::int from public.product_groups g
