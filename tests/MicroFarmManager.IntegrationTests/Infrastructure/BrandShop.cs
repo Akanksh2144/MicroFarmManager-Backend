@@ -109,7 +109,36 @@ public static class BrandShop
             HttpStatusCode.OK);
     }
 
-    /// <summary>Someone the brand invited, who may do only this.</summary>
+    private const string Team = "/api/v1/organization/team";
+
+    public static async Task<Guid> RoleIdAsync(this TestFarm brand, string name) =>
+        (await brand.Client.GetExpectingOkAsync("/api/v1/organization/roles")).EnumerateArray().Single(r => r.Text("name") == name).Id();
+
+    /// <summary>Someone the brand added, and the code in their link.</summary>
+    public static async Task<(Guid Id, string Code)> InviteAsync(this TestFarm brand, string name, params Guid[] roleIds)
+    {
+        var added = await brand.Client.PostExpectingAsync(Team, new { name, roleIds }, HttpStatusCode.Created);
+        return (added.GetProperty("person").Id(), added.GetProperty("link").Text("code")!);
+    }
+
+    /// <summary>Someone new opens the link, makes a login and joins.</summary>
+    public static async Task<HttpClient> JoinByLinkAsync(this ApiFactory factory, TestFarm brand, string code)
+    {
+        var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
+        using var preTenant = factory.CreateClient(TestTokens.Issue(userId, email));
+        var joined = await preTenant.PostExpectingAsync("/api/v1/team-invites/join", new { code }, HttpStatusCode.OK);
+        return factory.CreateClient(TestTokens.Issue(userId, email, brand.OrganizationId, joined.GetProperty("membershipId").GetGuid()));
+    }
+
+    /// <summary>Someone who joined the brand and has this role.</summary>
+    public static async Task<(HttpClient Client, Guid MembershipId)> PersonAsync(this ApiFactory factory, TestFarm brand, string role, string name = "Ravi")
+    {
+        var (id, code) = await brand.InviteAsync(name, await brand.RoleIdAsync(role));
+        return (await factory.JoinByLinkAsync(brand, code), id);
+    }
+
+    /// <summary>Someone in the team who may do only this.</summary>
     public static Task<HttpClient> MemberAsync(this ApiFactory factory, TestFarm brand, string area, string level, string name = "Ravi") =>
         factory.MemberAsync(brand, new Dictionary<string, string> { [area] = level }, name);
 
@@ -117,6 +146,21 @@ public static class BrandShop
         this ApiFactory factory, TestFarm brand, Dictionary<string, string> areas, string name = "Ravi", Guid[]? facilityIds = null)
     {
         var email = $"member-{Guid.NewGuid().ToString("N")[..12]}@integration.test";
+        if (!await IntegrationDatabase.ScalarAsync<bool>(
+            "select 'farm' in (select private.organization_module_codes(@id))", brand.OrganizationId))
+        {
+            var (id, code) = await brand.InviteAsync(name, await OwnRoleAsync(brand, areas));
+            foreach (var place in facilityIds ?? [])
+            {
+                await IntegrationDatabase.ExecuteAsync("""
+                    with person as (update public.organization_memberships set all_facilities_access = false where id = @id returning id, organization_id)
+                    insert into public.facility_access (organization_id, membership_id, facility_id) select organization_id, id, @place from person
+                    """, ("id", id), ("place", place));
+            }
+
+            return await factory.JoinByLinkAsync(brand, code);
+        }
+
         var invite = await brand.Client.PostExpectingAsync("/api/v1/organization/members", new
         {
             email,
@@ -134,6 +178,11 @@ public static class BrandShop
 
         return factory.CreateClient(TestTokens.Issue(userId, email, brand.OrganizationId, invite.Id()));
     }
+
+    /// <summary>A role of the brand's own with just these areas.</summary>
+    private static async Task<Guid> OwnRoleAsync(TestFarm brand, Dictionary<string, string> areas) =>
+        (await brand.Client.PostExpectingAsync(
+            "/api/v1/organization/roles", new { name = $"Only {Guid.NewGuid().ToString("N")[..8]}", areas }, HttpStatusCode.Created)).Id();
 
     public static Task<string> OrderStatusAsync(Guid orderId) =>
         IntegrationDatabase.ScalarAsync<string>("select status::text from public.sales_orders where id = @id", orderId);

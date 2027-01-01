@@ -429,6 +429,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["customer-groups"] = group.Id(),
             ["members"] = farm.MembershipId,
             ["memberships"] = farm.MembershipId,
+            ["team"] = farm.MembershipId,
             ["users"] = farm.UserId,
             ["organizations"] = farm.OrganizationId,
             ["banners"] = bannerId,

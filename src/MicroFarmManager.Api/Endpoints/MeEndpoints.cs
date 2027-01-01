@@ -57,6 +57,8 @@ public static class MeEndpoints
         and u.id = @user_id
         and u.email_confirmed_at is not null
         and lower(u.email) = m.invited_email
+        -- Brands' people join with a private link, never by having the right email.
+        and 'farm' in (select private.organization_module_codes(m.organization_id))
         """;
 
     private static async Task<IResult> ListInvitationsAsync(
@@ -186,6 +188,7 @@ public static class MeEndpoints
         await using var batch = dataSource.CreateBatch();
         batch.BatchCommands.Add(UserCommand(MembershipsSql, userId));
         batch.BatchCommands.Add(UserCommand(ActiveSelectionSql, userId));
+        batch.BatchCommands.Add(UserCommand(SeenSql, userId));
 
         var memberships = new List<MembershipSummary>();
         Guid? activeOrganizationId = null;
@@ -222,7 +225,8 @@ public static class MeEndpoints
             permissions,
             modules,
             RequiresOnboarding: !memberships.Any(m => m.Status == "active"),
-            TokenRefreshRequired: effectiveOrganizationId is not null && tokenFarmId != effectiveOrganizationId));
+            // Someone paused has no brand to be let in to, so a new token would say the same as this one.
+            TokenRefreshRequired: activeMembership is not null && tokenFarmId != activeMembership.OrganizationId));
     }
 
     private static NpgsqlBatchCommand UserCommand(string sql, Guid userId)
@@ -247,13 +251,23 @@ public static class MeEndpoints
                     filter (where r.code is not null),
                 '[]'::jsonb
             ) as role_codes,
-            o.logo_url
+            o.logo_url,
+            case when m.status = 'suspended' then coalesce(
+                (select h.actor_name from public.team_history h
+                 where h.membership_id = m.id and h.organization_id = m.organization_id and h.kind = 'person_paused'
+                 order by h.id desc limit 1),
+                (select coalesce(nullif(btrim(owner.display_name), ''), split_part(owner.invited_email, '@', 1))
+                 from public.organization_memberships owner
+                 join public.membership_roles owner_role on owner_role.membership_id = owner.id
+                 join public.roles named on named.id = owner_role.role_id and named.code = 'owner'
+                 where owner.organization_id = m.organization_id and owner.status = 'active'
+                 order by owner.created_at limit 1)) end as ask_name
         from public.organization_memberships m
         join public.organizations o on o.id = m.organization_id
         left join public.membership_roles mr
           on mr.membership_id = m.id and mr.organization_id = m.organization_id
         left join public.roles r on r.id = mr.role_id and r.is_active
-        where m.user_id = @user_id
+        where m.user_id = @user_id and m.status <> 'deactivated'
         group by m.id, o.name, o.slug, o.logo_url
         order by m.created_at, m.id;
         """;
@@ -287,6 +301,22 @@ public static class MeEndpoints
         left join active a on true;
         """;
 
+    // When someone last used the panel or an app, for their brand's team page. Every ten minutes
+    // is close enough, and keeps this to one write for each visit.
+    private const string SeenSql = """
+        update public.organization_memberships m
+        set last_seen_at = now()
+        where m.id = (
+                select active.id
+                from public.organization_memberships active
+                left join public.user_active_organizations chosen
+                  on chosen.user_id = @user_id and chosen.membership_id = active.id
+                where active.user_id = @user_id and active.status = 'active'
+                order by (chosen.user_id is not null) desc, active.created_at, active.id
+                limit 1)
+          and (m.last_seen_at is null or m.last_seen_at < now() - interval '10 minutes');
+        """;
+
     private static MembershipSummary ReadMembership(NpgsqlDataReader reader) => new(
         reader.GetGuid(0),
         reader.GetGuid(1),
@@ -297,7 +327,8 @@ public static class MeEndpoints
         reader.GetString(6),
         reader.GetString(7),
         JsonSerializer.Deserialize<string[]>(reader.GetFieldValue<string>(8)) ?? [],
-        reader.IsDBNull(9) ? null : reader.GetString(9));
+        reader.IsDBNull(9) ? null : reader.GetString(9),
+        reader.IsDBNull(10) ? null : reader.GetString(10));
 
     private static async Task<IResult> SetActiveOrganizationAsync(
         SetActiveOrganizationRequest request,
@@ -390,6 +421,7 @@ public static class MeEndpoints
     }
 }
 
+/// <param name="AskName">For someone paused: who to ask to bring them back.</param>
 public sealed record MembershipSummary(
     Guid MembershipId,
     Guid OrganizationId,
@@ -400,7 +432,8 @@ public sealed record MembershipSummary(
     string OrganizationName,
     string OrganizationSlug,
     IReadOnlyList<string> Roles,
-    string? LogoUrl);
+    string? LogoUrl,
+    string? AskName);
 
 public sealed record SessionResponse(
     Guid UserId,

@@ -54,6 +54,9 @@ public static class AccessLevels
     public static bool IsValid(string? level) => level is Off or View or Edit;
 }
 
+/// <param name="Level">"view" for seeing, "edit" for changing.</param>
+public sealed record AreaLevel(string Area, string Level);
+
 /// <summary>
 /// What a team member can see and do, and who may change it. Owners hold every
 /// permission through the owner role. Everyone else holds either the codes of
@@ -236,6 +239,22 @@ public static class MemberAccess
 
         return null;
     }
+
+    /// <summary>
+    /// What some permissions mean in the words people see: which areas, and whether it's seeing or
+    /// changing. A code only needed for looking, such as orders:view, never counts as changing.
+    /// </summary>
+    public static AreaLevel[] Describe(IReadOnlyCollection<string> codes) =>
+    [
+        .. Areas
+            .Select(area => new AreaLevel(area.Code,
+                area.Edit.Any(code => !LookingCodes.Contains(code) && codes.Contains(code)) ? AccessLevels.Edit
+                : area.View.Any(codes.Contains) ? AccessLevels.View
+                : AccessLevels.Off))
+            .Where(area => area.Level != AccessLevels.Off),
+    ];
+
+    private static readonly HashSet<string> LookingCodes = Areas.SelectMany(area => area.View).ToHashSet(StringComparer.Ordinal);
 
     /// <summary>
     /// Per-member access: owners always keep full access, nobody changes their
