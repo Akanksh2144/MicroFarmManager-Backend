@@ -458,7 +458,7 @@ public sealed record CreateCustomerRequest
     public string? Notes { get; init; }
     public List<int>? PreferredDeliveryDays { get; init; }
 
-    /// <summary>They agreed to offers on WhatsApp, and how: shop, phone, whatsapp or form. Null when nobody asked them.</summary>
+    /// <summary>They agreed to offers on WhatsApp, and how: shop, phone, whatsapp, form, or unsaid when nobody said how. Null when nobody asked them.</summary>
     public string? OffersAgreed { get; init; }
 }
 
