@@ -54,4 +54,24 @@ public sealed class RateLimitingTests(ApiFactory factory)
 
         Assert.Contains(HttpStatusCode.TooManyRequests, more);
     }
+
+    [IntegrationFact]
+    public async Task CustomersOpeningBillsDontUseUpOneAnonymousCallersBudget()
+    {
+        await using var limited = factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseSetting("RateLimiting:AnonymousPerMinute", "2");
+            builder.UseSetting("RateLimiting:BillsPerMinute", "5");
+        });
+        using var site = limited.CreateClient();
+        var answers = new List<HttpStatusCode>();
+        for (var i = 0; i < 9; i++)
+        {
+            using var response = await site.GetAsync($"/api/v1/bills/{new string('A', 22)}");
+            answers.Add(response.StatusCode);
+        }
+
+        Assert.All(answers.Take(5), answer => Assert.Equal(HttpStatusCode.NotFound, answer));
+        Assert.Contains(HttpStatusCode.TooManyRequests, answers);
+    }
 }
