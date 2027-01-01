@@ -106,7 +106,7 @@ public static class MemberAccess
         new(RefundsArea, "Refund orders", "Give customers their money back",
             [],
             ["orders:view", "orders:refund"]),
-        new(BillsArea, "Cancel bills", "Cancel a bill and make a new one",
+        new(BillsArea, "Cancel bills", "Cancel a bill, make a new one, and download a month's bills",
             [],
             ["orders:view", "bills:manage"]),
         new(DownloadsArea, "Download customers", "Save the customer list as a file",
