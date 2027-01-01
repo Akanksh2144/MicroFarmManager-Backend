@@ -373,6 +373,7 @@ app.MapPosSetupEndpoints();
 app.MapGstSettingsEndpoints();
 app.MapPosEndpoints();
 app.MapPosDayEndpoints();
+app.MapPosReturnEndpoints();
 app.MapBillEndpoints();
 
 app.Run();
