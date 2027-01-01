@@ -117,13 +117,23 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             razorpayPaymentId = paid.Id,
             razorpaySignature = Sign(razorpayOrderId, paid.Id, FakeRazorpayClient.ValidSecret),
         };
+        // A bad signature for a payment Razorpay does not list on the order is refused.
         await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = "pay_unknown",
+            razorpaySignature = Sign(razorpayOrderId, "pay_unknown", "not-the-secret"),
+        }, HttpStatusCode.BadRequest);
+        Assert.Equal(0L, await IntegrationDatabase.ScalarAsync<long>(
+            "select count(*) from public.payments where sales_order_id = @id", orderId));
+
+        // Razorpay lists this one and says the order is paid, so the bad signature does not hide it.
+        var settled = await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
         {
             razorpayOrderId,
             razorpayPaymentId = paid.Id,
             razorpaySignature = Sign(razorpayOrderId, paid.Id, "not-the-secret"),
-        }, HttpStatusCode.BadRequest);
-        var settled = await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", verify, HttpStatusCode.OK);
+        }, HttpStatusCode.OK);
         Assert.Equal("paid", settled.Text("paymentStatus"));
         Assert.Equal("confirmed", settled.Text("status"));
         var open = await shop.Farm.Client.GetExpectingOkAsync("/api/v1/orders?view=open");
@@ -612,6 +622,12 @@ public sealed class AppCheckoutTests(ApiFactory factory)
             razorpayOrderId,
             razorpayPaymentId = shortPay.Id,
             razorpaySignature = Sign(razorpayOrderId, shortPay.Id, FakeRazorpayClient.ValidSecret),
+        }, HttpStatusCode.Conflict);
+        await client.PostExpectingAsync($"/api/v1/app/orders/{orderId}/payment/verify", new
+        {
+            razorpayOrderId,
+            razorpayPaymentId = shortPay.Id,
+            razorpaySignature = Sign(razorpayOrderId, shortPay.Id, "not-the-secret"),
         }, HttpStatusCode.Conflict);
         Assert.Equal("draft", await IntegrationDatabase.ScalarAsync<string>(
             "select status::text from public.sales_orders where id = @id", orderId));
