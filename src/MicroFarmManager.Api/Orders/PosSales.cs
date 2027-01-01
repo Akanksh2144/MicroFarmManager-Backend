@@ -224,7 +224,9 @@ internal static partial class PosSales
         if (request.Payments is not { Count: <= MaxPayments } || request.Payments.Any(p =>
                 !Methods.Contains(p.Method) || !IsMoney(p.Amount) || p.Amount <= 0
                 || (p.CashGiven is not null && (p.Method != "cash" || !IsMoney(p.CashGiven) || p.CashGiven < p.Amount))
-                || p.Reference is { Length: > OrderPayments.MaxReference }))
+                || p.Reference is { Length: > OrderPayments.MaxReference }
+                || (p.QrId is not null && p.Method != "upi"))
+            || request.Payments.Where(p => p.QrId is not null).GroupBy(p => p.QrId).Any(g => g.Count() > 1))
         {
             return EndpointHelpers.Invalid(nameof(request.Payments), "Each payment is cash, upi or card, with an amount above zero.");
         }
@@ -348,7 +350,39 @@ internal static partial class PosSales
             return (PosProblems.Conflict("customer_gone", "That customer isn't there", "Find them again by their phone number."), null);
         }
 
-        return await SaveAsync(conn, tx, shop, request, number, totals, lines, seller, customer, null, cancellationToken);
+        // Last, because it takes the money off its QR. Anything that's refused after this undoes that too.
+        var (qrs, unpaid) = await TakeQrsAsync(conn, tx, shop, request, cancellationToken);
+        if (unpaid.Count > 0)
+        {
+            return (PosProblems.Conflict(
+                "upi_not_paid",
+                "The UPI payment isn't there",
+                $"Razorpay hasn't got {EndpointHelpers.MoneyText(unpaid[0].Amount!.Value, shop.Currency)}. Check the customer's phone.",
+                ("qrId", unpaid[0].QrId)), null);
+        }
+
+        return await SaveAsync(conn, tx, shop, request, number, totals, lines, seller, customer, null, qrs, cancellationToken);
+    }
+
+    /// <summary>The money on the Razorpay QRs this sale says it was paid with, and the payments that Razorpay knows nothing of.</summary>
+    private static async Task<(IReadOnlyDictionary<Guid, PosUpiQr> Qrs, IReadOnlyList<PosSalePayment> Unpaid)> TakeQrsAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, PosShop shop, PosSaleRequest request, CancellationToken cancellationToken)
+    {
+        var taken = new Dictionary<Guid, PosUpiQr>();
+        var unpaid = new List<PosSalePayment>();
+        foreach (var payment in request.Payments!.Where(p => p.QrId is not null))
+        {
+            if (await PosUpiQrs.TakeAsync(conn, tx, shop.OrganizationId, payment.QrId!.Value, request.Id, payment.Amount!.Value, cancellationToken) is { } qr)
+            {
+                taken[qr.Id] = qr;
+            }
+            else
+            {
+                unpaid.Add(payment);
+            }
+        }
+
+        return (taken, unpaid);
     }
 
     /// <summary>
@@ -419,8 +453,13 @@ internal static partial class PosSales
             ?? await PosCustomers.ForSaleAsync(
                 conn, tx, shop, WhatsAppNumbers.Normalize(request.Customer?.Phone) is null ? null : request.Customer! with { Id = null }, cancellationToken);
 
+        // Staff saw the customer pay. When Razorpay doesn't know of it, the sale is still saved, and the owner can look for the money.
+        var (qrs, unpaid) = await TakeQrsAsync(conn, tx, shop, request, cancellationToken);
+        notes.AddRange(unpaid.Select(p => new PosOfflineNote(PosOfflineNote.Upi, Amount: p.Amount)));
+
         var saved = await SaveAsync(
-            conn, tx, shop, request, new PosBillNumber(shop.BillPrefix, shop.BillYear, next), totals, lines, seller, customer!.Value, soldAt, cancellationToken);
+            conn, tx, shop, request, new PosBillNumber(shop.BillPrefix, shop.BillYear, next), totals, lines, seller, customer!.Value, soldAt, qrs,
+            cancellationToken);
 
         await using var mark = EndpointHelpers.Sql(conn, tx, """
             insert into public.pos_offline_sales (sales_order_id, organization_id, device_id, sold_at, notes)
@@ -441,6 +480,7 @@ internal static partial class PosSales
 
     /// <summary>The order, its bill and its payments.</summary>
     /// <param name="soldAt">When it was sold without internet. Null for now.</param>
+    /// <param name="qrs">The Razorpay QRs that paid for it. Their money is this sale's already.</param>
     private static async Task<(IResult Answer, Guid? NewAt)> SaveAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
@@ -452,17 +492,25 @@ internal static partial class PosSales
         PosPerson seller,
         (Guid Id, string Name, string? Phone) customer,
         DateTimeOffset? soldAt,
+        IReadOnlyDictionary<Guid, PosUpiQr> qrs,
         CancellationToken cancellationToken)
     {
         await SaveOrderAsync(conn, tx, shop, request, number, totals, seller, customer, soldAt, cancellationToken);
         await SaveBillAsync(conn, tx, shop, request, number, totals, lines, customer, cancellationToken);
         foreach (var payment in request.Payments!)
         {
+            var qr = payment.QrId is { } id ? qrs.GetValueOrDefault(id) : null;
             await OrderPayments.SavePaymentAsync(
                 conn, tx, shop.OrganizationId, request.Id, payment.Method!, payment.Amount!.Value,
-                EndpointHelpers.TrimOrNull(payment.Reference) is { } reference ? $"Ref {reference}" : null,
-                userId: null, payment.CashGiven, cancellationToken, soldAt);
+                qr is not null ? (qr.GatewayLive ? "Paid at the counter with Razorpay" : "Test payment at the counter with Razorpay")
+                : EndpointHelpers.TrimOrNull(payment.Reference) is { } reference ? $"Ref {reference}"
+                : null,
+                userId: null, payment.CashGiven, cancellationToken, soldAt, qr);
         }
+
+        await PosUpiQrs.FinishSaleAsync(
+            conn, tx, shop.OrganizationId, request.Id,
+            [.. request.Payments!.Select(p => p.QrId).OfType<Guid>().Where(id => !qrs.ContainsKey(id))], cancellationToken);
 
         await OrderPayments.RefreshStatusAsync(conn, tx, shop.OrganizationId, request.Id, cancellationToken);
         if (request.Customer?.WantsOffers == true)
@@ -934,8 +982,9 @@ public sealed record PosOfflineSale(Guid StaffId, DateTimeOffset SoldAt);
 /// price (<paramref name="Item"/> cost <paramref name="Now"/> by the time it was saved, and the customer paid
 /// <paramref name="Paid"/>), tax (its GST was <paramref name="Paid"/> percent, as on the bill, and was <paramref name="Now"/> by
 /// then), gone (it wasn't for sale any more), discount (<paramref name="Amount"/> off is over the limit and no manager
-/// agreed), bill_number (the device had given out <paramref name="Was"/>) or date (the device said it was sold at
-/// <paramref name="Was"/>, which is long ago or still to come).
+/// agreed), bill_number (the device had given out <paramref name="Was"/>), date (the device said it was sold at
+/// <paramref name="Was"/>, which is long ago or still to come) or upi (staff said the customer paid <paramref name="Amount"/>
+/// on a Razorpay QR, and Razorpay didn't have it when the sale was saved).
 /// </param>
 public sealed record PosOfflineNote(
     string Kind,
@@ -951,6 +1000,7 @@ public sealed record PosOfflineNote(
     public const string Discount = "discount";
     public const string BillNumber = "bill_number";
     public const string Date = "date";
+    public const string Upi = "upi";
 }
 
 /// <param name="ProductId">Null for an item that isn't in the list, which then needs a name and a price.</param>
@@ -968,7 +1018,9 @@ public sealed record PosSaleCustomer(Guid? Id = null, string? Phone = null, stri
 
 /// <param name="Method">cash, upi or card.</param>
 /// <param name="CashGiven">What they handed over, when there's change.</param>
-public sealed record PosSalePayment(string? Method, decimal? Amount, decimal? CashGiven = null, string? Reference = null);
+/// <param name="QrId">The Razorpay QR it was paid with. Refused with <c>upi_not_paid</c> when Razorpay hasn't got the money.</param>
+public sealed record PosSalePayment(
+    string? Method, decimal? Amount, decimal? CashGiven = null, string? Reference = null, Guid? QrId = null);
 
 /// <param name="BillCode">The part of the bill's web address that can't be guessed, for the QR and WhatsApp.</param>
 /// <param name="BillType">tax_invoice, bill_of_supply, invoice_cum_bill_of_supply or receipt.</param>

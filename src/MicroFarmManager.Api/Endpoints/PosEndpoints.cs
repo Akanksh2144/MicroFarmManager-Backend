@@ -24,7 +24,8 @@ internal static class PosPairing
 /// <summary>
 /// What a POS device can do, and all it can do: show who can sell, check a PIN, list what's for sale, find a customer by
 /// their whole phone number, and sell. The sale itself is in <see cref="PosSales"/>, the shop's day is in
-/// <see cref="PosDayEndpoints"/>, and what customers bring back is in <see cref="PosReturnEndpoints"/>.
+/// <see cref="PosDayEndpoints"/>, what customers bring back is in <see cref="PosReturnEndpoints"/>, and the Razorpay QR is in
+/// <see cref="PosUpiQrEndpoints"/>.
 /// </summary>
 public static class PosEndpoints
 {
@@ -135,7 +136,8 @@ public static class PosEndpoints
             DateTimeOffset.UtcNow,
             shop.CounterId,
             day,
-            lastClose));
+            lastClose,
+            shop.UsesRazorpayQr ? PosUpiBy.Razorpay : PosUpiBy.Own));
     }
 
     private static async Task<IResult> UnlockAsync(
@@ -330,11 +332,29 @@ public static class PosEndpoints
         [FromServices] ITenantContext tenant,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] IRealtimeEventService realtime,
+        [FromServices] PosUpiQrs qrs,
         CancellationToken cancellationToken)
     {
         if (PosSales.Check(request) is { } bad)
         {
             return bad;
+        }
+
+        // Staff can finish a sale when there's no internet to see that a QR is paid. Razorpay is asked now, before it's saved.
+        foreach (var qrId in request.Payments!.Select(p => p.QrId).OfType<Guid>())
+        {
+            try
+            {
+                await qrs.CheckAsync(tenant.FarmId.Value, qrId, cancellationToken, forSale: true);
+            }
+            catch (RazorpayApiException exception) when (!GatewayRefunds.IsRefusal(exception))
+            {
+                return PosUpiQrEndpoints.NoAnswer();
+            }
+            catch (RazorpayApiException)
+            {
+                // The brand changed its account since, so Razorpay knows nothing of it. The sale is saved or refused without it.
+            }
         }
 
         var (deviceId, counterId) = PosDevices.Of(user);
@@ -373,6 +393,7 @@ public sealed record PosPairingState(string State);
 /// <param name="Now">The server's time. A device whose clock is wrong still writes the right time on what it sells without internet.</param>
 /// <param name="Day">The day that's open at this counter. Null when nobody started one.</param>
 /// <param name="LastClose">What the last closed day left in the drawer. Null before the first.</param>
+/// <param name="UpiBy">own, or razorpay when each sale gets a QR that's marked paid by itself. That one needs internet.</param>
 public sealed record PosStartResponse(
     string Brand,
     string? LogoUrl,
@@ -392,7 +413,8 @@ public sealed record PosStartResponse(
     DateTimeOffset Now,
     Guid CounterId,
     PosOpenDay? Day,
-    PosLastClose? LastClose);
+    PosLastClose? LastClose,
+    string UpiBy);
 
 /// <param name="PinMark">Changes when their PIN does, so a device forgets what it kept about the old one. It says nothing about the PIN.</param>
 public sealed record PosStaffChoice(Guid Id, string Name, string Kind, string PinMark);

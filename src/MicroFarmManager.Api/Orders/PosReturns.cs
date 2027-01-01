@@ -22,7 +22,10 @@ internal static class PosReturns
     private const int MaxQuantity = 10_000;
     private const int NamesShown = 3;
 
-    private static readonly string[] Methods = ["cash", "upi", "card"];
+    /// <summary>Razorpay sends it back to where the customer paid from. The others are by hand.</summary>
+    public const string ByRazorpay = "razorpay";
+
+    private static readonly string[] Methods = ["cash", "upi", "card", ByRazorpay];
 
     /// <summary>
     /// What goes back for these items: what they cost, down to the whole rupee, as on the bill. When nothing is left on the
@@ -109,8 +112,9 @@ internal static class PosReturns
     }
 
     /// <summary>One sale, with what each item comes to. Null when it isn't a counter sale of this brand.</summary>
+    /// <param name="keyId">The brand's Razorpay key. Null when it isn't connected.</param>
     public static async Task<PosReturnBill?> LoadBillAsync(
-        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid saleId, CancellationToken cancellationToken)
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid saleId, string? keyId, CancellationToken cancellationToken)
     {
         await using var load = EndpointHelpers.Sql(conn, tx, """
             select upper(o.order_number), o.created_at, c.name, s.name,
@@ -136,7 +140,7 @@ internal static class PosReturns
                 reader.GetFieldValue<Guid[]>(4), reader.GetBoolean(5));
         }
 
-        var order = (await OrderEndpoints.LoadRefundableAsync(conn, tx, organizationId, saleId, null, cancellationToken))!;
+        var order = (await OrderEndpoints.LoadRefundableAsync(conn, tx, organizationId, saleId, keyId, cancellationToken))!;
         return new PosReturnBill(
             saleId,
             sale.Number,
@@ -161,7 +165,8 @@ internal static class PosReturns
                 Enumerable.Range(1, l.Line.Left).Select(quantity => RefundMath.Share(l.Line, quantity).Amount).ToList(),
                 IsCounted: sale.Counted.Contains(l.Line.Id),
                 IsPastBestBefore: l.BestBefore < order.Today)).ToList(),
-            sale.NeedsManager);
+            sale.NeedsManager,
+            order.Payments.Where(p => p.ByRazorpay && p.Left > 0m).Sum(p => p.Left));
     }
 
     /// <summary>What's wrong with the request itself, before anything is looked up.</summary>
@@ -201,6 +206,7 @@ internal static class PosReturns
         Guid deviceId,
         Guid counterId,
         int longestUnlockHours,
+        string? keyId,
         PosReturnRequest request,
         CancellationToken cancellationToken)
     {
@@ -240,7 +246,7 @@ internal static class PosReturns
         }
 
         if (await OrderEndpoints.HoldOrderAsync(conn, tx, organizationId, request.SaleId, cancellationToken) is not { } facilityId
-            || await LoadBillAsync(conn, tx, organizationId, request.SaleId, cancellationToken) is not { } bill)
+            || await LoadBillAsync(conn, tx, organizationId, request.SaleId, keyId, cancellationToken) is not { } bill)
         {
             return (EndpointHelpers.NotFound("That sale isn't there."), null);
         }
@@ -255,7 +261,7 @@ internal static class PosReturns
             return (Changed(), null);
         }
 
-        var order = (await OrderEndpoints.LoadRefundableAsync(conn, tx, organizationId, request.SaleId, null, cancellationToken))!;
+        var order = (await OrderEndpoints.LoadRefundableAsync(conn, tx, organizationId, request.SaleId, keyId, cancellationToken))!;
         var chosen = request.Lines!.ToDictionary(l => l.LineId, l => l.Quantity);
         var isCounted = bill.Lines.Where(l => l.IsCounted).Select(l => l.Id).ToHashSet();
         var (problem, refund) = OrderEndpoints.WorkOut(order, new RefundQuoteRequest
@@ -264,11 +270,16 @@ internal static class PosReturns
             Lines = [.. request.Lines!.Select(l => new RefundLineRequest(
                 l.LineId, l.Quantity, CameBack: true, PutInStock: l.CanSellAgain && isCounted.Contains(l.LineId)))],
             Amount = Amount(order.Money.Most, [.. order.Lines.Select(l => l.Line)], chosen),
-            ByHand = true,
+            ByHand = request.Method != ByRazorpay,
         });
         if (refund is null)
         {
             return (problem, null);
+        }
+
+        if (request.Method == ByRazorpay && refund.HasByHand)
+        {
+            return (PosProblems.Conflict("razorpay_cant", "Razorpay can't send it back", "Razorpay can't send all of this back. Pick another way."), null);
         }
 
         if (request.ExpectedAmount != refund.Split.Back)
@@ -291,7 +302,7 @@ internal static class PosReturns
         }
 
         await OrderEndpoints.SaveRefundAsync(
-            conn, tx, organizationId, request.SaleId, order, refund, request.Reason!, null, request.Method, cancellationToken,
+            conn, tx, organizationId, request.SaleId, order, refund, request.Reason!, null, request.Method == ByRazorpay ? null : request.Method, cancellationToken,
             new RefundAtCounter(request.Id, counterId, person.Id, approvedBy));
         return (null, facilityId);
     }
@@ -301,8 +312,10 @@ internal static class PosReturns
         NpgsqlConnection conn, Guid organizationId, Guid returnId, CancellationToken cancellationToken)
     {
         await using var load = new NpgsqlCommand("""
-            select r.id, r.sales_order_id, upper(o.order_number), r.amount, p.hand_method, r.created_at, s.name, a.name, btrim(o.currency),
-                   c.id, c.name, o.delivery_phone, c.account_number is not distinct from @walk_in, upper(n.credit_note_number), n.public_code, n.total_amount
+            select r.id, r.sales_order_id, upper(o.order_number), r.amount, p.way, r.created_at, s.name, a.name, btrim(o.currency),
+                   c.id, c.name, o.delivery_phone, c.account_number is not distinct from @walk_in, upper(n.credit_note_number), n.public_code, n.total_amount,
+                   exists (select 1 from public.order_refund_payments f
+                           where f.refund_id = r.id and f.organization_id = r.organization_id and f.status = 'failed' and f.replaced_by is null)
             from public.order_refunds r
             join public.sales_orders o on o.id = r.sales_order_id and o.organization_id = r.organization_id
             join public.customers c on c.id = o.customer_id and c.organization_id = o.organization_id
@@ -311,7 +324,7 @@ internal static class PosReturns
             left join public.credit_notes n on n.refund_id = r.id and n.organization_id = r.organization_id and n.status = 'issued'
                 and n.public_code is not null
             left join lateral (
-                select m.hand_method from public.order_refund_payments m
+                select case when m.method = 'razorpay' then m.method else m.hand_method end as way from public.order_refund_payments m
                 where m.refund_id = r.id and m.organization_id = r.organization_id limit 1
             ) p on true
             where r.id = @id and r.organization_id = @org_id
@@ -334,7 +347,8 @@ internal static class PosReturns
             Text(7),
             reader.GetString(8),
             reader.GetBoolean(12) ? null : new PosSoldTo(reader.GetGuid(9), reader.GetString(10).Trim(), Text(11)),
-            reader.IsDBNull(13) ? null : new CreditNoteMade(reader.GetString(13), reader.GetString(14), reader.GetDecimal(15)));
+            reader.IsDBNull(13) ? null : new CreditNoteMade(reader.GetString(13), reader.GetString(14), reader.GetDecimal(15)),
+            reader.GetBoolean(16));
     }
 
     /// <summary>The five digits at the end, or fewer. Null when what they typed has none there.</summary>
@@ -354,15 +368,18 @@ internal static class PosReturns
         return [PosBillNumber.YearOf(today), PosBillNumber.YearOf(today.AddYears(-1))];
     }
 
-    /// <summary>A counter sale is paid and gone. One that somebody changed since in the panel is for the panel.</summary>
+    /// <summary>
+    /// A counter sale is paid and gone. One that somebody changed since in the panel is for the panel, and so is one where
+    /// Razorpay couldn't send something back: the brand holds more than it's worth, and that isn't this return's money.
+    /// </summary>
     private static string? LockOf(OrderEndpoints.RefundableOrder order) =>
         order.Status == SalesOrderStatus.Cancelled ? PosReturned.Cancelled
-        : order.Locked is not null || order.IsUnsent || order.Money.Due > 0m ? PosReturned.InOrders
+        : order.Locked is not null || order.IsUnsent || order.Money.Due > 0m || order.Money.Extra > 0m ? PosReturned.InOrders
         : null;
 
     private static string Why(string locked) => locked == PosReturned.Cancelled
         ? "This sale was cancelled, so there's nothing to take back."
-        : "This sale was changed in the panel. The owner can give the money back there, in Orders.";
+        : "Something on this sale has to be finished in the panel. The owner can give the money back there, in Orders.";
 
     private static IResult Changed() => PosProblems.Conflict(
         "return_changed", "This bill changed", "Something on it was just given back or changed, so this return isn't saved. Look at it again.");
@@ -420,6 +437,7 @@ public sealed record PosSoldBill(
 /// <param name="Locked">cancelled, or orders when it has to be done in the panel. Null when it can come back here.</param>
 /// <param name="Paid">How they paid what's left, the most first.</param>
 /// <param name="NeedsManager">A seller needs a manager's PIN for it. The owner picks that in Settings.</param>
+/// <param name="ByRazorpay">How much of it Razorpay can send back to where it was paid from. 0 when it can't.</param>
 public sealed record PosReturnBill(
     Guid SaleId,
     string BillNumber,
@@ -433,7 +451,8 @@ public sealed record PosReturnBill(
     string? Locked,
     IReadOnlyList<PosPaidWith> Paid,
     IReadOnlyList<PosReturnLine> Lines,
-    bool NeedsManager);
+    bool NeedsManager,
+    decimal ByRazorpay);
 
 /// <param name="Method">cash, upi, card, or another way recorded in the panel.</param>
 public sealed record PosPaidWith(string Method, decimal Amount);
@@ -447,7 +466,7 @@ public sealed record PosReturnLine(
 
 /// <param name="Id">Made by the device. Sending the same one again gives the same return.</param>
 /// <param name="Reason">One of <see cref="RefundReasons"/>.</param>
-/// <param name="Method">How they give it back: cash, upi or card. Always by hand.</param>
+/// <param name="Method">How they give it back: cash, upi or card by hand, or razorpay, which sends it back by itself.</param>
 /// <param name="ExpectedAmount">The money the button named. When it's no longer that, nothing is given back.</param>
 public sealed record PosReturnRequest(
     Guid Id,
@@ -466,6 +485,7 @@ public sealed record PosReturnRequestLine(Guid LineId, int Quantity, bool CanSel
 /// <param name="ApprovedBy">The manager who agreed. Null when a manager made it.</param>
 /// <param name="Customer">Null for a walk-in customer.</param>
 /// <param name="CreditNote">Null when it couldn't be made yet. The order's page offers to make it.</param>
+/// <param name="Failed">Razorpay couldn't send the money back. It can be tried again on the order's page.</param>
 public sealed record PosReturnResponse(
     Guid Id,
     Guid SaleId,
@@ -477,4 +497,5 @@ public sealed record PosReturnResponse(
     string? ApprovedBy,
     string Currency,
     PosSoldTo? Customer,
-    CreditNoteMade? CreditNote);
+    CreditNoteMade? CreditNote,
+    bool Failed);

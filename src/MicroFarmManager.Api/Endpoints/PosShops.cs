@@ -57,6 +57,9 @@ internal sealed record PosShop
 
     public string? UpiId { get; init; }
 
+    /// <summary>The brand wants a Razorpay QR for each sale, and Razorpay is connected.</summary>
+    public required bool UsesRazorpayQr { get; init; }
+
     public string? Phone { get; init; }
 
     public required decimal DefaultTaxRate { get; init; }
@@ -90,7 +93,11 @@ internal sealed record PosShop
                    f.id, f.name, f.address_line1, f.address_line2, f.city, f.state_province, f.postal_code, btrim(f.country),
                    o.name, o.logo_url, btrim(o.currency), o.timezone, o.gst_type, o.tax_id, o.fssai, o.upi_id, o.contact_phone,
                    o.default_tax_rate_percent, coalesce(p.seller_discount_percent, 10), coalesce(p.lock_after_minutes, 5), y.today,
-                   (select count(*) from public.pos_staff w where w.organization_id = o.id and w.archived_at is null)::int, o.legal_name
+                   (select count(*) from public.pos_staff w where w.organization_id = o.id and w.archived_at is null)::int, o.legal_name,
+                   -- A UPI QR is in rupees.
+                   p.upi_by = 'razorpay' and btrim(o.currency) = 'INR' and exists (
+                       select 1 from public.integration_connections g
+                       where g.organization_id = o.id and g.provider = 'razorpay' and g.credential_type = 'razorpay_keys')
             from public.pos_counters c
             join public.organizations o on o.id = c.organization_id
             join public.facilities f on f.id = c.facility_id and f.organization_id = c.organization_id
@@ -145,6 +152,7 @@ internal sealed record PosShop
                 Today = reader.GetFieldValue<DateOnly>(26),
                 StaffCount = reader.GetInt32(27),
                 LegalName = Text(28),
+                UsesRazorpayQr = !reader.IsDBNull(29) && reader.GetBoolean(29),
             });
         }
 
@@ -299,6 +307,10 @@ internal static class PosProblems
 
     public static IResult Conflict(string code, string title, string detail, params (string Key, object? Value)[] more) =>
         Problem(StatusCodes.Status409Conflict, code, title, detail, more);
+
+    /// <summary>It can't be done right now. The POS can try the same thing again.</summary>
+    public static IResult NotNow(string code, string title, string detail) =>
+        Problem(StatusCodes.Status503ServiceUnavailable, code, title, detail, []);
 
     private static IResult Problem(int status, string code, string title, string detail, (string Key, object? Value)[] more)
     {

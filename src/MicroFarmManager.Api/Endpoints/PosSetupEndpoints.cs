@@ -1,3 +1,4 @@
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
@@ -77,6 +78,11 @@ public static class PosSetupEndpoints
             errors[nameof(request.GstType)] = [$"Pick one of: {string.Join(", ", GstTypes.All)}."];
         }
 
+        if (request.UpiBy is not null && !PosUpiBy.All.Contains(request.UpiBy))
+        {
+            errors[nameof(request.UpiBy)] = [$"Pick one of: {string.Join(", ", PosUpiBy.All)}."];
+        }
+
         return errors.Count > 0
             ? Results.ValidationProblem(errors)
             : await ChangeAsync(dataSource, tenant, caller, async (conn, tx, orgId) =>
@@ -91,12 +97,26 @@ public static class PosSetupEndpoints
                     }
                 }
 
+                if (request.UpiBy is not null)
+                {
+                    var (upiBy, razorpay) = await UpiByAsync(conn, tx, orgId, cancellationToken);
+                    if (upiBy != request.UpiBy && !await permissions.HasPermissionAsync(MoneySettings.Payments, cancellationToken))
+                    {
+                        return PermissionAuthorizationExtensions.PermissionDenied(MoneySettings.Payments);
+                    }
+
+                    if (upiBy != request.UpiBy && request.UpiBy == PosUpiBy.Razorpay && razorpay is null)
+                    {
+                        return EndpointHelpers.Invalid(nameof(request.UpiBy), "Connect Razorpay first.");
+                    }
+                }
+
                 await using var save = EndpointHelpers.Sql(conn, tx, """
-                    insert into public.pos_settings as p (organization_id, seller_discount_percent, lock_after_minutes, returns_need_manager)
-                    values (@org_id, @percent, @minutes, coalesce(@returns_need_manager, true))
+                    insert into public.pos_settings as p (organization_id, seller_discount_percent, lock_after_minutes, returns_need_manager, upi_by)
+                    values (@org_id, @percent, @minutes, coalesce(@returns_need_manager, true), coalesce(@upi_by, 'own'))
                     on conflict (organization_id) do update
                     set seller_discount_percent = excluded.seller_discount_percent, lock_after_minutes = excluded.lock_after_minutes,
-                        returns_need_manager = coalesce(@returns_need_manager, p.returns_need_manager);
+                        returns_need_manager = coalesce(@returns_need_manager, p.returns_need_manager), upi_by = coalesce(@upi_by, p.upi_by);
                     update public.organizations set gst_type = @gst_type
                     where id = @org_id and @gst_type is not null and gst_type is distinct from @gst_type;
                     """);
@@ -105,10 +125,28 @@ public static class PosSetupEndpoints
                     .AddTyped("percent", NpgsqlDbType.Numeric, request.SellerDiscountPercent)
                     .AddTyped("minutes", NpgsqlDbType.Smallint, (short)request.LockAfterMinutes!.Value)
                     .AddTyped("returns_need_manager", NpgsqlDbType.Boolean, request.ReturnsNeedManager)
+                    .AddTyped("upi_by", NpgsqlDbType.Text, request.UpiBy)
                     .AddTyped("gst_type", NpgsqlDbType.Text, request.GstType);
                 await save.ExecuteNonQueryAsync(cancellationToken);
                 return null;
             }, cancellationToken);
+    }
+
+    /// <summary>What the brand picked, and whether its Razorpay is live or test. Null when it has none, or doesn't sell in rupees.</summary>
+    private static async Task<(string UpiBy, string? Razorpay)> UpiByAsync(
+        NpgsqlConnection conn, NpgsqlTransaction? tx, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var find = new NpgsqlCommand("""
+            select coalesce(p.upi_by, 'own'), case when btrim(o.currency) = 'INR' then c.client_id end
+            from public.organizations o
+            left join public.pos_settings p on p.organization_id = o.id
+            left join public.integration_connections c on c.organization_id = o.id and c.provider = 'razorpay' and c.credential_type = 'razorpay_keys'
+            where o.id = @org_id
+            """, conn, tx);
+        find.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        await using var reader = await find.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return (reader.GetString(0), reader.IsDBNull(1) ? null : GatewayMode.IsLiveKeyId(reader.GetString(1)) ? "live" : "test");
     }
 
     private static async Task<IResult> AddCounterAsync(
@@ -500,6 +538,7 @@ public static class PosSetupEndpoints
         NpgsqlConnection conn, NpgsqlTransaction? tx, Guid orgId, CancellationToken cancellationToken)
     {
         var shops = await PosShop.LoadAsync(conn, tx, orgId, null, cancellationToken);
+        var (upiBy, razorpay) = await UpiByAsync(conn, tx, orgId, cancellationToken);
         await using var command = new NpgsqlCommand("""
             select coalesce(p.seller_discount_percent, 10), coalesce(p.lock_after_minutes, 5), o.gst_type, o.tax_id, o.fssai, o.upi_id,
                    coalesce(p.returns_need_manager, true)
@@ -572,7 +611,9 @@ public static class PosSetupEndpoints
                 s.CounterId, s.CounterName, s.Letter.ToUpperInvariant(), s.FacilityId, s.ShopName, s.NextBillNumber, devices.GetValueOrDefault(s.CounterId))).ToList(),
             staff,
             places,
-            missing);
+            missing,
+            razorpay is null ? PosUpiBy.Own : upiBy,
+            razorpay);
     }
 
     private static IResult? BadName(string? name, string whenBlank) =>
@@ -599,7 +640,9 @@ public static class PosSetupEndpoints
 /// <param name="LockAfterMinutes">Quiet minutes before the POS locks itself.</param>
 /// <param name="GstType">registered, composition or unregistered. Null leaves it as it is.</param>
 /// <param name="ReturnsNeedManager">Whether a seller's return needs a manager's PIN. Null leaves it as it is.</param>
-public sealed record PosSettingsRequest(decimal? SellerDiscountPercent, int? LockAfterMinutes, string? GstType, bool? ReturnsNeedManager = null);
+/// <param name="UpiBy">own or razorpay. Null leaves it as it is. Changing it takes <see cref="MoneySettings.Payments"/>.</param>
+public sealed record PosSettingsRequest(
+    decimal? SellerDiscountPercent, int? LockAfterMinutes, string? GstType, bool? ReturnsNeedManager = null, string? UpiBy = null);
 
 /// <param name="FacilityId">The shop it's in. Null is the brand's main one for a new counter, and no change for one that's there.</param>
 public sealed record PosCounterRequest(string? Name, Guid? FacilityId);
@@ -614,6 +657,8 @@ public sealed record PosStaffRequest(string? Name, string? Kind, string? Pin);
 
 /// <param name="Gstin">The brand's tax number, when it is a GST number. It's changed with the brand's other details.</param>
 /// <param name="Missing">What's needed before a counter can sell: gst_type, gstin, shop_address, staff or counter.</param>
+/// <param name="UpiBy">own, or razorpay when each sale gets a Razorpay QR that's marked paid by itself.</param>
+/// <param name="Razorpay">live or test, when it's connected. Null when it isn't, so only the brand's own QR can be picked.</param>
 public sealed record PosSettingsResponse(
     decimal SellerDiscountPercent,
     int LockAfterMinutes,
@@ -625,7 +670,9 @@ public sealed record PosSettingsResponse(
     IReadOnlyList<PosCounterResponse> Counters,
     IReadOnlyList<PosStaffResponse> Staff,
     IReadOnlyList<PosPlaceResponse> Shops,
-    IReadOnlyList<string> Missing);
+    IReadOnlyList<string> Missing,
+    string UpiBy,
+    string? Razorpay);
 
 /// <param name="NextBillNumber">Such as VFARA-2627-00012.</param>
 /// <param name="Device">Null when no device sells there yet.</param>

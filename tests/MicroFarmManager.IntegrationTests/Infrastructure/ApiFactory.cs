@@ -100,6 +100,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
             services.Remove(services.Single(descriptor =>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(RefundCheckWorker)));
+            services.Remove(services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(PosUpiQrWorker)));
 
             // Tests bring in the rows of a file themselves, so they can look at each step.
             services.Remove(services.Single(descriptor =>

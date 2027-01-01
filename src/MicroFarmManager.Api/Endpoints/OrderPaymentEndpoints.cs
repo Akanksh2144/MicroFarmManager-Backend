@@ -209,6 +209,7 @@ public static class OrderPayments
     /// <param name="userId">Null when someone without an account took it, at a POS counter.</param>
     /// <param name="cashGiven">What the customer handed over in cash, when there was change.</param>
     /// <param name="paidAt">When they paid, if that was before now. A POS without internet sends its sales later.</param>
+    /// <param name="qr">The Razorpay QR at a counter that it was paid with.</param>
     internal static async Task SavePaymentAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
@@ -220,18 +221,32 @@ public static class OrderPayments
         Guid? userId,
         decimal? cashGiven,
         CancellationToken cancellationToken,
-        DateTimeOffset? paidAt = null)
+        DateTimeOffset? paidAt = null,
+        PosUpiQr? qr = null)
     {
         await using var save = EndpointHelpers.Sql(conn, tx, """
-            with paid as (
+            with link as (
+                -- Money through Razorpay counts as paid by what it paid, as it does for links and checkouts.
+                insert into public.payment_links
+                    (organization_id, sales_order_id, connection_id, provider, kind, external_id, short_url, amount, amount_paid, currency,
+                     status, expires_at, paid_at, gateway_live)
+                select so.organization_id, so.id, (
+                           select c.id from public.integration_connections c
+                           where c.organization_id = so.organization_id and c.provider = @provider and c.credential_type = 'razorpay_keys'),
+                       @provider, 'pos_qr', @external_id, @image_url, @amount, @amount, upper(btrim(so.currency)), 'paid', @expires_at, @qr_paid_at, @live
+                from public.sales_orders so
+                where so.id = @order_id and so.organization_id = @org_id and @provider is not null
+            ), paid as (
                 insert into public.payments
                     (organization_id, customer_id, sales_order_id, payment_number, payment_method, status, currency, amount,
-                     amount_allocated, payment_date, reference_number, notes, updated_by_user_id, cash_given, created_at)
+                     amount_allocated, payment_date, reference_number, notes, updated_by_user_id, cash_given, created_at,
+                     gateway_provider, gateway_transaction_id, gateway_fee, gateway_live)
                 select so.organization_id, so.customer_id, so.id, @number, @type::public.payment_method_type, 'succeeded',
                        upper(btrim(so.currency)), @amount, 0, (coalesce(@paid_at, now()) at time zone coalesce(nullif(org.timezone, ''), 'UTC'))::date,
                        so.order_number, @notes, @user_id, @cash_given,
                        -- Not now(): two payments saved together keep the order they were taken in.
-                       coalesce(@paid_at, now()) + (clock_timestamp() - now())
+                       coalesce(@paid_at, now()) + (clock_timestamp() - now()),
+                       @provider, @transaction_id, coalesce(@fee, 0), @live
                 from public.sales_orders so
                 join public.organizations org on org.id = so.organization_id
                 where so.id = @order_id and so.organization_id = @org_id
@@ -243,7 +258,17 @@ public static class OrderPayments
                    'Payment for ' || upper(p.reference_number) || ' received (' || @method || ')', @user_id
             from paid p
             """);
-        save.Parameters.AddWithValue("number", $"manual-{Guid.NewGuid():N}"[..30]);
+        save.Parameters.AddWithValue("number", qr is null
+            ? $"manual-{Guid.NewGuid():N}"[..30]
+            : GatewayPayments.PaymentNumber(GatewayPayments.Razorpay, qr.PaymentId!));
+        save.Parameters.AddTyped("provider", NpgsqlDbType.Text, qr is null ? null : GatewayPayments.Razorpay);
+        save.Parameters.AddTyped("transaction_id", NpgsqlDbType.Text, qr?.PaymentId);
+        save.Parameters.AddTyped("external_id", NpgsqlDbType.Text, qr?.ExternalId);
+        save.Parameters.AddTyped("image_url", NpgsqlDbType.Text, qr?.ImageUrl);
+        save.Parameters.AddTyped("fee", NpgsqlDbType.Numeric, qr?.Fee);
+        save.Parameters.AddTyped("live", NpgsqlDbType.Boolean, qr?.GatewayLive);
+        save.Parameters.AddTyped("expires_at", NpgsqlDbType.TimestampTz, qr?.ExpiresAt.ToUniversalTime());
+        save.Parameters.AddTyped("qr_paid_at", NpgsqlDbType.TimestampTz, qr?.PaidAt?.ToUniversalTime());
         save.Parameters.AddWithValue("type", Methods[method]);
         save.Parameters.AddWithValue("method", method);
         save.Parameters.AddWithValue("amount", amount);

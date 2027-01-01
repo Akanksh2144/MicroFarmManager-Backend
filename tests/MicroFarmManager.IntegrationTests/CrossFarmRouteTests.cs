@@ -342,6 +342,13 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         var posCashId = await IntegrationDatabase.ScalarAsync<Guid>("""
             insert into public.pos_cash_entries (organization_id, day_id, staff_id, kind, amount, reason) values (@org_id, @day_id, @staff_id, 'in', 10, 'Change') returning id
             """, ("org_id", farm.OrganizationId), ("day_id", posDayId), ("staff_id", pos.GetProperty("staff")[0].Id()));
+        var posQrId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            with device as (
+                insert into public.pos_devices (organization_id, counter_id, token_hash) values (@org_id, @counter_id, encode(sha256(@counter_id::text::bytea), 'hex')) returning id
+            )
+            insert into public.pos_upi_qrs (id, organization_id, counter_id, device_id, sale_id, external_id, gateway_live, amount, content, expires_at)
+            select gen_random_uuid(), @org_id, @counter_id, id, gen_random_uuid(), 'qr_' || id, false, 10, 'upi://pay', now() + interval '20 minutes' from device returning id
+            """, ("org_id", farm.OrganizationId), ("counter_id", pos.GetProperty("counters")[0].Id()));
 
         // TeamRolesTests has two brands try each other's roles with a real change.
         var role = await farm.Client.PostExpectingAsync("/api/v1/organization/roles", new { name = "Evening shift", areas = new { orders = "view" } }, HttpStatusCode.Created);
@@ -437,6 +444,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["counters"] = pos.GetProperty("counters")[0].Id(),
             ["staff"] = pos.GetProperty("staff")[0].Id(),
             ["pos-days"] = posDayId,
+            ["upi-qrs"] = posQrId,
             ["days"] = posDayId,
             ["cash"] = posCashId,
             ["roles"] = role.Id(),
