@@ -1,44 +1,68 @@
 using MicroFarmManager.Api.Orders;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
-/// Resolve and apply a farm <c>storefront_coupons</c> code to a produce basket.
-/// Discount is on the product lines it works on; delivery fee is never discounted.
+/// Finds the one discount a basket gets: a farm's <c>storefront_coupons</c> code, or the best of its offers that
+/// start by themselves. It comes off the product lines it works on; the delivery fee is never discounted.
 /// </summary>
 internal static class StorefrontCouponPricing
 {
+    /// <param name="Code">Null on an offer that starts by itself.</param>
     internal sealed record CouponRow(
         Guid Id,
-        string Code,
-        int? Percent,
-        decimal? Amount,
+        string? Code,
         DateOnly? EndsOn,
         string Eligibility,
         decimal? MinAmount,
         string PaymentMethod,
-        decimal? MaxDiscount,
         int? MaxUses,
         int? MaxUsesPerUser,
-        CouponReach Reach);
+        string? Description,
+        CouponRule Rule);
 
-    /// <param name="Percent">What each item it works on gets off, when the coupon is a plain percent.</param>
-    internal sealed record AppliedCoupon(Guid CouponId, string Code, decimal DiscountAmount, int? Percent, CouponReach Reach);
+    /// <param name="Code">What they typed, or null for an offer that started by itself.</param>
+    /// <param name="Offer">What such an offer says. Exactly one of the two is filled.</param>
+    internal sealed record AppliedCoupon(Guid CouponId, string? Code, string? Offer, decimal DiscountAmount, CouponRule Rule);
 
-    /// <summary>
-    /// What <see cref="ReadReach"/> reads: how coupon <paramref name="coupon"/> uses its products, and every size of them.
-    /// </summary>
-    internal static string ReachSql(string coupon) => $"""
-        {coupon}.applies_to,
+    /// <summary>An offer this basket could still reach.</summary>
+    internal sealed record NextOffer(Guid Id, string Title, int BuyMore, int GetMore);
+
+    /// <param name="CodeNotUsed">Why a good code was left out: <see cref="BetterOffer"/>, or null.</param>
+    internal sealed record Found(IResult? Error, AppliedCoupon? Applied, string? CodeNotUsed = null, NextOffer? Next = null);
+
+    internal const string BetterOffer = "better_offer";
+
+    /// <summary>What <see cref="ReadRule"/> reads: what coupon <paramref name="coupon"/> takes off, and every size it's about.</summary>
+    internal static string RuleSql(string coupon) => $"""
+        {coupon}.percent, {coupon}.amount, {coupon}.max_discount, {coupon}.applies_to, {SizesSql(coupon, "storefront_coupon_products")},
+        {coupon}.buy_quantity, {coupon}.get_quantity, {coupon}.max_sets,
+        case when {coupon}.get_from = 'other' then {SizesSql(coupon, "storefront_coupon_get_products")} end
+        """;
+
+    private static string SizesSql(string coupon, string table) => $"""
         array(select size.id
-              from public.storefront_coupon_products chosen
+              from public.{table} chosen
               join public.products size on size.group_id = chosen.group_id and size.organization_id = chosen.organization_id
               where chosen.coupon_id = {coupon}.id and chosen.organization_id = {coupon}.organization_id)
         """;
 
-    internal static CouponReach ReadReach(NpgsqlDataReader reader, int at) =>
-        new(reader.GetString(at), reader.GetFieldValue<Guid[]>(at + 1));
+    internal static CouponRule ReadRule(NpgsqlDataReader reader, int at)
+    {
+        int? percent = reader.IsDBNull(at) ? null : reader.GetInt16(at);
+        var reach = new CouponReach(reader.GetString(at + 3), reader.GetFieldValue<Guid[]>(at + 4));
+        return reader.IsDBNull(at + 5)
+            ? new CouponRule(
+                percent, reader.IsDBNull(at + 1) ? null : reader.GetDecimal(at + 1), reader.IsDBNull(at + 2) ? null : reader.GetDecimal(at + 2), reach, null)
+            : new CouponRule(null, null, null, reach, new BuyGet(
+                reader.GetInt32(at + 5),
+                reader.GetInt32(at + 6),
+                percent!.Value,
+                reader.IsDBNull(at + 8) ? null : reader.GetFieldValue<Guid[]>(at + 8),
+                reader.IsDBNull(at + 7) ? null : reader.GetInt32(at + 7)));
+    }
 
     /// <summary>
     /// Whether redemption <c>r</c> counts as a use. A cancelled order gives its use back, whoever cancelled
@@ -71,98 +95,147 @@ internal static class StorefrontCouponPricing
         return code.Length is < 1 or > 20 ? null : code;
     }
 
-    internal static async Task<(IResult? Error, AppliedCoupon? Applied)> TryApplyAsync(
+    /// <summary>
+    /// Finds what comes off a basket. A code they typed has to work. Offers without one are tried on every basket,
+    /// and whichever is worth most is used. An order never gets two.
+    /// </summary>
+    internal static async Task<Found> FindAsync(
+        NpgsqlConnection conn,
+        Guid organizationId,
+        CouponRequest request,
+        IReadOnlyList<OrderItem> items,
+        CancellationToken cancellationToken)
+    {
+        var check = new Check(conn, organizationId, request, items, await TableExistsAsync(conn, null, cancellationToken));
+        AppliedCoupon? typed = null;
+        if (!string.IsNullOrWhiteSpace(request.Code))
+        {
+            var coupon = NormalizeCode(request.Code) is { } code
+                ? await LoadAsync(conn, organizationId, request, code, check.HasRedemptions, cancellationToken)
+                : null;
+            (var reason, typed) = coupon is null ? ("not_found", null) : await check.RunAsync(coupon, cancellationToken);
+            if (reason is not null)
+            {
+                return new Found(EndpointHelpers.Invalid("couponCode", reason), null);
+            }
+        }
+
+        AppliedCoupon? best = null;
+        NextOffer? next = null;
+        foreach (var offer in await LoadOffersAsync(conn, organizationId, request, items, cancellationToken))
+        {
+            // Most baskets have nothing to do with most offers, and those need no more looking up.
+            var missing = offer.Rule.Worth(items) > 0m ? null : offer.Rule.BuyGet!.Missing(items, offer.Rule.Reach);
+            if (missing is null ? offer.Rule.Worth(items) <= (best?.DiscountAmount ?? 0m) : (typed ?? best) is not null)
+            {
+                continue;
+            }
+
+            var (reason, applied) = await check.RunAsync(offer, cancellationToken);
+            if (applied is not null)
+            {
+                best = applied;
+            }
+            else if (reason == Quantity && missing is { } more && (next is null || more.BuyMore + more.GetMore < next.BuyMore + next.GetMore))
+            {
+                next = new NextOffer(offer.Id, offer.Rule.BuyGet!.Title, more.BuyMore, more.GetMore);
+            }
+        }
+
+        if (typed is null && best is null)
+        {
+            return new Found(null, null, Next: next);
+        }
+
+        return best is null || typed?.DiscountAmount >= best.DiscountAmount
+            ? new Found(null, typed)
+            : new Found(null, best, typed is null ? null : BetterOffer);
+    }
+
+    /// <summary>A buy X, get Y works on something in the basket, but there isn't enough of it.</summary>
+    private const string Quantity = "quantity";
+
+    /// <summary>Whether a coupon works for this shopper and basket, and why not.</summary>
+    private sealed class Check(
+        NpgsqlConnection conn, Guid organizationId, CouponRequest request, IReadOnlyList<OrderItem> items, bool hasRedemptions)
+    {
+        private bool? hasPaid;
+
+        public bool HasRedemptions => hasRedemptions;
+
+        public async Task<(string? Reason, AppliedCoupon? Applied)> RunAsync(CouponRow coupon, CancellationToken cancellationToken)
+        {
+            if (coupon.EndsOn is { } ends && ends < request.Today)
+            {
+                return ("expired", null);
+            }
+
+            if (items.Count > 0 && !items.Any(coupon.Rule.WorksOn))
+            {
+                return ("products", null);
+            }
+
+            // The smallest order is about the whole basket, not only what the discount comes off.
+            if (coupon.MinAmount is { } min && items.Sum(i => i.Amounts.Gross) < min)
+            {
+                return ("min_amount", null);
+            }
+
+            if (coupon.Eligibility != "all")
+            {
+                hasPaid ??= await HasPaidOrderAsync(conn, null, organizationId, request.UserId, cancellationToken);
+                if (hasPaid == (coupon.Eligibility == "new"))
+                {
+                    return ("eligibility", null);
+                }
+            }
+
+            if (request.PaymentMethod is not null
+                && coupon.PaymentMethod != "any"
+                && !string.Equals(coupon.PaymentMethod, request.PaymentMethod, StringComparison.Ordinal))
+            {
+                return ("payment_method", null);
+            }
+
+            if (hasRedemptions && await UsedUpAsync(
+                conn, null, organizationId, coupon.Id, request.UserId, coupon.MaxUses, coupon.MaxUsesPerUser, request.ReplacesUnpaid, cancellationToken) is { } usedUp)
+            {
+                return (usedUp, null);
+            }
+
+            if (items.Where(coupon.Rule.WorksOn).Sum(i => i.Amounts.Gross) <= 0m)
+            {
+                return ("min_amount", null);
+            }
+
+            var discount = coupon.Rule.Worth(items);
+            return discount > 0m
+                ? (null, new AppliedCoupon(coupon.Id, coupon.Code, coupon.Code is null ? coupon.Rule.BuyGet!.Title : null, discount, coupon.Rule))
+                : (coupon.Rule.BuyGet is null ? "not_found" : Quantity, null);
+        }
+    }
+
+    /// <summary>Which limit a coupon has reached, if any.</summary>
+    private static async Task<string?> UsedUpAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
         Guid organizationId,
-        string scope,
-        DateOnly today,
+        Guid couponId,
         Guid userId,
-        string? couponCode,
-        IReadOnlyList<OrderItem> items,
-        string? paymentMethod,
-        CancellationToken cancellationToken,
-        bool replacesUnpaid)
+        int? maxUses,
+        int? maxUsesPerUser,
+        bool replacesUnpaid,
+        CancellationToken cancellationToken)
     {
-        var normalized = NormalizeCode(couponCode);
-        if (normalized is null)
+        if (maxUses is { } all && await CountUsesAsync(conn, tx, organizationId, couponId, userId, replacesUnpaid, cancellationToken) >= all)
         {
-            if (!string.IsNullOrWhiteSpace(couponCode))
-            {
-                return (EndpointHelpers.Invalid("couponCode", "not_found"), null);
-            }
-
-            return (null, null);
+            return "max_uses";
         }
 
-        var hasRedemptions = await TableExistsAsync(conn, tx, cancellationToken);
-        var coupon = await LoadAsync(conn, tx, organizationId, scope, today, normalized, hasRedemptions, cancellationToken);
-        if (coupon is null)
-        {
-            return (EndpointHelpers.Invalid("couponCode", "not_found"), null);
-        }
-
-        if (coupon.EndsOn is { } ends && ends < today)
-        {
-            return (EndpointHelpers.Invalid("couponCode", "expired"), null);
-        }
-
-        var covered = items.Where(coupon.Reach.Covers).ToList();
-        if (covered.Count == 0 && items.Count > 0)
-        {
-            return (EndpointHelpers.Invalid("couponCode", "products"), null);
-        }
-
-        // The smallest order is about the whole basket, not only what the discount comes off.
-        if (coupon.MinAmount is { } min && items.Sum(i => i.Amounts.Gross) < min)
-        {
-            return (EndpointHelpers.Invalid("couponCode", "min_amount"), null);
-        }
-
-        if (await EligibilityErrorAsync(conn, tx, organizationId, userId, coupon.Eligibility, cancellationToken) is { } eligibility)
-        {
-            return (eligibility, null);
-        }
-
-        if (paymentMethod is not null
-            && coupon.PaymentMethod != "any"
-            && !string.Equals(coupon.PaymentMethod, paymentMethod, StringComparison.Ordinal))
-        {
-            return (EndpointHelpers.Invalid("couponCode", "payment_method"), null);
-        }
-
-        if (coupon.MaxUses is { } maxUses && hasRedemptions)
-        {
-            var used = await CountUsesAsync(conn, tx, organizationId, coupon.Id, userId, replacesUnpaid, cancellationToken);
-            if (used >= maxUses)
-            {
-                return (EndpointHelpers.Invalid("couponCode", "max_uses"), null);
-            }
-        }
-
-        if (coupon.MaxUsesPerUser is { } maxUsesPerUser && hasRedemptions)
-        {
-            var usedByUser = await CountUsesByUserAsync(
-                conn, tx, organizationId, coupon.Id, userId, replacesUnpaid, cancellationToken);
-            if (usedByUser >= maxUsesPerUser)
-            {
-                return (EndpointHelpers.Invalid("couponCode", "max_uses_per_user"), null);
-            }
-        }
-
-        var gross = covered.Sum(i => i.Amounts.Gross);
-        if (gross <= 0m)
-        {
-            return (EndpointHelpers.Invalid("couponCode", "min_amount"), null);
-        }
-
-        var discount = Worth(coupon.Percent, coupon.Amount, coupon.MaxDiscount, gross);
-        if (discount <= 0m)
-        {
-            return (EndpointHelpers.Invalid("couponCode", "not_found"), null);
-        }
-
-        return (null, new AppliedCoupon(coupon.Id, coupon.Code, discount, coupon.Percent, coupon.Reach));
+        return maxUsesPerUser is { } each
+            && await CountUsesByUserAsync(conn, tx, organizationId, couponId, userId, replacesUnpaid, cancellationToken) >= each
+                ? "max_uses_per_user"
+                : null;
     }
 
     /// <summary>What a coupon takes off items that add up to <paramref name="gross"/>.</summary>
@@ -211,17 +284,19 @@ internal static class StorefrontCouponPricing
             maxUsesPerUser = reader.IsDBNull(1) ? null : reader.GetInt32(1);
         }
 
-        if (maxUses is { } limit
-            && await CountUsesAsync(conn, tx, organizationId, applied.CouponId, userId, replacesUnpaid, cancellationToken) >= limit)
-        {
-            return EndpointHelpers.Invalid("couponCode", "max_uses");
-        }
-
-        return maxUsesPerUser is { } each
-            && await CountUsesByUserAsync(conn, tx, organizationId, applied.CouponId, userId, replacesUnpaid, cancellationToken) >= each
-                ? EndpointHelpers.Invalid("couponCode", "max_uses_per_user")
+        return await UsedUpAsync(
+            conn, tx, organizationId, applied.CouponId, userId, maxUses, maxUsesPerUser, replacesUnpaid, cancellationToken) is { } usedUp
+                ? applied.Code is null ? TotalChanged(null) : EndpointHelpers.Invalid("couponCode", usedUp)
                 : null;
     }
+
+    /// <summary>They never typed anything, so they only need to know that it costs something else now.</summary>
+    /// <param name="total">What it costs now. Null when that isn't known here, and the app asks again.</param>
+    internal static IResult TotalChanged(decimal? total) => Results.Problem(
+        title: "The total has changed",
+        detail: "An offer ended or a price changed. Check the new total.",
+        statusCode: StatusCodes.Status409Conflict,
+        extensions: new Dictionary<string, object?> { ["code"] = "total_changed", ["total"] = total });
 
     internal static async Task InsertRedemptionAsync(
         NpgsqlConnection conn,
@@ -239,20 +314,22 @@ internal static class StorefrontCouponPricing
 
         await using var insert = EndpointHelpers.Sql(conn, tx, """
             insert into public.storefront_coupon_redemptions (
-                organization_id, coupon_id, sales_order_id, consumer_user_id, code, discount_amount)
+                organization_id, coupon_id, sales_order_id, consumer_user_id, code, offer, discount_amount)
             values (
-                @org_id, @coupon_id, @order_id, @user_id, @code, @discount)
+                @org_id, @coupon_id, @order_id, @user_id, @code, @offer, @discount)
             """);
         insert.Parameters.AddWithValue("org_id", organizationId);
         insert.Parameters.AddWithValue("coupon_id", applied.CouponId);
         insert.Parameters.AddWithValue("order_id", salesOrderId);
         insert.Parameters.AddWithValue("user_id", userId);
-        insert.Parameters.AddWithValue("code", applied.Code);
+        insert.Parameters.AddTyped("code", NpgsqlDbType.Varchar, applied.Code);
+        insert.Parameters.AddTyped("offer", NpgsqlDbType.Text, applied.Offer);
         insert.Parameters.AddWithValue("discount", applied.DiscountAmount);
         await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal static async Task<string?> LoadCodeForOrderAsync(
+    /// <summary>What an order used: its code, or what the offer that started by itself said.</summary>
+    internal static async Task<(string? Code, string? Offer)> LoadForOrderAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
         Guid organizationId,
@@ -261,18 +338,20 @@ internal static class StorefrontCouponPricing
     {
         if (!await TableExistsAsync(conn, tx, cancellationToken))
         {
-            return null;
+            return (null, null);
         }
 
         await using var cmd = new NpgsqlCommand("""
-            select code
+            select code, offer
             from public.storefront_coupon_redemptions
             where organization_id = @org_id and sales_order_id = @order_id
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("order_id", salesOrderId);
-        var value = await cmd.ExecuteScalarAsync(cancellationToken);
-        return value is string code ? code : null;
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? (reader.IsDBNull(0) ? null : reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1))
+            : (null, null);
     }
 
     private static async Task<bool> TableExistsAsync(
@@ -283,7 +362,7 @@ internal static class StorefrontCouponPricing
         return await probe.ExecuteScalarAsync(cancellationToken) is true;
     }
 
-    /// <summary>The most codes a farm can have on or scheduled at once. Ended ones don't count.</summary>
+    /// <summary>The most codes and offers a farm can have on or scheduled at once. Ended ones don't count.</summary>
     internal const int MaxLive = 100;
 
     /// <summary>
@@ -292,15 +371,33 @@ internal static class StorefrontCouponPricing
     /// </summary>
     private const string StartedSql = "(c.starts_on is null or c.starts_on <= @today)";
 
+    /// <summary>A coupon aliased <c>c</c> that this app shows today.</summary>
+    private const string InThisAppSql = $"""
+        c.organization_id = @org_id
+              and case when @scope = 'shiso' then c.publish_shiso else c.publish_branded end
+              and {StartedSql}
+        """;
+
+    private static readonly string RowSql = $"""
+        select c.id, c.code, c.ends_on, c.customer_eligibility, c.min_amount, c.payment_method, c.max_uses, c.max_uses_per_user, c.description,
+               {RuleSql("c")}
+            from public.storefront_coupons c
+        """;
+
+    private static CouponRow ReadRow(NpgsqlDataReader reader) => new(
+        reader.GetGuid(0),
+        reader.IsDBNull(1) ? null : reader.GetString(1),
+        reader.IsDBNull(2) ? null : reader.GetFieldValue<DateOnly>(2),
+        reader.GetString(3),
+        reader.IsDBNull(4) ? null : reader.GetDecimal(4),
+        reader.GetString(5),
+        reader.IsDBNull(6) ? null : reader.GetInt32(6),
+        reader.IsDBNull(7) ? null : reader.GetInt32(7),
+        reader.IsDBNull(8) ? null : reader.GetString(8),
+        ReadRule(reader, 9));
+
     private static async Task<CouponRow?> LoadAsync(
-        NpgsqlConnection conn,
-        NpgsqlTransaction? tx,
-        Guid organizationId,
-        string scope,
-        DateOnly today,
-        string code,
-        bool hasRedemptions,
-        CancellationToken cancellationToken)
+        NpgsqlConnection conn, Guid organizationId, CouponRequest request, string code, bool hasRedemptions, CancellationToken cancellationToken)
     {
         var activePredicate = hasRedemptions
             ? $"""
@@ -318,39 +415,58 @@ internal static class StorefrontCouponPricing
             : "(c.ends_on is null or c.ends_on >= @today)";
 
         await using var cmd = new NpgsqlCommand($"""
-            select c.id, c.code, c.percent, c.amount, c.ends_on, c.customer_eligibility, c.min_amount,
-                   c.payment_method, c.max_discount, c.max_uses, c.max_uses_per_user, {ReachSql("c")}
-            from public.storefront_coupons c
-            where c.organization_id = @org_id
+            {RowSql}
+            where {InThisAppSql}
               and lower(c.code) = lower(@code)
-              and case when @scope = 'shiso' then c.publish_shiso else c.publish_branded end
-              and {StartedSql}
             order by ({activePredicate}) desc, c.created_at desc, c.id desc
             limit 1
-            """, conn, tx);
+            """, conn);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("code", code);
-        cmd.Parameters.AddWithValue("scope", scope);
-        cmd.Parameters.AddWithValue("today", today);
+        cmd.Parameters.AddWithValue("scope", request.Scope);
+        cmd.Parameters.AddWithValue("today", request.Today);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
+        return await reader.ReadAsync(cancellationToken) ? ReadRow(reader) : null;
+    }
+
+    /// <summary>
+    /// The offers that start by themselves, newest first. One that needs a way to pay waits until they have picked it,
+    /// so the total they saw never goes up. A prepaid plan isn't a product, so it gets none.
+    /// </summary>
+    private static async Task<List<CouponRow>> LoadOffersAsync(
+        NpgsqlConnection conn, Guid organizationId, CouponRequest request, IReadOnlyList<OrderItem> items, CancellationToken cancellationToken)
+    {
+        if (items.All(i => i.ProductId is null))
         {
-            return null;
+            return [];
         }
 
-        return new CouponRow(
-            reader.GetGuid(0),
-            reader.GetString(1),
-            reader.IsDBNull(2) ? null : reader.GetInt16(2),
-            reader.IsDBNull(3) ? null : reader.GetDecimal(3),
-            reader.IsDBNull(4) ? null : reader.GetFieldValue<DateOnly>(4),
-            reader.GetString(5),
-            reader.IsDBNull(6) ? null : reader.GetDecimal(6),
-            reader.GetString(7),
-            reader.IsDBNull(8) ? null : reader.GetDecimal(8),
-            reader.IsDBNull(9) ? null : reader.GetInt32(9),
-            reader.IsDBNull(10) ? null : reader.GetInt32(10),
-            ReadReach(reader, 11));
+        await using var cmd = new NpgsqlCommand($"""
+            {RowSql}
+            where {InThisAppSql}
+              and c.code is null
+              and (c.ends_on is null or c.ends_on >= @today)
+              and (c.payment_method = 'any' or c.payment_method = @payment)
+            order by c.created_at desc, c.id desc
+            limit {MaxLive}
+            """, conn);
+        cmd.Parameters.AddWithValue("org_id", organizationId);
+        cmd.Parameters.AddWithValue("scope", request.Scope);
+        cmd.Parameters.AddWithValue("today", request.Today);
+        cmd.Parameters.AddTyped("payment", NpgsqlDbType.Text, request.PaymentMethod);
+        return await ReadRowsAsync(cmd, cancellationToken);
+    }
+
+    private static async Task<List<CouponRow>> ReadRowsAsync(NpgsqlCommand cmd, CancellationToken cancellationToken)
+    {
+        var rows = new List<CouponRow>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rows.Add(ReadRow(reader));
+        }
+
+        return rows;
     }
 
     private static async Task<long> CountUsesAsync(
@@ -399,33 +515,6 @@ internal static class StorefrontCouponPricing
         return await cmd.ExecuteScalarAsync(cancellationToken) is long count ? count : 0L;
     }
 
-    private static async Task<IResult?> EligibilityErrorAsync(
-        NpgsqlConnection conn,
-        NpgsqlTransaction? tx,
-        Guid organizationId,
-        Guid userId,
-        string eligibility,
-        CancellationToken cancellationToken)
-    {
-        if (eligibility is "all")
-        {
-            return null;
-        }
-
-        var hasPaid = await HasPaidOrderAsync(conn, tx, organizationId, userId, cancellationToken);
-        if (eligibility == "new" && hasPaid)
-        {
-            return EndpointHelpers.Invalid("couponCode", "eligibility");
-        }
-
-        if (eligibility == "existing" && !hasPaid)
-        {
-            return EndpointHelpers.Invalid("couponCode", "eligibility");
-        }
-
-        return null;
-    }
-
     private static async Task<bool> HasPaidOrderAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
@@ -448,27 +537,13 @@ internal static class StorefrontCouponPricing
         return await cmd.ExecuteScalarAsync(cancellationToken) is true;
     }
 
-    /// <summary>One coupon the signed-in customer can still use, as the apps list it.</summary>
-    internal sealed record ListedCoupon(
-        string Code,
-        string? Description,
-        int? Percent,
-        decimal? Amount,
-        decimal? MaxDiscount,
-        decimal? MinAmount,
-        string PaymentMethod,
-        DateOnly? EndsOn,
-        string CustomerEligibility,
-        string AppliesTo,
-        IReadOnlyCollection<Guid> ProductIds);
-
     /// <summary>
-    /// Coupons published to this app that have started, are not expired, not past max_uses, and that the
+    /// Coupons and offers published to this app that have started, are not expired, not past max_uses, and that the
     /// customer's own history still allows (new/existing rule, per-customer limit). Basket
-    /// rules (min_amount, payment_method, applies_to) depend on the basket, so they are returned as
-    /// fields instead of filtering. Uses the same counts and checks as <see cref="TryApplyAsync"/>.
+    /// rules (min_amount, payment_method, applies_to, how many to buy) depend on the basket, so the apps get them
+    /// as fields instead. Uses the same counts and checks as <see cref="FindAsync"/>.
     /// </summary>
-    internal static async Task<List<ListedCoupon>> ListAvailableAsync(
+    internal static async Task<List<CouponRow>> ListAvailableAsync(
         NpgsqlConnection conn,
         Guid organizationId,
         string scope,
@@ -477,14 +552,10 @@ internal static class StorefrontCouponPricing
         CancellationToken cancellationToken)
     {
         var hasRedemptions = await TableExistsAsync(conn, null, cancellationToken);
-        var rows = new List<(CouponRow Row, string? Description)>();
+        List<CouponRow> rows;
         await using (var cmd = new NpgsqlCommand($"""
-            select c.id, c.code, c.percent, c.amount, c.ends_on, c.customer_eligibility, c.min_amount,
-                   c.payment_method, c.max_discount, c.max_uses, c.max_uses_per_user, c.description, {ReachSql("c")}
-            from public.storefront_coupons c
-            where c.organization_id = @org_id
-              and case when @scope = 'shiso' then c.publish_shiso else c.publish_branded end
-              and {StartedSql}
+            {RowSql}
+            where {InThisAppSql}
               and (c.ends_on is null or c.ends_on >= @today)
             order by c.created_at desc, c.id desc
             limit {MaxLive}
@@ -493,55 +564,19 @@ internal static class StorefrontCouponPricing
             cmd.Parameters.AddWithValue("org_id", organizationId);
             cmd.Parameters.AddWithValue("scope", scope);
             cmd.Parameters.AddWithValue("today", today);
-            await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var row = new CouponRow(
-                    reader.GetGuid(0),
-                    reader.GetString(1),
-                    reader.IsDBNull(2) ? null : reader.GetInt16(2),
-                    reader.IsDBNull(3) ? null : reader.GetDecimal(3),
-                    reader.IsDBNull(4) ? null : reader.GetFieldValue<DateOnly>(4),
-                    reader.GetString(5),
-                    reader.IsDBNull(6) ? null : reader.GetDecimal(6),
-                    reader.GetString(7),
-                    reader.IsDBNull(8) ? null : reader.GetDecimal(8),
-                    reader.IsDBNull(9) ? null : reader.GetInt32(9),
-                    reader.IsDBNull(10) ? null : reader.GetInt32(10),
-                    ReadReach(reader, 12));
-                rows.Add((row, reader.IsDBNull(11) ? null : reader.GetString(11)));
-            }
+            rows = await ReadRowsAsync(cmd, cancellationToken);
         }
 
-        var hasPaid = rows.Any(r => r.Row.Eligibility != "all")
+        var hasPaid = rows.Any(r => r.Eligibility != "all")
             && await HasPaidOrderAsync(conn, null, organizationId, userId, cancellationToken);
-        var listed = new List<ListedCoupon>();
-        foreach (var (coupon, description) in rows)
+        var listed = new List<CouponRow>();
+        foreach (var coupon in rows.Where(r => r.Eligibility == "all" || hasPaid == (r.Eligibility == "existing")))
         {
-            if ((coupon.Eligibility == "new" && hasPaid) || (coupon.Eligibility == "existing" && !hasPaid))
+            if (!hasRedemptions || await UsedUpAsync(
+                conn, null, organizationId, coupon.Id, userId, coupon.MaxUses, coupon.MaxUsesPerUser, true, cancellationToken) is null)
             {
-                continue;
+                listed.Add(coupon);
             }
-
-            if (hasRedemptions)
-            {
-                if (coupon.MaxUses is { } maxUses
-                    && await CountUsesAsync(conn, null, organizationId, coupon.Id, userId, true, cancellationToken) >= maxUses)
-                {
-                    continue;
-                }
-
-                if (coupon.MaxUsesPerUser is { } perUser
-                    && await CountUsesByUserAsync(conn, null, organizationId, coupon.Id, userId, true, cancellationToken) >= perUser)
-                {
-                    continue;
-                }
-            }
-
-            listed.Add(new ListedCoupon(
-                coupon.Code, description, coupon.Percent, coupon.Amount, coupon.MaxDiscount,
-                coupon.MinAmount, coupon.PaymentMethod, coupon.EndsOn, coupon.Eligibility,
-                coupon.Reach.AppliesTo, coupon.Reach.ProductIds));
         }
 
         return listed;

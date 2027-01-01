@@ -558,10 +558,9 @@ public static class StorefrontPanelEndpoints
                     from public.storefront_coupon_redemptions r
                     where r.coupon_id = c.id and r.organization_id = c.organization_id and {StorefrontCouponPricing.UsedSql}) as client_count,
                    c.applies_to,
-                   (select coalesce(json_agg(json_build_object('id', g.id, 'name', btrim(g.name)) order by lower(g.name), g.id), '[]')::text
-                    from public.storefront_coupon_products chosen
-                    join public.product_groups g on g.id = chosen.group_id and g.organization_id = chosen.organization_id
-                    where chosen.coupon_id = c.id and chosen.organization_id = c.organization_id) as products
+                   {ChosenProductsSql("storefront_coupon_products")} as products,
+                   c.buy_quantity, c.get_quantity, c.get_from, c.max_sets,
+                   {ChosenProductsSql("storefront_coupon_get_products")} as get_products
             from public.storefront_coupons c
             where c.organization_id = @org_id
             order by c.code, c.created_at desc, c.id desc
@@ -571,10 +570,16 @@ public static class StorefrontPanelEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
+            int? percent = reader.IsDBNull(2) ? null : reader.GetInt16(2);
+            var offer = reader.IsDBNull(22)
+                ? null
+                : new StorefrontCouponBuyGet(
+                    reader.GetInt32(22), reader.GetInt32(23), percent!.Value, reader.GetString(24), Products(26),
+                    reader.IsDBNull(25) ? null : reader.GetInt32(25));
             rows.Add(new StorefrontCouponDto(
                 reader.GetGuid(0),
-                reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetInt16(2),
+                reader.IsDBNull(1) ? null : reader.GetString(1),
+                offer is null ? percent : null,
                 reader.IsDBNull(3) ? null : reader.GetDecimal(3),
                 reader.GetBoolean(4),
                 reader.GetBoolean(5),
@@ -593,18 +598,35 @@ public static class StorefrontPanelEndpoints
                 reader.GetDecimal(18),
                 reader.GetInt32(19),
                 reader.GetString(20),
-                JsonSerializer.Deserialize<List<StorefrontCouponProduct>>(reader.GetString(21), JsonSerializerOptions.Web)!));
+                Products(21),
+                offer));
         }
 
         return Results.Ok(rows);
+
+        List<StorefrontCouponProduct> Products(int at) =>
+            JsonSerializer.Deserialize<List<StorefrontCouponProduct>>(reader.GetString(at), JsonSerializerOptions.Web)!;
     }
 
-    /// <summary>Replaces the products a coupon names. False when this brand doesn't have one of them.</summary>
+    private static string ChosenProductsSql(string table) => $"""
+        (select coalesce(json_agg(json_build_object('id', g.id, 'name', btrim(g.name)) order by lower(g.name), g.id), '[]')::text
+                    from public.{table} chosen
+                    join public.product_groups g on g.id = chosen.group_id and g.organization_id = chosen.organization_id
+                    where chosen.coupon_id = c.id and chosen.organization_id = c.organization_id)
+        """;
+
+    /// <summary>Replaces the products a coupon names, or the ones an offer gives. False when this brand doesn't have one of them.</summary>
     private static async Task<bool> SaveCouponProductsAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid couponId, Guid[] productIds, CancellationToken cancellationToken)
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        string table,
+        Guid orgId,
+        Guid couponId,
+        Guid[] productIds,
+        CancellationToken cancellationToken)
     {
         await using (var clear = EndpointHelpers.Sql(connection, transaction,
-            "delete from public.storefront_coupon_products where coupon_id = @id and organization_id = @org_id"))
+            $"delete from public.{table} where coupon_id = @id and organization_id = @org_id"))
         {
             clear.Parameters.AddTyped("id", NpgsqlDbType.Uuid, couponId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
             await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
@@ -615,8 +637,8 @@ public static class StorefrontPanelEndpoints
             return true;
         }
 
-        await using var add = EndpointHelpers.Sql(connection, transaction, """
-            insert into public.storefront_coupon_products (coupon_id, organization_id, group_id)
+        await using var add = EndpointHelpers.Sql(connection, transaction, $"""
+            insert into public.{table} (coupon_id, organization_id, group_id)
             select @id, g.organization_id, g.id
             from public.product_groups g
             where g.organization_id = @org_id and g.id = any(@product_ids)
@@ -680,15 +702,36 @@ public static class StorefrontPanelEndpoints
         Guid orgId,
         CancellationToken cancellationToken)
     {
+        // A page that was open before offers existed doesn't say which kind it is, and only knows plain codes.
+        var kind = EndpointHelpers.TrimOrNull(request.Kind)?.ToLowerInvariant();
+        if (kind is not (null or "percent" or "amount" or "buy_get"))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Kind), "Choose a percentage, an amount, or buy X, get Y.");
+        }
+
+        var offer = kind == "buy_get" ? request.BuyGet : null;
+        if (kind == "buy_get" && BuyGetError(request, isNew: id is null) is { } badOffer)
+        {
+            return badOffer;
+        }
+
+        // Only an offer can go without one. Then it starts by itself.
         var code = EndpointHelpers.TrimOrNull(request.Code)?.ToUpperInvariant();
-        if (code is null || !Regex.IsMatch(code, "^[A-Z0-9]{1,20}$"))
+        if (code is null ? offer is null : !Regex.IsMatch(code, "^[A-Z0-9]{1,20}$"))
         {
             return EndpointHelpers.Invalid(nameof(request.Code), "Use letters and numbers, up to 20.");
         }
 
         var hasPercent = request.Percent is not null;
         var hasAmount = request.Amount is not null;
-        if (hasPercent == hasAmount || (hasPercent && request.Percent is < 1 or > 100) || (hasAmount && request.Amount <= 0))
+        if (offer is not null)
+        {
+            if (hasPercent || hasAmount || request.MaxDiscount is not null)
+            {
+                return EndpointHelpers.Invalid(nameof(request.BuyGet), "A buy X, get Y can't take off anything else.");
+            }
+        }
+        else if (hasPercent == hasAmount || (hasPercent && request.Percent is < 1 or > 100) || (hasAmount && request.Amount <= 0))
         {
             return EndpointHelpers.Invalid(nameof(request.Percent), "Choose a percentage from 1 to 100, or an amount greater than zero.");
         }
@@ -759,10 +802,26 @@ public static class StorefrontPanelEndpoints
                 return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
             }
 
+            var givenFrom = id is { } saved ? await SavedGetFromAsync(connection, transaction, orgId, saved, cancellationToken).ConfigureAwait(false) : null;
+            if (kind is null && givenFrom is not null)
+            {
+                return Results.Problem(
+                    title: "This page is out of date",
+                    detail: "Reload the page to change this offer.",
+                    statusCode: StatusCodes.Status409Conflict);
+            }
+
+            // Left out, the products it gives stay as they are, so one whose products were deleted can still be ended.
+            var keepsGiven = offer is { GetFrom: "other", GetProductIds: null };
+            if (keepsGiven && givenFrom != "other")
+            {
+                return EndpointHelpers.Invalid("BuyGet.GetProductIds", "Choose at least one product.");
+            }
+
             await using (var lockCmd = EndpointHelpers.Sql(connection, transaction,
                 "select pg_advisory_xact_lock(hashtextextended(@lock_key, 0))"))
             {
-                lockCmd.Parameters.AddTyped("lock_key", NpgsqlDbType.Text, $"storefront_coupon:{orgId:D}:{code.ToLowerInvariant()}");
+                lockCmd.Parameters.AddTyped("lock_key", NpgsqlDbType.Text, $"storefront_coupon:{orgId:D}:{code?.ToLowerInvariant()}");
                 await lockCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
 
@@ -783,7 +842,7 @@ public static class StorefrontPanelEndpoints
                 }
             }
 
-            if (savingActive && await ActiveCouponCodeExistsAsync(connection, transaction, orgId, code, request.StartsOn, request.EndsOn, today, id, cancellationToken).ConfigureAwait(false))
+            if (savingActive && code is not null && await ActiveCouponCodeExistsAsync(connection, transaction, orgId, code, request.StartsOn, request.EndsOn, today, id, cancellationToken).ConfigureAwait(false))
             {
                 return Results.Problem(
                     title: "Already exists",
@@ -807,7 +866,7 @@ public static class StorefrontPanelEndpoints
                 if (await count.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is >= StorefrontCouponPricing.MaxLive)
                 {
                     return EndpointHelpers.Invalid(
-                        nameof(request.Code), $"You can have {StorefrontCouponPricing.MaxLive} codes on or scheduled at once. End one first.");
+                        nameof(request.Code), $"You can have {StorefrontCouponPricing.MaxLive} codes and offers on or scheduled at once. End one first.");
                 }
             }
 
@@ -818,16 +877,16 @@ public static class StorefrontPanelEndpoints
                     insert into public.storefront_coupons
                         (organization_id, code, percent, amount, publish_shiso, publish_branded, starts_on, ends_on,
                          description, customer_eligibility, min_amount, payment_method, max_discount, max_uses,
-                         max_uses_per_user, applies_to)
+                         max_uses_per_user, applies_to, buy_quantity, get_quantity, get_from, max_sets)
                     values (@org_id, @code, @percent, @amount, @shiso, @branded, @starts_on, @ends_on,
                             @description, @eligibility, @min_amount, @payment, @max_discount, @max_uses,
-                            @max_uses_per_user, coalesce(@applies_to, 'all'))
+                            @max_uses_per_user, coalesce(@applies_to, 'all'), @buy, @get, @get_from, @max_sets)
                     returning id
                     """);
                 insert.Parameters
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                     .AddTyped("code", NpgsqlDbType.Varchar, code)
-                    .AddTyped("percent", NpgsqlDbType.Smallint, (short?)request.Percent)
+                    .AddTyped("percent", NpgsqlDbType.Smallint, (short?)(offer?.Percent ?? request.Percent))
                     .AddTyped("amount", NpgsqlDbType.Numeric, request.Amount)
                     .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
                     .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded)
@@ -840,7 +899,11 @@ public static class StorefrontPanelEndpoints
                     .AddTyped("max_discount", NpgsqlDbType.Numeric, request.MaxDiscount)
                     .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses)
                     .AddTyped("max_uses_per_user", NpgsqlDbType.Integer, request.MaxUsesPerUser)
-                    .AddTyped("applies_to", NpgsqlDbType.Text, appliesTo);
+                    .AddTyped("applies_to", NpgsqlDbType.Text, appliesTo)
+                    .AddTyped("buy", NpgsqlDbType.Integer, offer?.BuyQuantity)
+                    .AddTyped("get", NpgsqlDbType.Integer, offer?.GetQuantity)
+                    .AddTyped("get_from", NpgsqlDbType.Text, offer?.GetFrom)
+                    .AddTyped("max_sets", NpgsqlDbType.Integer, offer?.MaxPerOrder);
                 savedId = (Guid)(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
             }
             else
@@ -854,14 +917,15 @@ public static class StorefrontPanelEndpoints
                         min_amount = @min_amount, payment_method = @payment,
                         max_discount = @max_discount, max_uses = @max_uses,
                         max_uses_per_user = @max_uses_per_user,
-                        applies_to = coalesce(@applies_to, applies_to), updated_at = now()
+                        applies_to = coalesce(@applies_to, applies_to),
+                        buy_quantity = @buy, get_quantity = @get, get_from = @get_from, max_sets = @max_sets, updated_at = now()
                     where id = @id and organization_id = @org_id
                     """);
                 update.Parameters
                     .AddTyped("id", NpgsqlDbType.Uuid, id)
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                     .AddTyped("code", NpgsqlDbType.Varchar, code)
-                    .AddTyped("percent", NpgsqlDbType.Smallint, (short?)request.Percent)
+                    .AddTyped("percent", NpgsqlDbType.Smallint, (short?)(offer?.Percent ?? request.Percent))
                     .AddTyped("amount", NpgsqlDbType.Numeric, request.Amount)
                     .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
                     .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded)
@@ -874,7 +938,11 @@ public static class StorefrontPanelEndpoints
                     .AddTyped("max_discount", NpgsqlDbType.Numeric, request.MaxDiscount)
                     .AddTyped("max_uses", NpgsqlDbType.Integer, request.MaxUses)
                     .AddTyped("max_uses_per_user", NpgsqlDbType.Integer, request.MaxUsesPerUser)
-                    .AddTyped("applies_to", NpgsqlDbType.Text, appliesTo);
+                    .AddTyped("applies_to", NpgsqlDbType.Text, appliesTo)
+                    .AddTyped("buy", NpgsqlDbType.Integer, offer?.BuyQuantity)
+                    .AddTyped("get", NpgsqlDbType.Integer, offer?.GetQuantity)
+                    .AddTyped("get_from", NpgsqlDbType.Text, offer?.GetFrom)
+                    .AddTyped("max_sets", NpgsqlDbType.Integer, offer?.MaxPerOrder);
                 if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
                 {
                     return EndpointHelpers.NotFound("Coupon not found.");
@@ -883,10 +951,80 @@ public static class StorefrontPanelEndpoints
                 savedId = id.Value;
             }
 
-            return appliesTo is null || await SaveCouponProductsAsync(connection, transaction, orgId, savedId, productIds, cancellationToken).ConfigureAwait(false)
-                ? Results.NoContent()
-                : EndpointHelpers.Invalid(nameof(request.ProductIds), "One of these products was deleted. Choose them again.");
+            const string deleted = "One of these products was deleted. Choose them again.";
+            if (appliesTo is not null
+                && !await SaveCouponProductsAsync(connection, transaction, "storefront_coupon_products", orgId, savedId, productIds, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.ProductIds), deleted);
+            }
+
+            Guid[] getIds = offer is { GetFrom: "other", GetProductIds: { } given } ? [.. given.Distinct()] : [];
+            return kind is null || keepsGiven
+                || await SaveCouponProductsAsync(connection, transaction, "storefront_coupon_get_products", orgId, savedId, getIds, cancellationToken).ConfigureAwait(false)
+                    ? Results.NoContent()
+                    : EndpointHelpers.Invalid("BuyGet.GetProductIds", deleted);
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static IResult? BuyGetError(StorefrontCouponWrite request, bool isNew)
+    {
+        if (request.BuyGet is not { } offer)
+        {
+            return EndpointHelpers.Invalid(nameof(request.BuyGet), "Say how many to buy and how many they get.");
+        }
+
+        if (offer.BuyQuantity is < 1 or > MaxOfferQuantity)
+        {
+            return EndpointHelpers.Invalid("BuyGet.BuyQuantity", $"Enter how many to buy, from 1 to {MaxOfferQuantity}.");
+        }
+
+        if (offer.GetQuantity is < 1 or > MaxOfferQuantity)
+        {
+            return EndpointHelpers.Invalid("BuyGet.GetQuantity", $"Enter how many they get, from 1 to {MaxOfferQuantity}.");
+        }
+
+        if (offer.Percent is < 1 or > 100)
+        {
+            return EndpointHelpers.Invalid("BuyGet.Percent", "Choose a percentage from 1 to 100.");
+        }
+
+        if (offer.MaxPerOrder is < 1)
+        {
+            return EndpointHelpers.Invalid("BuyGet.MaxPerOrder", "Enter how many times one order can get it, or leave it empty.");
+        }
+
+        if (offer.GetFrom is not ("same" or "other"))
+        {
+            return EndpointHelpers.Invalid("BuyGet.GetFrom", "Choose the same products or other ones.");
+        }
+
+        if (offer.GetFrom == "same" || (offer.GetProductIds is null && !isNew))
+        {
+            return null;
+        }
+
+        if (offer.GetProductIds is not { Count: > 0 } given)
+        {
+            return EndpointHelpers.Invalid("BuyGet.GetProductIds", "Choose at least one product.");
+        }
+
+        // What it gives never counts as bought, so nobody could ever reach this one.
+        return request.AppliesTo == "only" && request.ProductIds is { Count: > 0 } bought && !bought.Except(given).Any()
+            ? EndpointHelpers.Invalid("BuyGet.GetProductIds", "They already buy these. Choose the same products instead.")
+            : null;
+    }
+
+    /// <summary>As many as one line of a basket can have.</summary>
+    private const int MaxOfferQuantity = 999;
+
+    /// <summary>Where a saved offer's free ones come from: same or other. Null when it isn't a buy X, get Y.</summary>
+    private static async Task<string?> SavedGetFromAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid couponId, CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction,
+            "select get_from from public.storefront_coupons where id = @id and organization_id = @org_id");
+        command.Parameters.AddTyped("id", NpgsqlDbType.Uuid, couponId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
     }
 
     private static IResult? AppsError(bool shiso, bool branded) =>
@@ -1018,9 +1156,11 @@ public sealed record StorefrontCategoryWrite(
 
 public sealed record StorefrontOrderWrite(Guid[]? Ids);
 
+/// <param name="Code">Null on an offer that starts by itself.</param>
+/// <param name="BuyGet">Filled for a buy X, get Y. Then there's no percent or amount.</param>
 public sealed record StorefrontCouponDto(
     Guid Id,
-    string Code,
+    string? Code,
     int? Percent,
     decimal? Amount,
     bool PublishShiso,
@@ -1040,7 +1180,14 @@ public sealed record StorefrontCouponDto(
     decimal TotalSales,
     int ClientCount,
     string AppliesTo,
-    IReadOnlyList<StorefrontCouponProduct> Products);
+    IReadOnlyList<StorefrontCouponProduct> Products,
+    StorefrontCouponBuyGet? BuyGet);
+
+/// <param name="Percent">What comes off the ones they get. 100 is free.</param>
+/// <param name="GetFrom">same: the cheapest of what they buy. other: one of <paramref name="GetProducts"/>.</param>
+/// <param name="MaxPerOrder">How many times one order can get it. Null means no end.</param>
+public sealed record StorefrontCouponBuyGet(
+    int BuyQuantity, int GetQuantity, int Percent, string GetFrom, IReadOnlyList<StorefrontCouponProduct> GetProducts, int? MaxPerOrder);
 
 /// <summary>A product a coupon works on, or leaves out.</summary>
 public sealed record StorefrontCouponProduct(Guid Id, string Name);
@@ -1052,8 +1199,10 @@ public sealed record StorefrontCouponRedemptionDto(
     decimal DiscountAmount,
     DateTimeOffset CreatedAt);
 
+/// <param name="Code">Left out for a buy X, get Y that starts by itself.</param>
+/// <param name="Kind">percent, amount or buy_get. A page from before offers existed leaves it out.</param>
 public sealed record StorefrontCouponWrite(
-    string Code,
+    string? Code,
     int? Percent,
     decimal? Amount,
     bool PublishShiso,
@@ -1068,4 +1217,9 @@ public sealed record StorefrontCouponWrite(
     int? MaxUses,
     int? MaxUsesPerUser,
     string? AppliesTo = null,
-    IReadOnlyList<Guid>? ProductIds = null);
+    IReadOnlyList<Guid>? ProductIds = null,
+    string? Kind = null,
+    StorefrontCouponBuyGetWrite? BuyGet = null);
+
+public sealed record StorefrontCouponBuyGetWrite(
+    int BuyQuantity, int GetQuantity, int Percent, string? GetFrom, IReadOnlyList<Guid>? GetProductIds = null, int? MaxPerOrder = null);

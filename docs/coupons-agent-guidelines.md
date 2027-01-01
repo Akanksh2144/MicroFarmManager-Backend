@@ -15,6 +15,8 @@ Base API: `https://api.microfarmmanager.com` (local: farm env `API_URL`).
 
 The same farm code applies to **either** checkout path. Discount is on the merchandise amount (produce lines or prepaid card `price_total`). Delivery fee is never discounted. A code for chosen products takes money off those only.
 
+There are three kinds of discount: a percentage, an amount, and buy X, get Y. The first two always need a code. A buy X, get Y usually starts by itself and has no code, but it can have one.
+
 ---
 
 ## Farm agents (web dashboard)
@@ -33,11 +35,13 @@ Auth: farm JWT with `farm_id`. Writes return **204 No Content**, not the created
 ### Write body (`StorefrontCouponWrite`)
 
 - `code` — alphanumeric, max 20 (case-insensitive). Two coupons can share a code only when their days don't overlap, or when the other has no uses left. Otherwise `409`
-- Exactly one of `percent` (1–100) or `amount` (> 0)
+- `kind` — `percent`, `amount` or `buy_get`. Always send it. A page from before offers existed leaves it out, and then it can only save plain codes: changing an offer without it is `409`
+- For `percent` and `amount`: exactly one of `percent` (1–100) or `amount` (> 0), and a `code`
+- For `buy_get`: `buyGet`, and no `percent`, `amount` or `maxDiscount`. Leave `code` empty and it starts by itself
 - `publishShiso` / `publishBranded` — at least one true (branded needs active branded add-on)
 - Optional: `startsOn` (first day it works; null means from when it is saved), `endsOn` (last day; can't be before `startsOn`), `description` (≤80), `customerEligibility` (`all` \| `new` \| `existing`), `minAmount`, `paymentMethod` (`any` \| `online` \| `cod`), `maxDiscount` (percent coupons only), `maxUses`
 
-A farm can have 100 coupons on or scheduled at once. Ended ones don't count, and turning one back on counts it again. PATCH replaces every field, so send `startsOn` back or the code starts at once.
+A farm can have 100 codes and offers on or scheduled at once. Ended ones don't count, and turning one back on counts it again. PATCH replaces every field, so send `startsOn` back or the code starts at once.
 
 ### Which products it works on
 
@@ -51,6 +55,35 @@ How the money works, in `CouponReach` and `OrderPlacement.TakeOff`:
 - `minAmount` counts the whole basket, not only the matching items
 - A prepaid plan isn't a product: `only` never works on one, and `except` does
 - When staff change an order's items, the same rules run again, with the code's products as they are that day
+
+### Buy X, get Y
+
+`buyGet` holds:
+
+- `buyQuantity`, `getQuantity` — 1 to 999
+- `percent` — what comes off the ones they get. 100 is free
+- `getFrom` — `same` (the cheapest of what they buy) or `other` (one of `getProductIds`, which are whole products). Leaving `getProductIds` out of a PATCH keeps the saved ones
+- `maxPerOrder` — how many times one order can get it. Null means no end
+
+`appliesTo` and `productIds` say what counts as bought. The sums are in `Orders/CouponRule.cs`:
+
+| Offer | Basket | Comes off |
+| --- | --- | --- |
+| Buy 2 pickles (₹300), get 1 free | 3 pickles | ₹300 |
+| | 2 pickles | Nothing. `nextOffer` says 1 more |
+| | 6 pickles | ₹600, or ₹300 with `maxPerOrder` 1 |
+| | ₹300, ₹300 and ₹200 | ₹200: always the cheapest |
+| Buy 2 pickles, get 1 ghee (₹700) free | 2 pickles and 1 ghee | ₹700 |
+| | 2 pickles | Nothing. `nextOffer` says 1 more to get |
+| Buy 1, get the next at 50% off | 2 pickles | ₹150 |
+
+- **One discount per order, the biggest one.** Every offer that starts by itself is tried on every basket. A code they typed must still work, and then the bigger of the two is used. A tie goes to the code
+- What an offer gives never counts as bought. Prepaid plans and things that cost nothing never count at all
+- If what it gives is deleted, the offer stops. It never gives something else
+- The order keeps the offer's words in `storefront_coupon_redemptions.offer`, so editing the offer doesn't change old orders. Exactly one of `code` and `offer` is filled
+- An offer's limits are checked again while the order is saved. If someone else took the last use, the answer is `409 total_changed`
+
+The panel repeats these sums in `apps/web/src/components/orders/change-items-words.ts`, with the same cases as `BuyGetTests.ItTakesTheCheapestOff`. Change both together.
 
 The panel's screen is the Discounts page (`/discounts`, `apps/web/src/components/discounts/`), which lists codes beside products on offer. Codes are made, edited and ended there. Adapt that page instead of adding another.
 
@@ -79,11 +112,15 @@ Same as checkout today: consumer bearer access token after OTP; branded app id `
 }
 ```
 
-Omit `couponCode`, send `null`, or `""` for no discount (Mobbin “remove”).
+Omit `couponCode`, send `null`, or `""` for no code (Mobbin “remove”). An offer that starts by itself still comes off.
+
+Send `method` (`online` \| `cod`) as soon as they have picked one. Until then, an offer that needs one way to pay isn't counted, so the total never goes up later.
 
 ### Produce place
 
 `POST /api/v1/app/checkout` — same basket fields plus `method` (`online` \| `cod`) and `clientRequestId`. Send the **same** `couponCode` that quote accepted. Changing the code with the same idempotency key is `422`.
+
+**Always send `expectedTotal`**, the `total` the shopper saw. An offer can end, or reach its limit, while they check out. Then the answer is `409` with `code: total_changed` and nothing is placed. Show the new `total` (or quote again when it's `null`) and let them agree first. Without `expectedTotal` the order is placed at today's price, and they could pay more than they saw.
 
 ### Prepaid preview
 
@@ -114,6 +151,9 @@ Same money fields as produce quote. Clear `couponCode` and quote again to remove
 | `subtotal` | Merchandise before tax **and before** the coupon (produce lines or card price) |
 | `discount` | Rupees off merchandise (`0` when none) |
 | `appliedCouponCode` | Applied code, or `null` |
+| `appliedOffer` | The offer that started by itself, in words: `Buy 2, get 1 free`. Or `null`. Never filled together with `appliedCouponCode` |
+| `couponNotUsed` | `better_offer` when a good code was left out because an offer takes more off. Keep the code in its box and say so |
+| `nextOffer` | When nothing is off yet: `{ id, title, buyMore, getMore }`, for “Add 1 more to get it free”. The shopper adds the free item too |
 | `tax` | After coupon |
 | `deliveryFee` | Never discounted by a coupon |
 | `total` | Pay amount |
@@ -142,12 +182,15 @@ Read `errors.couponCode[0]`:
 | `not_found` | Promo code not found. Also sent for a code that hasn't started, so a launch stays secret |
 | `expired` | This promo has ended |
 | `products` | This promo doesn't work on anything in your basket |
+| `quantity` | Add more to use this promo. Only for a buy X, get Y with a code |
 | `min_amount` | Order does not meet the minimum for this code |
 | `eligibility` | This promo is not for your account |
 | `payment_method` | This promo needs a different payment method |
 | `max_uses` | This promo is no longer available |
 
 `GET /api/v1/app/{organizationId}/coupons` returns `appliesTo` and `productIds`. Those are the ids a basket line sends as `productId`, for every size of the chosen products.
+
+The same answer has `offers`: the ones that start by themselves, with `id`, `title`, the same limits, and `buyGet`. They are never in `coupons`, so an app that only knows codes doesn't show an empty one. Use `productIds` and `buyGet.getProductIds` to label products. Codes that give a buy X, get Y are in `coupons`, with `buyGet` filled.
 
 Do **not** invent client-side discount math. Always re-quote after apply/remove.
 
@@ -158,12 +201,13 @@ Do **not** invent client-side discount math. Always re-quote after apply/remove.
 3. Inline error from `errors.couponCode`
 4. Success: chip with code + remove (clear code, re-quote)
 5. Totals refresh: show `discount` line and new `total`
-6. One coupon per order — no stacking
+6. One discount per order — no stacking, and the biggest wins
 7. Same pattern on produce checkout and prepaid card review
 
 ### Out of scope for client agents
 
-- Gift cards, free-shipping coupon type, offer wallets, auto-applied deals
+- Gift cards, free-shipping coupon type, offer wallets, adding the free item for the shopper
+- Percentages and amounts that start by themselves
 - Treating Shiso demo `Promotion` models as the source of truth — use this API only
 
 ### OpenAPI

@@ -417,6 +417,31 @@ public sealed class StockTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task AnOfferUsedAgainBeforeALatePaymentSaysWhichOfferItWas()
+    {
+        var shop = await factory.ShopAsync("stock-offer");
+        var asha = await factory.ShopperAsync();
+        await ReceiveAsync(shop.Brand, shop.ProductId, 9);
+        await shop.Brand.Client.PostExpectingAsync("/api/v1/storefront/coupons", new
+        {
+            kind = "buy_get", buyGet = new { buyQuantity = 2, getQuantity = 1, percent = 100, getFrom = "same" }, publishShiso = true, publishBranded = false, maxUses = 1,
+        }, HttpStatusCode.NoContent);
+        var orders = new List<JsonElement>();
+        for (var i = 0; i < 2; i++)
+        {
+            orders.Add(await asha.Client.PostExpectingAsync(
+                "/api/v1/app/checkout", Checkout(shop, asha, 3, "online", Guid.NewGuid()), HttpStatusCode.Created));
+            // The second one replaces the first, which gives the offer back to it.
+            Assert.Equal((200m, "Buy 2, get 1 free"), (orders[i].GetProperty("total").GetDecimal(), orders[i].Text("appliedOffer")));
+        }
+
+        await factory.PayAsync(asha, orders[1].GetProperty("orderId").GetGuid(), orders[1].GetProperty("payment").Text("razorpayOrderId"));
+        await factory.PayAsync(asha, orders[0].GetProperty("orderId").GetGuid(), orders[0].GetProperty("payment").Text("razorpayOrderId"));
+        Assert.Contains("\"Buy 2, get 1 free\" was used again", await IntegrationDatabase.ScalarAsync<string>(
+            "select message from public.system_alerts where organization_id = @id and alert_type = 'coupon_used_again'", shop.Brand.OrganizationId), StringComparison.Ordinal);
+    }
+
+    [IntegrationFact]
     public async Task ABrandThatCountsStockCantSwitchTheFarmPartOn()
     {
         var brand = await factory.CreateBrandAsync("stock-grows");

@@ -280,23 +280,37 @@ public static partial class AppCheckoutEndpoints
             return NotInApp();
         }
 
-        var coupons = await StorefrontCouponPricing.ListAvailableAsync(
+        var available = await StorefrontCouponPricing.ListAvailableAsync(
             conn, organizationId, appScope, farm.Today, userId, cancellationToken);
         return Results.Ok(new
         {
-            coupons = coupons.Select(c => new
+            offers = available.Where(c => c.Code is null).Select(c => new
             {
-                code = c.Code,
+                id = c.Id,
+                title = c.Rule.BuyGet!.Title,
                 description = c.Description,
-                percent = c.Percent,
-                amount = c.Amount,
-                maxDiscount = c.MaxDiscount,
                 minAmount = c.MinAmount,
                 paymentMethod = c.PaymentMethod,
                 endsOn = c.EndsOn,
-                customerEligibility = c.CustomerEligibility,
-                appliesTo = c.AppliesTo,
-                productIds = c.ProductIds,
+                customerEligibility = c.Eligibility,
+                appliesTo = c.Rule.Reach.AppliesTo,
+                productIds = c.Rule.Reach.ProductIds,
+                buyGet = BuyGetRule.Of(c.Rule.BuyGet),
+            }),
+            coupons = available.Where(c => c.Code is not null).Select(c => new
+            {
+                code = c.Code,
+                description = c.Description,
+                percent = c.Rule.Percent,
+                amount = c.Rule.Amount,
+                maxDiscount = c.Rule.MaxDiscount,
+                minAmount = c.MinAmount,
+                paymentMethod = c.PaymentMethod,
+                endsOn = c.EndsOn,
+                customerEligibility = c.Eligibility,
+                appliesTo = c.Rule.Reach.AppliesTo,
+                productIds = c.Rule.Reach.ProductIds,
+                buyGet = BuyGetRule.Of(c.Rule.BuyGet),
             }),
         });
     }
@@ -567,8 +581,10 @@ public static partial class AppCheckoutEndpoints
             return undeliverable;
         }
 
+        // Left out while they are still choosing. An unknown one is the same as none: nothing is placed here.
+        var method = NormalizeMethod(request.Method);
         var priced = await PriceBasketAsync(
-            conn, farm, scope, userId, request.Lines!, quoteAddress, request.CouponCode, paymentMethod: null, cancellationToken);
+            conn, farm, scope, userId, request.Lines!, quoteAddress, request.CouponCode, method, cancellationToken);
         if (priced.Error is not null)
         {
             return priced.Error;
@@ -686,7 +702,7 @@ public static partial class AppCheckoutEndpoints
             StorefrontCouponPricing.NormalizeCode(request.CouponCode));
         return await PlaceAsync(
             conn, userId, person, farm, address, intent, priced.Basket, request.ClientRequestId!.Value,
-            http, configuration, dataSource, secrets, razorpay, stripe, realtime, cancellationToken);
+            http, configuration, dataSource, secrets, razorpay, stripe, realtime, cancellationToken, request.ExpectedTotal);
     }
 
     private static async Task<IResult> PrepaidQuoteAsync(
@@ -1194,7 +1210,8 @@ public static partial class AppCheckoutEndpoints
         IRazorpayClient razorpay,
         IStripeClient stripe,
         IRealtimeEventService realtime,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        decimal? expectedTotal = null)
     {
         var replay = false;
         var created = false;
@@ -1243,6 +1260,11 @@ public static partial class AppCheckoutEndpoints
                     conn, tx, userId, person, farm, address, intent, basket, razorpay, dataSource, secrets, cancellationToken) is { } open)
                 {
                     orderId = open;
+                }
+                else if (expectedTotal is { } expected && expected != basket.Total)
+                {
+                    // Not for an order that is already placed: that one keeps the price it was placed at.
+                    return StorefrontCouponPricing.TotalChanged(basket.Total);
                 }
                 else
                 {
@@ -2042,7 +2064,7 @@ public static partial class AppCheckoutEndpoints
             }
         }
 
-        var redemptionCode = await StorefrontCouponPricing.LoadCodeForOrderAsync(
+        var (usedCode, usedOffer) = await StorefrontCouponPricing.LoadForOrderAsync(
             conn, tx, placed.OrganizationId, placed.Id, cancellationToken);
 
         return placed with
@@ -2053,7 +2075,8 @@ public static partial class AppCheckoutEndpoints
             PlanIds = planIds,
             SubscriptionConfirmations = confirmations,
             Lines = lines,
-            CouponCode = redemptionCode ?? placed.CouponCode,
+            CouponCode = usedCode ?? placed.CouponCode,
+            Offer = usedOffer,
             Discount = discount,
             // Products before the coupon, the way their prices were written.
             Subtotal = placed.Subtotal + discount,
@@ -2410,7 +2433,7 @@ public static partial class AppCheckoutEndpoints
         await using var alert = new NpgsqlCommand($"""
             insert into public.system_alerts (organization_id, facility_id, alert_type, severity, title, message, entity_type, entity_id)
             select so.organization_id, so.facility_id, 'coupon_used_again', 'warning', 'Coupon used too often',
-                   'Order ' || so.order_number || ' was paid late, and ' || mine.code
+                   'Order ' || so.order_number || ' was paid late, and ' || coalesce(mine.code, '"' || mine.offer || '"')
                        || ' was used again before that. Send it, or cancel it and refund the shopper.',
                    'order', so.id
             from public.sales_orders so
@@ -3105,7 +3128,10 @@ public static partial class AppCheckoutEndpoints
         resolution?.RateName,
         resolution?.DistanceKm,
         basket.Coupon?.Code,
-        basket.Header.TaxIncluded);
+        basket.Header.TaxIncluded,
+        basket.Coupon?.Offer,
+        basket.CodeNotUsed,
+        basket.NextOffer is { } next ? new AppNextOffer(next.Id, next.Title, next.BuyMore, next.GetMore) : null);
 
     private static AppOrderResponse ToResponse(PlacedOrder order, CheckoutPaymentResponse? payment) => new(
         order.Id,
@@ -3120,9 +3146,11 @@ public static partial class AppCheckoutEndpoints
         order.Currency,
         order.Method ?? "online",
         payment,
-        order.CouponCode,
+        // A good code they typed is on the order's note even when an offer was worth more.
+        order.Offer is null ? order.CouponCode : null,
         order.SubscriptionConfirmations ?? [],
-        order.TaxIncluded);
+        order.TaxIncluded,
+        order.Offer);
 
     private static IResult Conflict(string detail) =>
         Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Cannot check out");
@@ -3225,7 +3253,8 @@ public static partial class AppCheckoutEndpoints
         decimal Discount,
         IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null,
         decimal TaxIncluded = 0m,
-        bool NotPaidInTime = false);
+        bool NotPaidInTime = false,
+        string? Offer = null);
 }
 
 public sealed record AppLineRequest(Guid ProductId, int Quantity);
@@ -3236,8 +3265,10 @@ public sealed record AppQuoteRequest(
     Guid AddressId,
     DateOnly DeliveryDate,
     List<AppLineRequest>? Lines,
-    string? CouponCode = null);
+    string? CouponCode = null,
+    string? Method = null);
 
+/// <param name="ExpectedTotal">The total the shopper saw. Another one is refused with <c>total_changed</c>, so nobody pays a price they weren't told.</param>
 public sealed record AppCheckoutRequest(
     string? Scope,
     Guid OrganizationId,
@@ -3246,7 +3277,8 @@ public sealed record AppCheckoutRequest(
     List<AppLineRequest>? Lines,
     string? Method,
     Guid? ClientRequestId,
-    string? CouponCode = null);
+    string? CouponCode = null,
+    decimal? ExpectedTotal = null);
 
 public sealed record AppPrepaidPlanRequest(Guid VariantId, int Quantity);
 
@@ -3275,7 +3307,9 @@ public sealed record AppPrepaidRequest(
 /// <param name="Subtotal">Products before the coupon, at the prices shoppers see. The delivery fee is separate.</param>
 /// <param name="Tax">Tax to add on top. Zero when every price already includes it.</param>
 /// <param name="TaxIncluded">GST already inside <paramref name="Subtotal"/>, so not added to the total.</param>
-/// <param name="Discount">Rupees taken off product lines by the coupon. Zero when none.</param>
+/// <param name="Discount">Rupees taken off product lines by the coupon or offer. Zero when none.</param>
+/// <param name="AppliedOffer">What the offer that started by itself says. Null when there is none.</param>
+/// <param name="CouponNotUsed">better_offer when an offer was worth more than the code they typed.</param>
 public sealed record AppQuoteResponse(
     decimal Subtotal,
     decimal Tax,
@@ -3291,7 +3325,13 @@ public sealed record AppQuoteResponse(
     string? DeliveryRateName = null,
     decimal? DeliveryDistanceKm = null,
     string? AppliedCouponCode = null,
-    decimal TaxIncluded = 0m);
+    decimal TaxIncluded = 0m,
+    string? AppliedOffer = null,
+    string? CouponNotUsed = null,
+    AppNextOffer? NextOffer = null);
+
+/// <summary>What to add to reach an offer: this many more to buy, and this many of what they get.</summary>
+public sealed record AppNextOffer(Guid Id, string Title, int BuyMore, int GetMore);
 
 /// <param name="Price">What it costs today: the offer while one runs. With GST when <paramref name="PriceIncludesTax"/>.</param>
 /// <param name="GroupId">The product this is a size of. Sizes of one product share it.</param>
@@ -3371,4 +3411,5 @@ public sealed record AppOrderResponse(
     CheckoutPaymentResponse? Payment,
     string? AppliedCouponCode = null,
     IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null,
-    decimal TaxIncluded = 0m);
+    decimal TaxIncluded = 0m,
+    string? AppliedOffer = null);
