@@ -506,7 +506,8 @@ internal static partial class PosSales
         };
     }
 
-    private static async Task<PosPerson?> SellerAsync(
+    /// <summary>Who opened this device with their PIN. Null when it's locked.</summary>
+    internal static async Task<PosPerson?> SellerAsync(
         NpgsqlConnection conn, NpgsqlTransaction tx, Guid organizationId, Guid deviceId, Guid unlockId, int longestHours, CancellationToken cancellationToken)
     {
         await using var find = EndpointHelpers.Sql(conn, tx, """
