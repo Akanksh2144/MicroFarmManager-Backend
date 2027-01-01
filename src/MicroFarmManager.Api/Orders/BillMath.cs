@@ -22,6 +22,9 @@ internal sealed record BillableLine(
     decimal RateNow,
     bool NeedsRate)
 {
+    /// <summary>The product it's a size of, where its GST rate and HSN code are set.</summary>
+    public Guid? ProductGroupId { get; init; }
+
     public int Left => Quantity - Refunded;
 
     public bool IsProduct => Kind == SalesOrderLineKinds.Product;

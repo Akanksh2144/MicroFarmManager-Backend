@@ -79,8 +79,8 @@ internal sealed record OrderForBill(
 /// <param name="Items">The items it's about. Empty when it's about the order or the brand.</param>
 public sealed record OrderBillProblem(string Code, IReadOnlyList<OrderBillProblemItem> Items);
 
-/// <param name="ProductId">Null when the item isn't one of the brand's products.</param>
-public sealed record OrderBillProblemItem(Guid? ProductId, string Name);
+/// <param name="ProductGroupId">The product to open. Null when the item isn't one of the brand's products.</param>
+public sealed record OrderBillProblemItem(Guid? ProductGroupId, string Name);
 
 /// <summary>What happened to an order's bill when the order moved on.</summary>
 /// <param name="Number">Null when there's no bill yet.</param>
@@ -122,7 +122,7 @@ internal static class BillProblems
 
         var problems = new List<OrderBillProblem>();
         void Add(string code, IEnumerable<BillableLine>? lines = null) => problems.Add(new(
-            code, [.. (lines ?? []).Select(l => new OrderBillProblemItem(l.ProductId, l.Name.Trim())).Distinct()]));
+            code, [.. (lines ?? []).Select(l => new OrderBillProblemItem(l.ProductGroupId, l.Name.Trim())).Distinct()]));
 
         var registered = gstType == GstTypes.Registered;
         if (gstType != GstTypes.Unregistered && order.GstNumber is null)
@@ -445,7 +445,8 @@ internal static class OrderBills
             select l.id, l.product_id, l.line_kind, l.product_name, p.hsn_sac_code, l.quantity_ordered, l.refunded_quantity, l.unit_price,
                    l.tax_rate_percent, l.discount_percent, l.price_includes_tax,
                    coalesce(p.tax_rate_percent, o.default_tax_rate_percent),
-                   case when g.id is null then coalesce(p.tax_rate_percent, o.default_tax_rate_percent) = 0 else {ProductGroupEndpoints.NeedsTaxRateSql} end
+                   case when g.id is null then coalesce(p.tax_rate_percent, o.default_tax_rate_percent) = 0 else {ProductGroupEndpoints.NeedsTaxRateSql} end,
+                   g.id
             from public.sales_order_lines l
             join public.organizations o on o.id = l.organization_id
             left join public.products p on p.id = l.product_id and p.organization_id = l.organization_id
@@ -524,7 +525,10 @@ internal static class OrderBills
                 reader.GetDecimal(9),
                 reader.GetBoolean(10),
                 reader.GetDecimal(11),
-                reader.GetBoolean(12)));
+                reader.GetBoolean(12))
+            {
+                ProductGroupId = reader.IsDBNull(13) ? null : reader.GetGuid(13),
+            });
         }
 
         var bills = new List<GivenBill>();
