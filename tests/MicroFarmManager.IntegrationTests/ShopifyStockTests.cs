@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
@@ -638,9 +639,7 @@ public sealed class ShopifyStockTests(ApiFactory factory)
         await ReceiveAsync(slow.Brand, slow.Shop.ProductId, 1);
         slow.Shopify.Delay = TimeSpan.FromSeconds(12);
 
-        using var job = new ShopifyStockWorker(
-            NullLogger<ShopifyStockWorker>.Instance, factory.Services.GetRequiredService<IServiceScopeFactory>(),
-            factory.Services.GetRequiredService<ShopifyStockBell>(), new(TimeProvider.System));
+        using var job = Job();
         await job.StartAsync(default);
         try
         {
@@ -657,19 +656,52 @@ public sealed class ShopifyStockTests(ApiFactory factory)
         {
             await job.StopAsync(default);
         }
+    }
 
-        static async Task ReachesAsync(Store store, int count, int seconds = 9)
+    [Fact]
+    public async Task ManyStoresDontWaitForTheNextRound()
+    {
+        // Four at a time, and a round every 3 seconds: 16 stores would need more than 9 seconds if each four waited for one.
+        var stores = new List<Store>();
+        for (var i = 0; i < 16; i++)
         {
-            for (var i = 0; i < seconds * 10 && store.Shopify[Honey] != count; i++)
+            stores.Add(await SharedAsync($"many-{i}", 10));
+            await ReceiveAsync(stores[i].Brand, stores[i].Shop.ProductId, 1);
+        }
+
+        using var job = Job();
+        await job.StartAsync(default);
+        try
+        {
+            var since = Stopwatch.GetTimestamp();
+            foreach (var store in stores)
             {
-                await Task.Delay(100);
+                await ReachesAsync(store, 11);
             }
 
-            Assert.Equal(count, store.Shopify[Honey]);
+            Assert.InRange(Stopwatch.GetElapsedTime(since).TotalSeconds, 0, 8);
+        }
+        finally
+        {
+            await job.StopAsync(default);
         }
     }
 
     // Helpers -------------------------------------------------------------------------------
+
+    private ShopifyStockWorker Job() => new(
+        NullLogger<ShopifyStockWorker>.Instance, factory.Services.GetRequiredService<IServiceScopeFactory>(),
+        factory.Services.GetRequiredService<ShopifyStockBell>(), new(TimeProvider.System));
+
+    private static async Task ReachesAsync(Store store, int count, int seconds = 9)
+    {
+        for (var i = 0; i < seconds * 10 && store.Shopify[Honey] != count; i++)
+        {
+            await Task.Delay(100);
+        }
+
+        Assert.Equal(count, store.Shopify[Honey]);
+    }
 
     private async Task<Store> KeepingBackAsync(string label, int units, int keepBack)
     {
