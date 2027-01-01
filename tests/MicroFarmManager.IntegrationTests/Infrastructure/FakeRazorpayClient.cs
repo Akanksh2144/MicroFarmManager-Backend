@@ -20,6 +20,10 @@ public sealed class FakeRazorpayClient : IRazorpayClient
     private readonly ConcurrentDictionary<string, decimal> _captured = new();
     private readonly ConcurrentDictionary<string, List<RazorpayRefund>> _refunds = new();
     private readonly ConcurrentDictionary<string, ConcurrentQueue<RefundAnswer>> _refundAnswers = new();
+    private readonly ConcurrentDictionary<string, RazorpayQr> _qrs = new();
+    private readonly ConcurrentDictionary<string, RazorpayQrRequest> _qrRequests = new();
+    private readonly ConcurrentDictionary<string, List<RazorpayPayment>> _qrPayments = new();
+    private readonly ConcurrentDictionary<string, bool> _noQrs = new();
     private int _failCreates;
 
     /// <summary>What Razorpay does with a refund it's asked for.</summary>
@@ -145,6 +149,64 @@ public sealed class FakeRazorpayClient : IRazorpayClient
         var order = new RazorpayOrder($"order_{NewId()}", amount, amount, "INR", "paid", receipt, ourOrderId);
         _orders[order.Id] = order;
         return order.Id;
+    }
+
+    /// <summary>Razorpay hasn't switched QR codes on for this account.</summary>
+    public void SwitchQrsOff(string keyId) => _noQrs[keyId] = true;
+
+    /// <summary>Razorpay's own numbers for the QRs made for a sale, and what was asked for.</summary>
+    public IReadOnlyList<(string Id, RazorpayQrRequest Asked, string Status)> QrsFor(Guid saleId) =>
+        [.. _qrRequests.Where(r => r.Value.Notes["pos_sale"] == saleId.ToString()).Select(r => (r.Key, r.Value, _qrs[r.Key].Status))];
+
+    /// <summary>The customer pays a QR. Someone who had it open already can still finish after it's closed.</summary>
+    public RazorpayPayment PayQr(string qrId)
+    {
+        var payment = new RazorpayPayment($"pay_{NewId()}", _qrRequests[qrId].Amount, "INR", "captured", "upi", 1.18m, null);
+        _captured[payment.Id] = payment.Amount;
+        _qrPayments.GetOrAdd(qrId, _ => []).Add(payment);
+        _qrs[qrId] = _qrs[qrId] with { Status = "closed" };
+        return payment;
+    }
+
+    public Task<RazorpayQr> CreateQrAsync(RazorpayCredentials credentials, RazorpayQrRequest request, CancellationToken cancellationToken)
+    {
+        Reach(credentials);
+        if (_noQrs.ContainsKey(credentials.KeyId))
+        {
+            throw new RazorpayApiException("Razorpay: The requested URL was not found on the server.", System.Net.HttpStatusCode.BadRequest);
+        }
+
+        var id = $"qr_{NewId()}";
+        _qrRequests[id] = request;
+        return Task.FromResult(_qrs[id] = new RazorpayQr(
+            id, $"upi://pay?pa={id}@rzp&am={request.Amount}", $"https://rzp.io/i/{id}", "active", request.ExpiresAt));
+    }
+
+    public Task CloseQrAsync(RazorpayCredentials credentials, string qrId, CancellationToken cancellationToken)
+    {
+        Reach(credentials);
+        if (_qrs[qrId].Status == "closed")
+        {
+            throw new RazorpayApiException("Razorpay: This QR code is already closed.", System.Net.HttpStatusCode.BadRequest);
+        }
+
+        _qrs[qrId] = _qrs[qrId] with { Status = "closed" };
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<RazorpayPayment>> GetQrPaymentsAsync(RazorpayCredentials credentials, string qrId, CancellationToken cancellationToken)
+    {
+        Reach(credentials);
+        return Task.FromResult<IReadOnlyList<RazorpayPayment>>(_qrPayments.TryGetValue(qrId, out var paid) ? [.. paid] : []);
+    }
+
+    private void Reach(RazorpayCredentials credentials)
+    {
+        Verify(credentials);
+        if (_unreachable.ContainsKey(credentials.KeyId))
+        {
+            throw new RazorpayApiException("Razorpay could not be reached. Try again in a moment.");
+        }
     }
 
     public Task VerifyKeysAsync(RazorpayCredentials credentials, CancellationToken cancellationToken) =>

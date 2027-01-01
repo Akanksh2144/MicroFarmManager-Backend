@@ -180,7 +180,7 @@ public sealed class GatewayRefunds(
     /// Razorpay said no, so no money moves. Not being reached, being too busy, still working on the same request, or
     /// already having a refund with our number isn't a no.
     /// </summary>
-    private static bool IsRefusal(RazorpayApiException exception) =>
+    internal static bool IsRefusal(RazorpayApiException exception) =>
         exception.Status is { } status
         && (int)status is >= 400 and < 500
         && status is not (HttpStatusCode.RequestTimeout or HttpStatusCode.Conflict or HttpStatusCode.TooManyRequests)

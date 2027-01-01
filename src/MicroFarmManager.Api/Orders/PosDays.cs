@@ -117,8 +117,9 @@ internal static class PosDays
     private const string ReturnsOfDaySql = """
         select r.id, r.created_at, s.name, a.name, o.id, upper(o.order_number),
                coalesce((select sum(m.amount) from public.order_refund_payments m
-                         where m.refund_id = r.id and m.organization_id = r.organization_id and m.status = 'refunded'), 0),
-               (select m.hand_method from public.order_refund_payments m
+                         where m.refund_id = r.id and m.organization_id = r.organization_id
+                           and (m.status = 'refunded' or (m.method = 'razorpay' and m.status in ('waiting', 'on_its_way')))), 0),
+               (select case when m.method = 'razorpay' then 'upi' else m.hand_method end from public.order_refund_payments m
                 where m.refund_id = r.id and m.organization_id = r.organization_id limit 1),
                r.reason,
                array(select i.quantity || ' × ' || i.product_name from public.order_refund_items i

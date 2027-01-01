@@ -142,6 +142,8 @@ builder.Services.AddHttpClient<IPhotoLinks, PhotoLinks>(client => client.Timeout
 builder.Services.AddHttpClient<IRazorpayClient, RazorpayClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddScoped<GatewayRefunds>();
 builder.Services.AddHostedService<RefundCheckWorker>();
+builder.Services.AddScoped<PosUpiQrs>();
+builder.Services.AddHostedService<PosUpiQrWorker>();
 builder.Services.AddSingleton<CustomerImportBell>();
 builder.Services.AddHostedService<CustomerImportWorker>();
 builder.Services.AddHttpClient<IPlatformRazorpayClient, PlatformRazorpayClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
@@ -375,6 +377,7 @@ app.MapGstSettingsEndpoints();
 app.MapPosEndpoints();
 app.MapPosDayEndpoints();
 app.MapPosReturnEndpoints();
+app.MapPosUpiQrEndpoints();
 app.MapBillEndpoints();
 
 app.Run();

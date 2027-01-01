@@ -42,9 +42,13 @@ public static class PosReturnEndpoints
         [FromServices] NpgsqlDataSource dataSource,
         CancellationToken cancellationToken) =>
         LookAsync(unlockId, user, tenant, dataSource, async (conn, tx, orgId, _) =>
-            await PosReturns.LoadBillAsync(conn, tx, orgId, saleId, cancellationToken) is { } bill
+            await PosReturns.LoadBillAsync(
+                conn, tx, orgId, saleId, await KeyIdAsync(dataSource, orgId, cancellationToken), cancellationToken) is { } bill
                 ? Results.Ok(bill)
                 : EndpointHelpers.NotFound("That sale isn't there."), cancellationToken);
+
+    private static async Task<string?> KeyIdAsync(NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken) =>
+        (await RazorpayEndpoints.LoadByOrganizationAsync(dataSource, orgId, cancellationToken))?.KeyId;
 
     /// <summary>Nobody reads what was sold on a device that's locked.</summary>
     private static Task<IResult> LookAsync(
@@ -69,6 +73,7 @@ public static class PosReturnEndpoints
         [FromServices] ITenantContext tenant,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] IRealtimeEventService realtime,
+        [FromServices] GatewayRefunds gateway,
         [FromServices] ILoggerFactory logs,
         CancellationToken cancellationToken)
     {
@@ -79,17 +84,24 @@ public static class PosReturnEndpoints
 
         var (deviceId, counterId) = PosDevices.Of(user);
         var orgId = tenant.FarmId.Value;
+        var keyId = await KeyIdAsync(dataSource, orgId, cancellationToken);
         Guid? facilityId = null;
         var saved = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, null, async (conn, tx) =>
         {
             var (problem, newAt) = await PosReturns.MakeAsync(
-                conn, tx, orgId, deviceId, counterId, PosEndpoints.LongestUnlockHours, request, cancellationToken);
+                conn, tx, orgId, deviceId, counterId, PosEndpoints.LongestUnlockHours, keyId, request, cancellationToken);
             facilityId = newAt;
             return problem ?? Results.Ok();
         }, cancellationToken);
         if (!EndpointHelpers.IsSuccess(saved))
         {
             return saved;
+        }
+
+        // Sent again, it's already saved, and Razorpay was asked then or is asked by the check that runs by itself.
+        if (facilityId is not null && request.Method == PosReturns.ByRazorpay)
+        {
+            await OrderEndpoints.SendRefundAsync(dataSource, gateway, orgId, request.Id);
         }
 
         // The money is given back by now, so its credit note can't refuse it. One that was missed is made when it's sent again.
