@@ -189,7 +189,10 @@ public static partial class OrderEndpoints
                        m.step in ('{OrderSteps.ToConfirm}', '{OrderSteps.ToPack}', '{OrderSteps.Packed}', '{OrderSteps.Sent}')
                            and so.target_delivery_date < private.brand_today(@org_id),
                        so.pay_by, m.never_paid, case when m.step in ('{OrderSteps.ToPack}', '{OrderSteps.Packed}') then lines.short else 0 end,
-                       so.refunded_amount, so.reduced_amount, m.to_refund
+                       so.refunded_amount, so.reduced_amount, m.to_refund,
+                       exists (select 1 from public.pos_offline_sales f
+                               where f.sales_order_id = so.id and f.organization_id = so.organization_id
+                                 and f.notes <> '[]' and f.saved_at > now() - interval '7 days')
                 from matched m
                 join public.sales_orders so on so.id = m.id
                 join public.customers c on c.id = so.customer_id and c.organization_id = so.organization_id
@@ -260,7 +263,8 @@ public static partial class OrderEndpoints
                 reader.GetInt32(29),
                 reader.GetDecimal(30),
                 reader.GetDecimal(31),
-                reader.GetDecimal(32)));
+                reader.GetDecimal(32),
+                reader.GetBoolean(33)));
         }
 
         return Results.Ok(new OrderListResponse(items, total, counts, hasSubscriptions));
@@ -357,6 +361,7 @@ public sealed record OrderListResponse(IReadOnlyList<OrderListItem> Items, int T
 /// <param name="RefundedAmount">Money given back, with what is on its way.</param>
 /// <param name="ReducedAmount">How much less it's worth than <paramref name="TotalAmount"/>.</param>
 /// <param name="ToRefund">Money the brand still has to give back.</param>
+/// <param name="HasSaleNotes">Sold without internet, and something had changed by the time it was saved. For a week after that.</param>
 public sealed record OrderListItem(
     Guid Id,
     string OrderNumber,
@@ -380,4 +385,5 @@ public sealed record OrderListItem(
     int UnitsShort,
     decimal RefundedAmount,
     decimal ReducedAmount,
-    decimal ToRefund);
+    decimal ToRefund,
+    bool HasSaleNotes);

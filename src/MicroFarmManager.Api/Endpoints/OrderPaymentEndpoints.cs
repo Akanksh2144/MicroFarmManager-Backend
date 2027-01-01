@@ -208,6 +208,7 @@ public static class OrderPayments
     /// <param name="method">One of <see cref="Methods"/>.</param>
     /// <param name="userId">Null when someone without an account took it, at a POS counter.</param>
     /// <param name="cashGiven">What the customer handed over in cash, when there was change.</param>
+    /// <param name="paidAt">When they paid, if that was before now. A POS without internet sends its sales later.</param>
     internal static async Task SavePaymentAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
@@ -218,7 +219,8 @@ public static class OrderPayments
         string? notes,
         Guid? userId,
         decimal? cashGiven,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DateTimeOffset? paidAt = null)
     {
         await using var save = EndpointHelpers.Sql(conn, tx, """
             with paid as (
@@ -226,10 +228,10 @@ public static class OrderPayments
                     (organization_id, customer_id, sales_order_id, payment_number, payment_method, status, currency, amount,
                      amount_allocated, payment_date, reference_number, notes, updated_by_user_id, cash_given, created_at)
                 select so.organization_id, so.customer_id, so.id, @number, @type::public.payment_method_type, 'succeeded',
-                       upper(btrim(so.currency)), @amount, 0, (now() at time zone coalesce(nullif(org.timezone, ''), 'UTC'))::date,
+                       upper(btrim(so.currency)), @amount, 0, (coalesce(@paid_at, now()) at time zone coalesce(nullif(org.timezone, ''), 'UTC'))::date,
                        so.order_number, @notes, @user_id, @cash_given,
                        -- Not now(): two payments saved together keep the order they were taken in.
-                       clock_timestamp()
+                       coalesce(@paid_at, now()) + (clock_timestamp() - now())
                 from public.sales_orders so
                 join public.organizations org on org.id = so.organization_id
                 where so.id = @order_id and so.organization_id = @org_id
@@ -248,6 +250,7 @@ public static class OrderPayments
         save.Parameters.AddTyped("notes", NpgsqlDbType.Text, notes);
         save.Parameters.AddTyped("user_id", NpgsqlDbType.Uuid, userId);
         save.Parameters.AddTyped("cash_given", NpgsqlDbType.Numeric, cashGiven);
+        save.Parameters.AddTyped("paid_at", NpgsqlDbType.TimestampTz, paidAt?.ToUniversalTime());
         save.Parameters.AddWithValue("order_id", orderId);
         save.Parameters.AddWithValue("org_id", organizationId);
         await save.ExecuteNonQueryAsync(cancellationToken);

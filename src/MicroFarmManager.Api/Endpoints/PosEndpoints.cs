@@ -101,7 +101,7 @@ public static class PosEndpoints
         }
 
         await using var list = new NpgsqlCommand("""
-            select id, name, kind from public.pos_staff where organization_id = @org_id and archived_at is null order by lower(name), id
+            select id, name, kind, pin_hash from public.pos_staff where organization_id = @org_id and archived_at is null order by lower(name), id
             """, conn);
         list.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         var staff = new List<PosStaffChoice>();
@@ -109,7 +109,7 @@ public static class PosEndpoints
         {
             while (await reader.ReadAsync(cancellationToken))
             {
-                staff.Add(new PosStaffChoice(reader.GetGuid(0), reader.GetString(1).Trim(), reader.GetString(2)));
+                staff.Add(new PosStaffChoice(reader.GetGuid(0), reader.GetString(1).Trim(), reader.GetString(2), PosPins.Mark(reader.GetString(3))));
             }
         }
 
@@ -128,7 +128,9 @@ public static class PosEndpoints
             shop.LockAfterMinutes,
             shop.NextBillNumber,
             staff,
-            shop.Missing));
+            shop.Missing,
+            orgId,
+            DateTimeOffset.UtcNow));
     }
 
     private static async Task<IResult> UnlockAsync(
@@ -355,6 +357,8 @@ public sealed record PosPairingState(string State);
 /// <param name="OneOffTaxRate">The GST rate of an item that isn't in the list.</param>
 /// <param name="UpiId">For the brand's own QR. Null when it hasn't one, so UPI isn't offered.</param>
 /// <param name="Missing">What the owner has to fill in before this counter can sell. Empty when it can.</param>
+/// <param name="BrandId">So sales kept while there was no internet are only sent for the brand they were made for.</param>
+/// <param name="Now">The server's time. A device whose clock is wrong still writes the right time on what it sells without internet.</param>
 public sealed record PosStartResponse(
     string Brand,
     string? LogoUrl,
@@ -369,9 +373,12 @@ public sealed record PosStartResponse(
     int LockAfterMinutes,
     string NextBillNumber,
     IReadOnlyList<PosStaffChoice> Staff,
-    IReadOnlyList<string> Missing);
+    IReadOnlyList<string> Missing,
+    Guid BrandId,
+    DateTimeOffset Now);
 
-public sealed record PosStaffChoice(Guid Id, string Name, string Kind);
+/// <param name="PinMark">Changes when their PIN does, so a device forgets what it kept about the old one. It says nothing about the PIN.</param>
+public sealed record PosStaffChoice(Guid Id, string Name, string Kind, string PinMark);
 
 public sealed record PosUnlockRequest(Guid StaffId, string? Pin);
 

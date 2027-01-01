@@ -81,8 +81,9 @@ internal sealed record PosShop
     public IReadOnlyList<string> Missing => PosMissing.Of(GstType, TaxId, StaffCount, Line1, City, PostalCode);
 
     /// <summary>One counter, or every open one of the brand.</summary>
+    /// <param name="at">The moment whose day, tax year and next bill number are wanted. Null for now.</param>
     public static async Task<List<PosShop>> LoadAsync(
-        NpgsqlConnection conn, NpgsqlTransaction? tx, Guid organizationId, Guid? counterId, CancellationToken cancellationToken)
+        NpgsqlConnection conn, NpgsqlTransaction? tx, Guid organizationId, Guid? counterId, CancellationToken cancellationToken, DateTimeOffset? at = null)
     {
         await using var command = new NpgsqlCommand("""
             select c.id, c.name, c.letter, c.bill_prefix, y.fiscal_year, coalesce(s.last_number, 0) + 1,
@@ -96,14 +97,17 @@ internal sealed record PosShop
             -- April is the first month of a tax year.
             cross join lateral (
                 select d.today, to_char(d.today - interval '3 months', 'YY') || to_char(d.today + interval '9 months', 'YY') as fiscal_year
-                from (select private.brand_today(c.organization_id) as today) d
+                from (select private.brand_day(c.organization_id, coalesce(@at, now())) as today) d
             ) y
             left join public.pos_bill_series s on s.counter_id = c.id and s.organization_id = c.organization_id and s.fiscal_year = y.fiscal_year
             left join public.pos_settings p on p.organization_id = c.organization_id
             where c.organization_id = @org_id and c.archived_at is null and (@counter_id::uuid is null or c.id = @counter_id)
             order by c.created_at, c.letter
             """, conn, tx);
-        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, organizationId).AddTyped("counter_id", NpgsqlDbType.Uuid, counterId);
+        command.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
+            .AddTyped("counter_id", NpgsqlDbType.Uuid, counterId)
+            .AddTyped("at", NpgsqlDbType.TimestampTz, at?.ToUniversalTime());
         var shops = new List<PosShop>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))

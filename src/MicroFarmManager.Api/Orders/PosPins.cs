@@ -50,6 +50,9 @@ internal sealed class PosPins(SecretBox secrets)
             Convert.FromBase64String(parts[2]), Compute(Convert.FromBase64String(parts[1]), pin));
     }
 
+    /// <summary>Tells a new PIN from the old one. It's made from the stored value, which is no use without the server's key.</summary>
+    public static string Mark(string stored) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(stored)))[..12];
+
     private byte[] Compute(byte[] salt, string pin)
     {
         byte[] salted = [.. salt, .. Encoding.ASCII.GetBytes(pin)];
