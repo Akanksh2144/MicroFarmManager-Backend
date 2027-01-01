@@ -331,6 +331,12 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         var noteId = (await farm.Client.PostExpectingAsync(
             $"/api/v1/customers/{customerId}/notes", new { body = "Private note" }, HttpStatusCode.Created)).GetProperty("noteId").GetGuid();
         var secondCustomerId = await farm.CreateCustomerAsync("Green Bowl Cafe 2");
+        var savedGroup = await farm.Client.PostExpectingAsync(
+            "/api/v1/customers/groups", new { name = "Regulars", filters = new { ordersFrom = 3 } }, HttpStatusCode.Created);
+        var tagged = await farm.Client.PostExpectingAsync("/api/v1/customers/tags/changes", new
+        {
+            changes = new[] { new { name = "VIP", customerIds = new[] { customerId }, add = true } },
+        }, HttpStatusCode.OK);
         var customerImport = await farm.Client.PostExpectingAsync(
             "/api/v1/customers/imports", new { source = "spreadsheet", fileName = "customers.xlsx" }, HttpStatusCode.Created);
         await farm.Client.PostExpectingAsync("/api/v1/pos-settings/counters", new { name = "Counter 1" }, HttpStatusCode.OK);
@@ -392,6 +398,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["refundId"] = refundId,
             ["noteId"] = noteId,
             ["otherId"] = secondCustomerId,
+            ["savedGroupId"] = savedGroup.Id(),
+            ["tagId"] = tagged.GetProperty("undo")[0].GetProperty("tagId").GetGuid(),
             ["roleId"] = role.Id(),
         };
 

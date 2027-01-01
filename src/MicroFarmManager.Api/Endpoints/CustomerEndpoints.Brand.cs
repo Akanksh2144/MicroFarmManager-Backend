@@ -37,6 +37,20 @@ public static partial class CustomerEndpoints
         ["repeat"] = "p.is_active and p.orders >= 2",
         ["not_back"] = $"p.is_active and p.last_on < p.today - {NotBackDays}",
         ["owes"] = "p.is_active and p.owed > 0",
+        // Someone a file says ordered before, in another shop, isn't new to the brand.
+        ["never"] = """
+            p.is_active and @sees_orders and p.orders = 0 and p.id not in (
+                select h.customer_id from public.customer_history h
+                where h.organization_id = @org_id and h.kind = 'past_orders' and h.past_orders > 0)
+            """,
+        // A tenth of the people who spent anything, and at least one.
+        ["top"] = """
+            p.is_active and p.id in (
+                select t.id from people t where t.is_active and t.spent > 0
+                order by t.spent desc, t.last_on desc nulls last, lower(t.name), t.id
+                limit (select ceil(count(*) * 0.1)::int from people t where t.is_active and t.spent > 0))
+            """,
+        ["agreed"] = "p.is_active and p.id in (select o.customer_id from offered o where o.agreed)",
         ["archived"] = "not p.is_active",
     };
 
@@ -70,8 +84,8 @@ public static partial class CustomerEndpoints
         """;
 
     /// <summary>
-    /// Every customer of the brand as <c>people</c>, with their numbers. Needs @org_id, @holder, @walk_in, @sees_orders
-    /// and @facility_ids. Someone who can't see orders gets no numbers.
+    /// Every customer of the brand as <c>people</c>, with their numbers, and what they said about offers as <c>offered</c>.
+    /// Needs @org_id, @holder, @walk_in, @sees_orders, @facility_ids and @only. Someone who can't see orders gets no numbers.
     /// </summary>
     private static readonly string PeopleSql = $"""
         numbers as materialized (
@@ -86,11 +100,8 @@ public static partial class CustomerEndpoints
                    max(so.created_at) filter (where so.status <> 'cancelled') as last_at,
                    (array_agg(so.channel order by so.created_at))[1] as first_channel
             from public.sales_orders so
-            where so.organization_id = @org_id and @sees_orders
+            where {CountedOrdersSql}
               and (@only::uuid[] is null or so.customer_id = any(@only))
-              and so.subscription_delivery_purchase_id is null
-              and so.channel <> 'spreadsheet'
-              and (@facility_ids::uuid[] is null or so.facility_id = any(@facility_ids))
             group by so.customer_id
         ),
         people as materialized (
@@ -112,13 +123,15 @@ public static partial class CustomerEndpoints
             where c.organization_id = @org_id and c.joined_into is null
               and c.account_number is distinct from @holder and c.account_number is distinct from @walk_in
               and (@only::uuid[] is null or c.id = any(@only))
+        ),
+        offered as materialized (
+            select o.customer_id, o.agreed from private.customer_offers(@org_id, @only) o
         )
         """;
 
-    private const string PeopleSearchSql = """
-        (@search::text is null
-         or p.name ilike @search or p.company_name ilike @search or p.contact_name ilike @search or p.email ilike @search
-         or (@phone::text is not null and regexp_replace(p.phone, '[^0-9]', '', 'g') like @phone))
+    private static string SearchSql(string at) => $"""
+        (p.name ilike @search{at} or p.company_name ilike @search{at} or p.contact_name ilike @search{at} or p.email ilike @search{at}
+         or (@phone{at}::text is not null and regexp_replace(p.phone, '[^0-9]', '', 'g') like @phone{at}))
         """;
 
     private static void MapBrandRoutes(RouteGroupBuilder group)
@@ -130,28 +143,25 @@ public static partial class CustomerEndpoints
         group.MapPut("/{id:guid}/offers", SaveOffersAsync).WithName("SaveCustomerOffers").RequirePermission("customers:manage");
         group.MapGet("/downloads", ListDownloadsAsync).WithName("ListCustomerDownloads").RequirePermission("customers:export");
         group.MapPost("/downloads", DownloadAsync).WithName("DownloadCustomers").RequirePermission("customers:export");
+        MapGroupRoutes(group);
         MapJoinRoutes(group);
     }
 
     /// <summary>
-    /// A page of customers. <c>q</c> matches a name, a business, an email or a phone number, however it's typed.
-    /// <c>group</c> is all, new, repeat, not_back, owes or archived; <c>source</c> is where they first came from;
-    /// <c>sort</c> is last_order, spent, orders, name or added.
+    /// A page of customers who match <see cref="CustomerFilters"/>. <c>sort</c> is last_order, spent, orders, name or added.
     /// </summary>
     private static async Task<IResult> ListForBrandAsync(
         HttpContext http,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
         [FromServices] IPermissionChecker permissions,
-        string? q,
-        string? group,
-        string? source,
+        [AsParameters] CustomerFilters filters,
         string? sort,
         int? offset,
         int? limit,
         CancellationToken cancellationToken)
     {
-        if (CheckFilter(new CustomerFilter(q, group, source), out var filter) is { } invalid)
+        if (CheckFilter(filters, out var filter) is { } invalid)
         {
             return invalid;
         }
@@ -173,18 +183,21 @@ public static partial class CustomerEndpoints
         }
 
         var seesOrders = await permissions.HasPermissionAsync("orders:view", cancellationToken);
-        await using var command = dataSource.CreateCommand($"""
+        await using var command = dataSource.CreateCommand();
+        await BindPeopleAsync(command.Parameters, http, tenant.FarmId.Value, seesOrders, null, cancellationToken);
+        command.Parameters.AddTyped("offset", NpgsqlDbType.Integer, offset ?? 0)
+            .AddTyped("limit", NpgsqlDbType.Integer, limit ?? DefaultCustomerPage)
+            .AddTyped("named", NpgsqlDbType.Array | NpgsqlDbType.Uuid, filter.ProductIds ?? []);
+        command.CommandText = $"""
             with {PeopleSql},
             matched as (
                 select p.*, row_number() over (order by {order}) as place
                 from people p
-                where {CustomerGroups[filter.Group]}
-                  and (@source::text is null or p.source = @source)
-                  and {PeopleSearchSql}
+                where {Narrow(filter, command.Parameters)}
             )
             select n.*,
                    (select count(*) from matched)::int,
-                   (select count(*) from people p where @search::text is not null and not p.is_active and {PeopleSearchSql})::int,
+                   {(filter.Q is null ? "0" : $"(select count(*) from people p where not p.is_active and {SearchSql(string.Empty)})::int")},
                    r.*
             from (
                 select count(*) filter (where {CustomerGroups["all"]})::int,
@@ -197,16 +210,17 @@ public static partial class CustomerEndpoints
             ) n
             left join lateral (
                 select m.id, m.name, m.company_name, m.phone, m.email, m.delivery_city, m.delivery_country, m.source,
-                       m.orders, m.spent, m.owed, btrim(m.currency), m.last_on, m.is_active
+                       m.orders, m.spent, m.owed, btrim(m.currency), m.last_on, m.is_active, tags.ids, tags.names
                 from matched m
+                left join lateral ({TagsSql("m.id")}) tags on true
                 where m.place > @offset and m.place <= @offset::bigint + @limit
                 order by m.place
-            ) r on true
-            """);
-        await BindPeopleAsync(command.Parameters, http, tenant.FarmId.Value, seesOrders, null, cancellationToken);
-        BindFilter(command.Parameters, filter)
-            .AddTyped("offset", NpgsqlDbType.Integer, offset ?? 0)
-            .AddTyped("limit", NpgsqlDbType.Integer, limit ?? DefaultCustomerPage);
+            ) r on true;
+
+            select g.id, g.name from public.product_groups g
+            where g.organization_id = @org_id and g.id = any(@named)
+            order by lower(g.name), g.id
+            """;
 
         var items = new List<CustomerListItem>();
         var counts = new CustomerListCounts(0, 0, 0, 0, 0, 0);
@@ -235,10 +249,19 @@ public static partial class CustomerEndpoints
                 reader.GetDecimal(18),
                 reader.GetString(19),
                 reader.IsDBNull(20) ? null : reader.GetFieldValue<DateOnly>(20),
-                reader.GetBoolean(21)));
+                reader.GetBoolean(21),
+                ReadTags(reader, 22)));
         }
 
-        return Results.Ok(new CustomerListResponse(items, total, archivedMatches, counts, seesOrders));
+        // Their names, because someone who can open Customers can't always open Products.
+        var products = new List<CustomerFilterProduct>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            products.Add(new CustomerFilterProduct(reader.GetGuid(0), reader.GetString(1)));
+        }
+
+        return Results.Ok(new CustomerListResponse(items, total, archivedMatches, counts, seesOrders, products));
     }
 
     /// <summary>
@@ -302,6 +325,8 @@ public static partial class CustomerEndpoints
             {OffersSql};
 
             {EntriesSql("null::uuid")};
+
+            {TagsSql("any(@only)")};
             """);
         await BindPeopleAsync(command.Parameters, http, orgId, seesOrders, [id], cancellationToken);
 
@@ -342,9 +367,12 @@ public static partial class CustomerEndpoints
         var offers = await ReadOffersAsync(reader, cancellationToken);
         await reader.NextResultAsync(cancellationToken);
         var entries = await ReadEntriesAsync(reader, cancellationToken);
+        await reader.NextResultAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        var tags = ReadTags(reader, 0);
 
         return Results.Ok(new CustomerPageResponse(
-            CustomerResponse.From(customer), source, numbers, owing, addresses, discount, groupName, hasLogin, offers, entries));
+            CustomerResponse.From(customer), source, numbers, owing, addresses, discount, groupName, hasLogin, offers, entries, tags));
     }
 
     private static Task<IResult> AddNoteAsync(
@@ -531,17 +559,12 @@ public static partial class CustomerEndpoints
             return EndpointHelpers.Invalid(nameof(request.CustomerIds), "Tick at least one customer.");
         }
 
-        CustomerFilter filter;
-        if (request.Which == "shown")
+        var asked = request.Which == "shown"
+            ? request.Filters ?? new CustomerFilters { Q = request.Q, Group = request.Group, Source = request.Source }
+            : new CustomerFilters();
+        if (CheckFilter(asked, out var filter) is { } invalid)
         {
-            if (CheckFilter(new CustomerFilter(request.Q, request.Group, request.Source), out filter) is { } invalid)
-            {
-                return invalid;
-            }
-        }
-        else
-        {
-            filter = new CustomerFilter(null, "all", null);
+            return invalid;
         }
 
         var orgId = tenant.FarmId.Value;
@@ -549,22 +572,21 @@ public static partial class CustomerEndpoints
         return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, caller.UserId, async (connection, transaction) =>
         {
             var items = new List<CustomerFileRow>();
-            await using (var command = EndpointHelpers.Sql(connection, transaction, $"""
+            await using (var command = EndpointHelpers.Sql(connection, transaction, string.Empty))
+            {
+                await BindPeopleAsync(command.Parameters, http, orgId, seesOrders, picked, cancellationToken);
+                command.CommandText = $"""
                 with {PeopleSql}
                 select p.name, p.company_name, p.phone, p.email, p.delivery_address_line1, p.delivery_address_line2, p.delivery_city,
                        p.delivery_state_province, p.delivery_postal_code, p.delivery_country, p.source, p.orders, p.spent, p.owed,
                        btrim(p.currency), p.first_on, p.last_on, o.agreed, p.standard_discount_percent, p.tax_identifier,
-                       p.created_at, p.is_active
+                       p.created_at, p.is_active, tags.names
                 from people p
-                left join private.customer_offers(@org_id, @only) o on o.customer_id = p.id
-                where ({(picked is null ? CustomerGroups[filter.Group] : "true")})
-                  and (@source::text is null or p.source = @source)
-                  and {PeopleSearchSql}
+                left join offered o on o.customer_id = p.id
+                left join lateral ({TagsSql("p.id")}) tags on true
+                where {(picked is null ? Narrow(filter, command.Parameters) : "true")}
                 order by lower(p.name), p.id
-                """))
-            {
-                await BindPeopleAsync(command.Parameters, http, orgId, seesOrders, picked, cancellationToken);
-                BindFilter(command.Parameters, filter);
+                """;
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
@@ -575,7 +597,8 @@ public static partial class CustomerEndpoints
                         reader.IsDBNull(15) ? null : reader.GetFieldValue<DateOnly>(15),
                         reader.IsDBNull(16) ? null : reader.GetFieldValue<DateOnly>(16),
                         reader.IsDBNull(17) ? null : reader.GetBoolean(17),
-                        reader.GetDecimal(18), Text(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), reader.GetBoolean(21)));
+                        reader.GetDecimal(18), Text(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), reader.GetBoolean(21),
+                        reader.IsDBNull(22) ? [] : reader.GetFieldValue<string[]>(22)));
                 }
             }
 
@@ -590,41 +613,6 @@ public static partial class CustomerEndpoints
             await record.ExecuteNonQueryAsync(cancellationToken);
             return Results.Ok(new CustomerFileResponse(items, seesOrders));
         }, cancellationToken);
-    }
-
-    /// <summary>What to look for, once it's checked. <paramref name="Group"/> is then a key of <see cref="CustomerGroups"/>.</summary>
-    private sealed record CustomerFilter(string? Q, string? Group, string? Source)
-    {
-        public string Group { get; init; } = EndpointHelpers.TrimOrNull(Group)?.ToLowerInvariant() ?? "all";
-
-        public string? Source { get; init; } = EndpointHelpers.TrimOrNull(Source)?.ToLowerInvariant();
-    }
-
-    private static IResult? CheckFilter(CustomerFilter typed, out CustomerFilter filter)
-    {
-        filter = typed;
-        if (!CustomerGroups.ContainsKey(typed.Group))
-        {
-            return EndpointHelpers.Invalid("group", $"Choose one of: {string.Join(", ", CustomerGroups.Keys)}.");
-        }
-
-        if (typed.Source is not null && !OrderSources.All.Contains(typed.Source))
-        {
-            return EndpointHelpers.Invalid("source", $"Choose one of: {string.Join(", ", OrderSources.All)}.");
-        }
-
-        return typed.Q is { Length: > MaxCustomerSearch }
-            ? EndpointHelpers.Invalid("q", $"Keep the search to {MaxCustomerSearch} characters.")
-            : null;
-    }
-
-    private static NpgsqlParameterCollection BindFilter(NpgsqlParameterCollection parameters, CustomerFilter filter)
-    {
-        var search = OrderEndpoints.OrderSearch.From(filter.Q);
-        return parameters
-            .AddTyped("source", NpgsqlDbType.Text, filter.Source)
-            .AddTyped("search", NpgsqlDbType.Text, search.Term)
-            .AddTyped("phone", NpgsqlDbType.Text, search.Phone);
     }
 
     private static async Task BindPeopleAsync(
@@ -728,8 +716,16 @@ public sealed record CustomerListCounts(int All, int New, int Repeat, int NotBac
 /// <param name="ArchivedMatches">How many archived ones match the search, so nobody adds them twice.</param>
 /// <param name="Counts">How many are in each group, whatever the search and filters say.</param>
 /// <param name="SeesOrders">False when this person can't see orders. Every number is then zero, and sources are empty.</param>
+/// <param name="Products">The names of the products the list is narrowed by.</param>
 public sealed record CustomerListResponse(
-    IReadOnlyList<CustomerListItem> Items, int Total, int ArchivedMatches, CustomerListCounts Counts, bool SeesOrders);
+    IReadOnlyList<CustomerListItem> Items,
+    int Total,
+    int ArchivedMatches,
+    CustomerListCounts Counts,
+    bool SeesOrders,
+    IReadOnlyList<CustomerFilterProduct> Products);
+
+public sealed record CustomerFilterProduct(Guid Id, string Name);
 
 /// <param name="Source">Where they came from first: a value of <c>sales_orders.channel</c>. staff when someone added them by hand.</param>
 /// <param name="Orders">How many they've had, without cancelled ones.</param>
@@ -749,7 +745,8 @@ public sealed record CustomerListItem(
     decimal Owed,
     string Currency,
     DateOnly? LastOrderOn,
-    bool IsActive);
+    bool IsActive,
+    IReadOnlyList<CustomerTag> Tags);
 
 /// <param name="Numbers">Null when this person can't see orders.</param>
 /// <param name="Owing">Delivered orders that aren't paid, the oldest first, up to five.</param>
@@ -767,7 +764,8 @@ public sealed record CustomerPageResponse(
     string? GroupName,
     bool HasLogin,
     CustomerOffers? Offers,
-    IReadOnlyList<CustomerEntry> Entries);
+    IReadOnlyList<CustomerEntry> Entries,
+    IReadOnlyList<CustomerTag> Tags);
 
 public sealed record CustomerNumbers(
     int Orders, decimal Spent, decimal? AverageOrder, decimal Owed, DateOnly? FirstOrderOn, DateOnly? LastOrderOn);
@@ -806,8 +804,9 @@ public sealed record SaveCustomerOffersRequest(bool Agreed, string? How);
 
 public sealed record CustomerDownload(DateTimeOffset At, int Customers, string Which, string FileType, string? By);
 
+/// <param name="Filters">For shown. Without it, <paramref name="Q"/>, <paramref name="Group"/> and <paramref name="Source"/> count, as an older page sends them.</param>
 public sealed record DownloadCustomersRequest(
-    string? Which, string? FileType, string? Q, string? Group, string? Source, IReadOnlyList<Guid>? CustomerIds);
+    string? Which, string? FileType, string? Q, string? Group, string? Source, IReadOnlyList<Guid>? CustomerIds, CustomerFilters? Filters = null);
 
 public sealed record CustomerFileResponse(IReadOnlyList<CustomerFileRow> Items, bool SeesOrders);
 
@@ -834,4 +833,5 @@ public sealed record CustomerFileRow(
     decimal DiscountPercent,
     string? TaxIdentifier,
     DateTimeOffset AddedAt,
-    bool IsActive);
+    bool IsActive,
+    IReadOnlyList<string> Tags);
