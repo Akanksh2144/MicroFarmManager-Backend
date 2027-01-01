@@ -295,6 +295,8 @@ public static partial class AppCheckoutEndpoints
                 paymentMethod = c.PaymentMethod,
                 endsOn = c.EndsOn,
                 customerEligibility = c.CustomerEligibility,
+                appliesTo = c.AppliesTo,
+                productIds = c.ProductIds,
             }),
         });
     }

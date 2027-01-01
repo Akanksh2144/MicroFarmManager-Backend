@@ -1,10 +1,11 @@
+using MicroFarmManager.Api.Orders;
 using Npgsql;
 
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
 /// Resolve and apply a farm <c>storefront_coupons</c> code to a produce basket.
-/// Discount is on product lines only; delivery fee is never discounted.
+/// Discount is on the product lines it works on; delivery fee is never discounted.
 /// </summary>
 internal static class StorefrontCouponPricing
 {
@@ -19,10 +20,25 @@ internal static class StorefrontCouponPricing
         string PaymentMethod,
         decimal? MaxDiscount,
         int? MaxUses,
-        int? MaxUsesPerUser);
+        int? MaxUsesPerUser,
+        CouponReach Reach);
 
-    /// <param name="Percent">What each item gets off, when the coupon is a plain percent.</param>
-    internal sealed record AppliedCoupon(Guid CouponId, string Code, decimal DiscountAmount, int? Percent);
+    /// <param name="Percent">What each item it works on gets off, when the coupon is a plain percent.</param>
+    internal sealed record AppliedCoupon(Guid CouponId, string Code, decimal DiscountAmount, int? Percent, CouponReach Reach);
+
+    /// <summary>
+    /// What <see cref="ReadReach"/> reads: how coupon <paramref name="coupon"/> uses its products, and every size of them.
+    /// </summary>
+    internal static string ReachSql(string coupon) => $"""
+        {coupon}.applies_to,
+        array(select size.id
+              from public.storefront_coupon_products chosen
+              join public.products size on size.group_id = chosen.group_id and size.organization_id = chosen.organization_id
+              where chosen.coupon_id = {coupon}.id and chosen.organization_id = {coupon}.organization_id)
+        """;
+
+    internal static CouponReach ReadReach(NpgsqlDataReader reader, int at) =>
+        new(reader.GetString(at), reader.GetFieldValue<Guid[]>(at + 1));
 
     /// <summary>
     /// Whether redemption <c>r</c> counts as a use. A cancelled order gives its use back, whoever cancelled
@@ -63,7 +79,7 @@ internal static class StorefrontCouponPricing
         DateOnly today,
         Guid userId,
         string? couponCode,
-        decimal productGross,
+        IReadOnlyList<OrderItem> items,
         string? paymentMethod,
         CancellationToken cancellationToken,
         bool replacesUnpaid)
@@ -91,7 +107,14 @@ internal static class StorefrontCouponPricing
             return (EndpointHelpers.Invalid("couponCode", "expired"), null);
         }
 
-        if (coupon.MinAmount is { } min && productGross < min)
+        var covered = items.Where(coupon.Reach.Covers).ToList();
+        if (covered.Count == 0 && items.Count > 0)
+        {
+            return (EndpointHelpers.Invalid("couponCode", "products"), null);
+        }
+
+        // The smallest order is about the whole basket, not only what the discount comes off.
+        if (coupon.MinAmount is { } min && items.Sum(i => i.Amounts.Gross) < min)
         {
             return (EndpointHelpers.Invalid("couponCode", "min_amount"), null);
         }
@@ -127,18 +150,19 @@ internal static class StorefrontCouponPricing
             }
         }
 
-        if (productGross <= 0m)
+        var gross = covered.Sum(i => i.Amounts.Gross);
+        if (gross <= 0m)
         {
             return (EndpointHelpers.Invalid("couponCode", "min_amount"), null);
         }
 
-        var discount = Worth(coupon.Percent, coupon.Amount, coupon.MaxDiscount, productGross);
+        var discount = Worth(coupon.Percent, coupon.Amount, coupon.MaxDiscount, gross);
         if (discount <= 0m)
         {
             return (EndpointHelpers.Invalid("couponCode", "not_found"), null);
         }
 
-        return (null, new AppliedCoupon(coupon.Id, coupon.Code, discount, coupon.Percent));
+        return (null, new AppliedCoupon(coupon.Id, coupon.Code, discount, coupon.Percent, coupon.Reach));
     }
 
     /// <summary>What a coupon takes off items that add up to <paramref name="gross"/>.</summary>
@@ -295,7 +319,7 @@ internal static class StorefrontCouponPricing
 
         await using var cmd = new NpgsqlCommand($"""
             select c.id, c.code, c.percent, c.amount, c.ends_on, c.customer_eligibility, c.min_amount,
-                   c.payment_method, c.max_discount, c.max_uses, c.max_uses_per_user
+                   c.payment_method, c.max_discount, c.max_uses, c.max_uses_per_user, {ReachSql("c")}
             from public.storefront_coupons c
             where c.organization_id = @org_id
               and lower(c.code) = lower(@code)
@@ -325,7 +349,8 @@ internal static class StorefrontCouponPricing
             reader.GetString(7),
             reader.IsDBNull(8) ? null : reader.GetDecimal(8),
             reader.IsDBNull(9) ? null : reader.GetInt32(9),
-            reader.IsDBNull(10) ? null : reader.GetInt32(10));
+            reader.IsDBNull(10) ? null : reader.GetInt32(10),
+            ReadReach(reader, 11));
     }
 
     private static async Task<long> CountUsesAsync(
@@ -433,12 +458,14 @@ internal static class StorefrontCouponPricing
         decimal? MinAmount,
         string PaymentMethod,
         DateOnly? EndsOn,
-        string CustomerEligibility);
+        string CustomerEligibility,
+        string AppliesTo,
+        IReadOnlyCollection<Guid> ProductIds);
 
     /// <summary>
     /// Coupons published to this app that have started, are not expired, not past max_uses, and that the
     /// customer's own history still allows (new/existing rule, per-customer limit). Basket
-    /// rules (min_amount, payment_method) depend on the basket, so they are returned as
+    /// rules (min_amount, payment_method, applies_to) depend on the basket, so they are returned as
     /// fields instead of filtering. Uses the same counts and checks as <see cref="TryApplyAsync"/>.
     /// </summary>
     internal static async Task<List<ListedCoupon>> ListAvailableAsync(
@@ -453,7 +480,7 @@ internal static class StorefrontCouponPricing
         var rows = new List<(CouponRow Row, string? Description)>();
         await using (var cmd = new NpgsqlCommand($"""
             select c.id, c.code, c.percent, c.amount, c.ends_on, c.customer_eligibility, c.min_amount,
-                   c.payment_method, c.max_discount, c.max_uses, c.max_uses_per_user, c.description
+                   c.payment_method, c.max_discount, c.max_uses, c.max_uses_per_user, c.description, {ReachSql("c")}
             from public.storefront_coupons c
             where c.organization_id = @org_id
               and case when @scope = 'shiso' then c.publish_shiso else c.publish_branded end
@@ -480,7 +507,8 @@ internal static class StorefrontCouponPricing
                     reader.GetString(7),
                     reader.IsDBNull(8) ? null : reader.GetDecimal(8),
                     reader.IsDBNull(9) ? null : reader.GetInt32(9),
-                    reader.IsDBNull(10) ? null : reader.GetInt32(10));
+                    reader.IsDBNull(10) ? null : reader.GetInt32(10),
+                    ReadReach(reader, 12));
                 rows.Add((row, reader.IsDBNull(11) ? null : reader.GetString(11)));
             }
         }
@@ -512,9 +540,33 @@ internal static class StorefrontCouponPricing
 
             listed.Add(new ListedCoupon(
                 coupon.Code, description, coupon.Percent, coupon.Amount, coupon.MaxDiscount,
-                coupon.MinAmount, coupon.PaymentMethod, coupon.EndsOn, coupon.Eligibility));
+                coupon.MinAmount, coupon.PaymentMethod, coupon.EndsOn, coupon.Eligibility,
+                coupon.Reach.AppliesTo, coupon.Reach.ProductIds));
         }
 
         return listed;
+    }
+}
+
+/// <summary>Which items a coupon takes money off.</summary>
+/// <param name="AppliesTo">all, only or except.</param>
+/// <param name="ProductIds">Every size of the chosen products. Empty for all.</param>
+internal sealed record CouponReach(string AppliesTo, IReadOnlyCollection<Guid> ProductIds)
+{
+    private readonly HashSet<Guid> chosen = [.. ProductIds];
+
+    /// <summary>
+    /// A prepaid plan isn't a product, so "only" never covers one. "Only" with no products left covers nothing:
+    /// deleting a product must not make its code work on everything.
+    /// </summary>
+    public bool Covers(OrderItem item)
+    {
+        var isChosen = item.ProductId is { } id && chosen.Contains(id);
+        return AppliesTo switch
+        {
+            "only" => isChosen,
+            "except" => !isChosen,
+            _ => true,
+        };
     }
 }

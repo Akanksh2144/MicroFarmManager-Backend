@@ -39,7 +39,8 @@ public static partial class OrderEndpoints
                    org.gst_type, org.tax_id, main.state_province, main.postal_code, so.delivery_state_province, so.delivery_postal_code,
                    so.pos_counter_id is null and so.status not in ('delivered', 'cancelled') and upper(so.delivery_country) = 'IN',
                    buyer.account_number is not distinct from '{PosCustomers.WalkInAccount}',
-                   offline.sold_at, offline.saved_at, offline.notes::text
+                   offline.sold_at, offline.saved_at, offline.notes::text,
+                   {OrderCouponReachSql}
             from public.sales_orders so
             join public.organizations org on org.id = so.organization_id
             left join lateral (
@@ -94,7 +95,7 @@ public static partial class OrderEndpoints
             new Dictionary<Guid, string>(),
             [],
             [],
-            new OrderItemsChange(false, Text(reader, 6), reader.GetString(7), ReadCoupon(reader, 8)),
+            new OrderItemsChange(false, Text(reader, 6), reader.GetString(7), ReadCoupon(reader, 8, 30)),
             new OrderRefundAccess(false, Text(reader, 13)),
             Text(reader, 14) is { } counter
                 ? new OrderPosSale(
