@@ -86,7 +86,8 @@ public static class StockEndpoints
                    p.counts_stock and coalesce(n.next_expiry <= private.brand_today(o.id) + {ExpiringWithinDays}, false) as is_expiring,
                    exists (
                        select 1 from public.integration_shop_items i join public.integration_connections c on c.id = i.connection_id
-                       where i.product_id = p.id and i.stock_told is not null and c.stock_shared_at is not null) as is_shared
+                       where i.product_id = p.id and i.stock_told is not null and c.stock_shared_at is not null) as is_shared,
+                   n.held_back
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             join public.organizations o on o.id = p.organization_id
@@ -98,10 +99,10 @@ public static class StockEndpoints
     private const string SizeColumns = """
         s.id, s.name, s.label, s.sku, s.barcode, s.counts_stock, s.marked_sold_out, coalesce(s.in_hand, 0), coalesce(s.for_orders, 0),
         coalesce(s.to_sell, 0), coalesce(s.expired, 0), coalesce(s.short, 0), s.next_expiry, s.low_stock_at,
-        s.is_low, s.is_sold_out, s.is_expiring, s.is_shared
+        s.is_low, s.is_sold_out, s.is_expiring, s.is_shared, coalesce(s.held_back, 0)
         """;
 
-    private const int SizeColumnCount = 18;
+    private const int SizeColumnCount = 19;
 
     private static StockSize ReadSize(NpgsqlDataReader reader, int at = 0) => new(
         reader.GetGuid(at),
@@ -121,7 +122,8 @@ public static class StockEndpoints
         reader.GetBoolean(at + 14),
         reader.GetBoolean(at + 15),
         reader.GetBoolean(at + 16),
-        reader.GetBoolean(at + 17));
+        reader.GetBoolean(at + 17),
+        reader.GetInt32(at + 18));
 
     private static async Task<IResult> ListAsync(
         [FromServices] NpgsqlDataSource dataSource,
@@ -879,6 +881,7 @@ public static class StockEndpoints
 /// <param name="MarkedSoldOut">Someone switched it to sold out by hand, whatever the count says.</param>
 /// <param name="InHand">What's on the shelf: ForOrders, ToSell and Expired together.</param>
 /// <param name="ToSell">What shoppers can still buy.</param>
+/// <param name="HeldBack">How many of ToSell only the counter may sell, while the count is shared with Shopify.</param>
 /// <param name="Short">What open orders still wait for.</param>
 /// <param name="NextExpiry">The earliest expiry date of what's in hand. In the past when some has expired.</param>
 /// <param name="LowStockAt">This size's own warning number. Null uses the brand's, 0 is no warning.</param>
@@ -900,7 +903,8 @@ public sealed record StockSize(
     bool IsLow,
     bool IsSoldOut,
     bool IsExpiring,
-    bool IsShared);
+    bool IsShared,
+    int HeldBack);
 
 public sealed record StockProduct(Guid Id, string Name, string? ImageUrl, List<StockSize> Sizes);
 

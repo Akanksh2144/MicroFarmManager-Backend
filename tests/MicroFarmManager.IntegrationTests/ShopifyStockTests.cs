@@ -418,6 +418,7 @@ public sealed class ShopifyStockTests(ApiFactory factory)
         await RoundAsync(store);
         Assert.Equal(7, shopify[Honey]);
         await AssertNumbersAsync(brand, productId, 10, 0, 10);
+        Assert.Equal(3, (await brand.Client.GetExpectingOkAsync($"/api/v1/stock/sizes/{productId}")).GetProperty("size").GetProperty("heldBack").GetInt32());
 
         // Online only sees 7. The list for a new order says the same.
         var choice = (await brand.Client.GetExpectingOkAsync("/api/v1/orders/products")).EnumerateArray()
