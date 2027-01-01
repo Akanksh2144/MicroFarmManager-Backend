@@ -116,14 +116,15 @@ internal static class PosReturns
             select upper(o.order_number), o.created_at, c.name, s.name,
                    array(select l.id from public.sales_order_lines l
                          join public.products p on p.id = l.product_id and p.organization_id = l.organization_id and p.counts_stock
-                         where l.sales_order_id = o.id and l.organization_id = o.organization_id)
+                         where l.sales_order_id = o.id and l.organization_id = o.organization_id),
+                   coalesce((select p.returns_need_manager from public.pos_settings p where p.organization_id = o.organization_id), true)
             from public.sales_orders o
             join public.pos_counters c on c.id = o.pos_counter_id and c.organization_id = o.organization_id
             join public.pos_staff s on s.id = o.pos_staff_id and s.organization_id = o.organization_id
             where o.id = @id and o.organization_id = @org_id
             """);
         load.Parameters.AddTyped("id", NpgsqlDbType.Uuid, saleId).AddTyped("org_id", NpgsqlDbType.Uuid, organizationId);
-        (string Number, DateTimeOffset At, string Counter, string By, Guid[] Counted) sale;
+        (string Number, DateTimeOffset At, string Counter, string By, Guid[] Counted, bool NeedsManager) sale;
         await using (var reader = await load.ExecuteReaderAsync(cancellationToken))
         {
             if (!await reader.ReadAsync(cancellationToken))
@@ -132,7 +133,7 @@ internal static class PosReturns
             }
 
             sale = (reader.GetString(0), reader.GetFieldValue<DateTimeOffset>(1), reader.GetString(2).Trim(), reader.GetString(3).Trim(),
-                reader.GetFieldValue<Guid[]>(4));
+                reader.GetFieldValue<Guid[]>(4), reader.GetBoolean(5));
         }
 
         var order = (await OrderEndpoints.LoadRefundableAsync(conn, tx, organizationId, saleId, null, cancellationToken))!;
@@ -159,7 +160,8 @@ internal static class PosReturns
                 l.Line.Left,
                 Enumerable.Range(1, l.Line.Left).Select(quantity => RefundMath.Share(l.Line, quantity).Amount).ToList(),
                 IsCounted: sale.Counted.Contains(l.Line.Id),
-                IsPastBestBefore: l.BestBefore < order.Today)).ToList());
+                IsPastBestBefore: l.BestBefore < order.Today)).ToList(),
+            sale.NeedsManager);
     }
 
     /// <summary>What's wrong with the request itself, before anything is looked up.</summary>
@@ -275,7 +277,7 @@ internal static class PosReturns
         }
 
         Guid? approvedBy = null;
-        if (!person.IsManager)
+        if (!person.IsManager && bill.NeedsManager)
         {
             approvedBy = await ApproverAsync(conn, tx, organizationId, deviceId, request.Id, refund.Split.Back, cancellationToken);
             if (approvedBy is null)
@@ -417,6 +419,7 @@ public sealed record PosSoldBill(
 /// <param name="GivenBack">What went back before.</param>
 /// <param name="Locked">cancelled, or orders when it has to be done in the panel. Null when it can come back here.</param>
 /// <param name="Paid">How they paid what's left, the most first.</param>
+/// <param name="NeedsManager">A seller needs a manager's PIN for it. The owner picks that in Settings.</param>
 public sealed record PosReturnBill(
     Guid SaleId,
     string BillNumber,
@@ -429,7 +432,8 @@ public sealed record PosReturnBill(
     decimal GivenBack,
     string? Locked,
     IReadOnlyList<PosPaidWith> Paid,
-    IReadOnlyList<PosReturnLine> Lines);
+    IReadOnlyList<PosReturnLine> Lines,
+    bool NeedsManager);
 
 /// <param name="Method">cash, upi, card, or another way recorded in the panel.</param>
 public sealed record PosPaidWith(string Method, decimal Amount);

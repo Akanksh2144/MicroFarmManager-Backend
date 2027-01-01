@@ -92,10 +92,11 @@ public static class PosSetupEndpoints
                 }
 
                 await using var save = EndpointHelpers.Sql(conn, tx, """
-                    insert into public.pos_settings (organization_id, seller_discount_percent, lock_after_minutes)
-                    values (@org_id, @percent, @minutes)
+                    insert into public.pos_settings as p (organization_id, seller_discount_percent, lock_after_minutes, returns_need_manager)
+                    values (@org_id, @percent, @minutes, coalesce(@returns_need_manager, true))
                     on conflict (organization_id) do update
-                    set seller_discount_percent = excluded.seller_discount_percent, lock_after_minutes = excluded.lock_after_minutes;
+                    set seller_discount_percent = excluded.seller_discount_percent, lock_after_minutes = excluded.lock_after_minutes,
+                        returns_need_manager = coalesce(@returns_need_manager, p.returns_need_manager);
                     update public.organizations set gst_type = @gst_type
                     where id = @org_id and @gst_type is not null and gst_type is distinct from @gst_type;
                     """);
@@ -103,6 +104,7 @@ public static class PosSetupEndpoints
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                     .AddTyped("percent", NpgsqlDbType.Numeric, request.SellerDiscountPercent)
                     .AddTyped("minutes", NpgsqlDbType.Smallint, (short)request.LockAfterMinutes!.Value)
+                    .AddTyped("returns_need_manager", NpgsqlDbType.Boolean, request.ReturnsNeedManager)
                     .AddTyped("gst_type", NpgsqlDbType.Text, request.GstType);
                 await save.ExecuteNonQueryAsync(cancellationToken);
                 return null;
@@ -499,7 +501,8 @@ public static class PosSetupEndpoints
     {
         var shops = await PosShop.LoadAsync(conn, tx, orgId, null, cancellationToken);
         await using var command = new NpgsqlCommand("""
-            select coalesce(p.seller_discount_percent, 10), coalesce(p.lock_after_minutes, 5), o.gst_type, o.tax_id, o.fssai, o.upi_id
+            select coalesce(p.seller_discount_percent, 10), coalesce(p.lock_after_minutes, 5), o.gst_type, o.tax_id, o.fssai, o.upi_id,
+                   coalesce(p.returns_need_manager, true)
             from public.organizations o
             left join public.pos_settings p on p.organization_id = o.id
             where o.id = @org_id;
@@ -524,6 +527,7 @@ public static class PosSetupEndpoints
         await reader.ReadAsync(cancellationToken);
         var (percent, minutes) = (reader.GetDecimal(0), (int)reader.GetInt16(1));
         var (gstType, taxId, fssai, upiId) = (Text(2), Text(3), Text(4), Text(5));
+        var returnsNeedManager = reader.GetBoolean(6);
 
         var devices = new Dictionary<Guid, PosDeviceResponse>();
         await reader.NextResultAsync(cancellationToken);
@@ -559,6 +563,7 @@ public static class PosSetupEndpoints
         return new PosSettingsResponse(
             percent,
             minutes,
+            returnsNeedManager,
             gstType,
             Gstin.IsValid(taxId) ? taxId!.Trim() : null,
             fssai,
@@ -593,7 +598,8 @@ public static class PosSetupEndpoints
 /// <param name="SellerDiscountPercent">The most a seller can take off a bill. Above it, a manager enters their PIN.</param>
 /// <param name="LockAfterMinutes">Quiet minutes before the POS locks itself.</param>
 /// <param name="GstType">registered, composition or unregistered. Null leaves it as it is.</param>
-public sealed record PosSettingsRequest(decimal? SellerDiscountPercent, int? LockAfterMinutes, string? GstType);
+/// <param name="ReturnsNeedManager">Whether a seller's return needs a manager's PIN. Null leaves it as it is.</param>
+public sealed record PosSettingsRequest(decimal? SellerDiscountPercent, int? LockAfterMinutes, string? GstType, bool? ReturnsNeedManager = null);
 
 /// <param name="FacilityId">The shop it's in. Null is the brand's main one for a new counter, and no change for one that's there.</param>
 public sealed record PosCounterRequest(string? Name, Guid? FacilityId);
@@ -611,6 +617,7 @@ public sealed record PosStaffRequest(string? Name, string? Kind, string? Pin);
 public sealed record PosSettingsResponse(
     decimal SellerDiscountPercent,
     int LockAfterMinutes,
+    bool ReturnsNeedManager,
     string? GstType,
     string? Gstin,
     string? Fssai,
