@@ -109,6 +109,17 @@ public sealed class FcmSender : IPushSender, IDisposable
         CancellationToken cancellationToken) =>
         SendAsync(deviceToken, title, body, data, collapseKey, imageUrl: null, cancellationToken);
 
+    public Task<PushResult> SendAsync(
+        string deviceToken,
+        string title,
+        string body,
+        IReadOnlyDictionary<string, string> data,
+        string? collapseKey,
+        string? imageUrl,
+        CancellationToken cancellationToken) =>
+        SendAsync(deviceToken, title, body, data, collapseKey, imageUrl, timeToLive: null, cancellationToken);
+
+    /// <summary>Sends a push that FCM drops if the phone stays unreachable past <paramref name="timeToLive"/>.</summary>
     public async Task<PushResult> SendAsync(
         string deviceToken,
         string title,
@@ -116,11 +127,12 @@ public sealed class FcmSender : IPushSender, IDisposable
         IReadOnlyDictionary<string, string> data,
         string? collapseKey,
         string? imageUrl,
+        TimeSpan? timeToLive,
         CancellationToken cancellationToken)
     {
         try
         {
-            return await SendCoreAsync(deviceToken, title, body, data, collapseKey, imageUrl, cancellationToken).ConfigureAwait(false);
+            return await SendCoreAsync(deviceToken, title, body, data, collapseKey, imageUrl, timeToLive, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -136,24 +148,44 @@ public sealed class FcmSender : IPushSender, IDisposable
         IReadOnlyDictionary<string, string> data,
         string? collapseKey,
         string? imageUrl,
+        TimeSpan? timeToLive,
         CancellationToken cancellationToken)
     {
         var accessToken = await GetAccessTokenAsync(cancellationToken).ConfigureAwait(false);
         var image = string.IsNullOrWhiteSpace(imageUrl) ? null : imageUrl.Trim();
-        object android = string.IsNullOrWhiteSpace(collapseKey)
-            ? image is null
-                ? new { priority = "high" }
-                : new { priority = "high", notification = new { image } }
-            : image is null
-                ? new { priority = "high", collapse_key = collapseKey, ttl = "86400s" }
-                : new { priority = "high", collapse_key = collapseKey, ttl = "86400s", notification = new { image } };
-        object apns = image is null
-            ? new { payload = new { aps = new { sound = "default", badge = 1 } } }
-            : new
+        var android = new Dictionary<string, object> { ["priority"] = "high" };
+        if (!string.IsNullOrWhiteSpace(collapseKey))
+        {
+            android["collapse_key"] = collapseKey;
+            android["ttl"] = "86400s";
+        }
+
+        if (image is not null)
+        {
+            android["notification"] = new { image };
+        }
+
+        var apns = new Dictionary<string, object>
+        {
+            ["payload"] = image is null
+                ? new { aps = (object)new { sound = "default", badge = 1 } }
+                : new { aps = (object)new { sound = "default", badge = 1, mutable_content = 1 } },
+        };
+        if (image is not null)
+        {
+            apns["fcm_options"] = new { image };
+        }
+
+        if (timeToLive is { } ttl)
+        {
+            var seconds = (long)Math.Clamp(ttl.TotalSeconds, 0, 2_419_200); // FCM's limit is 28 days.
+            android["ttl"] = $"{seconds}s";
+            apns["headers"] = new Dictionary<string, string>
             {
-                payload = new { aps = new { sound = "default", badge = 1, mutable_content = 1 } },
-                fcm_options = new { image },
+                ["apns-expiration"] = _time.GetUtcNow().AddSeconds(seconds).ToUnixTimeSeconds()
+                    .ToString(System.Globalization.CultureInfo.InvariantCulture),
             };
+        }
         // FCM allows omitting title; body is required for a visible notification.
         var notification = new Dictionary<string, string> { ["body"] = body };
         if (!string.IsNullOrWhiteSpace(title))
