@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Text.Json;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Security;
@@ -91,6 +92,7 @@ public static class StorefrontImportEndpoints
         }).RequirePermission("orders:view");
 
         group.MapPost("/mappings", async (
+            ClaimsPrincipal user,
             [FromBody] MappingsRequest request,
             [FromServices] ITenantContext tenant,
             [FromServices] NpgsqlDataSource dataSource,
@@ -150,6 +152,8 @@ public static class StorefrontImportEndpoints
                     await upsert.ExecuteNonQueryAsync(cancellationToken);
                 }
 
+                await ShopItemLinks.FollowAsync(
+                    conn, tx, connection.Id, [.. mappings.Select(m => m.ExternalKey!.Trim())], OrganizationAuthorization.CallerId(user), cancellationToken);
                 await tx.CommitAsync(cancellationToken);
             }
 
@@ -321,7 +325,7 @@ public static class StorefrontImportEndpoints
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             select id, facility_id, auto_confirm from public.integration_connections
-            where organization_id = @org_id and provider = @provider
+            where organization_id = @org_id and provider = @provider and disconnected_at is null
             """;
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("provider", provider);
@@ -331,13 +335,15 @@ public static class StorefrontImportEndpoints
             : null;
     }
 
+    /// <param name="withItems">Only the orders that have one of these items, by their numbers in the store. Null for all of them.</param>
     internal static async Task<RetryResult> RetryImportsAsync(
         NpgsqlDataSource dataSource,
         StorefrontOrderImporter importer,
         StorefrontConnectionTarget connection,
         string[] statuses,
         Guid? importId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? withItems = null)
     {
         var payloads = new List<string>();
         await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
@@ -347,12 +353,14 @@ public static class StorefrontImportEndpoints
                 select payload::text from public.integration_order_imports
                 where connection_id = @connection_id and status = any(@statuses)
                   and (@import_id::uuid is null or id = @import_id)
+                  and (@lines::jsonb[] is null or payload -> 'line_items' @> any(@lines))
                 order by received_at
                 limit {MaxRetryImports}
                 """;
             cmd.Parameters.AddWithValue("connection_id", connection.Id);
             cmd.Parameters.AddWithValue("statuses", statuses);
             cmd.Parameters.AddTyped("import_id", NpgsqlDbType.Uuid, importId);
+            cmd.Parameters.AddTyped("lines", NpgsqlDbType.Array | NpgsqlDbType.Jsonb, withItems is null ? null : ShopItemLinks.OrdersWith(withItems));
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {

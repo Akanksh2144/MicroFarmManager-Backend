@@ -492,7 +492,8 @@ internal static class ProductGroupWriter
             select p.id from public.products p
             where p.organization_id = @org_id and p.id = any(@ids)
               and (exists (select 1 from public.customer_standing_order_lines l where l.product_id = p.id and l.organization_id = p.organization_id)
-                or exists (select 1 from public.integration_product_mappings m where m.product_id = p.id))
+                or exists (select 1 from public.integration_product_mappings m where m.product_id = p.id)
+                or exists (select 1 from public.integration_shop_items i where i.product_id = p.id and i.organization_id = p.organization_id))
             """);
         command.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
