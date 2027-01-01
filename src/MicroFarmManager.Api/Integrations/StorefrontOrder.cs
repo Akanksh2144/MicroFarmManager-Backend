@@ -17,6 +17,7 @@ public sealed record StorefrontAddress(
 
 /// <param name="Key">What farm products are matched on: the SKU in product code form, else the store's own item id.</param>
 /// <param name="UnitPrice">Per unit, with tax inside when <paramref name="PriceIncludesTax"/>.</param>
+/// <param name="ItemId">The store's own number for the item. Two items can share a <paramref name="Key"/>, but never this.</param>
 public sealed record StorefrontLine(
     string Key,
     string? Sku,
@@ -25,7 +26,12 @@ public sealed record StorefrontLine(
     decimal UnitPrice,
     decimal DiscountPercent,
     decimal TaxRatePercent,
-    bool PriceIncludesTax = false);
+    bool PriceIncludesTax = false,
+    string? ItemId = null)
+{
+    /// <summary>What one order line is matched on.</summary>
+    public (string Key, string? ItemId) Match => (Key, ItemId);
+}
 
 /// <param name="Amount">What the customer pays for it, tax included. Less than 0 when it takes money off.</param>
 /// <param name="Tax">The part of <paramref name="Amount"/> that is tax.</param>

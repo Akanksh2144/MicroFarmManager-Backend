@@ -164,7 +164,7 @@ public sealed class ShopifyCatalogTests
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Assert.Equal("https://s.myshopify.com/admin/api/2026-07/graphql.json", request.RequestUri!.ToString());
+            Assert.Equal("https://s.myshopify.com/admin/api/2026-10/graphql.json", request.RequestUri!.ToString());
             return new(HttpStatusCode.OK) { Content = new StringContent(reply(await request.Content!.ReadAsStringAsync(cancellationToken))) };
         }
     }

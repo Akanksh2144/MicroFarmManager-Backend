@@ -161,7 +161,7 @@ public static class StockEndpoints
             select c.every, c.counted, c.low, c.sold_out, c.expiring, c.not_counted,
                    (select count(*) from products)::int,
                    (select low_stock_at from public.organizations where id = @org_id),
-                   exists (select 1 from public.integration_connections where organization_id = @org_id and provider = 'shopify'),
+                   exists (select 1 from public.integration_connections where organization_id = @org_id and provider = 'shopify' and disconnected_at is null),
                    r.*
             from counts c
             left join lateral (

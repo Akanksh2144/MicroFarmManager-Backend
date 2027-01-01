@@ -11,9 +11,21 @@ public sealed record ShopifyShop(string Name, string Currency);
 public sealed record ShopifyOrderPage(IReadOnlyList<JsonElement> Orders, string? NextPageInfo);
 
 /// <summary>A Shopify Admin API call failed; <see cref="Exception.Message"/> is safe to show the farm.</summary>
-public sealed class ShopifyApiException(string message, HttpStatusCode? status = null) : Exception(message)
+/// <param name="reason">One of <see cref="ShopifyRefusals"/> when Shopify said what was wrong with the app or its codes.</param>
+public sealed class ShopifyApiException(string message, HttpStatusCode? status = null, string? reason = null) : Exception(message)
 {
     public HttpStatusCode? Status { get; } = status;
+
+    public string? Reason { get; } = reason;
+}
+
+/// <summary>Why Shopify wouldn't let an app in, so the panel can point at the step that fixes it.</summary>
+public static class ShopifyRefusals
+{
+    public const string NotInstalled = "not_installed";
+    public const string OtherAccount = "other_account";
+    public const string ClientId = "client_id";
+    public const string Secret = "secret";
 }
 
 public sealed record ShopifyAccessToken(string Token, DateTimeOffset ExpiresAt);
@@ -42,6 +54,18 @@ public interface IShopifyClient
     /// <summary>Active and draft products by title, one page at a time. Pass the previous page's cursor to continue.</summary>
     Task<ShopifyCatalogPage> ListProductsAsync(string shopDomain, string accessToken, string? cursor, CancellationToken cancellationToken);
 
+    /// <summary>What the store lets the app do.</summary>
+    Task<IReadOnlyList<string>> ListPermissionsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken);
+
+    /// <summary>The places the store keeps stock that are in use.</summary>
+    Task<IReadOnlyList<ShopifyLocation>> ListLocationsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken);
+
+    /// <summary>One of <see cref="ShopifyCustomerDetails"/>.</summary>
+    Task<string> CheckCustomerDetailsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken);
+
+    /// <summary>Everything the store sells, one page at a time. Pass the previous page's cursor to continue.</summary>
+    Task<ShopifyShopItemPage> ListShopItemsAsync(string shopDomain, string accessToken, string? cursor, CancellationToken cancellationToken);
+
     Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken);
 
     Task DeleteWebhookAsync(string shopDomain, string accessToken, long webhookId, CancellationToken cancellationToken);
@@ -57,7 +81,7 @@ public interface IShopifyClient
 
 public sealed partial class ShopifyClient(HttpClient http, IConfiguration configuration) : IShopifyClient
 {
-    public const string DefaultApiVersion = "2026-07";
+    public const string DefaultApiVersion = "2026-10";
     private const int PageSize = 50;
     private const int MaxCatalogAttempts = 5;
 
@@ -82,11 +106,7 @@ public sealed partial class ShopifyClient(HttpClient http, IConfiguration config
         using var response = await SendRawAsync(request, shopDomain, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            throw new ShopifyApiException(
-                response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound
-                    ? "Shopify did not accept the Client ID and secret. Check them, and that the app is installed on this store and belongs to the same Shopify organization."
-                    : $"Shopify answered {(int)response.StatusCode} when asked for an access token.",
-                response.StatusCode);
+            throw Refused(response.StatusCode, await response.Content.ReadAsStringAsync(cancellationToken));
         }
 
         var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
@@ -98,6 +118,40 @@ public sealed partial class ShopifyClient(HttpClient http, IConfiguration config
 
         var seconds = body.TryGetProperty("expires_in", out var e) && e.TryGetInt32(out var s) ? s : 3600;
         return new(token, DateTimeOffset.UtcNow.AddSeconds(seconds));
+    }
+
+    /// <summary>
+    /// Shopify names what's wrong somewhere in its answer, which can be a web page or JSON.
+    /// See "Troubleshooting" on its page about the client credentials grant.
+    /// </summary>
+    internal static ShopifyApiException Refused(HttpStatusCode status, string answer)
+    {
+        bool Says(string word) => answer.Contains(word, StringComparison.OrdinalIgnoreCase);
+        if (Says("app_not_installed"))
+        {
+            return new("Your app isn't installed on this store yet. Open it in Shopify, press Install app and pick your store.",
+                status, ShopifyRefusals.NotInstalled);
+        }
+
+        if (Says("shop_not_permitted"))
+        {
+            return new("This app and this store belong to different Shopify accounts. Make the app in the account that owns the store.",
+                status, ShopifyRefusals.OtherAccount);
+        }
+
+        if (Says("application_cannot_be_found"))
+        {
+            return new("Shopify doesn't know this Client ID. Copy it again from your app's Settings.", status, ShopifyRefusals.ClientId);
+        }
+
+        if (Says("invalid_client"))
+        {
+            return new("Shopify didn't accept the Client secret. Copy it again from your app's Settings.", status, ShopifyRefusals.Secret);
+        }
+
+        return status is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound
+            ? new("Shopify did not accept the Client ID and secret. Check them, and that the app is installed on this store and belongs to the same Shopify organization.", status)
+            : new($"Shopify answered {(int)status} when asked for an access token.", status);
     }
 
     public async Task<ShopifyShop> GetShopAsync(string shopDomain, string accessToken, CancellationToken cancellationToken)
@@ -160,6 +214,55 @@ public sealed partial class ShopifyClient(HttpClient http, IConfiguration config
             }
         }
     }
+
+    public async Task<IReadOnlyList<string>> ListPermissionsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken) =>
+        ShopifyStore.Permissions(Data(await AskAsync(shopDomain, accessToken, ShopifyStore.PermissionsQuery, null, cancellationToken), "its permissions"));
+
+    public async Task<IReadOnlyList<ShopifyLocation>> ListLocationsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken) =>
+        ShopifyStore.Locations(Data(await AskAsync(shopDomain, accessToken, ShopifyStore.LocationsQuery, null, cancellationToken), "its locations"));
+
+    public async Task<string> CheckCustomerDetailsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken) =>
+        ShopifyStore.CustomerDetails(await AskAsync(shopDomain, accessToken, ShopifyStore.CustomersQuery, null, cancellationToken));
+
+    public async Task<ShopifyShopItemPage> ListShopItemsAsync(string shopDomain, string accessToken, string? cursor, CancellationToken cancellationToken)
+    {
+        for (var first = ShopifyStore.ItemPageSize; ; first /= 2)
+        {
+            var body = await AskAsync(shopDomain, accessToken, ShopifyStore.ItemsQuery, new { first, after = cursor }, cancellationToken);
+            if (first == 1 || ShopifyCatalog.ErrorCode(body) != "MAX_COST_EXCEEDED")
+            {
+                return ShopifyStore.Items(Data(body, "its products"));
+            }
+        }
+    }
+
+    /// <summary>One question to Shopify, asked again after a short wait when it came too soon.</summary>
+    private async Task<JsonElement> AskAsync(string shopDomain, string accessToken, string query, object? variables, CancellationToken cancellationToken)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            using var response = await SendAsync(HttpMethod.Post, shopDomain, accessToken, "graphql.json", new { query, variables }, cancellationToken);
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+            if (ShopifyCatalog.ErrorCode(body) != "THROTTLED")
+            {
+                return body;
+            }
+
+            if (attempt == MaxCatalogAttempts)
+            {
+                throw new ShopifyApiException("Shopify is busy. Try again in a minute.", HttpStatusCode.TooManyRequests);
+            }
+
+            await Task.Delay(ShopifyCatalog.Wait(body), cancellationToken);
+        }
+    }
+
+    private static JsonElement Data(JsonElement body, string what) => ShopifyCatalog.ErrorCode(body) switch
+    {
+        null when body.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object => data,
+        "ACCESS_DENIED" => throw new ShopifyApiException($"Shopify didn't let us read {what}. Check the permissions of your app.", HttpStatusCode.Forbidden),
+        _ => throw new ShopifyApiException($"Couldn't read {what} from Shopify. Try again in a minute."),
+    };
 
     public async Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken)
     {
