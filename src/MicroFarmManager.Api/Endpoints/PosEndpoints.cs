@@ -23,8 +23,8 @@ internal static class PosPairing
 
 /// <summary>
 /// What a POS device can do, and all it can do: show who can sell, check a PIN, list what's for sale, find a customer by
-/// their whole phone number, and sell. The sale itself is in <see cref="PosSales"/>, and the shop's day is in
-/// <see cref="PosDayEndpoints"/>.
+/// their whole phone number, and sell. The sale itself is in <see cref="PosSales"/>, the shop's day is in
+/// <see cref="PosDayEndpoints"/>, and what customers bring back is in <see cref="PosReturnEndpoints"/>.
 /// </summary>
 public static class PosEndpoints
 {
@@ -43,7 +43,7 @@ public static class PosEndpoints
         group.MapPost("/lock", LockAsync).WithName("LockPos").Produces(StatusCodes.Status204NoContent);
         group.MapGet("/products", ProductsAsync).WithName("ListPosProducts").Produces<PosProductsResponse>();
         group.MapGet("/customers", CustomersAsync).WithName("FindPosCustomer").Produces<List<PosCustomerResponse>>();
-        group.MapPost("/approvals", ApproveAsync).WithName("ApprovePosDiscount").Produces<PosApprovalResponse>();
+        group.MapPost("/approvals", ApproveAsync).WithName("ApproveAtPos").Produces<PosApprovalResponse>();
         group.MapPost("/sales", SellAsync).WithName("SellAtPos").Produces<PosSaleResponse>();
         return app;
     }
@@ -272,7 +272,10 @@ public static class PosEndpoints
         return Results.Ok(await PosCustomers.FindAsync(conn, null, tenant.FarmId.Value, number, cancellationToken));
     }
 
-    /// <summary>A manager agrees to a discount with their PIN. It's for one sale, and only up to what they agreed to.</summary>
+    /// <summary>
+    /// A manager agrees to a discount, or to giving money back, with their PIN. It's for one sale or one return, and only up to
+    /// what they agreed to.
+    /// </summary>
     private static async Task<IResult> ApproveAsync(
         PosApprovalRequest request,
         ClaimsPrincipal user,
@@ -286,9 +289,12 @@ public static class PosEndpoints
             return EndpointHelpers.Invalid(nameof(request.SaleId), "Say which sale it's for.");
         }
 
-        if (request.Discount is not { } discount || discount <= 0 || discount > PosSales.MostMoney || decimal.Round(discount, 2) != discount)
+        // What comes back can have been free. A discount of nothing needs nobody.
+        var isReturn = request.Return is not null;
+        if ((isReturn ? request.Return : request.Discount) is not { } amount || amount < 0 || (amount == 0 && !isReturn)
+            || amount > PosSales.MostMoney || decimal.Round(amount, 2) != amount || (isReturn && request.Discount is not null))
         {
-            return EndpointHelpers.Invalid(nameof(request.Discount), "Enter how much comes off.");
+            return EndpointHelpers.Invalid(nameof(request.Discount), "Enter how much comes off, or how much goes back.");
         }
 
         var orgId = tenant.FarmId.Value;
@@ -304,17 +310,18 @@ public static class PosEndpoints
         }
 
         await using var approve = dataSource.CreateCommand("""
-            insert into public.pos_approvals (organization_id, device_id, approved_by, sale_id, amount)
-            values (@org_id, @device_id, @staff_id, @sale_id, @amount)
+            insert into public.pos_approvals (organization_id, device_id, approved_by, sale_id, kind, amount)
+            values (@org_id, @device_id, @staff_id, @sale_id, @kind, @amount)
             """);
         approve.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
             .AddTyped("device_id", NpgsqlDbType.Uuid, PosDevices.Of(user).Device)
             .AddTyped("staff_id", NpgsqlDbType.Uuid, person.Id)
             .AddTyped("sale_id", NpgsqlDbType.Uuid, request.SaleId)
-            .AddTyped("amount", NpgsqlDbType.Numeric, discount);
+            .AddTyped("kind", NpgsqlDbType.Text, isReturn ? PosReturns.Approval : "discount")
+            .AddTyped("amount", NpgsqlDbType.Numeric, amount);
         await approve.ExecuteNonQueryAsync(cancellationToken);
-        return Results.Ok(new PosApprovalResponse(person.Name, discount));
+        return Results.Ok(new PosApprovalResponse(person.Name, isReturn ? 0m : amount, isReturn ? amount : null));
     }
 
     private static async Task<IResult> SellAsync(
@@ -421,8 +428,11 @@ public sealed record PosSize(
 
 public sealed record PosCustomerResponse(Guid Id, string Name);
 
-/// <param name="SaleId">The id the device has given the sale.</param>
+/// <param name="SaleId">The id the device has given the sale, or the return.</param>
 /// <param name="Discount">Everything that comes off the bill, in rupees.</param>
-public sealed record PosApprovalRequest(Guid SaleId, Guid StaffId, string? Pin, decimal? Discount);
+/// <param name="Return">Or what goes back to the customer, for a return.</param>
+public sealed record PosApprovalRequest(Guid SaleId, Guid StaffId, string? Pin, decimal? Discount = null, decimal? Return = null);
 
-public sealed record PosApprovalResponse(string ApprovedBy, decimal Discount);
+/// <param name="Discount">0 when it's for a return.</param>
+/// <param name="Return">Null when it's for a discount.</param>
+public sealed record PosApprovalResponse(string ApprovedBy, decimal Discount, decimal? Return = null);
