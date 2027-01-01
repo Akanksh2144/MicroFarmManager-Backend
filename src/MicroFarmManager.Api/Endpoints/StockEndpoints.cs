@@ -83,7 +83,12 @@ public static class StockEndpoints
                    n.in_hand, n.for_orders, n.to_sell, n.expired, n.short, n.next_expiry, p.low_stock_at,
                    p.counts_stock and n.to_sell > 0 and n.to_sell <= coalesce(p.low_stock_at, o.low_stock_at) as is_low,
                    p.counts_stock and n.to_sell <= 0 as is_sold_out,
-                   p.counts_stock and coalesce(n.next_expiry <= private.brand_today(o.id) + {ExpiringWithinDays}, false) as is_expiring
+                   p.counts_stock and coalesce(n.next_expiry <= private.brand_today(o.id) + {ExpiringWithinDays}, false) as is_expiring,
+                   exists (
+                       select 1 from public.integration_shop_items i join public.integration_connections c on c.id = i.connection_id
+                       where i.product_id = p.id and i.gone_at is null and i.stock_told is not null and i.stock_problem is null
+                         and c.stock_shared_at is not null) as is_shared,
+                   n.held_back
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             join public.organizations o on o.id = p.organization_id
@@ -95,10 +100,10 @@ public static class StockEndpoints
     private const string SizeColumns = """
         s.id, s.name, s.label, s.sku, s.barcode, s.counts_stock, s.marked_sold_out, coalesce(s.in_hand, 0), coalesce(s.for_orders, 0),
         coalesce(s.to_sell, 0), coalesce(s.expired, 0), coalesce(s.short, 0), s.next_expiry, s.low_stock_at,
-        s.is_low, s.is_sold_out, s.is_expiring
+        s.is_low, s.is_sold_out, s.is_expiring, s.is_shared, coalesce(s.held_back, 0)
         """;
 
-    private const int SizeColumnCount = 17;
+    private const int SizeColumnCount = 19;
 
     private static StockSize ReadSize(NpgsqlDataReader reader, int at = 0) => new(
         reader.GetGuid(at),
@@ -117,7 +122,9 @@ public static class StockEndpoints
         reader.IsDBNull(at + 13) ? null : reader.GetInt32(at + 13),
         reader.GetBoolean(at + 14),
         reader.GetBoolean(at + 15),
-        reader.GetBoolean(at + 16));
+        reader.GetBoolean(at + 16),
+        reader.GetBoolean(at + 17),
+        reader.GetInt32(at + 18));
 
     private static async Task<IResult> ListAsync(
         [FromServices] NpgsqlDataSource dataSource,
@@ -161,7 +168,8 @@ public static class StockEndpoints
             select c.every, c.counted, c.low, c.sold_out, c.expiring, c.not_counted,
                    (select count(*) from products)::int,
                    (select low_stock_at from public.organizations where id = @org_id),
-                   exists (select 1 from public.integration_connections where organization_id = @org_id and provider = 'shopify' and disconnected_at is null),
+                   exists (select 1 from public.integration_connections where organization_id = @org_id and provider = 'shopify' and disconnected_at is null
+                           and stock_shared_at is null),
                    r.*
             from counts c
             left join lateral (
@@ -273,7 +281,7 @@ public static class StockEndpoints
             """
             select k.id, k.units_on_hand, k.units_available, k.best_by_date, k.best_by_date < private.brand_today(@org_id),
                    k.unit_cost, c.id, c.kind, c.received_on, u.name, c.bill_number, c.created_at,
-                   first_in.units, c.undone_at is null and c.kind not in ('found', 'stopped')
+                   first_in.units, c.undone_at is null and c.kind not in ('found', 'stopped', 'shopify')
             from public.packaged_stock k
             join public.stock_changes c on c.id = k.stock_change_id and c.organization_id = k.organization_id
             left join public.suppliers u on u.id = c.supplier_id and u.organization_id = c.organization_id
@@ -385,7 +393,7 @@ public static class StockEndpoints
                    coalesce(nullif(btrim(m.display_name), ''), split_part(who.email, '@', 1)),
                    (select count(distinct k2.product_id)::int from public.packaged_stock_transactions t2
                     join public.packaged_stock k2 on k2.id = t2.packaged_stock_id
-                    where t2.stock_change_id = c.id)
+                    where t2.stock_change_id = c.id), o.channel
             from lines l
             left join public.stock_changes c on c.id = l.stock_change_id and c.organization_id = @org_id
             left join public.suppliers u on u.id = c.supplier_id and u.organization_id = c.organization_id
@@ -428,7 +436,8 @@ public static class StockEndpoints
                     changeId,
                     reader.IsDBNull(14) ? 0 : reader.GetInt32(14),
                     undone,
-                    CanUndo: changeId is not null && !undone && !isUndo && changeKind is not ("found" or "stopped")));
+                    CanUndo: changeId is not null && !undone && !isUndo && changeKind is not ("found" or "stopped" or "shopify"),
+                    reader.IsDBNull(15) ? null : reader.GetString(15)));
             }
         }
 
@@ -873,6 +882,7 @@ public static class StockEndpoints
 /// <param name="MarkedSoldOut">Someone switched it to sold out by hand, whatever the count says.</param>
 /// <param name="InHand">What's on the shelf: ForOrders, ToSell and Expired together.</param>
 /// <param name="ToSell">What shoppers can still buy.</param>
+/// <param name="HeldBack">How many of ToSell only the counter may sell, while the count is shared with Shopify.</param>
 /// <param name="Short">What open orders still wait for.</param>
 /// <param name="NextExpiry">The earliest expiry date of what's in hand. In the past when some has expired.</param>
 /// <param name="LowStockAt">This size's own warning number. Null uses the brand's, 0 is no warning.</param>
@@ -893,7 +903,9 @@ public sealed record StockSize(
     int? LowStockAt,
     bool IsLow,
     bool IsSoldOut,
-    bool IsExpiring);
+    bool IsExpiring,
+    bool IsShared,
+    int HeldBack);
 
 public sealed record StockProduct(Guid Id, string Name, string? ImageUrl, List<StockSize> Sizes);
 
@@ -902,7 +914,7 @@ public sealed record StockCounts(int All, int Counted, int Low, int SoldOut, int
 
 /// <param name="Total">How many products match, for the pages.</param>
 /// <param name="LowStockAt">The brand's warning number. 0 is no warning.</param>
-/// <param name="SellsOnShopify">Shopify doesn't know this count yet, so the page says so.</param>
+/// <param name="SellsOnShopify">A Shopify store is connected that doesn't know this count, so the page says so.</param>
 public sealed record StockListResponse(
     IReadOnlyList<StockProduct> Items, int Total, int Page, int PageSize, StockCounts Counts, int LowStockAt, bool SellsOnShopify);
 
@@ -945,11 +957,12 @@ public sealed record StockSizeResponse(
 
 /// <param name="Kind">
 /// received, counted, damaged, expired, given_away, used, came_back, other, found (packed anyway), stopped,
-/// sent (left with an order), brought_back (a driver returned with it) or undone.
+/// shopify (its number changed there, and ours followed), sent (left with an order), brought_back (a driver returned with it) or undone.
 /// </param>
 /// <param name="UndoneKind">For an undone line, what was undone.</param>
 /// <param name="InHand">The total right after it.</param>
 /// <param name="Sizes">How many sizes the same change touched. Undo takes back all of them.</param>
+/// <param name="Channel">Where its order came from, such as shopify or app.</param>
 public sealed record StockHistoryLine(
     long Entry,
     DateTimeOffset At,
@@ -966,7 +979,8 @@ public sealed record StockHistoryLine(
     Guid? ChangeId,
     int Sizes,
     bool Undone,
-    bool CanUndo);
+    bool CanUndo,
+    string? Channel);
 
 public sealed record StockHistoryResponse(IReadOnlyList<StockHistoryLine> Items, bool More);
 

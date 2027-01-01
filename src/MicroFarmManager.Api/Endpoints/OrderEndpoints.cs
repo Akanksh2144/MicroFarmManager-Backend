@@ -281,6 +281,7 @@ public static partial class OrderEndpoints
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
             [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ShopifyStock shopStock,
             [FromServices] IRealtimeEventService realtime,
             CancellationToken cancellationToken) =>
         {
@@ -396,6 +397,17 @@ public static partial class OrderEndpoints
             var usualDiscount = request.DiscountPercent ?? outlet?.DefaultDiscount ?? customer.StandardDiscountPercent;
             var orderId = Guid.NewGuid();
             PricedOrder? placed = null;
+
+            // A draft takes nothing yet.
+            ShopTakeLine[] takes = initialStatus == SalesOrderStatus.Confirmed
+                ? [.. request.Lines.Select(l => new ShopTakeLine(l.ProductId, l.QuantityOrdered, l.AcceptsShort))]
+                : [];
+            using var take = await shopStock.TakeAsync(orgId, orderId, takes, null, cancellationToken).ConfigureAwait(false);
+            if (take.NotEnough is { } notEnough)
+            {
+                return NotEnoughLeft(notEnough);
+            }
+
             var saved = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
             {
                 var products = await OrderPlacement.ProductsAsync(
@@ -450,6 +462,7 @@ public static partial class OrderEndpoints
                     Business = BuyerBusiness.Tidy(request.BusinessGstNumber) is { } gstNumber
                         ? new BillBuyerBusiness(request.BusinessName!.Trim(), gstNumber)
                         : null,
+                    ShopTake = take.RequestId,
                     Priced = priced,
                 }, cancellationToken).ConfigureAwait(false) ?? Results.Ok();
             }, cancellationToken).ConfigureAwait(false);
@@ -458,6 +471,7 @@ public static partial class OrderEndpoints
                 return saved;
             }
 
+            take.IsSaved = true;
             PublishOrder(realtime, orgId, OrderCreated, orderId, facilityId);
 
             // The money is already in hand. If saving that fails, the order still stands and says it's due.
@@ -1218,6 +1232,8 @@ public sealed record CreateOrderLineItem
     /// <summary>Null uses the outlet's discount, else the customer's, else the customer group's.</summary>
     public decimal? DiscountPercent { get; init; }
     public string? Notes { get; init; }
+    /// <summary>They saw that there isn't enough, and add it anyway. It only matters for a size that shares its count with Shopify.</summary>
+    public bool AcceptsShort { get; init; }
 }
 
 /// <param name="PriceToday">The offer while one runs, otherwise <paramref name="UnitPrice"/>. Null means no offer.</param>

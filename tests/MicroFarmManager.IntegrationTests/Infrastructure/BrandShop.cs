@@ -85,7 +85,7 @@ public static class BrandShop
             await IntegrationDatabase.ScalarAsync<Guid>("select id from public.app_customer_addresses where user_id = @id", userId));
     }
 
-    public static object Checkout(Shop shop, Shopper who, int quantity, string method, Guid key, string? couponCode = null) => new
+    public static object Checkout(Shop shop, Shopper who, int quantity, string method, Guid key, string? couponCode = null, decimal? expectedTotal = null) => new
     {
         scope = "shiso",
         organizationId = shop.Brand.OrganizationId,
@@ -95,6 +95,7 @@ public static class BrandShop
         method,
         clientRequestId = key,
         couponCode,
+        expectedTotal,
     };
 
     public static async Task PayAsync(this ApiFactory factory, Shopper who, Guid orderId, string razorpayOrderId)

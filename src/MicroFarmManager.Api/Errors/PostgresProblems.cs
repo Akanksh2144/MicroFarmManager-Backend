@@ -140,6 +140,7 @@ internal static class PostgresProblems
         "ST003" => "not_that_many",
         "ST004" => "not_counted",
         "ST006" => "counts_stock",
+        "ST007" => "shared_with_shopify",
         "RF001" => "refund_too_much",
         "RF002" => "past_best_before",
         "RF003" => "refund_not_possible",

@@ -5,7 +5,7 @@ using MicroFarmManager.Api.Integrations;
 namespace MicroFarmManager.IntegrationTests.Infrastructure;
 
 /// <summary>Stands in for the Shopify Admin API; each test uses its own shop domain.</summary>
-public sealed class FakeShopifyClient : IShopifyClient
+public sealed partial class FakeShopifyClient : IShopifyClient
 {
     public const string ValidToken = "shpat_integration_token";
 
@@ -58,8 +58,9 @@ public sealed class FakeShopifyClient : IShopifyClient
         string? pageInfo,
         CancellationToken cancellationToken)
     {
+        Stock(shopDomain).ThrowIfDown();
         var listed = _orders.TryGetValue(shopDomain, out var stored)
-            ? stored.Where(o => (ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MaxValue) >= createdAtMin)
+            ? stored.ToArray().Where(o => (ShopifyOrder.ProviderCreatedAt(o) ?? DateTimeOffset.MaxValue) >= createdAtMin)
             : [];
         List<JsonElement> orders = _unsorted.ContainsKey(shopDomain)
             ? [.. listed]
@@ -115,6 +116,8 @@ public sealed class FakeShopifyClient : IShopifyClient
     /// <summary>Everything the store sells now. Handed out two at a time.</summary>
     public void Sells(string shopDomain, params ShopifyShopItem[] items) => _items[shopDomain] = items;
 
+    public IReadOnlyList<ShopifyShopItem> Sold(string shopDomain) => _items.GetValueOrDefault(shopDomain, []);
+
     public Task<IReadOnlyList<string>> ListPermissionsAsync(string shopDomain, string accessToken, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<string>>(_permissions.GetValueOrDefault(shopDomain, ShopifyPermissions.Needed));
 
@@ -138,12 +141,6 @@ public sealed class FakeShopifyClient : IShopifyClient
             [.. items.Skip(at).Take(size)],
             at + size < items.Count ? (at + size).ToString(System.Globalization.CultureInfo.InvariantCulture) : null));
     }
-
-    public Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken) =>
-        Task.FromResult(42L);
-
-    public Task DeleteWebhookAsync(string shopDomain, string accessToken, long webhookId, CancellationToken cancellationToken) =>
-        Task.CompletedTask;
 
     /// <summary>Codes the fake accepts: a normal grant, one that expires within minutes, and one missing read_orders.</summary>
     public const string ValidCode = "oauth-code";

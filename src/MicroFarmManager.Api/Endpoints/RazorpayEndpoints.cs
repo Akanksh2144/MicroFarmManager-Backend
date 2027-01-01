@@ -613,7 +613,26 @@ public static partial class RazorpayEndpoints
             return null;
         }
 
-        var connection = await LoadByOrganizationAsync(dataSource, organizationId, cancellationToken);
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        return await CredentialsAsync(conn, secrets, organizationId, cancellationToken);
+    }
+
+    /// <summary>
+    /// The same, for a caller that already holds a connection. Opening a second one while holding the first would
+    /// let a rush of checkouts use them all up and wait for each other.
+    /// </summary>
+    public static async Task<(ConnectionRow Connection, RazorpayCredentials Credentials)?> CredentialsAsync(
+        NpgsqlConnection conn,
+        SecretBox secrets,
+        Guid organizationId,
+        CancellationToken cancellationToken)
+    {
+        if (!secrets.IsConfigured)
+        {
+            return null;
+        }
+
+        var connection = await LoadAsync(conn, "organization_id = @key and provider = 'razorpay'", organizationId, cancellationToken);
         if (connection is null || TryOpen(secrets, connection.KeySecret, KeySecretContext(organizationId)) is not { } keySecret)
         {
             return null;
@@ -631,6 +650,11 @@ public static partial class RazorpayEndpoints
     private static async Task<ConnectionRow?> LoadAsync(NpgsqlDataSource dataSource, string where, Guid key, CancellationToken cancellationToken)
     {
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        return await LoadAsync(conn, where, key, cancellationToken);
+    }
+
+    private static async Task<ConnectionRow?> LoadAsync(NpgsqlConnection conn, string where, Guid key, CancellationToken cancellationToken)
+    {
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = $"""
             select id, organization_id, client_id, shop_name, api_secret_ciphertext, webhook_secret_ciphertext,

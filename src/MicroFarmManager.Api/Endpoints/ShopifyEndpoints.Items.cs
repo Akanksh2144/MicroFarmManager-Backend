@@ -6,12 +6,15 @@ using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
 using NpgsqlTypes;
+using static MicroFarmManager.Api.Integrations.ShopifyConnections;
+using ConnectionRow = MicroFarmManager.Api.Integrations.ShopifyConnection;
+using TokenSource = MicroFarmManager.Api.Integrations.ShopifyTokenSource;
 
 namespace MicroFarmManager.Api.Endpoints;
 
 /// <summary>
 /// The store behind a connection: what it lets us do, where it keeps stock, and which size here each of its items is.
-/// No stock moves through any of this.
+/// A new link shares its count at the next look, when sharing is on.
 /// </summary>
 public static partial class ShopifyEndpoints
 {
@@ -262,6 +265,7 @@ public static partial class ShopifyEndpoints
         [FromServices] ShopifyAccessTokens tokens,
         [FromServices] ShopifyOAuth oauth,
         [FromServices] StorefrontOrderImporter importer,
+        [FromServices] ShopifyStock stock,
         [FromServices] TimeProvider time,
         CancellationToken cancellationToken)
     {
@@ -325,6 +329,7 @@ public static partial class ShopifyEndpoints
             ? null
             : await StorefrontImportEndpoints.RetryImportsAsync(
                 dataSource, importer, connection.Target, [ImportStatuses.NeedsMapping], null, cancellationToken, [.. sure.Select(s => s.VariantId)]);
+        await stock.LookSoonAsync(connection.Id, cancellationToken);
         return Results.Ok(new RefreshResponse(run, null, true, read, sure.Count, orders));
     }
 
@@ -739,6 +744,7 @@ public static partial class ShopifyEndpoints
         [FromServices] ITenantContext tenant,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] StorefrontOrderImporter importer,
+        [FromServices] ShopifyStock stock,
         CancellationToken cancellationToken)
     {
         var links = request.Links ?? [];
@@ -812,8 +818,9 @@ public static partial class ShopifyEndpoints
 
             // Two items may be trading places, so they all let go before any takes a new one.
             await using (var release = EndpointHelpers.Sql(conn, tx, """
-                update public.integration_shop_items set product_id = null
-                where connection_id = @connection_id and variant_id = any(@variants) and product_id is not null
+                update public.integration_shop_items i set product_id = null
+                from unnest(@variants, @products) as l(variant_id, product_id)
+                where i.connection_id = @connection_id and i.variant_id = l.variant_id and i.product_id <> l.product_id
                 """))
             {
                 AddLinks(release);
@@ -838,6 +845,7 @@ public static partial class ShopifyEndpoints
 
         var orders = await StorefrontImportEndpoints.RetryImportsAsync(
             dataSource, importer, connection.Target, [ImportStatuses.NeedsMapping], null, cancellationToken, variants);
+        await stock.LookSoonAsync(connection.Id, cancellationToken);
         return Results.Ok(new LinkResponse(links.Count, orders));
 
         void AddLinks(NpgsqlCommand command) => command.Parameters

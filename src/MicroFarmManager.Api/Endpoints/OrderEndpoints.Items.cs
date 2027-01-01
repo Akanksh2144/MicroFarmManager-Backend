@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using System.Text.Json;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
@@ -95,6 +96,7 @@ public static partial class OrderEndpoints
         [FromServices] ITenantContext tenant,
         [FromServices] IPermissionChecker permissions,
         [FromServices] IRealtimeEventService realtime,
+        [FromServices] ShopifyStock shopStock,
         CancellationToken cancellationToken)
     {
         if (OrganizationAuthorization.CallerId(user) is not { } userId)
@@ -117,6 +119,15 @@ public static partial class OrderEndpoints
         var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken);
         Guid facilityId = default;
         var changed = false;
+
+        // More of something is asked for like a new order. What's taken out goes back by itself.
+        using var take = await shopStock.TakeAsync(
+            orgId, id, await AddedItemsAsync(dataSource, orgId, id, request, cancellationToken), null, cancellationToken);
+        if (take.NotEnough is { } notEnough)
+        {
+            return NotEnoughLeft(notEnough);
+        }
+
         var saved = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
         {
             // Whoever records a payment, makes a link or packs it locks the order too, so what's read next can't move.
@@ -169,6 +180,7 @@ public static partial class OrderEndpoints
 
             await SaveCouponAsync(connection, transaction, orgId, id, change, cancellationToken);
             await SaveItemsAsync(connection, transaction, orgId, id, change, cancellationToken);
+            await OrderPlacement.TellShopAsync(connection, transaction, take.RequestId, cancellationToken);
             // It was packed before and is back, so it may have a bill. Packing it again makes a new one.
             if (await OrderBills.LoadAsync(connection, transaction, orgId, id, cancellationToken) is { Live: { } bill } billed)
             {
@@ -186,10 +198,45 @@ public static partial class OrderEndpoints
 
         if (changed)
         {
+            take.IsSaved = true;
             PublishOrder(realtime, orgId, OrderUpdated, id, facilityId);
         }
 
         return await OrderSummaryAsync(db, id, cancellationToken);
+    }
+
+    /// <summary>How many more of each product the order will have. Nothing for an order that can't be changed.</summary>
+    private static async Task<IReadOnlyCollection<ShopTakeLine>> AddedItemsAsync(
+        NpgsqlDataSource dataSource, Guid orgId, Guid orderId, ChangeOrderItemsRequest request, CancellationToken cancellationToken)
+    {
+        var has = new Dictionary<Guid, (Guid? ProductId, int Quantity)>();
+        await using (var load = dataSource.CreateCommand($"""
+            select l.id, l.product_id, l.quantity_ordered
+            from public.sales_orders so
+            join public.sales_order_lines l on l.sales_order_id = so.id and l.organization_id = so.organization_id
+            where so.id = @id and so.organization_id = @org_id and {ItemsLockedSql} is null
+            """))
+        {
+            load.Parameters.AddTyped("id", NpgsqlDbType.Uuid, orderId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var reader = await load.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                has.Add(reader.GetGuid(0), (reader.IsDBNull(1) ? null : reader.GetGuid(1), reader.GetInt32(2)));
+            }
+        }
+
+        if (has.Count == 0)
+        {
+            return [];
+        }
+
+        var before = has.Values.Where(line => line.ProductId is not null).ToLookup(line => line.ProductId!.Value, line => line.Quantity);
+        return [.. request.Lines!
+            .Select(line => (ProductId: line.LineId is { } lineId ? has.GetValueOrDefault(lineId).ProductId : line.ProductId, line.Quantity, line.AcceptsShort))
+            .Where(line => line.ProductId is not null)
+            .GroupBy(line => line.ProductId!.Value)
+            .Select(lines => new ShopTakeLine(lines.Key, lines.Sum(line => line.Quantity) - before[lines.Key].Sum(), lines.Any(line => line.AcceptsShort)))
+            .Where(line => line.Units > 0)];
     }
 
     private static IResult? InvalidItemsChange(ChangeOrderItemsRequest request)
@@ -474,7 +521,8 @@ public sealed record ChangeOrderItemsRequest(
 /// <param name="LineId">A line that is already there.</param>
 /// <param name="ProductId">A size to add, instead of <paramref name="LineId"/>.</param>
 /// <param name="UnitPrice">Null keeps the price it was sold at, or for a new one takes today's.</param>
-public sealed record ChangeOrderLine(Guid? LineId, Guid? ProductId, int Quantity, decimal? UnitPrice);
+/// <param name="AcceptsShort">Someone saw that there isn't enough, and adds it anyway.</param>
+public sealed record ChangeOrderLine(Guid? LineId, Guid? ProductId, int Quantity, decimal? UnitPrice, bool AcceptsShort = false);
 
 /// <param name="Locked">
 /// Why nobody can change it: shop, spreadsheet, subscription, packed, step, refunded, paid, link or invoice. Null when it's open.
