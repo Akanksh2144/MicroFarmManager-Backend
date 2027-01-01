@@ -45,6 +45,16 @@ public sealed record RazorpayOrder(
     public bool IsOurCheckout => OurOrderId is { } id && Receipt == id.ToString("N");
 }
 
+/// <summary>A UPI QR for one payment of an exact amount.</summary>
+/// <param name="Content">What the QR says, a <c>upi://pay</c> address. Null when Razorpay gives only its picture.</param>
+/// <param name="ImageUrl">Razorpay's own picture of it, with its frame.</param>
+/// <param name="Status">active or closed.</param>
+public sealed record RazorpayQr(string Id, string? Content, string? ImageUrl, string Status, DateTimeOffset? ExpiresAt);
+
+/// <param name="Name">Who it's for, as Razorpay shows it to the brand.</param>
+public sealed record RazorpayQrRequest(
+    decimal Amount, string Name, string Description, DateTimeOffset ExpiresAt, IReadOnlyDictionary<string, string> Notes);
+
 /// <param name="Receipt">What we wrote on it: the id of our own record, without hyphens. Null when it was made in Razorpay itself.</param>
 /// <param name="Status">pending, processed or failed.</param>
 public sealed record RazorpayRefund(string Id, string PaymentId, decimal Amount, string Status, string? Receipt)
@@ -106,6 +116,14 @@ public interface IRazorpayClient
 
     /// <summary>The newest refunds of a payment, at most 100.</summary>
     Task<IReadOnlyList<RazorpayRefund>> GetPaymentRefundsAsync(RazorpayCredentials credentials, string paymentId, CancellationToken cancellationToken);
+
+    /// <summary>A UPI QR that takes one payment, in rupees. Razorpay has to have switched QR codes on for the account.</summary>
+    Task<RazorpayQr> CreateQrAsync(RazorpayCredentials credentials, RazorpayQrRequest request, CancellationToken cancellationToken);
+
+    /// <summary>Nobody can start paying it after this. Someone who already started may still finish.</summary>
+    Task CloseQrAsync(RazorpayCredentials credentials, string qrId, CancellationToken cancellationToken);
+
+    Task<IReadOnlyList<RazorpayPayment>> GetQrPaymentsAsync(RazorpayCredentials credentials, string qrId, CancellationToken cancellationToken);
 }
 
 public sealed class RazorpayClient(HttpClient http) : IRazorpayClient
@@ -234,6 +252,39 @@ public sealed class RazorpayClient(HttpClient http) : IRazorpayClient
             credentials, HttpMethod.Get, $"payments/{Uri.EscapeDataString(paymentId)}/refunds?count=100", null, cancellationToken);
         return document.RootElement.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array
             ? [.. items.EnumerateArray().Select(RazorpayJson.ParseRefund)]
+            : [];
+    }
+
+    public async Task<RazorpayQr> CreateQrAsync(RazorpayCredentials credentials, RazorpayQrRequest request, CancellationToken cancellationToken)
+    {
+        var body = new Dictionary<string, object?>
+        {
+            ["type"] = "upi_qr",
+            ["name"] = request.Name,
+            ["usage"] = "single_use",
+            ["fixed_amount"] = true,
+            ["payment_amount"] = RazorpayAmounts.ToMinor(request.Amount),
+            ["description"] = request.Description,
+            ["close_by"] = request.ExpiresAt.ToUnixTimeSeconds(),
+            ["notes"] = request.Notes,
+        };
+        using var document = await SendAsync(credentials, HttpMethod.Post, "payments/qr_codes", body, cancellationToken);
+        return RazorpayJson.ParseQr(document.RootElement);
+    }
+
+    public async Task CloseQrAsync(RazorpayCredentials credentials, string qrId, CancellationToken cancellationToken)
+    {
+        using var _ = await SendAsync(
+            credentials, HttpMethod.Post, $"payments/qr_codes/{Uri.EscapeDataString(qrId)}/close", null, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<RazorpayPayment>> GetQrPaymentsAsync(
+        RazorpayCredentials credentials, string qrId, CancellationToken cancellationToken)
+    {
+        using var document = await SendAsync(
+            credentials, HttpMethod.Get, $"payments/qr_codes/{Uri.EscapeDataString(qrId)}/payments", null, cancellationToken);
+        return document.RootElement.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array
+            ? [.. items.EnumerateArray().Select(RazorpayJson.ParsePayment)]
             : [];
     }
 
@@ -379,6 +430,13 @@ public static class RazorpayJson
         RazorpayAmounts.FromMinor(Long(refund, "amount")),
         Text(refund, "status") ?? "pending",
         Text(refund, "receipt"));
+
+    public static RazorpayQr ParseQr(JsonElement qr) => new(
+        Text(qr, "id") ?? throw new JsonException("QR code has no id."),
+        Text(qr, "image_content"),
+        Text(qr, "image_url"),
+        Text(qr, "status") ?? "active",
+        Long(qr, "close_by") is > 0 and var by ? DateTimeOffset.FromUnixTimeSeconds(by) : null);
 
     /// <summary>The <c>order_id</c> we write in an order's or a link's notes. Razorpay sends an empty list when there are none.</summary>
     public static Guid? OurOrderId(JsonElement entity) =>

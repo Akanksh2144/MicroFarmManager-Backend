@@ -37,6 +37,7 @@ public static partial class RazorpayEndpoints
         "payment.captured",
         "refund.processed",
         "refund.failed",
+        "qr_code.credited",
     ];
 
     private const int MaxWebhookBytes = 1_048_576;
@@ -427,6 +428,17 @@ public static partial class RazorpayEndpoints
         }
 
         var payment = Entity(inner, "payment") is { } p ? RazorpayJson.ParsePayment(p) : null;
+        if (eventType.StartsWith("qr_code.", StringComparison.Ordinal))
+        {
+            // The brand can have QR codes of its own in the same account. Only a counter's are ours.
+            if (Entity(inner, "qr_code") is { } qr && payment is not null)
+            {
+                await PosUpiQrs.SavePaymentAsync(conn, tx, organizationId, RazorpayJson.ParseQr(qr).Id, payment, cancellationToken);
+            }
+
+            return new(null, null, false);
+        }
+
         GatewayPayments.LinkRow? link;
         string status;
         decimal amountPaid;

@@ -871,7 +871,7 @@ public static partial class OrderEndpoints
 
     /// <summary>The refund is saved. Razorpay hears about it now, even if the person has closed the page by then.</summary>
     /// <param name="only">The parts that are new. Null for a refund that was just made, where all of them are.</param>
-    private static async Task SendRefundAsync(
+    internal static async Task SendRefundAsync(
         NpgsqlDataSource dataSource, GatewayRefunds gateway, Guid orgId, Guid? refundId, IReadOnlySet<Guid>? only = null)
     {
         if (refundId is not { } saved)
