@@ -106,6 +106,9 @@ public static class MemberAccess
         new(RefundsArea, "Refund orders", "Give customers their money back",
             [],
             ["orders:view", "orders:refund"]),
+        new(BillsArea, "Cancel bills", "Cancel a bill and make a new one",
+            [],
+            ["orders:view", "bills:manage"]),
         new(DownloadsArea, "Download customers", "Save the customer list as a file",
             [],
             ["customers:view", "customers:export"]),
@@ -119,6 +122,9 @@ public static class MemberAccess
 
     /// <summary>The area shown as the "Can refund orders" toggle: off or edit only.</summary>
     public const string RefundsArea = "refunds";
+
+    /// <summary>The area shown as the "Can cancel bills" toggle: off or edit only.</summary>
+    public const string BillsArea = "bills";
 
     /// <summary>The area shown as the "Can download customers" toggle: off or edit only.</summary>
     public const string DownloadsArea = "customer_downloads";

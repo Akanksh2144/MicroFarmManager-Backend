@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Claims;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -710,6 +711,7 @@ public static class DeliveryEndpoints
             [FromServices] ICallerContext caller,
             [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
+            [FromServices] ILoggerFactory logs,
             CancellationToken cancellationToken) =>
         {
             if (caller.UserId is not { } userId)
@@ -764,6 +766,7 @@ public static class DeliveryEndpoints
                 return started;
             }
 
+            await OrderBills.FollowAsync(dataSource, logs.CreateLogger("OrderBills"), orgId, id, userId).ConfigureAwait(false);
             realtime.Publish(orgId, "delivery.updated", new { orderId = id, orderNumber = stop.OrderNumber, facilityId = stop.FacilityId, status = "out_for_delivery" });
             return Results.NoContent();
         })
@@ -898,6 +901,7 @@ public static class DeliveryEndpoints
                 return delivered;
             }
 
+            await OrderBills.FollowAsync(dataSource, logs.CreateLogger("OrderBills"), orgId, id, userId).ConfigureAwait(false);
             await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false))
             {
                 await TrayMovements.RecordAsync(conn, null, orgId, id, null, request?.TraysCollected, userId, cancellationToken).ConfigureAwait(false);

@@ -455,6 +455,7 @@ public static class AnalyticsEndpoints
                 order by 1
                 """).ToListAsync(cancellationToken).ConfigureAwait(false);
 
+            // An online order counts its own money, so its bill is left out.
             var ar = await db.Database.SqlQuery<ArTotals>($"""
                 with farm_today as (
                     select {FarmCalendar.Today(zone)}::date as today
@@ -465,13 +466,14 @@ public static class AnalyticsEndpoints
                         from public.sales_orders o
                         where o.organization_id = {orgId}
                           and o.status in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery', 'delivered')
-                          and not exists (select 1 from public.invoices i where i.sales_order_id = o.id)
+                          and not exists (select 1 from public.invoices i where i.sales_order_id = o.id and (i.bill_type is null or o.channel = 'pos'))
                     ), 0) as "Uninvoiced",
                     coalesce((
                         select sum(i.balance_due)
                         from public.invoices i, farm_today t
                         where i.organization_id = {orgId}
                           and i.status in ('issued', 'partially_paid', 'overdue')
+                          and (i.bill_type is null or exists (select 1 from public.sales_orders o where o.id = i.sales_order_id and o.channel = 'pos'))
                           and i.due_date >= t.today
                     ), 0) as "InvoicedDue",
                     coalesce((
@@ -479,6 +481,7 @@ public static class AnalyticsEndpoints
                         from public.invoices i, farm_today t
                         where i.organization_id = {orgId}
                           and i.status in ('issued', 'partially_paid', 'overdue')
+                          and (i.bill_type is null or exists (select 1 from public.sales_orders o where o.id = i.sales_order_id and o.channel = 'pos'))
                           and i.due_date < t.today
                     ), 0) as "Overdue"
                 """).SingleAsync(cancellationToken).ConfigureAwait(false);
