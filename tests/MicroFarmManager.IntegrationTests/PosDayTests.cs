@@ -152,6 +152,34 @@ public sealed class PosDayTests(ApiFactory factory)
         }
     }
 
+    /// <summary>The internet came back after the device had checked their PIN itself, so they have no unlock but do see each answer.</summary>
+    [IntegrationFact]
+    public async Task SomebodyWhoUnlockedWithoutInternetCountsLikeAnyoneOnceItsBack()
+    {
+        var desk = await factory.DeskAsync("day-back");
+        // The device's clock is an hour behind. What's done now is by ours.
+        object Now() => new { staffId = desk.SellerId, at = DateTimeOffset.UtcNow.AddHours(-1), counterId = desk.CounterId, isNow = true };
+
+        var id = (await PostAsync(desk, "", new { id = Guid.NewGuid(), openingCash = 100, late = Now() })).GetProperty("day").Id();
+        await PostAsync(desk, $"/{id}/cash", new { id = Guid.NewGuid(), kind = "out", amount = 20, reason = "Tea", late = Now() });
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.Equal(-5m, Money(await PostAsync(desk, $"/{id}/count", new { id = first, counted = 75, late = Now() }), "difference"));
+
+        // Something was sold since, so they're asked to count again.
+        await SellAsync(desk, desk.NextBill, 30m, Cash(30m));
+        await RefusedAsync(desk, $"/{id}/close", new { countId = first, left = 75, late = Now() }, "count_again");
+        await PostAsync(desk, $"/{id}/count", new { id = second, counted = 110, late = Now() });
+        var closed = await PostAsync(desk, $"/{id}/close", new { countId = second, left = 100, late = Now() });
+        Assert.Equal((0m, "Asha"), (Money(closed, "difference"), closed.Text("closedBy")));
+        Assert.InRange(DateTimeOffset.UtcNow - closed.GetProperty("openedAt").GetDateTimeOffset(), TimeSpan.FromSeconds(-5), TimeSpan.FromMinutes(5));
+
+        var details = await desk.Brand.Client.GetExpectingOkAsync($"{Days}/{id}");
+        Assert.Equal(["75.00 of 80.00", "110.00 of 110.00"],
+            details.GetProperty("counts").EnumerateArray().Select(c => $"{c.Text("counted")} of {c.Text("expected")}"));
+        // It's over now, whatever the device's clock says.
+        await RefusedAsync(desk, $"/{id}/cash", new { id = Guid.NewGuid(), kind = "out", amount = 5, reason = "Tea", late = Now() }, "day_closed");
+    }
+
     [IntegrationFact]
     public async Task ADeviceThatMovedStillSendsWhatItDidBefore()
     {

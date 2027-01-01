@@ -214,7 +214,7 @@ public static class PosDayEndpoints
                 .AddTyped("staff_id", NpgsqlDbType.Uuid, person.Id)
                 .AddTyped("counted", NpgsqlDbType.Numeric, request.Counted)
                 // Nobody was shown anything when it was counted without internet.
-                .AddTyped("expected", NpgsqlDbType.Numeric, request.Late is null ? day.Expected : null)
+                .AddTyped("expected", NpgsqlDbType.Numeric, request.IsNow() ? day.Expected : null)
                 .AddTyped("at", NpgsqlDbType.TimestampTz, at < held.OpenedAt ? held.OpenedAt : at);
             await save.ExecuteNonQueryAsync(cancellationToken);
             return Results.Ok(PosDayResponse.From(day, request.Counted!.Value));
@@ -258,7 +258,7 @@ public static class PosDayEndpoints
                 return count is not null && count.At == held.ClosedAt ? Results.Ok(PosDayResponse.From(day, count.Counted)) : DayClosed();
             }
 
-            if (count is null || (request.Late is null && await HasMovedSinceAsync(conn, tx, orgId, day, count.At, cancellationToken)))
+            if (count is null || (request.IsNow() && await HasMovedSinceAsync(conn, tx, orgId, day, count.At, cancellationToken)))
             {
                 return PosProblems.Conflict("count_again", "Count the cash again", "Something was sold or moved since it was counted.");
             }
@@ -303,9 +303,10 @@ public static class PosDayEndpoints
             DateTimeOffset at;
             if (action.Late is { } late)
             {
-                // A clock that's ahead can't put it in the future, and one that lost its date can't put it years back.
+                // By our clock when it's done now. Otherwise a clock that's ahead can't put it in the future, and one that lost
+                // its date can't put it years back.
                 await using var find = EndpointHelpers.Sql(conn, tx, """
-                    select s.id, s.name, s.kind, case when @at < now() - interval '1 year' then now() else least(@at, now()) end,
+                    select s.id, s.name, s.kind, case when @is_now or @at < now() - interval '1 year' then now() else least(@at, now()) end,
                            (select c.id from public.pos_counters c join public.pos_devices d on d.id = @device_id and d.organization_id = c.organization_id
                             where c.id = @counter_id and c.organization_id = s.organization_id and @at < d.created_at)
                     from public.pos_staff s where s.id = @id and s.organization_id = @org_id
@@ -315,6 +316,7 @@ public static class PosDayEndpoints
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                     .AddTyped("device_id", NpgsqlDbType.Uuid, deviceId)
                     .AddTyped("counter_id", NpgsqlDbType.Uuid, late.CounterId)
+                    .AddTyped("is_now", NpgsqlDbType.Boolean, late.IsNow)
                     .AddTyped("at", NpgsqlDbType.TimestampTz, late.At.ToUniversalTime());
                 await using var reader = await find.ExecuteReaderAsync(cancellationToken);
                 if (!await reader.ReadAsync(cancellationToken))
@@ -342,6 +344,9 @@ public static class PosDayEndpoints
             return await step(conn, tx, orgId, counterId, person, at);
         }, cancellationToken);
     }
+
+    /// <summary>Whether whoever did it is still there for the answer.</summary>
+    private static bool IsNow(this IPosStaffAction action) => action.Late is not { IsNow: false };
 
     /// <summary>This counter's day, held so nothing else changes it meanwhile.</summary>
     private static async Task<HeldDay?> HoldAsync(
@@ -514,11 +519,12 @@ internal interface IPosStaffAction
     PosLate? Late { get; }
 }
 
-/// <summary>Set for something done without internet, or whose first try got no answer.</summary>
+/// <summary>Set for something done without internet, or whose first try got no answer, or by somebody the device let in on its own.</summary>
 /// <param name="StaffId">Who did it. The device checked their PIN.</param>
 /// <param name="At">When.</param>
 /// <param name="CounterId">Where the device was then. It only matters when the device was moved to another counter since.</param>
-public sealed record PosLate(Guid StaffId, DateTimeOffset At, Guid? CounterId = null);
+/// <param name="IsNow">They entered their PIN without internet, and it's back: this is done now, and they wait for the answer.</param>
+public sealed record PosLate(Guid StaffId, DateTimeOffset At, Guid? CounterId = null, bool IsNow = false);
 
 /// <param name="Id">Made by the device. Sending the same one again gives the same day.</param>
 public sealed record PosStartDayRequest(Guid Id, decimal? OpeningCash, Guid? UnlockId = null, PosLate? Late = null) : IPosStaffAction;
