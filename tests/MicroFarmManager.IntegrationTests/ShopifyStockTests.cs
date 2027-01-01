@@ -663,7 +663,7 @@ public sealed class ShopifyStockTests(ApiFactory factory)
         }
     }
 
-    [Fact]
+    [IntegrationFact]
     public async Task ManyStoresDontWaitForTheNextRound()
     {
         // Four at a time, and a round every 3 seconds: 16 stores would need more than 9 seconds if each four waited for one.
