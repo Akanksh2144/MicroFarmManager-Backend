@@ -140,6 +140,7 @@ internal static class PostgresProblems
         "RF002" => "past_best_before",
         "RF003" => "refund_not_possible",
         "RF004" => "already_gone_back",
+        "RF005" => "refund_stays",
         _ => "cannot_undo",
     };
 

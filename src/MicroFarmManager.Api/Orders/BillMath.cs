@@ -40,6 +40,9 @@ internal sealed record BillableLine(
 /// <param name="Changed">The order itself has other rates, so it gets these first.</param>
 internal sealed record RatedOrder(IReadOnlyList<BillableLine> Goods, IReadOnlyList<OrderLineAmounts> Delivery, bool Changed)
 {
+    /// <summary>The delivery charge went back to the customer, so it isn't on a bill that's made now.</summary>
+    public bool IsDeliveryRefunded { get; init; }
+
     /// <summary>The order's totals with these rates. Only the tax inside them can differ from what they were.</summary>
     public OrderHeaderAmounts Header => OrderAmounts.Header([.. Goods.Select(g => g.Of(g.Quantity)), .. Delivery]);
 }
@@ -88,7 +91,7 @@ internal static class BillMath
                 : gstType == GstTypes.Registered ? fees : [OrderAmounts.DeliveryFee(fee)];
         var changed = !rated.SequenceEqual(goods)
             || !delivery.Select(d => (d.TaxRatePercent, d.Total)).SequenceEqual(fees.Where(f => f.Total > 0m).Select(f => (f.TaxRatePercent, f.Total)));
-        return new RatedOrder(rated, delivery, changed);
+        return new RatedOrder(rated, delivery, changed) { IsDeliveryRefunded = lines.Where(l => !l.IsProduct).All(l => l.Left <= 0) };
     }
 
     /// <param name="worth">What the customer pays for the order, whatever its lines add up to.</param>
@@ -99,7 +102,7 @@ internal static class BillMath
         List<BillItem> items =
         [
             .. sold.Select(l => new BillItem(l.Id, l.Hsn, Item(l, l.Left))),
-            .. order.Delivery.Select(d => Extra(SalesOrderLineKinds.DeliveryFee, SalesOrderLineKinds.DeliveryFeeName, d)),
+            .. (order.IsDeliveryRefunded ? [] : order.Delivery).Select(d => Extra(SalesOrderLineKinds.DeliveryFee, SalesOrderLineKinds.DeliveryFeeName, d)),
         ];
 
         var sum = items.Sum(i => i.Amounts.Total);

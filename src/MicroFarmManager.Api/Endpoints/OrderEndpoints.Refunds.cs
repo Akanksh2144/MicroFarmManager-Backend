@@ -44,7 +44,7 @@ public static partial class OrderEndpoints
               when so.channel = 'spreadsheet' then '{RefundLocks.Spreadsheet}'
               when {IsPartOfPlanSql} then '{RefundLocks.Subscription}'
               when so.status = 'draft' then '{RefundLocks.Step}'
-              when {HasFixedBillSql} then '{RefundLocks.Invoice}'
+              when {HasInvoiceSql} then '{RefundLocks.Invoice}'
               when so.status <> 'cancelled' and {HasOpenLinkSql} then '{RefundLocks.Link}' end)
         """;
 
@@ -124,7 +124,22 @@ public static partial class OrderEndpoints
         }
 
         var (error, refund) = WorkOut(order, request);
-        return error ?? Results.Ok(QuoteOf(order, refund!));
+        if (refund is null)
+        {
+            return error!;
+        }
+
+        var billed = (await OrderBills.LoadAsync(connection, null, orgId, id, cancellationToken))!;
+        return Results.Ok(QuoteOf(order, refund) with
+        {
+            CreditNote = await CreditNotes.AheadAsync(
+                connection,
+                billed,
+                refund.CancelsOrder ? billed.Price : refund.Split.ReducedBy,
+                refund.CancelsOrder ? [] : [.. refund.Items.Select(i => new CreditedItem(
+                    i.Line.Line.Id, i.Line.ProductId, i.Line.Line.Kind, i.Quantity, i.Share.Amount))],
+                cancellationToken),
+        });
     }
 
     private static async Task<IResult> MakeRefundAsync(
@@ -239,9 +254,10 @@ public static partial class OrderEndpoints
         }
 
         await SendRefundAsync(dataSource, gateway, orgId, refundId);
-        // Before it's sent, the parcel gets a bill for what's left in it.
-        await OrderBills.FollowAsync(dataSource, logs.CreateLogger("OrderBills"), orgId, id, userId, OrderBills.ItemsRefunded, itemsCameOff);
-        return await FinishRefundAsync(dataSource, realtime, orgId, facilityId, id, refundId, cancelled);
+        // Before it's sent, the parcel gets a bill for what's left in it. After that, a credit note takes it off the bill.
+        var bill = await OrderBills.FollowAsync(
+            dataSource, logs.CreateLogger("OrderBills"), orgId, id, userId, OrderBills.ItemsRefunded, itemsCameOff);
+        return await FinishRefundAsync(dataSource, realtime, orgId, facilityId, id, refundId, cancelled, bill);
     }
 
     /// <summary>
@@ -389,7 +405,10 @@ public static partial class OrderEndpoints
         return await FinishRefundAsync(dataSource, realtime, orgId, facilityId, id, refundId, cancelled: false);
     }
 
-    /// <summary>A refund by hand that was recorded by mistake. The money counts as still held again.</summary>
+    /// <summary>
+    /// A refund by hand that was recorded by mistake. The money counts as still held again. With <c>Whole</c> there never
+    /// was a refund, so the order costs what it did before too, and its credit note is cancelled.
+    /// </summary>
     private static async Task<IResult> TakeBackRefundAsync(
         Guid id,
         Guid refundId,
@@ -416,11 +435,13 @@ public static partial class OrderEndpoints
 
         var saved = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
         {
-            await using var undo = EndpointHelpers.Sql(connection, transaction, """
-                select m.id, private.take_back_refund(m.organization_id, m.id)
-                from public.order_refund_payments m
-                where m.id = @part_id and m.refund_id = @refund_id and m.organization_id = @org_id
-                """);
+            await using var undo = EndpointHelpers.Sql(connection, transaction, request.Whole
+                ? "select @refund_id, private.undo_order_refund(@org_id, @refund_id)"
+                : """
+                  select m.id, private.take_back_refund(m.organization_id, m.id)
+                  from public.order_refund_payments m
+                  where m.id = @part_id and m.refund_id = @refund_id and m.organization_id = @org_id
+                  """);
             undo.Parameters
                 .AddTyped("part_id", NpgsqlDbType.Uuid, request.PartId)
                 .AddTyped("refund_id", NpgsqlDbType.Uuid, refundId)
@@ -447,6 +468,7 @@ public static partial class OrderEndpoints
         IPermissionChecker permissions,
         IRealtimeEventService realtime,
         GatewayRefunds gateway,
+        ILoggerFactory logs,
         Guid orgId,
         Guid facilityId,
         Guid userId,
@@ -527,6 +549,7 @@ public static partial class OrderEndpoints
         }
 
         await SendRefundAsync(dataSource, gateway, orgId, refundId);
+        await OrderBills.FollowAsync(dataSource, logs.CreateLogger("OrderBills"), orgId, orderId, userId);
         PublishOrder(realtime, orgId, OrderUpdated, orderId, facilityId);
         return await OrderSummaryAsync(db, orderId, CancellationToken.None);
     }
@@ -854,12 +877,13 @@ public static partial class OrderEndpoints
         Guid facilityId,
         Guid orderId,
         Guid? refundId,
-        bool cancelled)
+        bool cancelled,
+        OrderBillNote? bill = null)
     {
         PublishOrder(realtime, orgId, OrderUpdated, orderId, facilityId);
         var payments = (await OrderPayments.LoadSummaryAsync(dataSource, orgId, orderId, CancellationToken.None))!;
         GatewayRefunds.Publish(realtime, orgId, orderId, payments.PaymentStatus);
-        return Results.Ok(new RefundMadeResponse(refundId, cancelled, payments));
+        return Results.Ok(new RefundMadeResponse(refundId, cancelled, payments) { CreditNotes = bill?.CreditNotes ?? [] });
     }
 
     /// <summary>The parts of a refund that Razorpay makes.</summary>
@@ -1017,7 +1041,7 @@ internal static class RefundLocks
         Spreadsheet => "This order came from a spreadsheet, so its money isn't kept here.",
         Subscription => "This is part of a subscription, so it can't be refunded here.",
         Link => "The customer has been asked to pay this total. Cancel the payment link first.",
-        Invoice => "This order has a bill, so it can't be refunded here.",
+        Invoice => "This order has an invoice, so it can't be refunded here.",
         _ => "This order isn't confirmed yet, so there's nothing to refund.",
     };
 }
@@ -1097,8 +1121,9 @@ public sealed record RetryRefundRequest(string? HandMethod);
 /// <param name="WentThrough">What someone saw in Razorpay, for when we can't ask it ourselves. Null to only ask.</param>
 public sealed record SettleRefundRequest(Guid PartId, bool? WentThrough = null);
 
-/// <param name="PartId">The part that was recorded by mistake.</param>
-public sealed record TakeBackRefundRequest(Guid PartId);
+/// <param name="PartId">The part whose money the customer didn't get. Null with <paramref name="Whole"/>.</param>
+/// <param name="Whole">There was no refund at all, so nothing of it stays.</param>
+public sealed record TakeBackRefundRequest(Guid? PartId = null, bool Whole = false);
 
 /// <param name="Left">How many can still be refunded.</param>
 /// <param name="LeftAmount">What all of those are worth.</param>
@@ -1136,7 +1161,15 @@ public sealed record RefundQuoteResponse(
     decimal DueAfter,
     decimal Extra,
     IReadOnlyList<RefundQuotePart> Parts,
-    bool CancelsOrder);
+    bool CancelsOrder)
+{
+    /// <summary>Null when it makes none, because the order has no bill or gets a new one.</summary>
+    public CreditNoteAhead? CreditNote { get; init; }
+}
 
 /// <param name="RefundId">Null when the order was cancelled and nobody had paid.</param>
-public sealed record RefundMadeResponse(Guid? RefundId, bool OrderCancelled, OrderPaymentsResponse Payments);
+public sealed record RefundMadeResponse(Guid? RefundId, bool OrderCancelled, OrderPaymentsResponse Payments)
+{
+    /// <summary>What was made for it. Usually one.</summary>
+    public IReadOnlyList<CreditNoteMade> CreditNotes { get; init; } = [];
+}

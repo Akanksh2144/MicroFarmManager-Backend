@@ -23,7 +23,17 @@ internal sealed record GivenBill(
     DateTimeOffset? CancelledAt,
     string? CancelReason,
     string? CancelledBy,
-    BillTo To);
+    BillTo To,
+    decimal RoundedOff,
+    decimal Gst,
+    decimal Credited)
+{
+    /// <summary>What its credit notes left of it.</summary>
+    public decimal Left => Total - Credited;
+
+    /// <summary>They took off all of it, so the order can have a new bill.</summary>
+    public bool IsCredited => Credited > 0m && Left == 0m;
+}
 
 /// <summary>Who is on a bill, and where the parcel goes.</summary>
 /// <param name="StateCode">The two digits GST has for the state.</param>
@@ -54,16 +64,23 @@ internal sealed record OrderForBill(
     string? HomeStateCode,
     DateOnly Today,
     IReadOnlyList<BillableLine> Lines,
-    IReadOnlyList<GivenBill> Bills)
+    IReadOnlyList<GivenBill> Bills,
+    IReadOnlyList<GivenNote> Notes)
 {
-    public GivenBill? Live => Bills.FirstOrDefault(b => !b.IsCancelled);
+    public GivenBill? Live => Bills.FirstOrDefault(b => b is { IsCancelled: false, IsCredited: false });
+
+    /// <summary>What the customer pays for it. A cancelled order is worth nothing, even when the brand keeps some of the money.</summary>
+    public decimal Price => Status == SalesOrderStatus.Cancelled ? 0m : Worth;
 
     public bool IsUnsent => Status is SalesOrderStatus.Confirmed or SalesOrderStatus.InPreparation or SalesOrderStatus.Packed;
 
     public bool IsPackedOrLater => Status is SalesOrderStatus.Packed or SalesOrderStatus.OutForDelivery or SalesOrderStatus.Delivered;
 
-    /// <summary>Someone may have reported last month's bills already, so those can't be cancelled any more.</summary>
-    public bool IsFromThisMonth(GivenBill bill) => (bill.Date.Year, bill.Date.Month) == (Today.Year, Today.Month);
+    /// <summary>
+    /// Whether a bill can still be cancelled. Someone may have reported last month's already, and one with a credit note
+    /// has to stay for the note. Those get a credit note for what's left.
+    /// </summary>
+    public bool CanCancel(GivenBill bill) => !IsCounterSale && bill.Credited == 0m && (bill.Date.Year, bill.Date.Month) == (Today.Year, Today.Month);
 
     /// <summary>
     /// Whether we give this order its bill. A farm has invoices instead, a counter gives its own bills, and so may a shop.
@@ -72,7 +89,7 @@ internal sealed record OrderForBill(
     public bool MakesBills => this is { IsFarm: false, IsCounterSale: false, IsSubscription: false } && (!IsFromShop || BillsShopOrders);
 
     /// <summary>Everything on it was refunded, so there's nothing to bill.</summary>
-    public bool IsEmpty => Worth <= 0m && Lines.Any(l => l.Refunded > 0);
+    public bool IsEmpty => Worth <= 0m && (Lines.Any(l => l.Refunded > 0) || Bills.Any(b => b.IsCredited));
 }
 
 /// <summary>Why an order can't have its bill yet.</summary>
@@ -86,7 +103,11 @@ public sealed record OrderBillProblemItem(Guid? ProductGroupId, string Name);
 /// <param name="Number">Null when there's no bill yet.</param>
 /// <param name="Code">The part of its web address that can't be guessed.</param>
 /// <param name="IsWaiting">It can't be made until something is filled in.</param>
-public sealed record OrderBillNote(string? Number, string? Code, bool IsWaiting);
+public sealed record OrderBillNote(string? Number, string? Code, bool IsWaiting)
+{
+    /// <summary>What came off it just now.</summary>
+    public IReadOnlyList<CreditNoteMade> CreditNotes { get; init; } = [];
+}
 
 /// <summary>The codes of <see cref="OrderBillProblem"/>.</summary>
 internal static class BillProblems
@@ -167,7 +188,7 @@ internal static class BillProblems
 /// <summary>
 /// The bill of an order that wasn't sold at a counter. It's made by itself when the order is packed, right after that is
 /// saved, so nobody's packing ever waits for it or fails because of it. A bill never changes: when what's on it does, it's
-/// cancelled, keeps its number, and a new one is made.
+/// cancelled, keeps its number, and a new one is made. Once it can't be cancelled any more, a credit note takes it off.
 /// </summary>
 internal static class OrderBills
 {
@@ -181,9 +202,10 @@ internal static class OrderBills
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     /// <summary>
-    /// Makes sure an order has the right bill after something happened to it: makes the missing one, and replaces one that
-    /// no longer fits while nothing was sent. It never throws, because what happened to the order is already saved. Null
-    /// when the order has no bills of ours, or when it didn't work; the order's page then offers to make it.
+    /// Makes sure an order has the right bill after something happened to it: makes the missing one, replaces one that no
+    /// longer fits while nothing was sent, and makes a credit note for what came off after that. It never throws, because
+    /// what happened to the order is already saved. Null when the order has no bills of ours, or when it didn't work; the
+    /// order's page then offers to make it.
     /// </summary>
     /// <param name="reason">Why a bill that no longer fits is cancelled.</param>
     /// <param name="itemsChanged">What's on the order changed, even if it still costs the same.</param>
@@ -195,7 +217,9 @@ internal static class OrderBills
         {
             var saved = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, userId, async (connection, transaction) =>
             {
-                note = await FollowAsync(connection, transaction, organizationId, orderId, reason, itemsChanged, CancellationToken.None);
+                note = await LoadAsync(connection, transaction, organizationId, orderId, CancellationToken.None) is { } order
+                    ? await FollowAsync(connection, transaction, order, reason, itemsChanged, CancellationToken.None)
+                    : null;
                 return Results.Ok();
             }, CancellationToken.None);
             if (EndpointHelpers.IsSuccess(saved))
@@ -213,32 +237,39 @@ internal static class OrderBills
         return null;
     }
 
-    private static async Task<OrderBillNote?> FollowAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid organizationId, Guid orderId, string reason, bool itemsChanged,
-        CancellationToken cancellationToken)
+    /// <summary>The same, in a transaction that holds the order.</summary>
+    public static async Task<OrderBillNote?> FollowAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, OrderForBill order, string reason, bool itemsChanged, CancellationToken cancellationToken)
     {
-        if (await LoadAsync(connection, transaction, organizationId, orderId, cancellationToken) is not { } order
-            || !order.MakesBills && order.Live is null || order.IsCounterSale)
-        {
-            return null;
-        }
-
+        IReadOnlyList<CreditNoteMade> notes = [];
         if (order.Live is { } live)
         {
-            var fits = !itemsChanged && live.Total == order.Worth && live.To == order.To;
-            if (fits || !order.IsUnsent || !await CancelAsync(connection, transaction, order, reason, cancellationToken))
+            // Nothing else may take its place once it was sent, or at a counter.
+            var hasToStay = !order.IsUnsent || order.IsCounterSale;
+            var fits = live.Left == order.Price && (hasToStay || (live.To == order.To && !(itemsChanged && order.CanCancel(live))));
+            if (!fits && !hasToStay && (order.CanCancel(live) || live.To != order.To || live.Left < order.Price))
             {
-                return new OrderBillNote(live.Number, live.Code, IsWaiting: false);
+                notes = await LetGoAsync(connection, transaction, order, live, reason, cancellationToken);
+            }
+            else
+            {
+                if (live.Left > order.Price)
+                {
+                    var why = order.Status == SalesOrderStatus.Cancelled ? CreditNotes.OrderCancelled : reason;
+                    notes = await CreditNotes.MakeAsync(connection, transaction, order, live, live.Left - order.Price, why, cancellationToken);
+                }
+
+                return new OrderBillNote(live.Number, live.Code, IsWaiting: false) { CreditNotes = notes };
             }
         }
 
         if (!order.MakesBills || !order.IsPackedOrLater || order.IsEmpty)
         {
-            return null;
+            return notes.Count == 0 ? null : new OrderBillNote(null, null, IsWaiting: false) { CreditNotes = notes };
         }
 
         var (bill, _) = await MakeAsync(connection, transaction, order, today: false, cancellationToken);
-        return bill is null ? new OrderBillNote(null, null, IsWaiting: true) : new OrderBillNote(bill.Number, bill.Code, IsWaiting: false);
+        return new OrderBillNote(bill?.Number, bill?.Code, IsWaiting: bill is null) { CreditNotes = notes };
     }
 
     /// <summary>What keeps the order from having its bill now. Empty when nothing does.</summary>
@@ -246,20 +277,25 @@ internal static class OrderBills
 
     private static RatedOrder Rate(OrderForBill order, bool today) => BillMath.Rate(order.GstType ?? GstTypes.Unregistered, order.Lines, today);
 
-    /// <summary>False when the bill is from an earlier month and has to stay.</summary>
-    public static async Task<bool> CancelAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, OrderForBill order, string reason, CancellationToken cancellationToken) =>
-        await CancelAsync(connection, transaction, order.OrganizationId, order.Id, reason, cancellationToken);
-
-    public static async Task<bool> CancelAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid organizationId, Guid orderId, string reason, CancellationToken cancellationToken)
+    /// <summary>
+    /// Takes a bill that no longer fits off its order, so it can have a new one. It's cancelled when that's still possible.
+    /// Otherwise a credit note takes off what's left of it. The caller holds the order.
+    /// </summary>
+    public static async Task<IReadOnlyList<CreditNoteMade>> LetGoAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, OrderForBill order, GivenBill bill, string reason, CancellationToken cancellationToken)
     {
+        if (!order.CanCancel(bill))
+        {
+            return [await CreditNotes.TakeOffAsync(connection, transaction, order, bill, reason, cancellationToken)];
+        }
+
         await using var cancel = EndpointHelpers.Sql(connection, transaction, "select private.cancel_order_bill(@org_id, @id, @reason)");
         cancel.Parameters
-            .AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
-            .AddTyped("id", NpgsqlDbType.Uuid, orderId)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, order.OrganizationId)
+            .AddTyped("id", NpgsqlDbType.Uuid, order.Id)
             .AddTyped("reason", NpgsqlDbType.Text, reason);
-        return await cancel.ExecuteScalarAsync(cancellationToken) is true;
+        await cancel.ExecuteScalarAsync(cancellationToken);
+        return [];
     }
 
     /// <summary>
@@ -283,17 +319,23 @@ internal static class OrderBills
 
         var toOtherState = order.To.StateCode is { } to && order.HomeStateCode is { } home && to != home;
         var bill = BillMath.Work(order.GstType!, rated, order.Worth, toOtherState);
-        var number = await NextNumberAsync(connection, transaction, order, cancellationToken);
-        var code = RandomNumberGenerator.GetString(CodeAlphabet, CodeLength);
+        var number = await NextNumberAsync(connection, transaction, order, "bill", cancellationToken);
+        var code = NewCode();
         await SaveAsync(connection, transaction, order, bill, number, code, cancellationToken);
         return (new OrderBillNote(number.ToUpperInvariant(), code, IsWaiting: false), []);
     }
 
-    private static async Task<string> NextNumberAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, OrderForBill order, CancellationToken cancellationToken)
+    public static string NewCode() => RandomNumberGenerator.GetString(CodeAlphabet, CodeLength);
+
+    /// <param name="kind">bill or credit_note. Each has its own run of numbers.</param>
+    public static async Task<string> NextNumberAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, OrderForBill order, string kind, CancellationToken cancellationToken)
     {
-        await using var next = EndpointHelpers.Sql(connection, transaction, "select private.next_bill_number(@org_id, 'bill', @today)");
-        next.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, order.OrganizationId).AddTyped("today", NpgsqlDbType.Date, order.Today);
+        await using var next = EndpointHelpers.Sql(connection, transaction, "select private.next_bill_number(@org_id, @kind, @today)");
+        next.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, order.OrganizationId)
+            .AddTyped("kind", NpgsqlDbType.Text, kind)
+            .AddTyped("today", NpgsqlDbType.Date, order.Today);
         return (string)(await next.ExecuteScalarAsync(cancellationToken))!;
     }
 
@@ -457,12 +499,19 @@ internal static class OrderBills
             select i.id, i.invoice_number, i.bill_type, i.invoice_date, i.total_amount, i.public_code, i.status = 'void', i.cancelled_at,
                    i.cancel_reason, coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1)),
                    i.billing_name, i.billing_tax_identifier, i.billing_address_line1, i.billing_address_line2, i.billing_city,
-                   i.billing_state_province, i.billing_postal_code, i.place_of_supply
+                   i.billing_state_province, i.billing_postal_code, i.place_of_supply, i.rounded_off, i.tax_amount, i.amount_credited
             from public.invoices i
             left join auth.users u on u.id = i.cancelled_by
             left join public.organization_memberships m on m.user_id = u.id and m.organization_id = i.organization_id
             where i.sales_order_id = @id and i.organization_id = @org_id and i.bill_type is not null and i.status <> 'draft'
             order by i.created_at desc, i.invoice_number desc;
+
+            select n.invoice_id, n.refund_id, n.credit_note_number, n.credit_note_date, n.total_amount, n.tax_amount, n.lowers_gst, n.public_code,
+                   n.reason, n.status = 'void', n.cancelled_at, n.cancel_reason
+            from public.credit_notes n
+            join public.invoices i on i.id = n.invoice_id and i.organization_id = n.organization_id
+            where i.sales_order_id = @id and i.organization_id = @org_id and n.public_code is not null and n.status <> 'draft'
+            order by n.created_at, n.credit_note_number;
             """, connection, transaction);
         load.Parameters.AddTyped("id", NpgsqlDbType.Uuid, orderId).AddTyped("org_id", NpgsqlDbType.Uuid, organizationId);
         await using var reader = await load.ExecuteReaderAsync(cancellationToken);
@@ -506,6 +555,7 @@ internal static class OrderBills
             IndianStates.CodeOf(homeState),
             reader.GetFieldValue<DateOnly>(26),
             [],
+            [],
             []);
 
         var lines = new List<BillableLine>();
@@ -546,10 +596,32 @@ internal static class OrderBills
                 reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7),
                 Text(8),
                 Text(9),
-                To(Text(10), Text(11), Text(12), Text(13), Text(14), Text(15), Text(16), Text(17))));
+                To(Text(10), Text(11), Text(12), Text(13), Text(14), Text(15), Text(16), Text(17)),
+                reader.GetDecimal(18),
+                reader.GetDecimal(19),
+                reader.GetDecimal(20)));
         }
 
-        return order with { Lines = lines, Bills = bills };
+        var notes = new List<GivenNote>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            notes.Add(new GivenNote(
+                reader.GetGuid(0),
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.GetString(2).ToUpperInvariant(),
+                reader.GetFieldValue<DateOnly>(3),
+                reader.GetDecimal(4),
+                reader.GetDecimal(5),
+                reader.GetBoolean(6),
+                reader.GetString(7),
+                reader.GetString(8),
+                reader.GetBoolean(9),
+                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10),
+                Text(11)));
+        }
+
+        return order with { Lines = lines, Bills = bills, Notes = notes };
     }
 
     private static BillTo To(

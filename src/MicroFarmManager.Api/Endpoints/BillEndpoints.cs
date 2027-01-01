@@ -15,22 +15,23 @@ namespace MicroFarmManager.Api.Endpoints;
 public static partial class BillEndpoints
 {
     /// <summary>From here on, GST wants an ordinary customer's name and address on the bill too.</summary>
-    private const decimal NamedFrom = 50_000m;
+    internal const decimal NamedFrom = 50_000m;
 
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public static IEndpointRouteBuilder MapBillEndpoints(this IEndpointRouteBuilder app)
     {
         app.MapGet("/api/v1/bills/{code}", GetAsync).AllowAnonymous().WithName("GetBill")
             .Produces<BillResponse>().ProducesProblem(StatusCodes.Status404NotFound);
+        app.MapGet("/api/v1/credit-notes/{code}", GetCreditNoteAsync).AllowAnonymous().WithName("GetCreditNote")
+            .Produces<CreditNoteResponse>().ProducesProblem(StatusCodes.Status404NotFound);
         return app;
     }
 
     private static async Task<IResult> GetAsync(
         string code, HttpResponse response, [FromServices] NpgsqlDataSource dataSource, CancellationToken cancellationToken)
     {
-        response.Headers.CacheControl = "private, no-store";
-        response.Headers["X-Robots-Tag"] = "noindex, nofollow";
+        KeepPrivate(response);
         if (!CodePattern().IsMatch(code))
         {
             return NoBill();
@@ -39,6 +40,12 @@ public static partial class BillEndpoints
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         var found = await LoadAsync(conn, "i.public_code = @code", p => p.AddTyped("code", NpgsqlDbType.Text, code), isForStaff: false, cancellationToken);
         return found.Count == 0 ? NoBill() : Results.Ok(found[0].Bill);
+    }
+
+    private static void KeepPrivate(HttpResponse response)
+    {
+        response.Headers.CacheControl = "private, no-store";
+        response.Headers["X-Robots-Tag"] = "noindex, nofollow";
     }
 
     /// <summary>The bills an invoice aliased <c>i</c> has to match, as they were given.</summary>
@@ -52,8 +59,10 @@ public static partial class BillEndpoints
                    i.discount_amount, i.rounded_off, i.total_amount, i.public_code, i.sales_order_id, so.channel is distinct from '{OrderSources.Pos}',
                    coalesce(imp.external_order_name, so.order_number), i.place_of_supply, i.cancelled_at,
                    (select n.public_code from public.invoices n
-                    where i.status = 'void' and n.sales_order_id = i.sales_order_id and n.organization_id = i.organization_id
-                      and n.bill_type is not null and n.status not in ('draft', 'void')),
+                    where (i.status = 'void' or i.is_credited) and n.sales_order_id = i.sales_order_id and n.organization_id = i.organization_id
+                      and n.bill_type is not null and n.status not in ('draft', 'void') and n.id <> i.id and n.created_at >= i.created_at
+                    order by n.is_credited, n.created_at desc
+                    limit 1),
                    case when so.status = 'cancelled' then 0
                         else so.total_amount - so.reduced_amount - ({OrderPayments.PaidSql("so")} - so.refunded_amount) end,
                    so.refunded_amount, i.billing_name, i.billing_tax_identifier, i.billing_address_line1, i.billing_address_line2, i.billing_city,
@@ -82,6 +91,12 @@ public static partial class BillEndpoints
             join public.organizations o on o.id = p.organization_id
             where {filter} and p.status = 'succeeded' and (p.gateway_live is not false or o.payments_sandbox)
             order by p.created_at, p.id;
+
+            select i.id, n.credit_note_number, n.credit_note_date, n.total_amount, n.public_code
+            from public.credit_notes n
+            join public.invoices i on i.id = n.invoice_id and i.organization_id = n.organization_id
+            where {filter} and n.status = 'issued' and n.public_code is not null
+            order by n.created_at, n.credit_note_number;
             """, conn);
         bind(command.Parameters);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -114,6 +129,7 @@ public static partial class BillEndpoints
                 Cancelled = reader.IsDBNull(15) ? null : new BillCancelled(reader.GetFieldValue<DateTimeOffset>(15), Text(16)),
                 Due = Math.Max(Money(17), 0m),
                 GivenBack = Money(18),
+                NewCode = Text(16),
                 // GST asks for the customer's name and address on a big bill, and a business needs its own on any.
                 Buyer = reader.GetBoolean(12) && (isForStaff || gstNumber is not null || total >= NamedFrom)
                     ? new BillBuyer(
@@ -156,6 +172,14 @@ public static partial class BillEndpoints
                 OrderPayments.MethodCode(reader.GetString(1)), reader.GetDecimal(2), given, given - reader.GetDecimal(2), reader.GetFieldValue<DateOnly>(4))));
         }
 
+        var notes = new List<(Guid Bill, BillCreditNote Note)>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            notes.Add((reader.GetGuid(0), new BillCreditNote(
+                reader.GetString(1).ToUpperInvariant(), reader.GetFieldValue<DateOnly>(2), reader.GetDecimal(3), reader.GetString(4))));
+        }
+
         return bills.Select(b => b.Value with
         {
             Bill = b.Value.Bill with
@@ -163,6 +187,7 @@ public static partial class BillEndpoints
                 Lines = [.. lines.Where(l => l.Bill == b.Key).Select(l => l.Line)],
                 Taxes = [.. taxes.Where(t => t.Bill == b.Key).Select(t => t.Tax)],
                 Payments = [.. payments.Where(p => p.Bill == b.Key).Select(p => p.Paid)],
+                CreditNotes = [.. notes.Where(n => n.Bill == b.Key).Select(n => n.Note)],
             },
         }).ToList();
     }
@@ -239,7 +264,16 @@ public sealed record BillResponse(
 
     /// <summary>Money that went back to the customer since, or is on its way.</summary>
     public decimal GivenBack { get; init; }
+
+    /// <summary>What came off it since it was given, oldest first.</summary>
+    public IReadOnlyList<BillCreditNote> CreditNotes { get; init; } = [];
+
+    /// <summary>The address of the bill that took its place, once this one was cancelled or credit notes took all of it off.</summary>
+    public string? NewCode { get; init; }
 }
+
+/// <param name="Code">The part of its web address that can't be guessed.</param>
+public sealed record BillCreditNote(string Number, DateOnly Date, decimal Total, string Code);
 
 /// <param name="Code">The two digits GST has for it, such as 36.</param>
 public sealed record BillPlace(string State, string Code);
