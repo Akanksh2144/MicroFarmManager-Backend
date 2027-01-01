@@ -293,6 +293,9 @@ public sealed class CustomerRecord
 
     public bool IsActive { get; set; } = true;
 
+    /// <summary>The record this one was joined into. It is then empty except for its name, and hidden.</summary>
+    public Guid? JoinedInto { get; set; }
+
     public DateTimeOffset CreatedAt { get; set; }
 
     public DateTimeOffset UpdatedAt { get; set; }
