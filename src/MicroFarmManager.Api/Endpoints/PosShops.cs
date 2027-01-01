@@ -40,6 +40,9 @@ internal sealed record PosShop
 
     public required string Brand { get; init; }
 
+    /// <summary>The name on its GST certificate. Null when it has typed none.</summary>
+    public string? LegalName { get; init; }
+
     public string? LogoUrl { get; init; }
 
     public required string Currency { get; init; }
@@ -86,7 +89,7 @@ internal sealed record PosShop
                    f.id, f.name, f.address_line1, f.address_line2, f.city, f.state_province, f.postal_code, btrim(f.country),
                    o.name, o.logo_url, btrim(o.currency), o.timezone, o.gst_type, o.tax_id, o.fssai, o.upi_id, o.contact_phone,
                    o.default_tax_rate_percent, coalesce(p.seller_discount_percent, 10), coalesce(p.lock_after_minutes, 5), y.today,
-                   (select count(*) from public.pos_staff w where w.organization_id = o.id and w.archived_at is null)::int
+                   (select count(*) from public.pos_staff w where w.organization_id = o.id and w.archived_at is null)::int, o.legal_name
             from public.pos_counters c
             join public.organizations o on o.id = c.organization_id
             join public.facilities f on f.id = c.facility_id and f.organization_id = c.organization_id
@@ -137,6 +140,7 @@ internal sealed record PosShop
                 LockAfterMinutes = reader.GetInt16(25),
                 Today = reader.GetFieldValue<DateOnly>(26),
                 StaffCount = reader.GetInt32(27),
+                LegalName = Text(28),
             });
         }
 
