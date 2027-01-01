@@ -87,6 +87,7 @@ public sealed class PosTests(ApiFactory factory)
             (order.Text("status"), order.Text("source"), order.Text("paymentMethod"), Money(order, "totalAmount"), order.Text("customerName")));
         var pos = order.GetProperty("pos");
         Assert.Equal(("Front counter", "Asha", bill, sold.Text("billCode")), (pos.Text("counter"), pos.Text("soldBy"), pos.Text("billNumber"), pos.Text("billCode")));
+        Assert.True(pos.GetProperty("isWalkIn").GetBoolean());
         Assert.Equal((JsonValueKind.Null, JsonValueKind.Null, false),
             (order.GetProperty("actions").GetProperty("nextStatus").ValueKind, order.GetProperty("actions").GetProperty("backStatus").ValueKind, order.GetProperty("actions").GetProperty("canCancel").GetBoolean()));
     }
@@ -157,6 +158,8 @@ public sealed class PosTests(ApiFactory factory)
             Assert.Equal((billType, tax), (sold.Text("billType"), Money(sold, "tax")));
 
             var bill = await desk.Device.GetExpectingOkAsync($"/api/v1/bills/{sold.Text("billCode")}");
+            // The page needs it to say "composition taxable person" at the top, which the law asks for.
+            Assert.Equal(gstType, bill.GetProperty("seller").Text("gstType"));
             Assert.Equal((gstType == "unregistered", gstType == "registered" ? 1 : 0),
                 (bill.GetProperty("seller").GetProperty("gstin").ValueKind == JsonValueKind.Null, bill.GetProperty("taxes").GetArrayLength()));
         }
@@ -400,6 +403,7 @@ public sealed class PosTests(ApiFactory factory)
         sold = await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 5m, bag, ("customer", new { phone = "9000000001", name = " Kiran " })));
         var kiran = sold.GetProperty("customer");
         Assert.Equal(("Kiran", "+919000000001"), (kiran.Text("name"), kiran.Text("phone")));
+        Assert.False((await desk.Brand.Client.GetExpectingOkAsync($"/api/v1/orders/{sold.Id()}")).GetProperty("pos").GetProperty("isWalkIn").GetBoolean());
         sold = await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 5m, bag, ("customer", new { phone = "9000000002" })));
         Assert.Equal("+919000000002", sold.GetProperty("customer").Text("name"));
 
