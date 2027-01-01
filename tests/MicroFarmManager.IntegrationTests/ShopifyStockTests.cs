@@ -22,6 +22,12 @@ public sealed class ShopifyStockTests(ApiFactory factory)
     private const string ApiSecret = "shpss_integration_secret";
     private const string Honey = "11";
 
+    private static readonly string[] EveryTopic =
+    [
+        "app/uninstalled", "fulfillments/create", "fulfillments/update", "inventory_levels/update", "orders/cancelled", "orders/create",
+        "orders/edited", "orders/updated", "refunds/create",
+    ];
+
     /// <summary>A brand with honey on Shiso and in its own Shopify store.</summary>
     private sealed record Store(Shop Shop, string Domain, FakeShopifyStock Shopify)
     {
@@ -54,7 +60,7 @@ public sealed class ShopifyStockTests(ApiFactory factory)
         await AssertNumbersAsync(brand, store.Shop.ProductId, 9, 0, 9);
         await AssertNumbersAsync(brand, oil, 14, 0, 14);
         Assert.Equal((9, 14), (shopify[Honey], shopify["12"]));
-        Assert.Equal(["app/uninstalled", "inventory_levels/update", "orders/create"], factory.Shopify.Topics(store.Domain));
+        Assert.Equal(EveryTopic, factory.Shopify.Topics(store.Domain));
 
         // The stock pages know it, and nobody can stop counting or undo what Shopify did.
         var page = await brand.Client.GetExpectingOkAsync($"/api/v1/stock/sizes/{store.Shop.ProductId}");
@@ -360,7 +366,7 @@ public sealed class ShopifyStockTests(ApiFactory factory)
         await AssertBothAsync(store, 26);
         Assert.Equal(7L, await IntegrationDatabase.ScalarAsync<long>(
             "select count(*) from public.sales_orders where organization_id = @id and channel = 'shopify'", brand.OrganizationId));
-        Assert.Equal(["app/uninstalled", "inventory_levels/update", "orders/create"], factory.Shopify.Topics(store.Domain));
+        Assert.Equal(EveryTopic, factory.Shopify.Topics(store.Domain));
     }
 
     [IntegrationFact]

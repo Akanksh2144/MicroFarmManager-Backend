@@ -109,10 +109,13 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(CustomerImportWorker)));
 
-            // Tests run the rounds that keep stock the same as in Shopify themselves, so they know when it happens.
+            // Tests run the rounds that keep stock and orders the same as in Shopify themselves, so they know when it happens.
             services.Remove(services.Single(descriptor =>
                 descriptor.ServiceType == typeof(IHostedService)
                 && descriptor.ImplementationType == typeof(ShopifyStockWorker)));
+            services.Remove(services.Single(descriptor =>
+                descriptor.ServiceType == typeof(IHostedService)
+                && descriptor.ImplementationType == typeof(ShopifyOrderWorker)));
 
             services.RemoveAll<IQuickBooksClient>();
             services.AddSingleton<IQuickBooksClient>(QuickBooks);

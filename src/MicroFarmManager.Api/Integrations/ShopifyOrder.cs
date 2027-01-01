@@ -13,7 +13,8 @@ public static partial class ShopifyOrder
     /// Reads the fields the import uses from a Shopify order (REST Admin API or
     /// orders/create webhook body; both have the same shape).
     /// </summary>
-    public static StorefrontOrder Parse(JsonElement order)
+    /// <param name="asItIsNow">Items that were taken off aren't on it any more. Otherwise it's what the customer ordered first.</param>
+    public static StorefrontOrder Parse(JsonElement order, bool asItIsNow = false)
     {
         var id = order.GetProperty("id").ValueKind == JsonValueKind.Number
             ? order.GetProperty("id").GetInt64().ToString(CultureInfo.InvariantCulture)
@@ -36,7 +37,7 @@ public static partial class ShopifyOrder
         {
             foreach (var item in items.EnumerateArray())
             {
-                var line = ReadLine(item, taxesIncluded);
+                var line = ReadLine(item, taxesIncluded, asItIsNow);
                 if (line is not null)
                 {
                     lines.Add(line);
@@ -60,8 +61,8 @@ public static partial class ShopifyOrder
         {
             Delivery = Each(order, "shipping_lines").Select(line => ReadDelivery(line, taxesIncluded)).OfType<StorefrontCharge>().ToList(),
             CashOnDelivery = IsCashOnDelivery(order),
-            Total = OptionalDecimal(order, "total_price"),
-            Refunded = Refunded(order),
+            Total = (asItIsNow ? OptionalDecimal(order, "current_total_price") : null) ?? OptionalDecimal(order, "total_price"),
+            Refunded = asItIsNow ? 0m : Refunded(order),
         };
     }
 
@@ -111,7 +112,7 @@ public static partial class ShopifyOrder
             ? at
             : null;
 
-    private static OrderPaymentStatus PaymentStatus(string? financialStatus) => financialStatus switch
+    internal static OrderPaymentStatus PaymentStatus(string? financialStatus) => financialStatus switch
     {
         // The rest of it is still paid. How much went back is on the order.
         "paid" or "partially_refunded" => OrderPaymentStatus.Paid,
@@ -125,10 +126,11 @@ public static partial class ShopifyOrder
     public static string LineKey(string? sku, string? variantId, string title) =>
         StorefrontOrder.LineKey(sku, variantId is null ? null : $"variant-{variantId}", title);
 
-    private static StorefrontLine? ReadLine(JsonElement item, bool taxesIncluded)
+    private static StorefrontLine? ReadLine(JsonElement item, bool taxesIncluded, bool asItIsNow)
     {
-        var quantity = item.TryGetProperty("quantity", out var q) && q.TryGetInt32(out var qty) ? qty : 0;
-        if (quantity <= 0)
+        var ordered = Whole(item, "quantity") ?? 0;
+        var quantity = asItIsNow ? Whole(item, "current_quantity") ?? ordered : ordered;
+        if (ordered <= 0 || quantity <= 0)
         {
             return null;
         }
@@ -156,8 +158,8 @@ public static partial class ShopifyOrder
             discount = Decimal(item, "total_discount");
         }
 
-        var gross = price * quantity;
-        var discountPercent = OrderAmounts.PercentOff(discount, gross);
+        // Shopify's discount is for all that was ordered, and so for each of them the same.
+        var discountPercent = OrderAmounts.PercentOff(discount, price * ordered);
 
         return new(
             LineKey(sku, variantId, title),
@@ -168,8 +170,12 @@ public static partial class ShopifyOrder
             discountPercent,
             taxRate,
             taxesIncluded,
-            variantId);
+            variantId,
+            Text(item, "id"));
     }
+
+    private static int? Whole(JsonElement owner, string property) =>
+        owner.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var whole) ? whole : null;
 
     private static StorefrontAddress? ReadAddress(JsonElement parent, string property)
     {

@@ -599,8 +599,8 @@ public sealed record OrderPaymentsResponse(
 
 /// <param name="Amount">The money that goes back. 0 when they hadn't paid yet.</param>
 /// <param name="ReducedBy">How much less the order is worth.</param>
-/// <param name="Source">staff, or razorpay when it was made in Razorpay itself.</param>
-/// <param name="Reason">One of <see cref="RefundReasons"/>. Null when it was made in Razorpay.</param>
+/// <param name="Source">staff, or razorpay or shopify when it was made there.</param>
+/// <param name="Reason">One of <see cref="RefundReasons"/>. Null when it wasn't made here.</param>
 /// <param name="By">The staff member who made it.</param>
 public sealed record OrderRefundResponse(
     Guid Id,
@@ -645,7 +645,7 @@ public sealed record OrderRefundItemResponse(
     bool? CameBack,
     bool PutInStock);
 
-/// <param name="Method">razorpay or by_hand.</param>
+/// <param name="Method">razorpay, shopify or by_hand.</param>
 /// <param name="HandMethod">How staff gave it back.</param>
 /// <param name="PaidWith">How the customer had paid it. Null when nobody knows.</param>
 /// <param name="Status">waiting (we're checking with Razorpay), on_its_way, refunded, failed or taken_back.</param>

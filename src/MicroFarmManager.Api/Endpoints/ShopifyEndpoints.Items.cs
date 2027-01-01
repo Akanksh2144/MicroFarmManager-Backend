@@ -265,6 +265,7 @@ public static partial class ShopifyEndpoints
         [FromServices] ShopifyAccessTokens tokens,
         [FromServices] ShopifyOAuth oauth,
         [FromServices] StorefrontOrderImporter importer,
+        [FromServices] ShopifyOrders shopOrders,
         [FromServices] ShopifyStock stock,
         [FromServices] TimeProvider time,
         CancellationToken cancellationToken)
@@ -329,6 +330,8 @@ public static partial class ShopifyEndpoints
             ? null
             : await StorefrontImportEndpoints.RetryImportsAsync(
                 dataSource, importer, connection.Target, [ImportStatuses.NeedsMapping], null, cancellationToken, [.. sure.Select(s => s.VariantId)]);
+        await shopOrders.LinkedAsync(connection.Id, [.. sure.Select(s => s.VariantId)], cancellationToken);
+        await shopOrders.LookSoonAsync(connection.Id, cancellationToken);
         await stock.LookSoonAsync(connection.Id, cancellationToken);
         return Results.Ok(new RefreshResponse(run, null, true, read, sure.Count, orders));
     }
@@ -664,7 +667,9 @@ public static partial class ShopifyEndpoints
         var waiting = new Dictionary<(string? VariantId, string Key), WaitingItem>();
         await using (var cmd = dataSource.CreateCommand("""
             select payload::text, unmatched_keys from public.integration_order_imports
-            where connection_id = @connection_id and organization_id = @org_id and status = 'needs_mapping'
+            where connection_id = @connection_id and organization_id = @org_id
+              -- New orders, and ones that are here and got something new in Shopify.
+              and (status = 'needs_mapping' or (status = 'imported' and unmatched_keys <> '{}'))
             order by received_at
             limit @limit
             """))
@@ -681,7 +686,7 @@ public static partial class ShopifyEndpoints
                 try
                 {
                     using var document = JsonDocument.Parse(reader.GetString(0));
-                    order = ShopifyOrder.Parse(document.RootElement);
+                    order = ShopifyOrder.Parse(document.RootElement, connection.Follows);
                 }
                 catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException)
                 {
@@ -744,6 +749,7 @@ public static partial class ShopifyEndpoints
         [FromServices] ITenantContext tenant,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] StorefrontOrderImporter importer,
+        [FromServices] ShopifyOrders shopOrders,
         [FromServices] ShopifyStock stock,
         CancellationToken cancellationToken)
     {
@@ -845,6 +851,7 @@ public static partial class ShopifyEndpoints
 
         var orders = await StorefrontImportEndpoints.RetryImportsAsync(
             dataSource, importer, connection.Target, [ImportStatuses.NeedsMapping], null, cancellationToken, variants);
+        await shopOrders.LinkedAsync(connection.Id, variants, cancellationToken);
         await stock.LookSoonAsync(connection.Id, cancellationToken);
         return Results.Ok(new LinkResponse(links.Count, orders));
 

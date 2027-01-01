@@ -203,7 +203,7 @@ public sealed record CreditedBill(string Number, DateOnly Date, string Code, str
 public sealed record CreditNoteLine(
     string Name, string? Hsn, string Kind, bool IsLowered, decimal Quantity, decimal TaxRatePercent, decimal Total);
 
-/// <param name="Method">razorpay or by_hand.</param>
+/// <param name="Method">razorpay, shopify or by_hand.</param>
 /// <param name="Way">How they got it, or how they had paid: cash, upi, card, bank_transfer, cheque or other. Null when nobody knows.</param>
 /// <param name="Status">waiting, on_its_way, refunded or failed.</param>
 /// <param name="SettledAt">When it was refunded.</param>

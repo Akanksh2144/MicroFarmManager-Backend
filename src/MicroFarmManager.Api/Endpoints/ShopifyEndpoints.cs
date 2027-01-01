@@ -23,7 +23,6 @@ namespace MicroFarmManager.Api.Endpoints;
 /// </summary>
 public static partial class ShopifyEndpoints
 {
-    public const string WebhookTopic = "orders/create";
     private const int MaxWebhookBytes = 1_048_576;
     private const int MaxCursorLength = 500;
 
@@ -39,14 +38,13 @@ public static partial class ShopifyEndpoints
         bool? AutoConfirm,
         string? LocationId = null);
 
-    public sealed record UpdateRequest(bool? AutoConfirm, Guid? FacilityId, string? LocationId = null);
+    /// <param name="TellWhenSent">Whether Shopify hears that an order was sent from here.</param>
+    public sealed record UpdateRequest(bool? AutoConfirm, Guid? FacilityId, string? LocationId = null, bool? TellWhenSent = null);
 
     public sealed record OAuthStartRequest(string? ShopDomain, Guid? FacilityId, bool? AutoConfirm);
 
     /// <param name="Params">Every query parameter Shopify put on the redirect back to the web app.</param>
     public sealed record OAuthCompleteRequest(Dictionary<string, string>? Params);
-
-    public const string UninstalledTopic = "app/uninstalled";
 
     /// <summary>What gets sealed and stored for a new or replaced connection.</summary>
     private sealed record NewCredentials(
@@ -355,7 +353,7 @@ public static partial class ShopifyEndpoints
             {
                 cmd.CommandText = """
                     update public.integration_connections
-                    set auto_confirm = @auto_confirm, facility_id = @facility_id,
+                    set auto_confirm = @auto_confirm, facility_id = @facility_id, tell_when_sent = @tell_when_sent,
                         location_id = coalesce(@location_id, location_id), location_name = coalesce(@location_name, location_name)
                     where id = @id
                     """;
@@ -363,6 +361,7 @@ public static partial class ShopifyEndpoints
                 cmd.Parameters.AddTyped("location_name", NpgsqlDbType.Varchar, location?.Name);
                 cmd.Parameters.AddWithValue("id", connection.Id);
                 cmd.Parameters.AddWithValue("auto_confirm", request.AutoConfirm ?? connection.AutoConfirm);
+                cmd.Parameters.AddWithValue("tell_when_sent", request.TellWhenSent ?? connection.TellWhenSent);
                 cmd.Parameters.AddWithValue("facility_id", facilityId);
                 await cmd.ExecuteNonQueryAsync(cancellationToken);
             }
@@ -462,7 +461,7 @@ public static partial class ShopifyEndpoints
             [FromServices] IShopifyClient shopify,
             [FromServices] ShopifyAccessTokens tokens,
             [FromServices] ShopifyOAuth oauth,
-            [FromServices] StorefrontOrderImporter importer,
+            [FromServices] ShopifyOrders orders,
             [FromServices] IConfiguration configuration,
             [FromServices] TimeProvider time,
             CancellationToken cancellationToken) =>
@@ -483,7 +482,7 @@ public static partial class ShopifyEndpoints
             try
             {
                 var token = await AccessTokenAsync(new TokenSource(shopify, secrets, tokens, oauth, dataSource), connection, cancellationToken);
-                var result = await ShopifyOrderSync.RunAsync(shopify, token, dataSource, importer, connection, time, started, budget, cancellationToken);
+                var result = await orders.BringInAsync(connection, token, started, budget, cancellationToken);
                 return Results.Ok(new
                 {
                     imported = result.Counts[ImportStatuses.Imported],
@@ -512,7 +511,7 @@ public static partial class ShopifyEndpoints
             [FromServices] SecretBox secrets,
             [FromServices] ShopifyOAuth oauth,
             [FromServices] ShopifyAccessTokens tokens,
-            [FromServices] StorefrontOrderImporter importer,
+            [FromServices] ShopifyOrders orders,
             [FromServices] ShopifyStock stock,
             [FromServices] ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
@@ -558,8 +557,8 @@ public static partial class ShopifyEndpoints
                 return Results.Unauthorized();
             }
 
-            var topic = http.Request.Headers["X-Shopify-Topic"].ToString();
-            if (string.Equals(topic, UninstalledTopic, StringComparison.OrdinalIgnoreCase))
+            var topic = http.Request.Headers["X-Shopify-Topic"].ToString().ToLowerInvariant();
+            if (topic == ShopifyAlerts.Uninstalled)
             {
                 // Shopify keeps trying for hours when we don't answer. By then the app may have been added again.
                 if (connection.ConnectedAt is { } connectedAt
@@ -575,8 +574,17 @@ public static partial class ShopifyEndpoints
                 return Results.Ok();
             }
 
-            var isStock = string.Equals(topic, ShopifyStock.WebhookTopic, StringComparison.OrdinalIgnoreCase);
-            if (!isStock && !string.Equals(topic, WebhookTopic, StringComparison.OrdinalIgnoreCase))
+            if (ShopifyAlerts.OrderChanges.Contains(topic))
+            {
+                if (connection.Follows)
+                {
+                    await orders.HeardAsync(connection, cancellationToken);
+                }
+
+                return Results.Ok();
+            }
+
+            if (topic is not (ShopifyAlerts.NewOrder or ShopifyAlerts.Stock))
             {
                 return Results.Ok();
             }
@@ -592,14 +600,13 @@ public static partial class ShopifyEndpoints
                 return Results.BadRequest();
             }
 
-            if (isStock)
+            if (topic == ShopifyAlerts.Stock)
             {
                 await stock.HeardAsync(connection, payload, cancellationToken);
                 return Results.Ok();
             }
 
-            var outcome = await importer.ImportAsync(connection.Target, payload, cancellationToken);
-            if (outcome.Status == ImportStatuses.Failed)
+            if (await orders.PlacedAsync(connection, payload, cancellationToken) is { Status: ImportStatuses.Failed } outcome)
             {
                 loggerFactory.CreateLogger(typeof(ShopifyEndpoints)).LogWarning(
                     "Shopify webhook order for connection {ConnectionId} was recorded as failed: {Error}", connection.Id, outcome.Error);
@@ -858,6 +865,10 @@ public static partial class ShopifyEndpoints
                         then public.integration_connections.items_read_at end,
                     items_reading = null,
                     items_reading_since = null,
+                    orders_look_at = now(),
+                    orders_looked_at = null,
+                    orders_failing_since = null,
+                    orders_error = null,
                     location_id = excluded.location_id,
                     location_name = excluded.location_name,
                     customer_details = excluded.customer_details,
@@ -908,8 +919,9 @@ public static partial class ShopifyEndpoints
         {
             try
             {
-                webhookIds.Add(await shopify.CreateWebhookAsync(domain, token, WebhookTopic, address, cancellationToken));
-                webhookIds.Add(await shopify.CreateWebhookAsync(domain, token, UninstalledTopic, address, cancellationToken));
+                // The ones about changes to an order are asked for a moment later, when its orders are read.
+                webhookIds.Add(await shopify.CreateWebhookAsync(domain, token, ShopifyAlerts.NewOrder, address, cancellationToken));
+                webhookIds.Add(await shopify.CreateWebhookAsync(domain, token, ShopifyAlerts.Uninstalled, address, cancellationToken));
             }
             catch (ShopifyApiException exception) when (webhookIds.Count == 0)
             {
@@ -950,7 +962,8 @@ public static partial class ShopifyEndpoints
             update public.integration_connections
             set disconnected_at = now(), removed_in_shop = @removed, client_id = null, access_token_ciphertext = null,
                 api_secret_ciphertext = null, refresh_token_ciphertext = null, access_token_expires_at = null,
-                webhook_ids = '{}', items_reading = null, items_reading_since = null, last_error = null
+                webhook_ids = '{}', items_reading = null, items_reading_since = null, last_error = null,
+                orders_failing_since = null, orders_error = null
             where id = @id and organization_id = @org_id and disconnected_at is null
             """;
         cmd.Parameters.AddWithValue("id", connection.Id);
@@ -1028,6 +1041,7 @@ public static partial class ShopifyEndpoints
             connection.ItemsReadAt,
             items,
             stock = await SharedStockAsync(dataSource, connection, cancellationToken),
+            orders = connection.Follows ? await OrdersInStepAsync(dataSource, connection, cancellationToken) : null,
         };
     }
 

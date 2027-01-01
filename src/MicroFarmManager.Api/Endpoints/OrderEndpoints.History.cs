@@ -208,7 +208,8 @@ internal static class OrderChannels
     /// <summary>Joins the storefront import, if any, as <c>imp</c> for an order aliased <c>so</c>.</summary>
     public const string ImportJoin = """
         left join lateral (
-            select i.external_order_name, ic.provider
+            select i.external_order_name, ic.provider, case when ic.disconnected_at is null then i.look ->> 'kind' end as shop_look,
+                   ic.provider = 'shopify' and ic.location_id is not null and ic.disconnected_at is null and ic.tell_when_sent as tells_shop
             from public.integration_order_imports i
             join public.integration_connections ic on ic.id = i.connection_id and ic.organization_id = i.organization_id
             where i.sales_order_id = so.id and i.organization_id = so.organization_id
