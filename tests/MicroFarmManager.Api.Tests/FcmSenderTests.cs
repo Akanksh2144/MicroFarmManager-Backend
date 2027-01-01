@@ -11,6 +11,30 @@ namespace MicroFarmManager.Api.Tests;
 public sealed class FcmSenderTests
 {
     [Fact]
+    public async Task TimeToLiveIsSentToAndroidAndApns()
+    {
+        using var rsa = RSA.Create(2048);
+        var account = new FirebaseServiceAccount(
+            "test-project",
+            "push@test-project.iam.gserviceaccount.com",
+            rsa.ExportPkcs8PrivateKeyPem(),
+            "https://oauth2.example.test/token");
+        var handler = new CapturingFcmHandler();
+        using var sender = new FcmSender(account, NullLogger<FcmSender>.Instance, handler, TimeProvider.System);
+
+        Assert.Equal(
+            PushResult.Sent,
+            await sender.SendAsync(
+                "ok-1", "Out for delivery", "Body", new Dictionary<string, string>(),
+                collapseKey: null, imageUrl: null, timeToLive: TimeSpan.FromHours(2), CancellationToken.None));
+
+        using var document = System.Text.Json.JsonDocument.Parse(Assert.Single(handler.SendBodies));
+        var message = document.RootElement.GetProperty("message");
+        Assert.Equal("7200s", message.GetProperty("android").GetProperty("ttl").GetString());
+        Assert.True(message.GetProperty("apns").GetProperty("headers").TryGetProperty("apns-expiration", out _));
+    }
+
+    [Fact]
     public async Task UnreachableTokenEndpointIsAFailedSendNotAnException()
     {
         using var rsa = RSA.Create(2048);

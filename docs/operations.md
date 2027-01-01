@@ -88,6 +88,7 @@ when the web app shows "Request failed with status 401".
 | Background workers | Sentry cron monitor `api-workers` (created on the first check-in) | Two error check-ins in a row, or a missed check-in (API down or frozen) |
 | Background workers | `GET /health` field `workers` | `"failing"`; the probe itself stays 200 |
 | Errors | Sentry projects for the API, web, Ops and Shiso | New issues, and worker failures repeated 3 times in a row |
+| Customer pushes | `public.customer_push_outbox` (`skip_reason`, `sent_at`); worker name `CustomerPush` | Worker failing shows in `GET /health`. Stop all sends for a farm with `branded_app_settings.customer_push_mode = 'off'` |
 
 GitHub's scheduled `uptime.yml` stays as a fallback only: GitHub delays scheduled runs by
 hours, so it cannot be the primary monitor.

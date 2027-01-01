@@ -34,6 +34,7 @@ public static class PushServiceCollectionExtensions
         services.AddSingleton<FcmSender>();
         services.AddSingleton<IPushSender>(provider => provider.GetRequiredService<FcmSender>());
         services.AddHostedService<BuyerPushWorker>();
+        services.AddHostedService<CustomerPushWorker>();
         services.AddSingleton<PushDispatcher>();
         services.AddSingleton<IRealtimeEventObserver>(provider => provider.GetRequiredService<PushDispatcher>());
         services.AddHostedService(provider => provider.GetRequiredService<PushDispatcher>());
