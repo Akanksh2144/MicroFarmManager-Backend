@@ -429,6 +429,30 @@ public sealed class PosTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ACustomerCanSayYesToOffersAtTheCounter()
+    {
+        var desk = await factory.DeskAsync("pos-offers");
+        object[] bag = [new { name = "Bag", unitPrice = 5, quantity = 1 }];
+        async Task<string> OffersAsync(Guid customer) =>
+            (await desk.Brand.Client.GetExpectingOkAsync($"/api/v1/customers/{customer}/page")).GetProperty("offers") is { ValueKind: JsonValueKind.Object } offers
+                ? $"{offers.GetProperty("agreed").GetBoolean()} {offers.Text("how")}" : "nobody asked";
+
+        // Giving a number for the bill isn't a yes.
+        var sold = await desk.SellAsync(desk.Sale(desk.NextBill, 5m, bag, ("customer", new { phone = "9848012345", name = "Meera Nair" })));
+        var meera = sold.GetProperty("customer").Id();
+        Assert.Equal("nobody asked", await OffersAsync(meera));
+        sold = await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 5m, bag, ("customer", new { id = meera, wantsOffers = true })));
+        Assert.Equal("True shop", await OffersAsync(meera));
+        sold = await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 5m, bag, ("customer", new { id = meera })));
+        Assert.Equal("True shop", await OffersAsync(meera));
+
+        // After STOP only they can turn them on again, and the sale still goes through.
+        await IntegrationDatabase.ExecuteAsync("select private.record_offers_reply(@id, '919848012345', false)", ("id", desk.Brand.OrganizationId));
+        await desk.SellAsync(desk.Sale(sold.Text("nextBillNumber"), 5m, bag, ("customer", new { phone = "9848012345", wantsOffers = true })));
+        Assert.Equal("False stop", await OffersAsync(meera));
+    }
+
+    [IntegrationFact]
     public async Task FiveWrongPinsLockThatPersonForFiveMinutes()
     {
         var desk = await factory.DeskAsync("pos-pin");
