@@ -26,6 +26,9 @@ public static class CustomerEndpoints
         group.MapGet("/", async (
             HttpContext http,
             [FromServices] MicroFarmDbContext db,
+            [FromServices] NpgsqlDataSource dataSource,
+            [FromServices] ITenantContext tenant,
+            [FromServices] IPermissionChecker permissions,
             string? search,
             string? customerType,
             bool? includeInactive,
@@ -68,7 +71,18 @@ public static class CustomerEndpoints
                 .ConfigureAwait(false);
             customers = EndpointPaging.Truncate(http, customers, MaxListRows);
 
-            return Results.Ok(customers.Select(CustomerResponse.From).ToList());
+            // Delivery dates come from orders, so they follow the order permission and facility access.
+            if (!await permissions.HasPermissionAsync("orders:view", cancellationToken).ConfigureAwait(false))
+            {
+                return Results.Ok(customers.Select(CustomerResponse.From).ToList());
+            }
+
+            var scope = await FacilityAccess.GetScopeAsync(permissions, cancellationToken).ConfigureAwait(false);
+            var next = await NextDeliveries.LoadAsync(dataSource, tenant.FarmId.Value, scope, cancellationToken).ConfigureAwait(false);
+            return Results.Ok(customers.Select(c => CustomerResponse.From(c) with
+            {
+                NextDeliveryDate = next.TryGetValue(c.Id, out var day) ? day : null,
+            }).ToList());
         })
         .WithName("ListCustomers")
         .RequirePermission(ReadAccess.Customers);
@@ -570,6 +584,9 @@ public sealed record CustomerResponse(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt)
 {
+    /// <summary>The earliest delivery not made yet, which can be late. Only the list fills it, for callers with orders:view.</summary>
+    public DateOnly? NextDeliveryDate { get; init; }
+
     public static CustomerResponse From(CustomerRecord record) => new(
         record.Id,
         record.Name,

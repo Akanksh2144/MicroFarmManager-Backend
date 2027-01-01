@@ -527,6 +527,14 @@ public static class AnalyticsEndpoints
             var orgId = tenant.FarmId.Value;
             var allowed = filter.Allowed;
 
+            // The box already counts, so its checkout must not count again.
+            var paidByCheckout = PlanCheckouts.IdsWithFirstBox(db);
+            var checkoutIds = await db.SalesOrders.AsNoTracking()
+                .Where(o => o.TargetDeliveryDate >= filter.From && o.TargetDeliveryDate <= filter.To && paidByCheckout.Contains(o.Id))
+                .Select(o => o.Id)
+                .ToArrayAsync(cancellationToken)
+                .ConfigureAwait(false);
+
             var stats = await db.Database.SqlQuery<DeliveryStats>($"""
                 select
                     count(*) filter (where o.status = 'delivered')::int as "Delivered",
@@ -564,6 +572,7 @@ public static class AnalyticsEndpoints
                   and o.target_delivery_date >= {filter.From} and o.target_delivery_date <= {filter.To}
                   and ({allowed}::uuid[] is null or o.facility_id = any({allowed}::uuid[]))
                   and o.status in ('packed', 'out_for_delivery', 'delivered')
+                  and o.id <> all({checkoutIds})
                 """).SingleAsync(cancellationToken).ConfigureAwait(false);
 
             decimal? onTimePct = stats.Delivered > 0
