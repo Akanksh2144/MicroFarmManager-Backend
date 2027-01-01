@@ -22,6 +22,9 @@ internal static class PostgresProblems
     // Raised by the refund functions, the same way.
     private const string RefundRulePrefix = "RF";
 
+    /// <summary>Nothing is wrong with the request, so sending it again is right.</summary>
+    public const string Busy = "busy";
+
     public const int MaxAuthoredMessageLength = 300;
 
     public const string ForeignKeyMessage = "Referenced record not found or belongs to another organization.";
@@ -109,7 +112,8 @@ internal static class PostgresProblems
                 Results.Problem(
                     title: "Busy, please retry",
                     detail: "Someone else was changing the same records. Nothing was saved; try again.",
-                    statusCode: StatusCodes.Status409Conflict),
+                    statusCode: StatusCodes.Status409Conflict,
+                    extensions: new Dictionary<string, object?> { ["code"] = Busy }),
             var state when state.StartsWith(StockRulePrefix, StringComparison.Ordinal)
                 || state.StartsWith(RefundRulePrefix, StringComparison.Ordinal) =>
                 Results.Problem(
