@@ -43,6 +43,9 @@ public static partial class ShopifyEndpoints
     /// <param name="Label">Its options, such as "500 g". Null when the product has no sizes.</param>
     public sealed record SizeHere(Guid Id, Guid GroupId, string Product, string? Label, string Sku, string? PhotoUrl);
 
+    /// <param name="LinkedTo">The item it already is in the store, such as "Forest honey, 500 g".</param>
+    public sealed record SizeToPick(Guid Id, string Product, string? Label, string Sku, string? Barcode, string? PhotoUrl, string? LinkedTo);
+
     /// <param name="State">linked, not_linked or skipped.</param>
     /// <param name="Why">Why it isn't linked: removed_here, same_sku, taken, unlinked or none.</param>
     /// <param name="Maybe">What it probably is, for a person to agree to.</param>
@@ -176,6 +179,7 @@ public static partial class ShopifyEndpoints
 
         group.MapPost("/items/refresh", RefreshItemsAsync).RequirePermission("crops:manage");
         group.MapGet("/items", ListItemsAsync).RequirePermission("crops:manage");
+        group.MapGet("/items/sizes", ListSizesAsync).RequirePermission("crops:manage");
         group.MapPost("/items/link", LinkItemsAsync).RequirePermission("crops:manage");
         group.MapPost("/items/unlink", (
             ClaimsPrincipal user, [FromBody] ItemsRequest request, [FromServices] ITenantContext tenant,
@@ -589,6 +593,43 @@ public static partial class ShopifyEndpoints
         }
 
         return (sizes, total);
+    }
+
+    /// <summary>Everything on sale here, to pick one from. All of it at once, so a search finds any of them.</summary>
+    private static async Task<IResult> ListSizesAsync(
+        [FromServices] ITenantContext tenant, [FromServices] NpgsqlDataSource dataSource, CancellationToken cancellationToken)
+    {
+        if (await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken) is not { } connection)
+        {
+            return NotConnected();
+        }
+
+        await using var cmd = dataSource.CreateCommand($"""
+            with {ShopItemLinks.HereSql}
+            select h.id, h.product, h.label, h.sku, h.barcode, img.public_url, concat_ws(', ', i.title, i.size)
+            from here h
+            left join public.integration_shop_items i on i.connection_id = @connection_id and i.product_id = h.id and i.gone_at is null
+            {SizePhotoSql}
+            order by lower(h.product), h.group_id, h.label, h.id
+            """);
+        cmd.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, connection.OrganizationId)
+            .AddTyped("connection_id", NpgsqlDbType.Uuid, connection.Id);
+        var sizes = new List<SizeToPick>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            sizes.Add(new(
+                reader.GetGuid(0),
+                reader.GetString(1),
+                TextOrNull(reader, 2),
+                reader.GetString(3),
+                TextOrNull(reader, 4),
+                TextOrNull(reader, 5),
+                reader.GetString(6) is { Length: > 0 } item ? item : null));
+        }
+
+        return Results.Ok(sizes);
     }
 
     private const string SizeHereColumns = "h.id, h.group_id, h.product, h.label, h.sku, img.public_url";

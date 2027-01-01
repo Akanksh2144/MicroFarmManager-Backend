@@ -109,6 +109,12 @@ public sealed class ShopifyItemsTests(ApiFactory factory)
         Assert.Equal(2, (await ListAsync(brand, "show=only_here")).GetProperty("onlyHere").GetArrayLength());
         Assert.Equal("Gift box", Assert.Single((await ListAsync(brand, "show=not_linked&search=gift")).GetProperty("items").EnumerateArray()).Text("title"));
 
+        // Everything here to pick from, with what each one already is.
+        var sizes = (await brand.Client.GetExpectingOkAsync($"{Url}/items/sizes")).EnumerateArray().ToList();
+        Assert.Equal(["250 g", "500 g", "100 g"], sizes.Select(s => s.Text("label")));
+        Assert.Equal("Forest honey, 500 g", sizes[1].Text("linkedTo"));
+        Assert.Equal(JsonValueKind.Null, sizes[0].GetProperty("linkedTo").ValueKind);
+
         // Saying yes brings in the order that had nothing else missing.
         var yes = await LinkAsync(brand, "12", turmeric[0]);
         Assert.Equal((1, 1), (yes.GetProperty("orders").GetProperty("imported").GetInt32(), yes.GetProperty("orders").GetProperty("needsMapping").GetInt32()));
