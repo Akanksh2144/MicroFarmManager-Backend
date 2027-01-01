@@ -345,11 +345,14 @@ public static class OrderPayments
     {
         await using var load = new NpgsqlCommand("""
             select r.id, r.amount, r.reduced_by, r.source, r.reason, r.note, r.created_at,
-                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1))
+                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1)), private.can_undo_refund(r.id),
+                   (select upper(n.credit_note_number) from public.credit_notes n
+                    where n.refund_id = r.id and n.organization_id = r.organization_id and n.status = 'issued')
             from public.order_refunds r
             left join auth.users u on u.id = r.created_by
             left join public.organization_memberships m on m.organization_id = r.organization_id and m.user_id = u.id
-            where r.sales_order_id = @order_id and r.organization_id = @org_id
+            -- One that was undone never happened. The order's history still has it.
+            where r.sales_order_id = @order_id and r.organization_id = @org_id and r.undone_at is null
             order by r.created_at desc, r.id;
 
             select i.refund_id, i.sales_order_line_id, i.product_id, i.line_kind, i.product_name, i.product_sku, i.quantity, i.amount,
@@ -375,7 +378,11 @@ public static class OrderPayments
         {
             refunds.Add(new OrderRefundResponse(
                 reader.GetGuid(0), reader.GetDecimal(1), reader.GetDecimal(2), reader.GetString(3), Text(4), Text(5),
-                reader.GetFieldValue<DateTimeOffset>(6), Text(7), [], []));
+                reader.GetFieldValue<DateTimeOffset>(6), Text(7), [], [])
+            {
+                CanUndo = reader.GetBoolean(8),
+                CreditNote = Text(9),
+            });
         }
 
         var items = new List<(Guid Refund, OrderRefundItemResponse Item)>();
@@ -574,7 +581,17 @@ public sealed record OrderRefundResponse(
     DateTimeOffset CreatedAt,
     string? By,
     IReadOnlyList<OrderRefundItemResponse> Items,
-    IReadOnlyList<OrderRefundPartResponse> Parts);
+    IReadOnlyList<OrderRefundPartResponse> Parts)
+{
+    /// <summary>
+    /// If it was recorded by mistake, all of it can still be undone: the price goes back up, and its credit note is
+    /// cancelled.
+    /// </summary>
+    public bool CanUndo { get; init; }
+
+    /// <summary>The number of the credit note that was made for it.</summary>
+    public string? CreditNote { get; init; }
+}
 
 /// <param name="LineId">Null once the whole line came off the order.</param>
 /// <param name="Kind">product or delivery_fee.</param>

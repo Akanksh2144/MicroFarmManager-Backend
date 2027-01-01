@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
@@ -362,6 +363,9 @@ public static partial class RazorpayEndpoints
             }
             else if (refundedStatus is not null && orderId is { } refundedOrder)
             {
+                // Someone may have refunded it in Razorpay, and then its bill needs a credit note too.
+                await OrderBills.FollowAsync(
+                    dataSource, loggerFactory.CreateLogger("OrderBills"), connection.OrganizationId, refundedOrder, userId: null, CreditNotes.PriceLowered);
                 GatewayRefunds.Publish(realtime, connection.OrganizationId, refundedOrder, refundedStatus);
             }
 

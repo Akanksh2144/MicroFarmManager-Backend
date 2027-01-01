@@ -11,7 +11,7 @@ namespace MicroFarmManager.IntegrationTests;
 /// The bill of an online order: when it's made, what it says, who sees it, and that a number is never lost or used twice.
 /// </summary>
 [Collection(ApiCollection.Name)]
-public sealed class OrderBillTests(ApiFactory factory)
+public sealed partial class OrderBillTests(ApiFactory factory)
 {
     private const string Orders = "/api/v1/orders";
     private const string Telangana = "36ABCDE1234F1Z1";
@@ -189,20 +189,25 @@ public sealed class OrderBillTests(ApiFactory factory)
         Assert.EndsWith("-00002", second, StringComparison.Ordinal);
         Assert.Equal(315m, Money((await GetAsync(brand, order)).GetProperty("bill").GetProperty("bill"), "total"));
 
-        // Once the month is over the brand may have reported it, so it stays and the items do too.
+        // Once the month is over the brand may have reported it, so it stays. A credit note takes all of it off instead.
         await BackAsync(brand, order, "packed");
         await LastMonthAsync(order);
         page = await GetAsync(brand, order);
-        Assert.Equal(("invoice", "older", false),
-            (page.GetProperty("itemsChange").Text("locked"), page.GetProperty("bill").Text("locked"), page.GetProperty("bill").GetProperty("canReplace").GetBoolean()));
-        await ChangeAsync(brand, page, 1, HttpStatusCode.Conflict);
-        var late = await brand.Client.PostExpectingAsync($"{Orders}/{order}/bill/replace", new { reason = "Wrong name", number = second }, HttpStatusCode.Conflict);
-        Assert.Equal("older", late.Text("code"));
-        Assert.Equal(2, await CountAsync(brand));
+        Assert.Equal((JsonValueKind.Null, false, true), (page.GetProperty("itemsChange").GetProperty("locked").ValueKind,
+            page.GetProperty("bill").GetProperty("bill").GetProperty("canCancel").GetBoolean(), page.GetProperty("bill").GetProperty("canReplace").GetBoolean()));
+        await ChangeAsync(brand, page, 1);
+        state = (await GetAsync(brand, order)).GetProperty("bill");
+        Assert.Equal(("at_packing", JsonValueKind.Null, second, 1), (state.Text("when"), state.GetProperty("bill").ValueKind,
+            Assert.Single(state.GetProperty("credited").EnumerateArray()).Text("number"), state.GetProperty("cancelled").GetArrayLength()));
+        var note = Assert.Single(state.GetProperty("notes").EnumerateArray());
+        Assert.Equal((315m, 15m, "Items changed", second), (Money(note, "total"), Money(note, "gst"), note.Text("reason"), note.Text("billNumber")));
+        Assert.EndsWith("-00003", (await StatusAsync(brand, order, "packed")).GetProperty("bill").Text("number"), StringComparison.Ordinal);
+        Assert.Equal(105m, Money((await GetAsync(brand, order)).GetProperty("bill").GetProperty("bill"), "total"));
+        await AssertBillsAddUpAsync(brand);
     }
 
     [IntegrationFact]
-    public async Task RefundsAndCancellingBeforeItIsSentFixTheBillAndAfterwardsItStays()
+    public async Task RefundsAndCancellingBeforeItIsSentFixTheBillAndAfterwardsACreditNoteDoes()
     {
         var (brand, honey) = await RegisteredAsync("bill-refund");
         var asha = await brand.CreateCustomerAsync("Asha");
@@ -221,17 +226,17 @@ public sealed class OrderBillTests(ApiFactory factory)
         Assert.Equal(["product 105", "delivery_fee 40", "kept 15"], shown.GetProperty("lines").EnumerateArray().Select(l => $"{l.Text("kind")} {Money(l, "total"):0.##}"));
         Assert.EndsWith("-00003", bill.Text("number"), StringComparison.Ordinal);
 
-        // Once it's sent, a refund needs a credit note, so the bill stays as it was.
+        // Once it's sent the bill stays as it was, and credit notes take off what goes back.
         await StatusAsync(brand, order, "out_for_delivery");
         await RefundAsync(brand, order, 1);
         state = (await GetAsync(brand, order)).GetProperty("bill");
-        Assert.Equal((bill.Text("number"), 105m, "refunded", 2),
-            (state.GetProperty("bill").Text("number"), Money(state.GetProperty("bill"), "lessSince"), state.Text("locked"), state.GetProperty("cancelled").GetArrayLength()));
-        var refused = await brand.Client.PostExpectingAsync($"{Orders}/{order}/bill/replace", new { reason = "Wrong name", number = bill.Text("number") }, HttpStatusCode.Conflict);
-        Assert.Equal("refunded", refused.Text("code"));
+        Assert.Equal((bill.Text("number"), 160m, 55m, 0m, 2, true),
+            (state.GetProperty("bill").Text("number"), Money(state.GetProperty("bill"), "total"), Money(state.GetProperty("bill"), "left"),
+             Money(state.GetProperty("bill"), "lessSince"), state.GetProperty("cancelled").GetArrayLength(), state.GetProperty("canReplace").GetBoolean()));
         await brand.Client.PostExpectingAsync($"{Orders}/{order}/cancel", new { reason = "Lost on the way" }, HttpStatusCode.OK);
         state = (await GetAsync(brand, order)).GetProperty("bill");
-        Assert.Equal(("made", "cancelled", 160m), (state.Text("when"), state.Text("locked"), Money(state.GetProperty("bill"), "lessSince")));
+        Assert.Equal(("made", false, 0m, 0m), (state.Text("when"), state.GetProperty("canReplace").GetBoolean(), Money(state.GetProperty("bill"), "left"), Money(state.GetProperty("bill"), "lessSince")));
+        Assert.Equal(["105 Items refunded", "55 Order cancelled"], state.GetProperty("notes").EnumerateArray().Select(n => $"{Money(n, "total"):0.##} {n.Text("reason")}"));
 
         // Cancelled before it's sent, its bill is cancelled with it.
         var second = await PlaceAsync(brand, asha, [(honey, 1)]);
@@ -375,7 +380,7 @@ public sealed class OrderBillTests(ApiFactory factory)
         var sale = await PlaceAsync(brand, asha, [(honey, 1)]);
         await ChannelAsync(sale, "pos");
         await StatusAsync(brand, sale, "packed");
-        Assert.Equal(JsonValueKind.Null, (await GetAsync(brand, sale)).GetProperty("bill").ValueKind);
+        Assert.Equal("none", (await GetAsync(brand, sale)).GetProperty("bill").Text("when"));
         Assert.Equal(1, await CountAsync(brand));
     }
 
@@ -569,7 +574,10 @@ public sealed class OrderBillTests(ApiFactory factory)
         select array_agg(right(invoice_number, 5)::int order by invoice_number) from public.invoices where organization_id = @id
         """, brand.OrganizationId)).AsEnumerable();
 
-    /// <summary>Every bill's lines, GST and total agree, and so do its number and the run it's from.</summary>
+    /// <summary>
+    /// Every bill's lines, GST and total agree, and so do its number and the run it's from. So do its credit notes, and what
+    /// they leave is what the order is worth, GST too.
+    /// </summary>
     private static async Task AssertBillsAddUpAsync(TestFarm brand)
     {
         Assert.Equal("", await IntegrationDatabase.ScalarAsync<string>("""
@@ -590,7 +598,42 @@ public sealed class OrderBillTests(ApiFactory factory)
                 case when i.amount_paid <> 0 then 'paid on the bill' end) as wrong) w
             where i.organization_id = @id and w.wrong <> ''
             """, brand.OrganizationId));
+        Assert.Equal("", await IntegrationDatabase.ScalarAsync<string>("""
+            select coalesce(string_agg(n.credit_note_number || ': ' || w.wrong, '; '), '')
+            from public.credit_notes n
+            left join lateral (select coalesce(sum(line_total), 0) as lines from public.credit_note_lines where credit_note_id = n.id) l on true
+            left join lateral (select count(*) as rates, coalesce(sum(taxable_amount + cgst_amount + sgst_amount + igst_amount), 0) as all_of_it,
+                                      coalesce(sum(cgst_amount + sgst_amount + igst_amount), 0) as tax
+                               from public.credit_note_taxes where credit_note_id = n.id) t on true
+            cross join lateral (select concat_ws(', ',
+                case when l.lines - n.rounded_off <> n.total_amount then format('lines %s, total %s', l.lines, n.total_amount) end,
+                case when t.tax <> n.tax_amount then format('tax %s, rates %s', n.tax_amount, t.tax) end,
+                case when t.rates > 0 and t.all_of_it - n.rounded_off <> n.total_amount then format('rates %s, total %s', t.all_of_it, n.total_amount) end,
+                case when n.subtotal_amount + n.tax_amount - n.rounded_off <> n.total_amount then 'sums' end,
+                case when n.status = 'draft' then 'never given' end) as wrong) w
+            where n.organization_id = @id and w.wrong <> ''
+            """, brand.OrganizationId));
+        Assert.Equal("", await IntegrationDatabase.ScalarAsync<string>("""
+            select coalesce(string_agg(o.order_number || ': ' || w.wrong, '; '), '')
+            from public.sales_orders o
+            join public.invoices i on i.sales_order_id = o.id and i.status <> 'void'
+            left join lateral (select coalesce(sum(n.total_amount), 0) as off, coalesce(sum(n.tax_amount), 0) as tax, bool_and(n.lowers_gst) as lowers
+                               from public.credit_notes n where n.invoice_id = i.id and n.status = 'issued') c on true
+            cross join lateral (select concat_ws(', ',
+                case when c.off <> i.amount_credited then format('notes %s, bill says %s', c.off, i.amount_credited) end,
+                case when c.off > i.total_amount then 'took off too much' end,
+                case when c.tax > i.tax_amount then 'took off too much GST' end,
+                case when i.is_credited and c.lowers and c.tax <> i.tax_amount then format('GST %s of %s', c.tax, i.tax_amount) end,
+                case when not i.is_credited and i.total_amount - c.off
+                          <> case when o.status = 'cancelled' then 0 else o.total_amount - o.reduced_amount end
+                     then format('bill less notes %s, order %s', i.total_amount - c.off, o.total_amount - o.reduced_amount) end) as wrong) w
+            where o.organization_id = @id and w.wrong <> ''
+            """, brand.OrganizationId));
         Assert.Equal(Enumerable.Range(1, await CountAsync(brand)), await NumbersAsync(brand));
+        var notes = await IntegrationDatabase.ScalarAsync<int[]>("""
+            select coalesce(array_agg(right(credit_note_number, 5)::int order by credit_note_number), '{}') from public.credit_notes where organization_id = @id
+            """, brand.OrganizationId);
+        Assert.Equal(Enumerable.Range(1, notes.Length), notes);
     }
 
     private static decimal Money(JsonElement element, string property) => element.GetProperty(property).GetDecimal();

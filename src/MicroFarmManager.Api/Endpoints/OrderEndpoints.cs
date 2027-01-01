@@ -689,7 +689,8 @@ public static partial class OrderEndpoints
             if (targetStatus == SalesOrderStatus.Cancelled)
             {
                 return await CancelViaDatabaseAsync(
-                    db, dataSource, realtime, tenant.FarmId.Value, order.FacilityId, userId, id, request.Reason, itemsCameBack: false, cancellationToken)
+                    db, dataSource, realtime, logs, tenant.FarmId.Value, order.FacilityId, userId, id, request.Reason, itemsCameBack: false,
+                    cancellationToken)
                     .ConfigureAwait(false);
             }
 
@@ -797,6 +798,7 @@ public static partial class OrderEndpoints
             [FromServices] IPermissionChecker permissions,
             [FromServices] IRealtimeEventService realtime,
             [FromServices] GatewayRefunds gateway,
+            [FromServices] ILoggerFactory logs,
             CancellationToken cancellationToken) =>
         {
             if (OrganizationAuthorization.CallerId(user) is not { } userId)
@@ -817,12 +819,13 @@ public static partial class OrderEndpoints
             if (request is { Refund: not null } or { KeepOutOfStock: true })
             {
                 return await CancelWithRefundAsync(
-                    db, dataSource, permissions, realtime, gateway, tenant.FarmId.Value, facilityId.Value, userId, id, request, cancellationToken)
+                    db, dataSource, permissions, realtime, gateway, logs, tenant.FarmId.Value, facilityId.Value, userId, id, request, cancellationToken)
                     .ConfigureAwait(false);
             }
 
             return await CancelViaDatabaseAsync(
-                db, dataSource, realtime, tenant.FarmId.Value, facilityId.Value, userId, id, request?.Reason, request?.ItemsCameBack is true, cancellationToken)
+                db, dataSource, realtime, logs, tenant.FarmId.Value, facilityId.Value, userId, id, request?.Reason, request?.ItemsCameBack is true,
+                cancellationToken)
                 .ConfigureAwait(false);
         })
         .WithName("CancelOrder")
@@ -849,6 +852,7 @@ public static partial class OrderEndpoints
         MicroFarmDbContext db,
         NpgsqlDataSource dataSource,
         IRealtimeEventService realtime,
+        ILoggerFactory logs,
         Guid orgId,
         Guid facilityId,
         Guid userId,
@@ -882,6 +886,8 @@ public static partial class OrderEndpoints
             return result;
         }
 
+        // A bill that couldn't be cancelled with the order gets a credit note.
+        await OrderBills.FollowAsync(dataSource, logs.CreateLogger("OrderBills"), orgId, orderId, userId).ConfigureAwait(false);
         PublishOrder(realtime, orgId, OrderUpdated, orderId, facilityId);
         return await OrderSummaryAsync(db, orderId, cancellationToken).ConfigureAwait(false);
     }

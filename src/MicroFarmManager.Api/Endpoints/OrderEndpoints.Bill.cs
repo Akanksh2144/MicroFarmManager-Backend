@@ -22,9 +22,11 @@ public static partial class OrderEndpoints
     {
         group.MapGet("/bills", BillsToPrintAsync).WithName("GetOrderBills").RequirePermission("orders:view").Produces<List<OrderBillToPrint>>();
         group.MapPost("/{id:guid}/bill", MakeBillAsync).WithName("MakeOrderBill").RequirePermission("orders:fulfill", "bills:manage").WithIdempotency()
-            .Produces<OrderBillResponse>().ProducesValidationProblem().ProducesProblem(StatusCodes.Status409Conflict);
+            .Produces<OrderBillNote>().ProducesValidationProblem().ProducesProblem(StatusCodes.Status409Conflict);
         group.MapPost("/{id:guid}/bill/replace", ReplaceBillAsync).WithName("ReplaceOrderBill").RequirePermission("bills:manage").WithIdempotency()
-            .Produces<OrderBillResponse>().ProducesValidationProblem().ProducesProblem(StatusCodes.Status409Conflict);
+            .Produces<OrderBillNote>().ProducesValidationProblem().ProducesProblem(StatusCodes.Status409Conflict);
+        group.MapPost("/{id:guid}/bill/credit-note", MakeCreditNoteAsync)
+            .WithName("MakeOrderCreditNote").RequirePermission("orders:refund", "bills:manage").WithIdempotency().Produces<OrderBillNote>();
     }
 
     /// <summary>
@@ -83,8 +85,8 @@ public static partial class OrderEndpoints
     }
 
     /// <summary>
-    /// Cancels a bill that's wrong and makes a new one in the same step, with today's GST rates. Both stay, because GST
-    /// wants to see every number that was used.
+    /// Takes a bill that's wrong off its order and makes a new one in the same step, with today's GST rates. It's cancelled,
+    /// or a credit note takes off what's left of it. Either way it stays, because GST wants to see every number that was used.
     /// </summary>
     private static async Task<IResult> ReplaceBillAsync(
         Guid id,
@@ -119,12 +121,37 @@ public static partial class OrderEndpoints
                 return CantBill(locked, BillLocks.Why(locked));
             }
 
-            return await SaveBusinessAsync(connection, transaction, order, request.BusinessName, request.BusinessGstNumber, cancellationToken)
-                ?? (await OrderBills.CancelAsync(connection, transaction, order, reason, cancellationToken)
-                    ? await MakeNowAsync(connection, transaction, order, today: true, cancellationToken)
-                    : CantBill(BillLocks.Older, BillLocks.Why(BillLocks.Older)));
+            if (await SaveBusinessAsync(connection, transaction, order, request.BusinessName, request.BusinessGstNumber, cancellationToken) is { } problem)
+            {
+                return problem;
+            }
+
+            var notes = await OrderBills.LetGoAsync(connection, transaction, order, live, reason, cancellationToken);
+            return await MakeNowAsync(connection, transaction, order, today: true, cancellationToken, notes);
         }, cancellationToken);
     }
+
+    /// <summary>
+    /// Makes the credit notes that are missing. They're made by themselves with the refund or the cancelling, so this is for
+    /// when that didn't work, and for refunds from before there were any.
+    /// </summary>
+    private static async Task<IResult> MakeCreditNoteAsync(
+        Guid id,
+        ClaimsPrincipal user,
+        HttpContext http,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        [FromServices] IRealtimeEventService realtime,
+        CancellationToken cancellationToken) =>
+        await ChangeBillAsync(
+            id, user, http, dataSource, tenant, realtime,
+            async (connection, transaction, order) =>
+            {
+                var note = await OrderBills.FollowAsync(
+                    connection, transaction, order, CreditNotes.PriceLowered, itemsChanged: false, cancellationToken);
+                return Results.Ok(note ?? new OrderBillNote(null, null, IsWaiting: false));
+            },
+            cancellationToken);
 
     private static async Task<IResult> ChangeBillAsync(
         Guid id,
@@ -159,12 +186,13 @@ public static partial class OrderEndpoints
 
     /// <summary>Reads the order again first, because its state or its buyer may have just been saved.</summary>
     private static async Task<IResult> MakeNowAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, OrderForBill order, bool today, CancellationToken cancellationToken)
+        NpgsqlConnection connection, NpgsqlTransaction transaction, OrderForBill order, bool today, CancellationToken cancellationToken,
+        IReadOnlyList<CreditNoteMade>? notes = null)
     {
         var now = await OrderBills.LoadAsync(connection, transaction, order.OrganizationId, order.Id, cancellationToken);
         var (bill, problems) = await OrderBills.MakeAsync(connection, transaction, now!, today, cancellationToken);
         return bill is not null
-            ? Results.Ok(bill)
+            ? Results.Ok(bill with { CreditNotes = notes ?? [] })
             : Results.Problem(
                 title: "The bill is waiting",
                 detail: "Something is still missing, so there's no bill yet.",
@@ -250,25 +278,39 @@ public static partial class OrderEndpoints
             }
         }
 
+        void Bind(NpgsqlParameterCollection p) => p
+            .AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value)
+            .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, allowed.Keys.ToArray());
+        // The one that counts. When credit notes took all of them off, it's the last one.
         var bills = (await BillEndpoints.LoadAsync(
             connection,
-            "i.organization_id = @org_id and i.sales_order_id = any(@ids) and i.status <> 'void'",
-            p => p.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value).AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, allowed.Keys.ToArray()),
+            """
+            i.organization_id = @org_id and i.sales_order_id = any(@ids) and i.id = (
+                select b.id from public.invoices b
+                where b.sales_order_id = i.sales_order_id and b.organization_id = i.organization_id and b.bill_type is not null
+                  and b.status not in ('draft', 'void')
+                order by b.is_credited, b.created_at desc
+                limit 1)
+            """,
+            Bind,
             isForStaff: true,
             cancellationToken)).ToDictionary(b => b.OrderId!.Value);
+        var notes = (await BillEndpoints.LoadCreditNotesAsync(
+            connection, "n.organization_id = @org_id and i.sales_order_id = any(@ids) and n.status = 'issued'", Bind, isForStaff: true, cancellationToken))
+            .ToLookup(n => n.OrderId!.Value, n => new CreditNoteToPrint(n.Code, n.Note));
         return Results.Ok(wanted.Distinct().Where(allowed.ContainsKey)
-            .Select(id => bills.TryGetValue(id, out var bill)
+            .Select(id => (bills.TryGetValue(id, out var bill)
                 ? new OrderBillToPrint(id, allowed[id], bill.Code, bill.Bill)
-                : new OrderBillToPrint(id, allowed[id], null, null))
+                : new OrderBillToPrint(id, allowed[id], null, null)) with { CreditNotes = [.. notes[id]] })
             .ToList());
     }
 
-    /// <summary>What the order's page says about its bill. Null for a farm and for a sale at a counter.</summary>
+    /// <summary>What the order's page says about its bill. Null for a farm.</summary>
     private static async Task<OrderBillResponse?> LoadBillAsync(
         NpgsqlDataSource dataSource, Guid orgId, Guid orderId, bool canFulfill, bool canManage, CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
-        return await OrderBills.LoadAsync(connection, null, orgId, orderId, cancellationToken) is { IsFarm: false, IsCounterSale: false } order
+        return await OrderBills.LoadAsync(connection, null, orgId, orderId, cancellationToken) is { IsFarm: false } order
             ? BillOf(order, canFulfill, canManage)
             : null;
     }
@@ -278,8 +320,11 @@ public static partial class OrderEndpoints
         var live = order.Live;
         var canStillGet = live is null && order.MakesBills && !order.IsEmpty && order.Status is not (SalesOrderStatus.Draft or SalesOrderStatus.Cancelled);
         var problems = canStillGet ? OrderBills.ProblemsOf(order) : [];
-        var when = live is not null ? BillWhen.Made
+        // When credit notes took off all of it and no other one is coming, it's still the order's bill.
+        var shown = live ?? (canStillGet ? null : order.Bills.FirstOrDefault(b => b.IsCredited));
+        var when = shown is not null ? BillWhen.Made
             : order.IsSubscription ? BillWhen.Subscription
+            : order.IsCounterSale ? BillWhen.None
             : !order.MakesBills ? BillWhen.Shop
             : !canStillGet ? BillWhen.None
             : !order.IsPackedOrLater ? BillWhen.AtPacking
@@ -288,10 +333,17 @@ public static partial class OrderEndpoints
         var locked = live is null ? null : WhyKeepBill(order);
         return new OrderBillResponse(
             when,
-            live is null ? null : new OrderBill(
-                live.Number, live.BillType, live.Date, live.Total, live.Code,
-                live.Total - (order.Status == SalesOrderStatus.Cancelled ? 0m : order.Worth),
-                live.To != order.To),
+            shown is null ? null : new OrderBill(
+                shown.Number, shown.BillType, shown.Date, shown.Total, shown.Code,
+                LessSince: live is null ? 0m : live.Left - order.Price,
+                IsOutdated: live is not null && !order.IsCounterSale && live.To != order.To)
+            {
+                Left = shown.Left,
+                GstLeft = shown.Gst - order.Notes.Where(n => n.BillId == shown.Id && !n.IsCancelled).Sum(n => n.Gst),
+                CanCancel = live is not null && order.CanCancel(live),
+                LowersGst = CreditMath.LastDay(shown.Date) >= order.Today,
+                LowersGstUntil = CreditMath.LastDay(shown.Date),
+            },
             [.. order.Bills.Where(b => b.IsCancelled).Select(b =>
                 new CancelledOrderBill(b.Number, b.Date, b.Total, b.Code, b.CancelledAt!.Value, b.CancelReason!, b.CancelledBy))],
             problems,
@@ -300,16 +352,29 @@ public static partial class OrderEndpoints
             order.To.StateCode is null ? null : order.To.State,
             CanMake: canStillGet && order.IsPackedOrLater && (canManage || (canFulfill && order.Status != SalesOrderStatus.Delivered)),
             CanReplace: canManage && live is not null && locked is null,
-            locked);
+            locked)
+        {
+            Credited =
+            [
+                .. order.Bills.Where(b => b.IsCredited && b != shown).Select(b => new CreditedOrderBill(b.Number, b.Date, b.Total, b.Code)),
+            ],
+            Notes =
+            [
+                .. order.Notes.Select(n => new OrderCreditNote(
+                    n.Number, n.Date, n.Total, n.Gst, n.LowersGst, n.Code, n.Reason, order.Bills.First(b => b.Id == n.BillId).Number,
+                    n.CancelledAt, n.CancelReason)),
+            ],
+            NeedsNote = live is not null && live.Left > order.Price && !(order.IsUnsent && order.CanCancel(live)),
+        };
     }
 
-    /// <summary>Why a bill has to stay as it is, or null when it can be cancelled for a new one.</summary>
+    /// <summary>Why a bill has to stay as it is, or null when the order can have a new one.</summary>
     private static string? WhyKeepBill(OrderForBill order) =>
         order.Live is not { } live ? null
+        : order.IsCounterSale ? BillLocks.Counter
         : order.Status == SalesOrderStatus.Cancelled ? BillLocks.Cancelled
-        : !order.IsFromThisMonth(live) ? BillLocks.Older
-        // A new bill would hide what went back, and GST wants that on a credit note.
-        : !order.IsUnsent && live.Total != order.Worth ? BillLocks.Refunded
+        : order.IsEmpty ? BillLocks.Refunded
+        : !order.CanCancel(live) && CreditMath.LastDay(live.Date) < order.Today ? BillLocks.TooLate
         : null;
 
     private static IResult CantBill(string code, string detail) => Results.Problem(
@@ -366,17 +431,20 @@ internal static class BillWhen
     public const string None = "none";
 }
 
-/// <summary>Why a bill can't be cancelled for a new one.</summary>
+/// <summary>Why an order can't have a new bill instead of the one it has.</summary>
 internal static class BillLocks
 {
-    public const string Older = "older";
+    public const string TooLate = "too_late";
     public const string Refunded = "refunded";
     public const string Cancelled = "cancelled";
+    public const string Counter = "counter";
 
     public static string Why(string reason) => reason switch
     {
-        Older => "This bill is from an earlier month, so it may already be reported. It can't be cancelled.",
-        Refunded => "Part of this order was refunded after its bill, so the bill has to stay.",
+        // Its GST couldn't come off any more, so it would be paid twice.
+        TooLate => "The last date for taking GST off this bill is over, so it has to stay.",
+        Refunded => "Everything on this order was refunded, so there's nothing for a new bill.",
+        Counter => "This bill was given at a counter, so it has to stay.",
         _ => "This order is cancelled, so it can't get a new bill.",
     };
 }
@@ -394,7 +462,7 @@ public sealed record ReplaceBillRequest(string? Reason, string? Number, string? 
 /// <param name="Business">Who the bill is for, when a business buys.</param>
 /// <param name="KnownBusiness">What this customer used before.</param>
 /// <param name="GoingTo">The state the parcel goes to. Null when it can't be told.</param>
-/// <param name="Locked">Why the bill can't be cancelled for a new one: older, refunded or cancelled.</param>
+/// <param name="Locked">Why the order can't have a new bill: too_late, refunded, cancelled or counter.</param>
 public sealed record OrderBillResponse(
     string When,
     OrderBill? Bill,
@@ -405,17 +473,59 @@ public sealed record OrderBillResponse(
     string? GoingTo,
     bool CanMake,
     bool CanReplace,
-    string? Locked);
+    string? Locked)
+{
+    /// <summary>Bills it had that credit notes took off completely, newest first.</summary>
+    public IReadOnlyList<CreditedOrderBill> Credited { get; init; } = [];
+
+    /// <summary>Every credit note on its bills, oldest first. Cancelled ones too, because they keep their number.</summary>
+    public IReadOnlyList<OrderCreditNote> Notes { get; init; } = [];
+
+    /// <summary>Money came off the order, and no credit note says so yet.</summary>
+    public bool NeedsNote { get; init; }
+}
 
 /// <param name="BillType">tax_invoice, bill_of_supply, invoice_cum_bill_of_supply or receipt.</param>
 /// <param name="Code">The part of its web address that can't be guessed.</param>
-/// <param name="LessSince">How much less the order is worth now than the bill says.</param>
+/// <param name="LessSince">How much less the order is worth now than the bill and its credit notes say.</param>
 /// <param name="IsOutdated">The name, the address or the buyer changed after it was made.</param>
-public sealed record OrderBill(string Number, string BillType, DateOnly Date, decimal Total, string Code, decimal LessSince, bool IsOutdated);
+public sealed record OrderBill(string Number, string BillType, DateOnly Date, decimal Total, string Code, decimal LessSince, bool IsOutdated)
+{
+    /// <summary>What its credit notes left of it.</summary>
+    public decimal Left { get; init; }
+
+    /// <summary>How much of that is GST.</summary>
+    public decimal GstLeft { get; init; }
+
+    /// <summary>It can still be cancelled. Otherwise a credit note takes off what has to come off.</summary>
+    public bool CanCancel { get; init; }
+
+    /// <summary>A credit note made today takes GST off too.</summary>
+    public bool LowersGst { get; init; }
+
+    /// <summary>The law's last date for that.</summary>
+    public DateOnly LowersGstUntil { get; init; }
+}
+
+public sealed record CreditedOrderBill(string Number, DateOnly Date, decimal Total, string Code);
+
+/// <param name="Gst">How much GST it took off.</param>
+/// <param name="LowersGst">False when the last date for that was over.</param>
+/// <param name="Code">The part of its web address that can't be guessed.</param>
+/// <param name="CancelledAt">Set when its refund was taken back.</param>
+public sealed record OrderCreditNote(
+    string Number, DateOnly Date, decimal Total, decimal Gst, bool LowersGst, string Code, string Reason, string BillNumber,
+    DateTimeOffset? CancelledAt, string? CancelReason);
 
 public sealed record CancelledOrderBill(string Number, DateOnly Date, decimal Total, string Code, DateTimeOffset CancelledAt, string Reason, string? By);
 
 public sealed record OrderBusiness(string Name, string GstNumber);
 
 /// <param name="Bill">Null when the order has no bill.</param>
-public sealed record OrderBillToPrint(Guid OrderId, string OrderNumber, string? Code, BillResponse? Bill);
+public sealed record OrderBillToPrint(Guid OrderId, string OrderNumber, string? Code, BillResponse? Bill)
+{
+    /// <summary>The credit notes that count, oldest first.</summary>
+    public IReadOnlyList<CreditNoteToPrint> CreditNotes { get; init; } = [];
+}
+
+public sealed record CreditNoteToPrint(string Code, CreditNoteResponse Note);

@@ -237,6 +237,7 @@ public sealed class MoneyTools(McpFarm farm)
                 select coalesce(sum(i.tax_amount), 0) as tax
                 from public.sales_order_lines l
                 join public.order_refund_items i on i.sales_order_line_id = l.id and i.organization_id = l.organization_id
+                join public.order_refunds r on r.id = i.refund_id and r.organization_id = i.organization_id and r.undone_at is null
                 where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.refunded_quantity > 0
                   and (i.came_back is not null or i.line_kind = 'delivery_fee')
             ) returned
