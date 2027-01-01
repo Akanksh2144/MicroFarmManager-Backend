@@ -55,9 +55,9 @@ public static partial class WhatsAppEndpoints
             CancellationToken cancellationToken) =>
         {
             var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
-            var canManage = await permissions.HasAnyPermissionAsync(["organization:manage"], cancellationToken);
+            var canManage = await permissions.HasAnyPermissionAsync(["apps:manage"], cancellationToken);
             return Results.Ok(await StatusAsync(http, configuration, dataSource, secrets, connection, canManage, cancellationToken));
-        }).RequirePermission("orders:view", "organization:manage");
+        }).RequirePermission("orders:view", "organization:manage", "apps:manage");
 
         group.MapPut("/", async (
             HttpContext http,
@@ -160,7 +160,7 @@ public static partial class WhatsAppEndpoints
 
             var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
             return Results.Ok(await StatusAsync(http, configuration, dataSource, secrets, saved, true, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPatch("/", async (
             HttpContext http,
@@ -203,7 +203,7 @@ public static partial class WhatsAppEndpoints
 
             var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
             return Results.Ok(await StatusAsync(http, configuration, dataSource, secrets, saved, true, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapDelete("/", async (
             [FromServices] ITenantContext tenant,
@@ -216,7 +216,7 @@ public static partial class WhatsAppEndpoints
             cmd.Parameters.AddWithValue("org_id", tenant.FarmId.Value);
             await cmd.ExecuteNonQueryAsync(cancellationToken);
             return Results.NoContent();
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapGet("/requests", async (
             HttpContext http,

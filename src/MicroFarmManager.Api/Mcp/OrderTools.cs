@@ -224,7 +224,11 @@ public sealed class OrderTools(McpFarm farm)
         [Description("At most this many customers (1-200, default 50).")] int? limit = null,
         CancellationToken cancellationToken = default)
     {
-        await farm.RequireAsync("customers", ReadAccess.Customers, cancellationToken);
+        if (!await ReadAccess.MaySeeCustomersAsync(farm.Permissions, cancellationToken))
+        {
+            await farm.RequireAsync("customers", ReadAccess.Customers, cancellationToken);
+        }
+
         var take = McpArgs.Limit(limit);
         var rows = await farm.QueryAsync(
             $"""
@@ -264,7 +268,11 @@ public sealed class OrderTools(McpFarm farm)
         [Description("The customer's id, or their name (an exact or unique partial match).")] string customer,
         CancellationToken cancellationToken = default)
     {
-        await farm.RequireAsync("customers", ReadAccess.Customers, cancellationToken);
+        if (!await ReadAccess.MaySeeCustomersAsync(farm.Permissions, cancellationToken))
+        {
+            await farm.RequireAsync("customers", ReadAccess.Customers, cancellationToken);
+        }
+
         var key = McpArgs.Text(customer) ?? throw new McpException("Give a customer name or id.");
         Guid? id = Guid.TryParse(key, out var parsed) ? parsed : null;
 

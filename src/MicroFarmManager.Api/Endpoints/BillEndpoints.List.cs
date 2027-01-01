@@ -31,8 +31,8 @@ public static partial class BillEndpoints
         group.MapGet("/waiting", ListWaitingAsync).WithName("ListOrdersWithoutBill").RequirePermission("orders:view").Produces<WaitingBillsResponse>();
         group.MapPost("/waiting", MakeWaitingAsync).WithName("MakeWaitingBills").RequirePermission("orders:fulfill", "orders:refund", "bills:manage")
             .Produces<WaitingBillsMade>().ProducesValidationProblem();
-        group.MapGet("/month/{month}", GetMonthAsync).WithName("GetBillMonth").RequirePermission("bills:manage").Produces<BillMonthResponse>().ProducesValidationProblem();
-        group.MapGet("/month/{month}/file", GetMonthFileAsync).WithName("DownloadBillMonth").RequirePermission("bills:manage")
+        group.MapGet("/month/{month}", GetMonthAsync).WithName("GetBillMonth").RequirePermission("bills:download").Produces<BillMonthResponse>().ProducesValidationProblem();
+        group.MapGet("/month/{month}/file", GetMonthFileAsync).WithName("DownloadBillMonth").RequirePermission("bills:download")
             .Produces(StatusCodes.Status200OK, contentType: ExcelFile.ContentType).ProducesValidationProblem();
     }
 
@@ -209,7 +209,7 @@ public static partial class BillEndpoints
                 reader.GetBoolean(30)));
         }
 
-        return Results.Ok(list! with { CanDownload = scope.AllFacilities && await permissions.HasPermissionAsync("bills:manage", cancellationToken) });
+        return Results.Ok(list! with { CanDownload = scope.AllFacilities && await permissions.HasPermissionAsync("bills:download", cancellationToken) });
     }
 
     /// <summary>

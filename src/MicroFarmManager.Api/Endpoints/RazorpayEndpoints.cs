@@ -67,9 +67,9 @@ public static partial class RazorpayEndpoints
             CancellationToken cancellationToken) =>
         {
             var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
-            var canManage = await permissions.HasAnyPermissionAsync(["organization:manage"], cancellationToken);
+            var canManage = await permissions.HasAnyPermissionAsync(["payments:manage"], cancellationToken);
             return Results.Ok(await StatusAsync(http, configuration, dataSource, secrets, connection, canManage, cancellationToken));
-        }).RequirePermission("orders:view", "organization:manage");
+        }).RequirePermission("orders:view", "organization:manage", "payments:manage");
 
         group.MapPut("/", async (
             [FromBody] ConnectRequest request,
@@ -187,7 +187,7 @@ public static partial class RazorpayEndpoints
 
             var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
             return Results.Ok(await StatusAsync(http, configuration, dataSource, secrets, saved, true, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("payments:manage");
 
         group.MapPost("/webhook-secret/rotate", async (
             HttpContext http,
@@ -224,7 +224,7 @@ public static partial class RazorpayEndpoints
 
             var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
             return Results.Ok(await StatusAsync(http, configuration, dataSource, secrets, saved, true, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("payments:manage");
 
         group.MapDelete("/", async (
             [FromServices] ITenantContext tenant,
@@ -237,7 +237,7 @@ public static partial class RazorpayEndpoints
             cmd.Parameters.AddWithValue("org_id", tenant.FarmId.Value);
             await cmd.ExecuteNonQueryAsync(cancellationToken);
             return Results.NoContent();
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("payments:manage");
 
         app.MapPost("/api/v1/integrations/razorpay/webhooks/{connectionId:guid}", async (
             Guid connectionId,

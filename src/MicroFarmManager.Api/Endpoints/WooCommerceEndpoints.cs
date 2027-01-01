@@ -68,7 +68,7 @@ public static partial class WooCommerceEndpoints
         {
             var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
             return Results.Ok(await StatusAsync(dataSource, secrets, connection, cancellationToken));
-        }).RequirePermission("orders:view", "organization:manage");
+        }).RequirePermission("orders:view", "organization:manage", "apps:manage");
 
         group.MapPost("/oauth/start", async (
             HttpContext http,
@@ -128,7 +128,7 @@ public static partial class WooCommerceEndpoints
             {
                 authorizeUrl = WooCommerceAuth.AuthorizeUrl(storeAddress, state, $"{returnBase}/integrations/woocommerce/callback", callbackUrl),
             });
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         // WooCommerce posts the new keys here from the store's server before
         // sending the store owner back. Anything but 200 makes WooCommerce
@@ -286,7 +286,7 @@ public static partial class WooCommerceEndpoints
             return await SaveConnectionAsync(
                 http, user, dataSource, secrets, woo, configuration, loggerFactory, orgId, state.StoreAddress, store.Name,
                 facilityId.Value, state.AutoConfirm, pending, cancellationToken);
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPatch("/", async (
             [FromBody] UpdateRequest request,
@@ -330,7 +330,7 @@ public static partial class WooCommerceEndpoints
 
             var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
             return Results.Ok(await StatusAsync(dataSource, secrets, saved, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapDelete("/", async (
             [FromServices] ITenantContext tenant,
@@ -349,7 +349,7 @@ public static partial class WooCommerceEndpoints
             await RemoveWebhooksAsync(woo, secrets, connection, loggerFactory, cancellationToken);
             await DeleteConnectionAsync(dataSource, connection.Id, connection.OrganizationId, cancellationToken);
             return Results.NoContent();
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPost("/sync", async (
             [FromServices] ITenantContext tenant,
