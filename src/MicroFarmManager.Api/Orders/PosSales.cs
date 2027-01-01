@@ -513,7 +513,7 @@ internal static class PosSales
         var stateCode = Gstin.StateCode(shop.BillGstin);
         var seller = new BillSeller(
             shop.Brand, shop.ShopName, shop.CounterName, shop.Line1!, shop.Line2, shop.City!, shop.State, stateCode, shop.PostalCode!,
-            shop.CountryCode, shop.Phone, shop.BillGstin, shop.Fssai, shop.LogoUrl, shop.GstType);
+            shop.CountryCode, shop.Phone, shop.BillGstin, shop.Fssai, shop.LogoUrl, shop.GstType, shop.LegalName);
 
         await using var save = EndpointHelpers.Sql(conn, tx, """
             insert into public.invoices (

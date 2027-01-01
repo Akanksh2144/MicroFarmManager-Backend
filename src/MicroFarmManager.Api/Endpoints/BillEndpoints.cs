@@ -120,6 +120,7 @@ public static partial class BillEndpoints
 /// registered, composition or unregistered. A bill from a brand on composition has to say so at the top. Null on bills from
 /// before this was kept.
 /// </param>
+/// <param name="LegalName">The name on the brand's GST certificate. Null when it has typed none, and on bills from before this was kept.</param>
 public sealed record BillSeller(
     string Name,
     string Shop,
@@ -135,7 +136,8 @@ public sealed record BillSeller(
     string? Gstin,
     string? Fssai,
     string? LogoUrl,
-    string? GstType = null);
+    string? GstType = null,
+    string? LegalName = null);
 
 /// <param name="BillType">tax_invoice, bill_of_supply, invoice_cum_bill_of_supply or receipt.</param>
 /// <param name="Taxes">Empty when the bill has no GST.</param>
