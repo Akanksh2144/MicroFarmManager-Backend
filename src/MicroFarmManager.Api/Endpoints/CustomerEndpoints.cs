@@ -74,7 +74,7 @@ public static partial class CustomerEndpoints
             return Results.Ok(customers.Select(CustomerResponse.From).ToList());
         })
         .WithName("ListCustomers")
-        .RequirePermission(ReadAccess.Customers);
+        .AddEndpointFilter(ReadAccess.RequireCustomersAsync);
 
         group.MapGet("/{id:guid}", async (
             Guid id,
@@ -89,7 +89,7 @@ public static partial class CustomerEndpoints
             return customer is null ? Results.NotFound() : Results.Ok(CustomerResponse.From(customer));
         })
         .WithName("GetCustomer")
-        .RequirePermission(ReadAccess.Customers);
+        .AddEndpointFilter(ReadAccess.RequireCustomersAsync);
 
         group.MapPost("/", async (
             CreateCustomerRequest request,

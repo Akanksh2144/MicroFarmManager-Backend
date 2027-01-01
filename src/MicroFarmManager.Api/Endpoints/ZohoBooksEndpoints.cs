@@ -74,7 +74,7 @@ public static class ZohoBooksEndpoints
             [FromServices] ZohoBooksOAuth oauth,
             CancellationToken cancellationToken) =>
             Results.Ok(await StatusAsync(dataSource, sync, oauth, tenant.FarmId.Value, cancellationToken)))
-            .RequirePermission("organization:manage");
+            .RequirePermission("organization:manage", "apps:manage");
 
         group.MapPost("/oauth/start", (
             ClaimsPrincipal user,
@@ -95,7 +95,7 @@ public static class ZohoBooksEndpoints
 
             var state = oauth.SignState(tenant.FarmId.Value, callerId.Value, DateTimeOffset.UtcNow);
             return Results.Ok(new { authorizeUrl = oauth.AuthorizeUrl(state) });
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPost("/oauth/complete", async (
             ClaimsPrincipal user,
@@ -270,7 +270,7 @@ public static class ZohoBooksEndpoints
             }
 
             return Results.Ok(await StatusAsync(dataSource, sync, oauth, orgId, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapGet("/options", async (
             [FromServices] ITenantContext tenant,
@@ -313,7 +313,7 @@ public static class ZohoBooksEndpoints
             {
                 return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Zoho Books is unavailable");
             }
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPatch("/", async (
             [FromBody] UpdateRequest request,
@@ -468,7 +468,7 @@ public static class ZohoBooksEndpoints
             await ResetFailuresAsync(conn, tx, connection.Id, cancellationToken);
             await tx.CommitAsync(cancellationToken);
             return Results.Ok(await StatusAsync(dataSource, sync, oauth, orgId, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPost("/sync", async (
             [FromServices] ITenantContext tenant,
@@ -477,7 +477,7 @@ public static class ZohoBooksEndpoints
             [FromServices] ZohoBooksOAuth oauth,
             CancellationToken cancellationToken) =>
             await SyncNowAsync(dataSource, sync, oauth, tenant.FarmId.Value, cancellationToken))
-            .RequirePermission("organization:manage");
+            .RequirePermission("apps:manage");
 
         group.MapGet("/failures", async (
             [FromServices] ITenantContext tenant,
@@ -519,7 +519,7 @@ public static class ZohoBooksEndpoints
             }
 
             return Results.Ok(new { failures = rows });
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapPost("/failures/retry", async (
             [FromServices] ITenantContext tenant,
@@ -543,7 +543,7 @@ public static class ZohoBooksEndpoints
             }
 
             return await SyncNowAsync(dataSource, sync, oauth, orgId, cancellationToken);
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapDelete("/", async (
             [FromServices] ITenantContext tenant,
@@ -588,7 +588,7 @@ public static class ZohoBooksEndpoints
 
             await tx.CommitAsync(cancellationToken);
             return Results.NoContent();
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         return app;
     }

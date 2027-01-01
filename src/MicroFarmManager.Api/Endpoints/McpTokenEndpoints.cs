@@ -46,7 +46,7 @@ public static class McpTokenEndpoints
         {
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
             return Results.Ok(await LoadAsync(conn, tenant.FarmId.Value, null, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("organization:manage", "apps:manage");
 
         group.MapPost("/", async (
             [FromBody] CreateRequest request,
@@ -134,7 +134,7 @@ public static class McpTokenEndpoints
             await tx.CommitAsync(cancellationToken);
             var token = (await LoadAsync(conn, orgId, id, cancellationToken)).Single();
             return Results.Created($"/api/v1/mcp-tokens/{id}", new CreatedTokenResponse(token, secret));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         group.MapDelete("/{id:guid}", async (
             Guid id,
@@ -153,7 +153,7 @@ public static class McpTokenEndpoints
             return await cmd.ExecuteNonQueryAsync(cancellationToken) == 0
                 ? Results.Problem("Token not found.", statusCode: StatusCodes.Status404NotFound, title: "Not found")
                 : Results.NoContent();
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("apps:manage");
 
         return app;
     }

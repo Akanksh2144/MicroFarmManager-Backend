@@ -58,6 +58,7 @@ public static class PosSetupEndpoints
         [FromServices] ITenantContext tenant,
         [FromServices] ICallerContext caller,
         [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] IPermissionChecker permissions,
         CancellationToken cancellationToken)
     {
         var errors = new Dictionary<string, string[]>();
@@ -80,6 +81,16 @@ public static class PosSetupEndpoints
             ? Results.ValidationProblem(errors)
             : await ChangeAsync(dataSource, tenant, caller, async (conn, tx, orgId) =>
             {
+                if (request.GstType is not null && !await permissions.HasPermissionAsync(MoneySettings.Gst, cancellationToken))
+                {
+                    await using var saved = EndpointHelpers.Sql(conn, tx, "select gst_type from public.organizations where id = @org_id;");
+                    saved.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+                    if (await saved.ExecuteScalarAsync(cancellationToken) as string != request.GstType)
+                    {
+                        return PermissionAuthorizationExtensions.PermissionDenied(MoneySettings.Gst);
+                    }
+                }
+
                 await using var save = EndpointHelpers.Sql(conn, tx, """
                     insert into public.pos_settings as p (organization_id, seller_discount_percent, lock_after_minutes, returns_need_manager)
                     values (@org_id, @percent, @minutes, coalesce(@returns_need_manager, true))

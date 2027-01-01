@@ -314,6 +314,7 @@ app.MapSupabaseSendSmsHookEndpoints();
 app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
+app.MapRoleEndpoints();
 app.MapModuleEndpoints();
 app.MapSetupListEndpoints();
 app.MapCatalogEndpoints();

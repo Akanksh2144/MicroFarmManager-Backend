@@ -147,6 +147,8 @@ public static class MeEndpoints
             }
 
             organizationId = accepted;
+            await TeamHistory.AddPersonAsync(
+                connection, transaction, organizationId, userId, TeamEvents.PersonJoined, id, AccessChange.None, cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)

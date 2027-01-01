@@ -61,7 +61,7 @@ public static partial class StripeEndpoints
         {
             var connection = await LoadByOrganizationAsync(dataSource, tenant.FarmId.Value, cancellationToken);
             return Results.Ok(await StatusAsync(dataSource, secrets, connection, cancellationToken));
-        }).RequirePermission("orders:view", "organization:manage");
+        }).RequirePermission("orders:view", "organization:manage", "payments:manage");
 
         group.MapPut("/", async (
             [FromBody] ConnectRequest request,
@@ -196,7 +196,7 @@ public static partial class StripeEndpoints
 
             var saved = await LoadByOrganizationAsync(dataSource, orgId, cancellationToken);
             return Results.Ok(await StatusAsync(dataSource, secrets, saved, cancellationToken));
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("payments:manage");
 
         group.MapDelete("/", async (
             [FromServices] ITenantContext tenant,
@@ -221,7 +221,7 @@ public static partial class StripeEndpoints
             cmd.Parameters.AddWithValue("org_id", orgId);
             await cmd.ExecuteNonQueryAsync(cancellationToken);
             return Results.NoContent();
-        }).RequirePermission("organization:manage");
+        }).RequirePermission("payments:manage");
 
         app.MapPost("/api/v1/integrations/stripe/webhooks/{connectionId:guid}", async (
             Guid connectionId,

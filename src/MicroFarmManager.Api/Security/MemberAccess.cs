@@ -56,9 +56,9 @@ public static class AccessLevels
 
 /// <summary>
 /// What a team member can see and do, and who may change it. Owners hold every
-/// permission through the owner role; everyone else holds exactly the codes of
-/// the areas ticked for them, stored as per-member grants. The remaining
-/// system roles only serve as presets for that checklist.
+/// permission through the owner role. Everyone else holds either the codes of
+/// the roles chosen for them, or exactly the codes of the areas ticked for them,
+/// stored as per-member grants. Roles also fill in that checklist as presets.
 /// </summary>
 public static class MemberAccess
 {
@@ -106,12 +106,18 @@ public static class MemberAccess
         new(RefundsArea, "Refund orders", "Give customers their money back",
             [],
             ["orders:view", "orders:refund"]),
-        new(BillsArea, "Cancel bills", "Cancel a bill, make a new one, and download a month's bills",
+        new(BillsArea, "Cancel bills", "Cancel a bill and make a new one",
             [],
             ["orders:view", "bills:manage"]),
+        new(BillDownloadsArea, "Download bills", "Save a month's bills and GST as a file",
+            [],
+            ["orders:view", "bills:download"]),
         new(DownloadsArea, "Download customers", "Save the customer list as a file",
             [],
             ["customers:view", "customers:export"]),
+        new(MoneyArea, "Money settings", "Payment accounts, the UPI ID, connected apps and GST",
+            [],
+            MoneySettings.Permissions),
     ];
 
     /// <summary>The area shown as the "Can manage team" toggle: off or edit only.</summary>
@@ -125,6 +131,12 @@ public static class MemberAccess
 
     /// <summary>The area shown as the "Can cancel bills" toggle: off or edit only.</summary>
     public const string BillsArea = "bills";
+
+    /// <summary>The area shown as the "Can download bills" toggle: off or edit only.</summary>
+    public const string BillDownloadsArea = "bill_downloads";
+
+    /// <summary>The area shown as the "Can change money settings" toggle: off or edit only.</summary>
+    public const string MoneyArea = "money";
 
     /// <summary>The area shown as the "Can download customers" toggle: off or edit only.</summary>
     public const string DownloadsArea = "customer_downloads";
@@ -181,6 +193,23 @@ public static class MemberAccess
         effective.ExceptWith(covered);
         effective.UnionWith(required);
         return effective;
+    }
+
+    /// <summary>
+    /// What a role can do after only the named areas change. An area that isn't named, or is
+    /// already at its level, keeps exactly the codes it has, and a code another area still
+    /// needs stays: taking refunds away must not hide orders.
+    /// </summary>
+    public static HashSet<string> Change(IReadOnlySet<string> permissions, IReadOnlyDictionary<string, string> areas)
+    {
+        var levels = LevelsOf(permissions);
+        var changed = Areas.Where(a => areas.TryGetValue(a.Code, out var level) && level != levels[a.Code]).ToList();
+        var needed = Areas.SelectMany(a => a.CodesFor(areas.GetValueOrDefault(a.Code, levels[a.Code]))).ToHashSet(StringComparer.Ordinal);
+
+        var after = new HashSet<string>(permissions, StringComparer.Ordinal);
+        after.ExceptWith(changed.SelectMany(a => a.AllCodes).Where(code => !needed.Contains(code)));
+        after.UnionWith(changed.SelectMany(a => a.CodesFor(areas[a.Code])));
+        return after;
     }
 
     /// <summary>The grant and deny rows that turn <paramref name="basePermissions"/> into <paramref name="effective"/>.</summary>

@@ -290,7 +290,8 @@ public sealed class MemberAccessTests
             "organization:view", "organization:manage", "billing:view", "roles:view",
             "production:batch_view", "production:tray_view", "production:batch_create", "production:batch_edit",
             "production:batch_terminate", "production:tray_move", "production:cull_record", "production:yield_record",
-            "orders:view", "orders:fulfill", "orders:create", "orders:edit", "orders:refund", "bills:manage",
+            "orders:view", "orders:fulfill", "orders:create", "orders:edit", "orders:refund", "bills:manage", "bills:download",
+            "payments:manage", "apps:manage", "gst:manage",
             "inventory:view", "inventory:receive", "inventory:adjust", "inventory:consume",
             "customers:view", "customers:manage", "customers:export", "deliveries:view", "deliveries:complete", "deliveries:assign",
             "analytics:view", "analytics:production_view", "analytics:financial_view",
@@ -298,5 +299,28 @@ public sealed class MemberAccessTests
         ];
 
         Assert.All(MemberAccess.Areas.SelectMany(a => a.AllCodes), code => Assert.Contains(code, known));
+    }
+
+    [Fact]
+    public void ChangingOneAreaOfARoleLeavesTheOthersAlone()
+    {
+        HashSet<string> role = ["orders:view", "orders:create", "orders:edit", "orders:refund", "inventory:view", "inventory:consume", "labor:log"];
+
+        var after = MemberAccess.Change(role, Areas(("refunds", "off"), ("customers", "view"), ("inventory", "view")));
+
+        // Orders still needs orders:view, and stock was already at "view", so its extra code stays too.
+        Assert.Equal(
+            ["customers:view", "inventory:consume", "inventory:view", "labor:log", "orders:create", "orders:edit", "orders:view"],
+            after.Order(StringComparer.Ordinal));
+        Assert.Equal(["orders:view"], MemberAccess.Change(new HashSet<string>(), Areas(("orders", "view"), ("pack", "off"))));
+        Assert.Empty(MemberAccess.Change(new HashSet<string> { "orders:view" }, Areas(("orders", "off"))));
+    }
+
+    [Fact]
+    public void MoneySettingsAreNeverPartOfFarmSettings()
+    {
+        var settings = MemberAccess.Change(new HashSet<string>(), Areas(("settings", "edit")));
+        Assert.DoesNotContain(settings, MoneySettings.Permissions.Contains);
+        Assert.Equal(MoneySettings.Permissions.Order(), MemberAccess.Change(new HashSet<string>(), Areas(("money", "edit"))).Order());
     }
 }
