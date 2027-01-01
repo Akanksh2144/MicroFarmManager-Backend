@@ -12,7 +12,7 @@ namespace MicroFarmManager.Api.Endpoints;
 public static partial class OrderEndpoints
 {
     internal const string OrderCreated = "order.created";
-    private const string OrderUpdated = "order.updated";
+    internal const string OrderUpdated = "order.updated";
     private const int MaxCourier = 80;
     private const int MaxTrackingUrl = 500;
     private const int MaxCancelReason = 500;

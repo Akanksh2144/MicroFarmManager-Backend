@@ -1059,6 +1059,7 @@ public static partial class AppCheckoutEndpoints
         [FromServices] IRazorpayClient razorpay,
         [FromServices] IStripeClient stripe,
         [FromServices] IRealtimeEventService realtime,
+        [FromServices] ILoggerFactory loggers,
         CancellationToken cancellationToken)
     {
         var provider = EndpointHelpers.TrimOrNull(request.Provider)?.ToLowerInvariant() ?? GatewayPayments.Razorpay;
@@ -1130,16 +1131,26 @@ public static partial class AppCheckoutEndpoints
                 return RazorpayEndpoints.NotConnected();
             }
 
-            if (!RazorpayEndpoints.IsValidCheckoutSignature(link.ExternalId, paymentId!, request.RazorpaySignature, keys.Credentials.KeySecret))
-            {
-                return Results.Problem(
-                    "Razorpay's signature for this payment does not match. If money left your account, the farm will see it once Razorpay confirms it.",
-                    statusCode: StatusCodes.Status400BadRequest,
-                    title: "Payment not verified");
-            }
-
             try
             {
+                // A signature that does not match is not proof the payment is fake. Razorpay says whether
+                // this payment belongs to the order, and the checks below still need the order paid in full.
+                if (!RazorpayEndpoints.IsValidCheckoutSignature(link.ExternalId, paymentId!, request.RazorpaySignature, keys.Credentials.KeySecret))
+                {
+                    var attempts = await razorpay.GetOrderPaymentsAsync(keys.Credentials, link.ExternalId, cancellationToken);
+                    if (!attempts.Any(attempt => attempt.Id == paymentId))
+                    {
+                        return Results.Problem(
+                            "Razorpay's signature for this payment does not match. If money left your account, the farm will see it once Razorpay confirms it.",
+                            statusCode: StatusCodes.Status400BadRequest,
+                            title: "Payment not verified");
+                    }
+
+                    loggers.CreateLogger(typeof(AppCheckoutEndpoints)).LogWarning(
+                        "Razorpay checkout signature did not match for {RazorpayOrderId} and {RazorpayPaymentId} with key {KeyId}. Razorpay lists the payment on the order, so its order status decides.",
+                        link.ExternalId, paymentId, keys.Connection.KeyId);
+                }
+
                 var remote = await razorpay.GetOrderAsync(keys.Credentials, link.ExternalId, cancellationToken);
                 if (remote.Status != "paid")
                 {

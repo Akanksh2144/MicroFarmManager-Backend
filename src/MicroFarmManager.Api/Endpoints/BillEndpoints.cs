@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Orders;
+using MicroFarmManager.Api.Security;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
@@ -25,6 +26,7 @@ public static partial class BillEndpoints
             .Produces<BillResponse>().ProducesProblem(StatusCodes.Status404NotFound);
         app.MapGet("/api/v1/credit-notes/{code}", GetCreditNoteAsync).AllowAnonymous().WithName("GetCreditNote")
             .Produces<CreditNoteResponse>().ProducesProblem(StatusCodes.Status404NotFound);
+        MapListRoutes(app.MapGroup("/api/v1/bills").RequireAuthorization().RequireActiveMember());
         return app;
     }
 
