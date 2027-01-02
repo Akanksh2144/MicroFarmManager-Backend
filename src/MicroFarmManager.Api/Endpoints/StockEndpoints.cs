@@ -15,7 +15,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// Stock for brands that don't grow what they sell: what each size has, what came in, counts, changes and
 /// their history. A size isn't counted until someone adds or counts it. The numbers and every rule about
 /// them live in the database (<c>private.stock_numbers</c>, <c>receive_stock</c>, <c>count_stock</c>,
-/// <c>change_stock</c>, <c>undo_stock_change</c>), so checkout, orders and these pages can't disagree.
+/// <c>change_stock</c>, <c>fill_packs</c>, <c>undo_stock_change</c>), so checkout, orders and these pages can't disagree.
 /// Brands with the farm part on keep <see cref="PackagedStockEndpoints"/>. Every number of a loose size is in grams or
 /// millilitres, and its cost is per kg or per litre.
 /// </summary>
@@ -61,6 +61,7 @@ public static partial class StockEndpoints
         // A barcode is part of the product, so it needs the same permission as changing one.
         group.MapPut("/sizes/{productId:guid}/barcode", SetBarcodeAsync).WithName("SetStockSizeBarcode").RequirePermission("crops:manage");
         MapRestock(group);
+        MapFill(group);
         return app;
     }
 
@@ -452,13 +453,22 @@ public static partial class StockEndpoints
                    coalesce(nullif(btrim(m.display_name), ''), split_part(who.email, '@', 1)),
                    (select count(distinct k2.product_id)::int from public.packaged_stock_transactions t2
                     join public.packaged_stock k2 on k2.id = t2.packaged_stock_id
-                    where t2.stock_change_id = c.id), o.channel
+                    where t2.stock_change_id = c.id), o.channel, other.name, other.units
             from lines l
             left join public.stock_changes c on c.id = l.stock_change_id and c.organization_id = @org_id
             left join public.suppliers u on u.id = c.supplier_id and u.organization_id = c.organization_id
             left join public.sales_orders o on o.id = l.sales_order_id and o.organization_id = @org_id
             left join auth.users who on who.id = coalesce(case when l.is_undo then c.undone_by else c.created_by end, l.performed_by)
             left join public.organization_memberships m on m.organization_id = @org_id and m.user_id = who.id
+            -- Filling packs moves two sizes, so each one's line names the other.
+            left join lateral (
+                select p3.name, abs(sum(t3.units_delta))::int as units
+                from public.packaged_stock_transactions t3
+                join public.packaged_stock k3 on k3.id = t3.packaged_stock_id
+                join public.products p3 on p3.id = k3.product_id
+                where c.kind = 'packed' and t3.stock_change_id = c.id and k3.product_id <> @id and t3.reason is distinct from 'undone'
+                group by p3.id
+            ) other on true
             where @before::bigint is null or l.entry < @before
             order by l.entry desc
             limit @take + 1
@@ -496,7 +506,9 @@ public static partial class StockEndpoints
                     reader.IsDBNull(14) ? 0 : reader.GetInt32(14),
                     undone,
                     CanUndo: changeId is not null && !undone && !isUndo && changeKind is not ("found" or "stopped" or "shopify"),
-                    reader.IsDBNull(15) ? null : reader.GetString(15)));
+                    reader.IsDBNull(15) ? null : reader.GetString(15),
+                    reader.IsDBNull(16) ? null : reader.GetString(16),
+                    reader.IsDBNull(17) ? null : reader.GetInt32(17)));
             }
         }
 
@@ -1108,7 +1120,7 @@ public sealed record StockSupplier(Guid Id, string Name);
 /// <param name="Units">How many came in with it.</param>
 /// <param name="Free">In hand and not kept for an order.</param>
 /// <param name="UnitCost">For one pack, or for a kg or litre of a loose size. Null when nobody typed one.</param>
-/// <param name="Kind">received, or how else it appeared, e.g. counted.</param>
+/// <param name="Kind">received, or how else it appeared, e.g. counted or packed.</param>
 public sealed record StockDelivery(
     Guid Id,
     int InHand,
@@ -1144,12 +1156,14 @@ public sealed record StockSizeResponse(
 
 /// <param name="Kind">
 /// received, counted, damaged, expired, given_away, used, came_back, other, found (packed anyway), stopped,
-/// shopify (its number changed there, and ours followed), sent (left with an order), brought_back (a driver returned with it) or undone.
+/// shopify (its number changed there, and ours followed), packed (a loose item went into packs), sent (left with an order), brought_back (a driver returned with it) or undone.
 /// </param>
 /// <param name="UndoneKind">For an undone line, what was undone.</param>
 /// <param name="InHand">The total right after it.</param>
 /// <param name="Sizes">How many sizes the same change touched. Undo takes back all of them.</param>
 /// <param name="Channel">Where its order came from, such as shopify or app.</param>
+/// <param name="OtherSize">For packed, the size on the other side: the pack on a loose item's line, the loose item on a pack's.</param>
+/// <param name="OtherUnits">How many of it went in or out, never below zero.</param>
 public sealed record StockHistoryLine(
     long Entry,
     DateTimeOffset At,
@@ -1167,7 +1181,9 @@ public sealed record StockHistoryLine(
     int Sizes,
     bool Undone,
     bool CanUndo,
-    string? Channel);
+    string? Channel,
+    string? OtherSize,
+    int? OtherUnits);
 
 public sealed record StockHistoryResponse(IReadOnlyList<StockHistoryLine> Items, bool More);
 
