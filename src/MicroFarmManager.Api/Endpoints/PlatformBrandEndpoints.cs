@@ -44,7 +44,10 @@ public static class PlatformBrandEndpoints
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         var brands = await PlatformFees.AllAsync(conn, null, cancellationToken);
         var sales = await PlatformFees.SalesAsync(conn, null, brands, cancellationToken);
-        return Results.Ok(new PlatformBrandsResponse([.. brands.Select(b => RowOf(b, sales.GetValueOrDefault(b.OrganizationId, FeeSales.None)))]));
+        var bills = await PlatformBills.OpenAsync(conn, cancellationToken);
+        return Results.Ok(new PlatformBrandsResponse(
+            [.. brands.Select(b => RowOf(b, sales.GetValueOrDefault(b.OrganizationId, FeeSales.None), [.. bills[b.OrganizationId]]))],
+            await PlatformBills.DetailsAsync(conn, null, cancellationToken) is not null));
     }
 
     private static Task<IResult> GetAsync(
@@ -199,7 +202,7 @@ public static class PlatformBrandEndpoints
 
     /// <summary>Changes one brand while nothing else can, and answers with how it is then.</summary>
     /// <param name="change">Answers why it can't be done, or null when it's done.</param>
-    private static Task<IResult> ChangeAsync(
+    internal static Task<IResult> ChangeAsync(
         NpgsqlDataSource dataSource,
         ClaimsPrincipal user,
         Guid id,
@@ -228,6 +231,8 @@ public static class PlatformBrandEndpoints
 
         var sales = (await PlatformFees.SalesAsync(conn, tx, [brand], cancellationToken)).GetValueOrDefault(id, FeeSales.None);
         var months = await PlatformFees.MonthsAsync(conn, tx, id, cancellationToken);
+        var bills = await PlatformBills.OfAsync(conn, tx, id, cancellationToken);
+        var extras = await PlatformBills.WaitingAsync(conn, tx, id, cancellationToken);
         var prices = new List<PlatformBrandPrice>();
         await using (var load = EndpointHelpers.Sql(conn, tx, """
             select p.starts_on, p.rate_percent, p.minimum_amount, p.maximum_amount, p.reason, p.created_at, p.cancelled_at,
@@ -250,24 +255,36 @@ public static class PlatformBrandEndpoints
         }
 
         return Results.Ok(new PlatformBrandResponse(
-            RowOf(brand, sales), brand.AgreedAt, brand.AgreedName, brand.Agreed, brand.StartChosen, brand.LastClosed is null,
+            RowOf(brand, sales, bills), brand.AgreedAt, brand.AgreedName, brand.Agreed, brand.StartChosen, brand.LastClosed is null,
             brand.HasStarted ? BrandPlanEndpoints.SoFarOf(brand, sales) : null, BrandPlanEndpoints.NextOf(brand),
-            [.. months.Select(BrandPlanEndpoints.PastOf)], prices));
+            [.. months.Select(BrandPlanEndpoints.PastOf)], prices,
+            [.. bills.Select(b => BrandBillEndpoints.RowOf(b, brand.Today))],
+            [.. extras.Select(e => new PlatformBrandExtra(e.Id, e.Kind, e.Label, e.Left, e.AddedOn))],
+            brand.StopsOn?.AddDays(-1), brand.ResumesOn, brand.Today,
+            await PlatformBills.DetailsAsync(conn, tx, cancellationToken) is not null));
     }
 
-    private static PlatformBrandRow RowOf(FeeBrand brand, FeeSales sales)
+    /// <param name="bills">Newest first: all of them, or at least the newest and every one that isn't paid.</param>
+    private static PlatformBrandRow RowOf(FeeBrand brand, FeeSales sales, IReadOnlyList<PlatformBill> bills)
     {
         var sum = PlatformFees.SoFar(brand, sales);
         var all = sum.Sold - sum.Returned + sales.ByHand;
         return new(
             brand.OrganizationId, brand.Name,
-            brand.AgreedAt is null ? PlatformBrandSteps.NotAgreed : brand.HasStarted ? PlatformBrandSteps.Counting : PlatformBrandSteps.NotStarted,
+            brand.AgreedAt is null ? PlatformBrandSteps.NotAgreed
+                : brand.IsStopped ? PlatformBrandSteps.Stopped
+                : brand.HasStarted ? PlatformBrandSteps.Counting : PlatformBrandSteps.NotStarted,
             brand.StartsOn, brand.Price, BrandPlanEndpoints.Written(brand.Month),
             brand.HasStarted ? sum.Sales : 0m, brand.HasStarted ? sum.Amount : 0m,
-            sales.ByHand, all > 0m ? (int)Math.Round(sales.ByHand / all * 100m, MidpointRounding.AwayFromZero) : 0);
+            sales.ByHand, all > 0m ? (int)Math.Round(sales.ByHand / all * 100m, MidpointRounding.AwayFromZero) : 0,
+            bills.Count > 0 ? BrandBillEndpoints.RowOf(bills[0], brand.Today) : null,
+            bills.Count(b => b.StepOn(brand.Today) == BillSteps.Checking),
+            bills.Sum(b => b.Left),
+            bills.Where(b => b.StepOn(brand.Today) == BillSteps.Late).Sum(b => b.Left),
+            bills.Where(b => b.StepOn(brand.Today) == BillSteps.Late).Select(b => brand.Today.DayNumber - b.DueOn.DayNumber).DefaultIfEmpty(0).Max());
     }
 
-    private static IResult Conflict(string code, string detail) => Results.Problem(
+    internal static IResult Conflict(string code, string detail) => Results.Problem(
         title: "Can't change that", detail: detail, statusCode: StatusCodes.Status409Conflict,
         extensions: new Dictionary<string, object?> { ["code"] = code });
 }
@@ -279,6 +296,9 @@ internal static class PlatformBrandSteps
     /// <summary>The owner agreed, and there's no paid order yet or its first day is still to come.</summary>
     public const string NotStarted = "not_started";
     public const string Counting = "counting";
+
+    /// <summary>Our team stopped charging it.</summary>
+    public const string Stopped = "stopped";
 }
 
 public sealed record SetBrandPriceRequest
@@ -296,14 +316,20 @@ public sealed record SetBrandStartRequest
     public DateOnly? StartsOn { get; init; }
 }
 
-public sealed record PlatformBrandsResponse(IReadOnlyList<PlatformBrandRow> Items);
+/// <param name="HasDetails">Our own details are saved. No bill is made before that.</param>
+public sealed record PlatformBrandsResponse(IReadOnlyList<PlatformBrandRow> Items, bool HasDetails);
 
-/// <param name="Step">not_agreed, not_started or counting.</param>
+/// <param name="Step">not_agreed, not_started, counting or stopped.</param>
 /// <param name="Price">What holds this month, or what its owner is asked to agree to.</param>
 /// <param name="Sales">Online sales this month so far, before GST.</param>
 /// <param name="Amount">What this month comes to so far, before GST.</param>
 /// <param name="ByHand">What staff added themselves in the same days, before GST. It doesn't count.</param>
 /// <param name="ByHandPercent">That as a part of everything, so a brand that hides its online sales stands out.</param>
+/// <param name="LastBill">Its newest bill.</param>
+/// <param name="ToCheck">How many bills it says it paid that our team hasn't looked at.</param>
+/// <param name="ToCollect">What's still to pay on all of its bills, late ones too.</param>
+/// <param name="Late">The part of that which is past its day.</param>
+/// <param name="DaysLate">How many days the oldest of those is late.</param>
 public sealed record PlatformBrandRow(
     Guid Id,
     string Name,
@@ -314,12 +340,22 @@ public sealed record PlatformBrandRow(
     decimal Sales,
     decimal Amount,
     decimal ByHand,
-    int ByHandPercent);
+    int ByHandPercent,
+    BrandBillRow? LastBill,
+    int ToCheck,
+    decimal ToCollect,
+    decimal Late,
+    int DaysLate);
 
 /// <param name="Agreed">The price its owner saw when they agreed.</param>
 /// <param name="StartChosen">Our team chose the day it starts.</param>
 /// <param name="CanMoveStart">No month is over yet.</param>
 /// <param name="Prices">Every price it was given, newest first.</param>
+/// <param name="Bills">Every bill, newest first.</param>
+/// <param name="Extras">The lines that wait for its next bill, oldest first.</param>
+/// <param name="LastDay">The last day that counts, when our team stopped charging it.</param>
+/// <param name="ResumesOn">The first day that counts again after that.</param>
+/// <param name="HasDetails">Our own details are saved. No bill is made before that.</param>
 public sealed record PlatformBrandResponse(
     PlatformBrandRow Brand,
     DateTimeOffset? AgreedAt,
@@ -330,7 +366,17 @@ public sealed record PlatformBrandResponse(
     BrandPlanMonth? ThisMonth,
     BrandPlanNextPrice? NextPrice,
     IReadOnlyList<BrandPlanMonth> Months,
-    IReadOnlyList<PlatformBrandPrice> Prices);
+    IReadOnlyList<PlatformBrandPrice> Prices,
+    IReadOnlyList<BrandBillRow> Bills,
+    IReadOnlyList<PlatformBrandExtra> Extras,
+    DateOnly? LastDay,
+    DateOnly? ResumesOn,
+    DateOnly Today,
+    bool HasDetails);
+
+/// <param name="Kind">setup, extra or off.</param>
+/// <param name="Left">What no bill has yet, before GST. Never below zero, also for something off.</param>
+public sealed record PlatformBrandExtra(Guid Id, string Kind, string Label, decimal Left, DateOnly AddedOn);
 
 /// <param name="StartsOn">The first month it holds for.</param>
 /// <param name="IsCancelled">It was taken back or replaced before it was used.</param>

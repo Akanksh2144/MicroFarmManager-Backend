@@ -13,6 +13,10 @@ namespace MicroFarmManager.Api.Orders;
 /// <param name="Next">A price that starts in a later month.</param>
 /// <param name="LastClosed">The last month that's over and worked out.</param>
 /// <param name="Carried">Refunds that month couldn't take off, as zero or less.</param>
+/// <param name="StopsOn">The first day that doesn't count, now or later. Null when nothing stops.</param>
+/// <param name="ResumesOn">The first day that counts again. Null while nobody chose one.</param>
+/// <param name="DaysOff">How many days of this month don't count.</param>
+/// <param name="NeedsBill">A month that's over has something to bill, and no bill yet.</param>
 internal sealed record FeeBrand(
     Guid OrganizationId,
     string Name,
@@ -27,11 +31,18 @@ internal sealed record FeeBrand(
     FeePrice? Next,
     DateOnly? NextFrom,
     DateOnly? LastClosed,
-    decimal Carried)
+    decimal Carried,
+    DateOnly? StopsOn,
+    DateOnly? ResumesOn,
+    int DaysOff,
+    bool NeedsBill)
 {
     public DateOnly Month => FeeMath.FirstOf(Today);
 
     public bool HasStarted => StartsOn <= Today;
+
+    /// <summary>Nothing it sells today counts.</summary>
+    public bool IsStopped => StopsOn <= Today;
 }
 
 /// <summary>What a brand sold online in a month that isn't over.</summary>
@@ -42,7 +53,8 @@ internal sealed record FeeSales(int Orders, decimal Sold, decimal Returned, deci
 }
 
 /// <summary>A month that's over, as it was worked out.</summary>
-internal sealed record FeeMonth(DateOnly Month, DateOnly From, FeePrice Price, int Orders, FeeSum Sum, DateTimeOffset ClosedAt);
+/// <param name="DaysOff">How many of its days didn't count.</param>
+internal sealed record FeeMonth(DateOnly Month, DateOnly From, FeePrice Price, int Orders, FeeSum Sum, DateTimeOffset ClosedAt, int DaysOff);
 
 /// <summary>
 /// Counts what each brand sold online and works out what it pays us. An order counts when it's delivered, or some days after it
@@ -71,6 +83,19 @@ internal static class PlatformFees
                from (select (l.quantity_ordered - l.refunded_quantity) * l.unit_price * (1 - l.discount_percent / 100) as exact) e) s)
         """;
 
+    /// <summary>How many days don't count from one day until another, for an organization.</summary>
+    private static string DaysOffSql(string organization, string from, string until) => $"""
+        coalesce((select sum(greatest(least(coalesce(k.resumes_on, {until}), {until}) - greatest(k.stops_on, {from}), 0))
+                  from public.platform_fee_breaks k where k.organization_id = {organization}), 0)::integer
+        """;
+
+    /// <summary>A moment is on a day that doesn't count.</summary>
+    private static string IsOffSql(string organization, string moment, string timezone) => $"""
+        exists (select 1 from public.platform_fee_breaks k
+                where k.organization_id = {organization} and {moment} >= k.stops_on::timestamp at time zone {timezone}
+                  and (k.resumes_on is null or {moment} < k.resumes_on::timestamp at time zone {timezone}))
+        """;
+
     private const string Plans = """
         (select 'card' as source, p.id, p.organization_id, p.sales_order_id, p.paid_amount, p.boxes_total from public.customer_subscription_purchases p
          union all
@@ -83,7 +108,7 @@ internal static class PlatformFees
     /// </summary>
     private static readonly string CountSql = $"""
         with brand as (
-            select a.organization_id as org_id,
+            select a.organization_id as org_id, o.timezone,
                    a.starts_on::timestamp at time zone o.timezone as starts_at,
                    greatest(b.month, a.starts_on)::timestamp at time zone o.timezone as from_at,
                    (b.month + interval '1 month') at time zone o.timezone as until_at,
@@ -112,7 +137,7 @@ internal static class PlatformFees
             join public.sales_orders box on box.organization_id = plan.organization_id and box.subscription_delivery_source = plan.source
                 and box.subscription_delivery_purchase_id = plan.id
         ), bought as (
-            select b.org_id, b.starts_at, b.from_at, b.until_at, so.id, so.total_amount, so.reduced_amount,
+            select b.org_id, b.timezone, b.starts_at, b.from_at, b.until_at, so.id, so.total_amount, so.reduced_amount,
                    -- A box counts for where its subscription was bought.
                    case when so.subscription_delivery_purchase_id is null then so.channel else coalesce(sale.channel, 'staff') end as channel,
                    case when so.status = 'delivered' then so.delivered_at
@@ -127,8 +152,8 @@ internal static class PlatformFees
                 and plan.organization_id = so.organization_id
             left join public.sales_orders sale on sale.id = plan.sales_order_id and sale.organization_id = plan.organization_id
         ), worth as (
-            select b.org_id, b.id, b.channel, b.from_at, b.until_at,
-                   case when b.counted_at >= b.starts_at then b.counted_at end as counted_at,
+            select b.org_id, b.id, b.channel, b.from_at, b.until_at, b.counted_at,
+                   b.counted_at >= b.starts_at and not {IsOffSql("b.org_id", "b.counted_at", "b.timezone")} as is_on,
                    round(coalesce(case when b.is_box then box.gross else items.sold * least(1, b.total_amount / nullif(items.all_sold, 0)) end, 0), 2) as gross,
                    round(coalesce(case when b.is_box then box.net
                                        else items.still * least(1, greatest(b.total_amount - b.reduced_amount, 0) / nullif(items.all_still, 0)) end, 0), 2) as net
@@ -169,14 +194,14 @@ internal static class PlatformFees
                 from worth w
                 left join had on had.sales_order_id = w.id and had.organization_id = w.org_id
                 -- One that an earlier month had still counts, whenever it says it was delivered now.
-                cross join lateral (select coalesce(w.counted_at < w.until_at or (w.counted_at is not null and had.sales_order_id is not null), false) as is_in) x
+                cross join lateral (select coalesce((w.is_on and w.counted_at < w.until_at) or (w.counted_at is not null and had.sales_order_id is not null), false) as is_in) x
                 where w.channel in ({Online})
             ) c
             where c.sold <> 0 or c.returned <> 0
         ), by_hand as (
             select w.org_id, least(w.net, w.gross) as amount
             from worth w
-            where w.channel in ({ByHand}) and w.counted_at >= w.from_at and w.counted_at < w.until_at
+            where w.channel in ({ByHand}) and w.is_on and w.counted_at >= w.from_at and w.counted_at < w.until_at
         )
         """;
 
@@ -185,8 +210,18 @@ internal static class PlatformFees
                a.starts_on, a.starts_set_at is not null,
                price.rate_percent, price.minimum_amount, price.maximum_amount, price.starts_on,
                coming.rate_percent, coming.minimum_amount, coming.maximum_amount, coming.starts_on,
-               last.month, last.carried_out
+               last.month, last.carried_out,
+               off.stops_on, off.resumes_on, {DaysOffSql("o.id", "greatest(month.first, a.starts_on)", "(month.first + interval '1 month')::date")},
+               exists (select 1 from public.platform_details) and (
+                   exists (select 1 from public.platform_fee_months m
+                           where m.organization_id = o.id and m.fee_amount > 0
+                             and not exists (select 1 from public.platform_bills b where b.organization_id = m.organization_id and b.month = m.month))
+                   or exists (select 1 from public.platform_fee_extras e
+                              where e.organization_id = o.id and e.cancelled_at is null and e.kind <> '{BillLineKinds.Off}'
+                                and e.added_at < month.first::timestamp at time zone o.timezone
+                                and not exists (select 1 from public.platform_bill_lines l where l.extra_id = e.id)))
         from public.organizations o
+        cross join lateral (select date_trunc('month', private.brand_today(o.id))::date as first) month
         left join public.platform_fee_accounts a on a.organization_id = o.id
         left join lateral (
             select p.* from public.platform_fee_prices p
@@ -198,9 +233,13 @@ internal static class PlatformFees
             order by p.starts_on limit 1) coming on true
         left join lateral (
             select m.month, m.carried_out from public.platform_fee_months m where m.organization_id = o.id order by m.month desc limit 1) last on true
+        left join lateral (
+            select k.stops_on, k.resumes_on from public.platform_fee_breaks k
+            where k.organization_id = o.id and k.resumes_on is distinct from k.stops_on and (k.resumes_on is null or k.resumes_on > private.brand_today(o.id))
+            order by k.stops_on limit 1) off on true
         """;
 
-    /// <summary>The brand, once every month that's over is worked out. Null for a farm, or a brand that doesn't sell in rupees.</summary>
+    /// <summary>The brand, once every month that's over is worked out and billed. Null for a farm, or a brand that doesn't sell in rupees.</summary>
     public static async Task<FeeBrand?> LoadAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid organizationId, CancellationToken cancellationToken)
     {
@@ -231,7 +270,7 @@ internal static class PlatformFees
         return await ReadBrandsAsync(find, cancellationToken);
     }
 
-    /// <summary>Works out every month that's over, for every brand. Safe to run at any time and as often as you like.</summary>
+    /// <summary>Works out and bills every month that's over, for every brand. Safe to run at any time and as often as you like.</summary>
     /// <returns>How many brands something was done for.</returns>
     public static async Task<int> CloseDueAsync(NpgsqlDataSource dataSource, Action<Guid, Exception> failed, CancellationToken cancellationToken)
     {
@@ -296,16 +335,17 @@ internal static class PlatformFees
     public static FeeSum SoFar(FeeBrand brand, FeeSales sales)
     {
         var from = brand.StartsOn is { } starts && starts > brand.Month ? starts : brand.Month;
-        return FeeMath.Of(brand.Price, brand.Month, from, sales.Sold, sales.Returned, brand.Carried);
+        return FeeMath.Of(brand.Price, brand.Month, from, sales.Sold, sales.Returned, brand.Carried, brand.DaysOff);
     }
 
     /// <summary>The months that are over, newest first.</summary>
     public static async Task<List<FeeMonth>> MonthsAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid organizationId, CancellationToken cancellationToken)
     {
-        await using var load = new NpgsqlCommand("""
+        await using var load = new NpgsqlCommand($"""
             select m.month, m.from_date, m.rate_percent, m.minimum_amount, m.maximum_amount, m.orders, m.sold_amount, m.returned_amount,
-                   m.carried_in, m.carried_out, m.minimum_due, m.percent_amount, m.fee_amount, m.closed_at
+                   m.carried_in, m.carried_out, m.minimum_due, m.percent_amount, m.fee_amount, m.closed_at,
+                   {DaysOffSql("m.organization_id", "m.from_date", "(m.month + interval '1 month')::date")}
             from public.platform_fee_months m
             where m.organization_id = @org_id
             order by m.month desc
@@ -321,7 +361,7 @@ internal static class PlatformFees
                 new(reader.GetDecimal(2), reader.GetDecimal(3), reader.GetDecimal(4)), reader.GetInt32(5),
                 new(sold, returned, carriedIn, Math.Max(sold - returned + carriedIn, 0m), reader.GetDecimal(9), reader.GetDecimal(10),
                     reader.GetDecimal(11), reader.GetDecimal(12)),
-                reader.GetFieldValue<DateTimeOffset>(13)));
+                reader.GetFieldValue<DateTimeOffset>(13), reader.GetInt32(14)));
         }
 
         return months;
@@ -367,7 +407,10 @@ internal static class PlatformFees
                                 when so.channel = '{OrderSources.Pos}' then '{FeeReasons.Pos}'
                                 when so.channel = '{OrderSources.Spreadsheet}' then '{FeeReasons.File}'
                                 when so.channel not in ({Online}) then '{FeeReasons.ByHand}'
-                                when so.delivered_at < (a.starts_on::timestamp at time zone org.timezone) then '{FeeReasons.BeforeStart}' end as reason
+                                when so.delivered_at < (a.starts_on::timestamp at time zone org.timezone) then '{FeeReasons.BeforeStart}'
+                                when {IsOffSql("so.organization_id", "so.delivered_at", "org.timezone")} and not exists (
+                                    select 1 from public.platform_fee_month_orders had
+                                    where had.sales_order_id = so.id and had.organization_id = so.organization_id) then '{FeeReasons.Stopped}' end as reason
                     from public.sales_orders so
                     join public.organizations org on org.id = so.organization_id
                     left join public.platform_fee_accounts a on a.organization_id = so.organization_id
@@ -413,7 +456,7 @@ internal static class PlatformFees
 
     /// <summary>Something has to be written down before the brand's page is right: the day it starts, or a month that's over.</summary>
     private static bool IsDue(FeeBrand brand) =>
-        brand.AgreedAt is not null && (brand.StartsOn is not { } starts || NextToClose(brand, starts) < brand.Month);
+        brand.AgreedAt is not null && (brand.NeedsBill || brand.StartsOn is not { } starts || NextToClose(brand, starts) < brand.Month);
 
     private static DateOnly NextToClose(FeeBrand brand, DateOnly starts) => brand.LastClosed?.AddMonths(1) ?? FeeMath.FirstOf(starts);
 
@@ -430,17 +473,16 @@ internal static class PlatformFees
             brand = brand with { StartsOn = await StartAsync(connection, transaction, brand.OrganizationId, cancellationToken) };
         }
 
-        if (brand.StartsOn is not { } starts)
+        if (brand.StartsOn is { } starts)
         {
-            return brand;
+            for (var month = NextToClose(brand, starts); month < brand.Month; month = month.AddMonths(1))
+            {
+                brand = await CloseMonthAsync(connection, transaction, brand, month, starts, cancellationToken);
+            }
         }
 
-        for (var month = NextToClose(brand, starts); month < brand.Month; month = month.AddMonths(1))
-        {
-            brand = await CloseMonthAsync(connection, transaction, brand, month, starts, cancellationToken);
-        }
-
-        return brand;
+        await PlatformBills.MakeDueAsync(connection, transaction, brand, cancellationToken);
+        return brand with { NeedsBill = false };
     }
 
     /// <summary>The day of the first paid order since the owner agreed. What another shop sold doesn't start it.</summary>
@@ -463,7 +505,9 @@ internal static class PlatformFees
                         where so.organization_id = @org_id and so.status = 'delivered' and so.total_amount - so.reduced_amount > 0) paid
                   join public.sales_orders so on so.id = paid.sales_order_id and so.organization_id = @org_id
                   join public.platform_fee_accounts a on a.organization_id = @org_id
-                  where paid.at >= a.agreed_at and so.channel not in ('shopify', 'woocommerce', '{OrderSources.Spreadsheet}')) first
+                  join public.organizations o on o.id = @org_id
+                  where paid.at >= a.agreed_at and so.channel not in ('shopify', 'woocommerce', '{OrderSources.Spreadsheet}')
+                    and not {IsOffSql("a.organization_id", "paid.at", "o.timezone")}) first
             where a.organization_id = @org_id and o.id = @org_id and a.starts_on is null and first.at is not null
             returning a.starts_on
             """);
@@ -489,25 +533,28 @@ internal static class PlatformFees
                 : brand.Agreed!;
         }
 
-        int orders;
+        var from = starts > month ? starts : month;
+        int orders, daysOff;
         decimal sold, returned;
         await using (var keep = EndpointHelpers.Sql(connection, transaction, $"""
             {CountSql}, kept as (
                 insert into public.platform_fee_month_orders (organization_id, month, sales_order_id, channel, counted_at, sold_amount, returned_amount)
                 select c.org_id, @month, c.id, c.channel, c.counted_at, c.sold, c.returned from counted c
                 returning sold_amount, returned_amount)
-            select (select count(*) from counted c where c.is_new)::integer, coalesce(sum(k.sold_amount), 0), coalesce(sum(k.returned_amount), 0) from kept k
+            select (select count(*) from counted c where c.is_new)::integer, coalesce(sum(k.sold_amount), 0), coalesce(sum(k.returned_amount), 0),
+                   {DaysOffSql("@org_id", "@from", "(@month + interval '1 month')::date")}
+            from kept k
             """))
         {
-            keep.Parameters.AddTyped("month", NpgsqlDbType.Date, month);
+            keep.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, brand.OrganizationId).AddTyped("month", NpgsqlDbType.Date, month).AddTyped("from", NpgsqlDbType.Date, from);
             AddMonths(keep, [(brand.OrganizationId, month)]);
             await using var reader = await keep.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
-            (orders, sold, returned) = (reader.GetInt32(0), reader.GetDecimal(1), reader.GetDecimal(2));
+            (orders, sold, returned, daysOff) = (reader.GetInt32(0), reader.GetDecimal(1), reader.GetDecimal(2), reader.GetInt32(3));
         }
 
-        var from = starts > month ? starts : month;
-        var sum = FeeMath.Of(price, month, from, sold, returned, brand.Carried);
+        var sum = FeeMath.Of(price, month, from, sold, returned, brand.Carried, daysOff);
         await using var close = EndpointHelpers.Sql(connection, transaction, """
             insert into public.platform_fee_months (
                 organization_id, month, from_date, rate_percent, minimum_amount, maximum_amount, minimum_due, orders,
@@ -571,7 +618,11 @@ internal static class PlatformFees
                 Price(14),
                 Day(17),
                 Day(18),
-                reader.IsDBNull(19) ? 0m : reader.GetDecimal(19)));
+                reader.IsDBNull(19) ? 0m : reader.GetDecimal(19),
+                Day(20),
+                Day(21),
+                reader.GetInt32(22),
+                reader.GetBoolean(23)));
         }
 
         return brands;
@@ -597,11 +648,14 @@ internal static class FeeReasons
     public const string Pos = "pos";
     public const string Shop = "shop";
     public const string BeforeStart = "before_start";
+
+    /// <summary>We weren't charging the brand that day.</summary>
+    public const string Stopped = "stopped";
 }
 
 /// <param name="Channel">Where the customer bought.</param>
 /// <param name="Kind">sold, refund, taken_back, refund_undone or not_counted.</param>
 /// <param name="At">When it was delivered, refunded or changed.</param>
 /// <param name="Amount">What it adds to the month: items only, before GST. With a minus when it takes off. For one that doesn't count, the order's total.</param>
-/// <param name="Reason">Why it doesn't count: by_hand, file, pos, shop or before_start.</param>
+/// <param name="Reason">Why it doesn't count: by_hand, file, pos, shop, before_start or stopped.</param>
 public sealed record FeeOrder(Guid OrderId, string OrderNumber, string Channel, string Kind, DateTimeOffset At, decimal Amount, string? Reason);

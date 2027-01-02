@@ -5,12 +5,14 @@ using Npgsql;
 namespace MicroFarmManager.Api.Integrations;
 
 /// <summary>
-/// Works out what each brand pays once a month is over. The pages that show it do the same first, so they're right even when
-/// this server was asleep on the 1st.
+/// Works out what each brand pays once a month is over, makes its bill and emails its owner. The pages that show a bill make it
+/// first too, so they're right even when this server was asleep on the 1st.
 /// </summary>
 public sealed class PlatformFeeWorker(
     ILogger<PlatformFeeWorker> logger,
     NpgsqlDataSource dataSource,
+    IServiceScopeFactory scopes,
+    IConfiguration configuration,
     WorkerHeartbeats heartbeats) : BackgroundService
 {
     private const string Name = "Brand fees";
@@ -29,6 +31,17 @@ public sealed class PlatformFeeWorker(
                     allRight = false;
                     logger.LogError(exception, "Working out a month for {Organization} failed.", id);
                 }, stoppingToken).ConfigureAwait(false);
+                await using (var scope = scopes.CreateAsyncScope())
+                {
+                    await PlatformBills.EmailDueAsync(
+                        dataSource, scope.ServiceProvider.GetRequiredService<IEmailSender>(), SupabaseInviteEmailSender.WebUrl(configuration),
+                        (id, exception) =>
+                        {
+                            allRight = false;
+                            logger.LogError(exception, "Emailing a brand about bill {Bill} failed.", id);
+                        }, stoppingToken).ConfigureAwait(false);
+                }
+
                 if (allRight)
                 {
                     heartbeats.Succeeded(Name);
