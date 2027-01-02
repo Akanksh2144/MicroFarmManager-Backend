@@ -1633,6 +1633,9 @@ public sealed record OrderLineResponse(
     string? Notes,
     bool PriceIncludesTax = false)
 {
+    /// <summary>A free gift from the order's coupon or offer. It never counts towards what they had to spend.</summary>
+    public bool IsGift { get; init; }
+
     /// <summary>The brand counts this size. An uncounted one never holds up an order.</summary>
     public bool CountsStock { get; init; }
 
@@ -1663,6 +1666,7 @@ public sealed record OrderLineResponse(
         record.Notes,
         record.PriceIncludesTax)
     {
+        IsGift = record.IsGift,
         RefundedQuantity = record.RefundedQuantity,
     };
 }

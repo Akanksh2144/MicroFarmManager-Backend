@@ -355,7 +355,7 @@ public static partial class AppCheckoutEndpoints
         var lines = new List<AppOrderLine>();
         await using var cmd = new NpgsqlCommand("""
             select l.product_id, l.product_name, l.product_sku, l.quantity_ordered, l.unit_price,
-                   l.line_total, img.public_url
+                   l.line_total, img.public_url, l.is_gift
             from public.sales_order_lines l
             left join lateral (
                 select img.public_url
@@ -383,7 +383,8 @@ public static partial class AppCheckoutEndpoints
                 reader.GetInt32(3),
                 reader.GetDecimal(4),
                 reader.GetDecimal(5),
-                reader.IsDBNull(6) ? null : reader.GetString(6)));
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.GetBoolean(7)));
         }
 
         return lines;
@@ -520,6 +521,7 @@ public sealed record AppOrderItemPreview(
     int Quantity,
     string? ImageUrl);
 
+/// <param name="IsGift">It was free with the order, so ordering the same again leaves it out.</param>
 public sealed record AppOrderLine(
     Guid? ProductId,
     string Name,
@@ -527,7 +529,8 @@ public sealed record AppOrderLine(
     int Quantity,
     decimal UnitPrice,
     decimal LineTotal,
-    string? ImageUrl);
+    string? ImageUrl,
+    bool IsGift = false);
 
 public sealed record AppOrderAddress(
     string Line1,

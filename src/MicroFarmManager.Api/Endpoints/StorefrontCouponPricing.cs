@@ -8,7 +8,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// Finds the one discount a basket gets: a farm's <c>storefront_coupons</c> code, or the best of the ones that
 /// start by themselves, whatever kind they are. It comes off the product lines it works on; the delivery fee is never discounted.
 /// </summary>
-internal static class StorefrontCouponPricing
+internal static partial class StorefrontCouponPricing
 {
     /// <param name="Code">Null on an offer that starts by itself.</param>
     /// <param name="Title">What it says without a code.</param>
@@ -27,7 +27,13 @@ internal static class StorefrontCouponPricing
 
     /// <param name="Code">What they typed, or null for an offer that started by itself.</param>
     /// <param name="Offer">What such an offer says. Exactly one of the two is filled.</param>
-    internal sealed record AppliedCoupon(Guid CouponId, string? Code, string? Offer, decimal DiscountAmount, CouponRule Rule);
+    /// <param name="DiscountAmount">What comes off. For a free gift, what it would cost.</param>
+    internal sealed record AppliedCoupon(
+        Guid CouponId, string? Code, string? Offer, decimal DiscountAmount, CouponRule Rule, GiftPick? Gift = null)
+    {
+        /// <summary>What it counts as when the bigger one is picked.</summary>
+        public decimal Worth => Gift?.Worth ?? DiscountAmount;
+    }
 
     /// <summary>An offer this basket could still reach, by adding items or by spending more. Never both.</summary>
     internal sealed record NextOffer(Guid Id, string Title, int BuyMore, int GetMore, decimal SpendMore)
@@ -38,23 +44,28 @@ internal static class StorefrontCouponPricing
     }
 
     /// <param name="CodeNotUsed">Why a good code was left out: <see cref="BetterOffer"/>, or null.</param>
-    internal sealed record Found(IResult? Error, AppliedCoupon? Applied, string? CodeNotUsed = null, NextOffer? Next = null);
+    /// <param name="GiftNotUsed">Why a free gift was left out: <see cref="BetterCode"/>, or null.</param>
+    internal sealed record Found(
+        IResult? Error, AppliedCoupon? Applied, string? CodeNotUsed = null, NextOffer? Next = null, string? GiftNotUsed = null);
 
     internal const string BetterOffer = "better_offer";
 
     /// <summary>What <see cref="ReadRule"/> reads: what coupon <paramref name="coupon"/> takes off, and every size it's about.</summary>
     internal static string RuleSql(string coupon) => $"""
-        {coupon}.percent, {coupon}.amount, {coupon}.max_discount, {coupon}.applies_to, {SizesSql(coupon, "storefront_coupon_products")},
-        {coupon}.buy_quantity, {coupon}.get_quantity, {coupon}.max_sets,
-        case when {coupon}.get_from = 'other' then {SizesSql(coupon, "storefront_coupon_get_products")} end,
-        {coupon}.set_takes
-        """;
-
-    private static string SizesSql(string coupon, string table) => $"""
+        {coupon}.percent, {coupon}.amount, {coupon}.max_discount, {coupon}.applies_to,
         array(select size.id
-              from public.{table} chosen
+              from public.storefront_coupon_products chosen
               join public.products size on size.group_id = chosen.group_id and size.organization_id = chosen.organization_id
-              where chosen.coupon_id = {coupon}.id and chosen.organization_id = {coupon}.organization_id)
+              where chosen.coupon_id = {coupon}.id and chosen.organization_id = {coupon}.organization_id),
+        {coupon}.buy_quantity, {coupon}.get_quantity, {coupon}.max_sets,
+        case when {coupon}.get_from in ('other', 'gift') then array(
+              select size.id
+              from public.storefront_coupon_get_products given
+              join public.products size on size.organization_id = given.organization_id
+                  and case when given.product_id is null then size.group_id = given.group_id else size.id = given.product_id end
+              where given.coupon_id = {coupon}.id and given.organization_id = {coupon}.organization_id
+              order by given.position, size.size_order, size.id) end,
+        {coupon}.set_takes, {coupon}.get_from = 'gift'
         """;
 
     internal static CouponRule ReadRule(NpgsqlDataReader reader, int at)
@@ -62,6 +73,11 @@ internal static class StorefrontCouponPricing
         int? percent = reader.IsDBNull(at) ? null : reader.GetInt16(at);
         decimal? amount = reader.IsDBNull(at + 1) ? null : reader.GetDecimal(at + 1);
         var reach = new CouponReach(reader.GetString(at + 3), reader.GetFieldValue<Guid[]>(at + 4));
+        if (!reader.IsDBNull(at + 10) && reader.GetBoolean(at + 10))
+        {
+            return new CouponRule(null, null, null, reach, new FreeGift(reader.GetFieldValue<Guid[]>(at + 8)));
+        }
+
         if (reader.IsDBNull(at + 5))
         {
             return new CouponRule(percent, amount, reader.IsDBNull(at + 2) ? null : reader.GetDecimal(at + 2), reach, null);
@@ -124,7 +140,9 @@ internal static class StorefrontCouponPricing
             var coupon = NormalizeCode(request.Code) is { } code
                 ? await LoadAsync(conn, organizationId, request, code, check.HasRedemptions, cancellationToken)
                 : null;
-            (var reason, typed) = coupon is null ? ("not_found", null) : await check.RunAsync(coupon, cancellationToken);
+            (var reason, typed) = coupon is null
+                ? ("not_found", null)
+                : await check.RunAsync(coupon, await check.GiftAsync(coupon, cancellationToken), cancellationToken);
             if (reason is not null)
             {
                 return new Found(EndpointHelpers.Invalid("couponCode", reason), null);
@@ -135,11 +153,17 @@ internal static class StorefrontCouponPricing
         NextOffer? next = null;
         foreach (var offer in await LoadOffersAsync(conn, organizationId, request, cancellationToken))
         {
+            if (request.NoGift && offer.Rule.Gift is not null)
+            {
+                continue;
+            }
+
             // Most baskets have nothing to do with most offers, and those need no more looking up.
-            var worth = offer.Rule.Worth(items);
+            var gift = await check.GiftAsync(offer, cancellationToken);
+            var worth = gift?.Worth ?? offer.Rule.Worth(items);
             if (worth > 0m && check.SpendMore(offer) == 0m)
             {
-                if (worth > (best?.DiscountAmount ?? 0m) && (await check.RunAsync(offer, cancellationToken)).Applied is { } applied)
+                if (worth > (best?.Worth ?? 0m) && (await check.RunAsync(offer, gift, cancellationToken)).Applied is { } applied)
                 {
                     best = applied;
                 }
@@ -158,8 +182,8 @@ internal static class StorefrontCouponPricing
             return new Found(null, null, Next: next);
         }
 
-        return best is null || typed?.DiscountAmount >= best.DiscountAmount
-            ? new Found(null, typed)
+        return best is null || typed?.Worth >= best.Worth
+            ? new Found(null, typed, GiftNotUsed: typed?.Gift is null && best?.Gift is not null ? BetterCode : null)
             : new Found(null, best, typed is null ? null : BetterOffer);
     }
 
@@ -198,7 +222,15 @@ internal static class StorefrontCouponPricing
                 : null;
         }
 
-        public async Task<(string? Reason, AppliedCoupon? Applied)> RunAsync(CouponRow coupon, CancellationToken cancellationToken)
+        /// <summary>The gift a coupon puts in this basket. Null for every other kind, when none is left, and for prepaid plans.</summary>
+        public async Task<GiftPick?> GiftAsync(CouponRow coupon, CancellationToken cancellationToken) =>
+            coupon.Rule.Gift is { } gift && items.Any(coupon.Rule.WorksOn)
+                ? await PickGiftAsync(conn, organizationId, request, gift, items, cancellationToken)
+                : null;
+
+        /// <param name="gift">From <see cref="GiftAsync"/>.</param>
+        public async Task<(string? Reason, AppliedCoupon? Applied)> RunAsync(
+            CouponRow coupon, GiftPick? gift, CancellationToken cancellationToken)
         {
             if (coupon.EndsOn is { } ends && ends < request.Today)
             {
@@ -225,13 +257,19 @@ internal static class StorefrontCouponPricing
                 return ("min_amount", null);
             }
 
-            var discount = coupon.Rule.Worth(items);
+            var discount = coupon.Rule.Worth(gift is null ? items : [.. items, gift.Given.Item]);
             if (discount > 0m)
             {
-                return (null, new AppliedCoupon(coupon.Id, coupon.Code, coupon.Code is null ? coupon.Title : null, discount, coupon.Rule));
+                return (null, new AppliedCoupon(coupon.Id, coupon.Code, coupon.Code is null ? coupon.Title : null, discount, coupon.Rule, gift));
             }
 
-            return (coupon.Rule.Counted switch { null => "not_found", PriceSet set when set.IsFull(items, coupon.Rule.Reach) => NoSaving, _ => Quantity }, null);
+            return (coupon.Rule.Counted switch
+            {
+                null => "not_found",
+                FreeGift => GiftSoldOut,
+                PriceSet set when set.IsFull(items, coupon.Rule.Reach) => NoSaving,
+                _ => Quantity,
+            }, null);
         }
 
         /// <summary>Why this shopper can't have it, whatever is in the basket. Null when they can.</summary>

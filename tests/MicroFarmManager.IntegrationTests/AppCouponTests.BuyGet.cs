@@ -292,7 +292,7 @@ public sealed partial class AppCouponTests
         await RefusedAsync("BuyGet.GetProductIds", Offer(1, 1, buys: pickle, gives: pickle));
         await RefusedAsync("BuyGet", new { kind = "buy_get", publishShiso = true });
         await RefusedAsync("BuyGet", new { kind = "buy_get", percent = 10, buyGet = new { buyQuantity = 1, getQuantity = 1, percent = 100, getFrom = "same" }, publishShiso = true });
-        await RefusedAsync("Kind", new { kind = "gift", code = "X", percent = 10, publishShiso = true });
+        await RefusedAsync("Kind", new { kind = "shipping", code = "X", percent = 10, publishShiso = true });
         // A page from before offers existed doesn't say the kind, and has no way to start one by itself.
         await RefusedAsync("Code", new { percent = 10, publishShiso = true });
         await RefusedAsync("Code", Offer(1, 1, code: "TWO WORDS"));
