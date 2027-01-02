@@ -15,7 +15,7 @@ Base API: `https://api.microfarmmanager.com` (local: farm env `API_URL`).
 
 The same farm code applies to **either** checkout path. Discount is on the merchandise amount (produce lines or prepaid card `price_total`). Delivery fee is never discounted. A code for chosen products takes money off those only.
 
-There are three kinds of discount: a percentage, an amount, and buy X, get Y. The first two always need a code. A buy X, get Y usually starts by itself and has no code, but it can have one.
+There are four kinds of discount: a percentage, an amount, buy X, get Y, and a set at one price (any 3 for ₹500). Each can have a code, or have none and start by itself.
 
 ---
 
@@ -35,9 +35,11 @@ Auth: farm JWT with `farm_id`. Writes return **204 No Content**, not the created
 ### Write body (`StorefrontCouponWrite`)
 
 - `code` — alphanumeric, max 20 (case-insensitive). Two coupons can share a code only when their days don't overlap, or when the other has no uses left. Otherwise `409`
-- `kind` — `percent`, `amount` or `buy_get`. Always send it. A page from before offers existed leaves it out, and then it can only save plain codes: changing an offer without it is `409`
-- For `percent` and `amount`: exactly one of `percent` (1–100) or `amount` (> 0), and a `code`
-- For `buy_get`: `buyGet`, and no `percent`, `amount` or `maxDiscount`. Leave `code` empty and it starts by itself
+- `kind` — `percent`, `amount`, `buy_get` or `set`. Always send it. A page from before offers existed leaves it out, and then it can only save a percentage or an amount with a code: changing anything else without it is `409`
+- Leave `code` empty and it starts by itself, whatever the kind
+- For `percent` and `amount`: exactly one of `percent` (1–100) or `amount` (> 0)
+- For `buy_get`: `buyGet`, and no `percent`, `amount` or `maxDiscount`
+- For `set`: `set`, and no `percent`, `amount` or `maxDiscount`
 - `publishShiso` / `publishBranded` — at least one true (branded needs active branded add-on)
 - Optional: `startsOn` (first day it works; null means from when it is saved), `endsOn` (last day; can't be before `startsOn`), `description` (≤80), `customerEligibility` (`all` \| `new` \| `existing`), `minAmount`, `paymentMethod` (`any` \| `online` \| `cod`), `maxDiscount` (percent coupons only), `maxUses`
 
@@ -77,13 +79,38 @@ How the money works, in `CouponReach` and `OrderPlacement.TakeOff`:
 | | 2 pickles | Nothing. `nextOffer` says 1 more to get |
 | Buy 1, get the next at 50% off | 2 pickles | ₹150 |
 
-- **One discount per order, the biggest one.** Every offer that starts by itself is tried on every basket. A code they typed must still work, and then the bigger of the two is used. A tie goes to the code
+- **One discount per order, the biggest one.** Every discount that starts by itself is tried on every basket, whatever its kind. A code they typed must still work, and then the bigger of the two is used. A tie goes to the code
 - What an offer gives never counts as bought. Prepaid plans and things that cost nothing never count at all
 - If what it gives is deleted, the offer stops. It never gives something else
 - The order keeps the offer's words in `storefront_coupon_redemptions.offer`, so editing the offer doesn't change old orders. Exactly one of `code` and `offer` is filled
 - An offer's limits are checked again while the order is saved. If someone else took the last use, the answer is `409 total_changed`
 
 The panel repeats these sums in `apps/web/src/components/orders/change-items-words.ts`, with the same cases as `BuyGetTests.ItTakesTheCheapestOff`. Change both together.
+
+### A set at one price
+
+`set` holds:
+
+- `quantity` — how many make a set, 2 to 999. Different products and sizes can be mixed
+- `price` — what the whole set costs, above 0. Not what comes off
+- `takes` — when prices differ, `costliest` makes the set from the costliest ones, so the customer saves more, and `cheapest` from the cheapest
+- `maxPerOrder` — how many sets one order can have. Null means no end
+
+`appliesTo` and `productIds` say what counts. The sums are in `PriceSet`, in `Orders/CouponRule.cs`:
+
+| Offer | Basket | They pay |
+| --- | --- | --- |
+| Any 3 for ₹500, costliest | ₹250, ₹200, ₹180 and ₹150 | ₹650 |
+| Any 3 for ₹500, cheapest | The same | ₹750 |
+| Any 3 for ₹500 | 2 at ₹200 | ₹400. `nextOffer` says 1 more |
+| | 3 at ₹150 | ₹450. A set never costs more than it would without |
+| | 7 at ₹200 | ₹1,200: two sets and one more, or ₹1,300 with `maxPerOrder` 1 |
+
+- Items too cheap to make a set worth it are passed by, so adding something small never takes the discount away
+- What a set takes off is shared across its items by price, to the paisa, so bills and returns add up
+- In the database it's `buy_quantity`, `amount`, `set_takes` and `max_sets` on `storefront_coupons`
+
+The panel repeats these too, with the same cases as `PriceSetTests.ASetCostsWhatItSays`.
 
 The panel's screen is the Discounts page (`/discounts`, `apps/web/src/components/discounts/`), which lists codes beside products on offer. Codes are made, edited and ended there. Adapt that page instead of adding another.
 
@@ -138,11 +165,11 @@ Send `method` (`online` \| `cod`) as soon as they have picked one. Until then, a
 }
 ```
 
-Same money fields as produce quote. Clear `couponCode` and quote again to remove.
+Same money fields as produce quote. Clear `couponCode` and quote again to remove. A percentage or an amount that starts by itself comes off a plan too, as its code would. A buy X, get Y and a set need products.
 
 ### Prepaid place
 
-`POST /api/v1/app/prepaid-checkout` — same card fields plus `clientRequestId` (and optional `method: online`). Send the **same** `couponCode`. Prepaid is always online; a coupon with `paymentMethod: cod` returns `payment_method`.
+`POST /api/v1/app/prepaid-checkout` — same card fields plus `clientRequestId` (and optional `method: online`). Send the **same** `couponCode`, and `expectedTotal` as on produce checkout. Prepaid is always online; a coupon with `paymentMethod: cod` returns `payment_method`.
 
 ### Response money fields
 
@@ -151,9 +178,9 @@ Same money fields as produce quote. Clear `couponCode` and quote again to remove
 | `subtotal` | Merchandise before tax **and before** the coupon (produce lines or card price) |
 | `discount` | Rupees off merchandise (`0` when none) |
 | `appliedCouponCode` | Applied code, or `null` |
-| `appliedOffer` | The offer that started by itself, in words: `Buy 2, get 1 free`. Or `null`. Never filled together with `appliedCouponCode` |
+| `appliedOffer` | The discount that started by itself, in words: `Buy 2, get 1 free`, `Any 3 for ₹500`, `10% off, up to ₹200` or `₹100 off`. Or `null`. Never filled together with `appliedCouponCode` |
 | `couponNotUsed` | `better_offer` when a good code was left out because an offer takes more off. Keep the code in its box and say so |
-| `nextOffer` | When nothing is off yet: `{ id, title, buyMore, getMore }`, for “Add 1 more to get it free”. The shopper adds the free item too |
+| `nextOffer` | When nothing is off yet, the nearest one: `{ id, title, buyMore, getMore, spendMore }`. Either items are missing, for “Add 1 more”, or only the amount is, and then `spendMore` is above 0, for “Spend ₹119 more”. Never both. Items come first. The shopper adds the free item too |
 | `tax` | After coupon |
 | `deliveryFee` | Never discounted by a coupon |
 | `total` | Pay amount |
@@ -182,7 +209,8 @@ Read `errors.couponCode[0]`:
 | `not_found` | Promo code not found. Also sent for a code that hasn't started, so a launch stays secret |
 | `expired` | This promo has ended |
 | `products` | This promo doesn't work on anything in your basket |
-| `quantity` | Add more to use this promo. Only for a buy X, get Y with a code |
+| `quantity` | Add more to use this promo. Only for a buy X, get Y or a set with a code |
+| `no_saving` | These already cost less than this promo. Only for a set with a code |
 | `min_amount` | Order does not meet the minimum for this code |
 | `eligibility` | This promo is not for your account |
 | `payment_method` | This promo needs a different payment method |
@@ -190,7 +218,7 @@ Read `errors.couponCode[0]`:
 
 `GET /api/v1/app/{organizationId}/coupons` returns `appliesTo` and `productIds`. Those are the ids a basket line sends as `productId`, for every size of the chosen products.
 
-The same answer has `offers`: the ones that start by themselves, with `id`, `title`, the same limits, and `buyGet`. They are never in `coupons`, so an app that only knows codes doesn't show an empty one. Use `productIds` and `buyGet.getProductIds` to label products. Codes that give a buy X, get Y are in `coupons`, with `buyGet` filled.
+The same answer has `offers`: the ones that start by themselves, with `id`, `title` and the same fields as a code. They are never in `coupons`, so an app that only knows codes doesn't show an empty one. Use `productIds` and `buyGet.getProductIds` to label products. On both lists, `buyGet` is filled for a buy X, get Y and `set` for a set, and then `percent` and `amount` are null.
 
 Do **not** invent client-side discount math. Always re-quote after apply/remove.
 
@@ -207,7 +235,6 @@ Do **not** invent client-side discount math. Always re-quote after apply/remove.
 ### Out of scope for client agents
 
 - Gift cards, free-shipping coupon type, offer wallets, adding the free item for the shopper
-- Percentages and amounts that start by themselves
 - Treating Shiso demo `Promotion` models as the source of truth — use this API only
 
 ### OpenAPI

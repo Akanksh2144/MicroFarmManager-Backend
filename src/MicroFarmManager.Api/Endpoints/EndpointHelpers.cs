@@ -147,18 +147,23 @@ internal static class EndpointHelpers
         string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     /// <summary>An amount the way people write it: ₹1,250.00.</summary>
-    public static string MoneyText(decimal amount, string currency)
+    public static string MoneyText(decimal amount, string currency) =>
+        $"{(amount < 0m ? "-" : string.Empty)}{Symbol(currency)}{Math.Abs(amount).ToString("#,##0.00", CultureInfo.InvariantCulture)}";
+
+    /// <summary>A price inside a sentence, as the panel writes it: ₹500, ₹1,00,000 or ₹499.50.</summary>
+    public static string PriceText(decimal amount, string currency) =>
+        $"{Symbol(currency)}{amount.ToString(amount == decimal.Truncate(amount) ? "#,##0" : "#,##0.00", currency == "INR" ? Indian : NumberFormatInfo.InvariantInfo)}";
+
+    private static readonly NumberFormatInfo Indian = new() { NumberGroupSizes = [3, 2] };
+
+    private static string Symbol(string currency) => currency switch
     {
-        var symbol = currency switch
-        {
-            "INR" => "₹",
-            "USD" => "$",
-            "EUR" => "€",
-            "GBP" => "£",
-            _ => $"{currency} ",
-        };
-        return $"{(amount < 0m ? "-" : string.Empty)}{symbol}{Math.Abs(amount).ToString("#,##0.00", CultureInfo.InvariantCulture)}";
-    }
+        "INR" => "₹",
+        "USD" => "$",
+        "EUR" => "€",
+        "GBP" => "£",
+        _ => $"{currency} ",
+    };
 
     public static string? NullIfBlank(string? value) => TrimOrNull(value);
 
