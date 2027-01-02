@@ -21,6 +21,10 @@ public static partial class StorefrontPanelEndpoints
     private const int MaxCategories = 100;
 
     private const int MaxCategoryProducts = 2000;
+    private const int MaxCategoryWords = 300;
+
+    /// <summary>What can fill a category by itself: an offer today, or being added in the last 30 days.</summary>
+    private static readonly string[] CategoryRules = ["on_offer", "new"];
 
     private static readonly string[] Destinations = ["none", "product", "flash_sales", "category", "refer"];
 
@@ -279,7 +283,7 @@ public static partial class StorefrontPanelEndpoints
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var categories = new List<StorefrontCategoryDto>();
         await using (var command = new NpgsqlCommand("""
-            select id, name, sort_order, publish_shiso, publish_branded
+            select id, name, sort_order, publish_shiso, publish_branded, description, picture_url, picture_path, rule
             from public.storefront_categories
             where organization_id = @org_id
             order by sort_order
@@ -295,21 +299,23 @@ public static partial class StorefrontPanelEndpoints
                     reader.GetInt16(2),
                     reader.GetBoolean(3),
                     reader.GetBoolean(4),
-                    []));
+                    [],
+                    reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.IsDBNull(6) ? null : new StorefrontCategoryPicture(reader.GetString(6), reader.GetString(7)),
+                    reader.IsDBNull(8) ? null : reader.GetString(8)));
             }
         }
 
         var products = new Dictionary<Guid, List<StorefrontCategoryProductDto>>();
         await using (var command = new NpgsqlCommand("""
             select gc.category_id, g.id, g.name, gc.sort_order, first_size.id
-            from public.product_group_categories gc
-            join public.product_groups g on g.id = gc.group_id and g.organization_id = gc.organization_id
+            from private.category_products(@org_id) gc
+            join public.product_groups g on g.id = gc.group_id and g.organization_id = @org_id
             join lateral (
                 select p.id from public.products p
                 where p.group_id = g.id and p.organization_id = g.organization_id
                 order by p.is_active desc, p.size_order, p.id
                 limit 1) as first_size on true
-            where gc.organization_id = @org_id and g.removed_at is null
             order by gc.sort_order, g.id
             """, connection))
         {
@@ -354,12 +360,41 @@ public static partial class StorefrontPanelEndpoints
             return EndpointHelpers.Invalid(nameof(request.GroupIds), $"A category can hold {MaxCategoryProducts:N0} products at most.");
         }
 
+        var description = EndpointHelpers.TrimOrNull(request.Description);
+        if (description?.Length > MaxCategoryWords)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Description), $"Keep the description under {MaxCategoryWords} characters.");
+        }
+
+        if (request.Picture is { } picture
+            && (ProductEndpoints.ValidateImages([new ProductImageInput(picture.PublicUrl, picture.StoragePath, null)]) is not null
+                || !picture.StoragePath.StartsWith($"{orgId}/", StringComparison.OrdinalIgnoreCase)))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Picture), "Upload the picture again.");
+        }
+
+        if (request.Rule is not null && (id is not null || !CategoryRules.Contains(request.Rule)))
+        {
+            return EndpointHelpers.Invalid(nameof(request.Rule), "Choose what fills it when you add a category. It can't change later.");
+        }
+
         var callerId = OrganizationAuthorization.CallerId(user);
         return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
         {
             if (request.PublishBranded && !await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
             {
                 return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
+            }
+
+            if (productIds is { Length: > 0 }
+                && (request.Rule is not null || id is { } own && await FillsItselfAsync(connection, transaction, orgId, own, cancellationToken).ConfigureAwait(false)))
+            {
+                return EndpointHelpers.Invalid(nameof(request.GroupIds), "This category fills itself, so products can't be picked for it.");
+            }
+
+            if (request.Rule is not null && await HasRuleAsync(connection, transaction, orgId, request.Rule, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.Rule), "You already have a category like this.");
             }
 
             var groupIds = productIds is null
@@ -379,13 +414,17 @@ public static partial class StorefrontPanelEndpoints
                 if (sort is null) return EndpointHelpers.Invalid(nameof(request.Name), $"You can have {MaxCategories} categories at most.");
                 await using var insert = EndpointHelpers.Sql(connection, transaction, """
                     insert into public.storefront_categories
-                        (organization_id, name, sort_order, publish_shiso, publish_branded)
-                    values (@org_id, @name, @sort, @shiso, @branded)
+                        (organization_id, name, sort_order, publish_shiso, publish_branded, description, picture_url, picture_path, rule)
+                    values (@org_id, @name, @sort, @shiso, @branded, @description, @picture_url, @picture_path, @rule)
                     returning id
                     """);
                 insert.Parameters
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                     .AddTyped("name", NpgsqlDbType.Varchar, name)
+                    .AddTyped("description", NpgsqlDbType.Text, description)
+                    .AddTyped("picture_url", NpgsqlDbType.Text, request.Picture?.PublicUrl.Trim())
+                    .AddTyped("picture_path", NpgsqlDbType.Text, request.Picture?.StoragePath.Trim())
+                    .AddTyped("rule", NpgsqlDbType.Text, request.Rule)
                     .AddTyped("sort", NpgsqlDbType.Smallint, sort.Value)
                     .AddTyped("shiso", NpgsqlDbType.Boolean, request.PublishShiso)
                     .AddTyped("branded", NpgsqlDbType.Boolean, request.PublishBranded);
@@ -395,10 +434,18 @@ public static partial class StorefrontPanelEndpoints
             {
                 await using var update = EndpointHelpers.Sql(connection, transaction, """
                     update public.storefront_categories
-                    set name = @name, publish_shiso = @shiso, publish_branded = @branded, updated_at = now()
+                    set name = @name, publish_shiso = @shiso, publish_branded = @branded, updated_at = now(),
+                        description = case when @keeps_words then description else @description end,
+                        picture_url = case when @keeps_picture then picture_url else @picture_url end,
+                        picture_path = case when @keeps_picture then picture_path else @picture_path end
                     where id = @id and organization_id = @org_id
                     """);
                 update.Parameters
+                    .AddTyped("keeps_words", NpgsqlDbType.Boolean, request.Description is null)
+                    .AddTyped("description", NpgsqlDbType.Text, description)
+                    .AddTyped("keeps_picture", NpgsqlDbType.Boolean, request.Picture is null && !request.RemovePicture)
+                    .AddTyped("picture_url", NpgsqlDbType.Text, request.Picture?.PublicUrl.Trim())
+                    .AddTyped("picture_path", NpgsqlDbType.Text, request.Picture?.StoragePath.Trim())
                     .AddTyped("id", NpgsqlDbType.Uuid, id)
                     .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                     .AddTyped("name", NpgsqlDbType.Varchar, name)
@@ -435,6 +482,24 @@ public static partial class StorefrontPanelEndpoints
 
             return id is null ? Results.Ok(new StorefrontCategoryCreated(categoryId)) : Results.NoContent();
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<bool> FillsItselfAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid categoryId, CancellationToken cancellationToken)
+    {
+        await using var read = EndpointHelpers.Sql(connection, transaction,
+            "select rule is not null from public.storefront_categories where id = @id and organization_id = @org_id");
+        read.Parameters.AddTyped("id", NpgsqlDbType.Uuid, categoryId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return await read.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
+    }
+
+    private static async Task<bool> HasRuleAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, string rule, CancellationToken cancellationToken)
+    {
+        await using var read = EndpointHelpers.Sql(connection, transaction,
+            "select exists(select 1 from public.storefront_categories where organization_id = @org_id and rule = @rule)");
+        read.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId).AddTyped("rule", NpgsqlDbType.Text, rule);
+        return await read.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is true;
     }
 
     private static async Task<Guid[]> MembersAsync(
@@ -1426,17 +1491,27 @@ public sealed record StorefrontCategoryProductDto(Guid ProductId, string Name, i
 
 public sealed record StorefrontCategoryCreated(Guid Id);
 
+public sealed record StorefrontCategoryPicture(string PublicUrl, string StoragePath);
+
+/// <param name="Rule">Null when the brand picks the products. Otherwise on_offer or new, and they come and go by themselves.</param>
 public sealed record StorefrontCategoryDto(
     Guid Id,
     string Name,
     int SortOrder,
     bool PublishShiso,
     bool PublishBranded,
-    IReadOnlyList<StorefrontCategoryProductDto> Products);
+    IReadOnlyList<StorefrontCategoryProductDto> Products,
+    string? Description,
+    StorefrontCategoryPicture? Picture,
+    string? Rule);
 
 /// <summary>GroupIds are its products in order. Leaving both lists out keeps the ones it has.</summary>
+/// <param name="Description">Leaving it out keeps the one it has, and an empty one takes it away.</param>
+/// <param name="Picture">Leaving it out keeps the one it has, unless <paramref name="RemovePicture"/> is on.</param>
+/// <param name="Rule">Only when adding one: on_offer or new.</param>
 public sealed record StorefrontCategoryWrite(
-    string Name, bool PublishShiso, bool PublishBranded, Guid[]? ProductIds = null, Guid[]? GroupIds = null);
+    string Name, bool PublishShiso, bool PublishBranded, Guid[]? ProductIds = null, Guid[]? GroupIds = null,
+    string? Description = null, StorefrontCategoryPicture? Picture = null, bool RemovePicture = false, string? Rule = null);
 
 public sealed record StorefrontOrderWrite(Guid[]? Ids);
 

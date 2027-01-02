@@ -698,7 +698,7 @@ public static partial class ProductGroupEndpoints
                 insert into public.product_group_categories (category_id, organization_id, group_id, sort_order)
                 select c.id, @org_id, place.id, place.position
                 from unnest(@ids, @positions) as place(id, position)
-                join public.storefront_categories c on c.id = @category_id and c.organization_id = @org_id
+                join public.storefront_categories c on c.id = @category_id and c.organization_id = @org_id and c.rule is null
                 on conflict (category_id, group_id) do nothing
                 """);
             put.Parameters

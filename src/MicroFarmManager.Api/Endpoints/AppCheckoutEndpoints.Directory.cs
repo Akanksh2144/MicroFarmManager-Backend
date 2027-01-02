@@ -149,6 +149,10 @@ public static partial class AppCheckoutEndpoints
                     where pr.organization_id = o.id and pr.is_active and pr.publish_shiso),
                    array(select c.name::text from public.storefront_categories c
                          where c.organization_id = o.id and c.publish_shiso
+                           and (c.rule is null or exists (
+                               select 1 from private.category_products(o.id, c.id) cp
+                               join public.products pr on pr.group_id = cp.group_id and pr.organization_id = o.id
+                               where pr.is_active and pr.publish_shiso))
                          order by c.sort_order
                          limit @max_categories),
                    {BrandPauses.IsPausedSql("o.id")}

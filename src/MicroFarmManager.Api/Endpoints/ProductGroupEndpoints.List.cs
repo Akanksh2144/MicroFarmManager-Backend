@@ -120,9 +120,8 @@ public static partial class ProductGroupEndpoints
             and (@status::text is null or g.status = @status)
             and (@sold_in::text is null
                  or case @sold_in when 'shiso' then g.publish_shiso else g.publish_branded end)
-            and (@category_id::uuid is null or exists (
-                 select 1 from public.product_group_categories c
-                 where c.group_id = g.id and c.organization_id = g.organization_id and c.category_id = @category_id))
+            and (@category_id::uuid is null
+                 or g.id in (select c.group_id from private.category_products(@org_id, @category_id) c))
             and (not @needs_photo or g.loose_unit is null and not exists (
                  select 1 from public.product_group_images i
                  where i.group_id = g.id and i.organization_id = g.organization_id))
