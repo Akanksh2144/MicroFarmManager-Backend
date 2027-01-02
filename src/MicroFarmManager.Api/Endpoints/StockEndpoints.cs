@@ -851,9 +851,10 @@ public static partial class StockEndpoints
         }
 
         var orgId = tenant.FarmId.Value;
-        var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        var callerId = OrganizationAuthorization.CallerId(user);
+        var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
             await ProductGroupWriter.SetBarcodeAsync(
-                connection, transaction, orgId, productId, barcode, EndpointHelpers.TrimOrNull(request.Replaces), cancellationToken)
+                connection, transaction, orgId, productId, barcode, EndpointHelpers.TrimOrNull(request.Replaces), callerId, cancellationToken)
             ?? Results.Ok(new StockBarcodeResponse(barcode)), cancellationToken);
         if (EndpointHelpers.IsSuccess(result))
         {

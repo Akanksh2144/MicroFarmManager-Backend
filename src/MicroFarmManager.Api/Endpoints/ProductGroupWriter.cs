@@ -338,7 +338,7 @@ internal static class ProductGroupWriter
     /// barcode they didn't know about is never lost.
     /// </summary>
     public static async Task<IResult?> SetBarcodeAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid sizeId, string barcode, string? replaces,
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid sizeId, string barcode, string? replaces, Guid? actorId,
         CancellationToken cancellationToken)
     {
         Guid groupId;
@@ -405,6 +405,7 @@ internal static class ProductGroupWriter
             }
         }
 
+        var before = await ProductHistory.ReadAsync(connection, transaction, orgId, [groupId], cancellationToken);
         await using var save = EndpointHelpers.Sql(connection, transaction,
             "update public.products set barcode = @barcode where id = @id and organization_id = @org_id");
         save.Parameters
@@ -412,6 +413,7 @@ internal static class ProductGroupWriter
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
             .AddTyped("barcode", NpgsqlDbType.Text, barcode);
         await save.ExecuteNonQueryAsync(cancellationToken);
+        await ProductHistory.AddAsync(connection, transaction, orgId, [groupId], before, ProductChangeSources.Scan, actorId, cancellationToken);
         return null;
     }
 

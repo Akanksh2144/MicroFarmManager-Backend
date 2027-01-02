@@ -354,7 +354,8 @@ public static partial class StorefrontPanelEndpoints
             return EndpointHelpers.Invalid(nameof(request.GroupIds), $"A category can hold {MaxCategoryProducts:N0} products at most.");
         }
 
-        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        var callerId = OrganizationAuthorization.CallerId(user);
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
         {
             if (request.PublishBranded && !await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
             {
@@ -370,8 +371,10 @@ public static partial class StorefrontPanelEndpoints
             }
 
             Guid categoryId;
+            var (moved, before) = (groupIds ?? [], ProductHistory.Nothing);
             if (id is null)
             {
+                before = await ProductHistory.ReadAsync(connection, transaction, orgId, moved, cancellationToken).ConfigureAwait(false);
                 var sort = await NextSortAsync(connection, transaction, "storefront_categories", orgId, MaxCategories, cancellationToken).ConfigureAwait(false);
                 if (sort is null) return EndpointHelpers.Invalid(nameof(request.Name), $"You can have {MaxCategories} categories at most.");
                 await using var insert = EndpointHelpers.Sql(connection, transaction, """
@@ -409,6 +412,10 @@ public static partial class StorefrontPanelEndpoints
                 categoryId = id.Value;
                 if (groupIds is not null)
                 {
+                    // Only the ones that come in or go out. A new name isn't a change to its products.
+                    var members = await MembersAsync(connection, transaction, orgId, categoryId, cancellationToken).ConfigureAwait(false);
+                    moved = [.. members.Except(groupIds), .. groupIds.Except(members)];
+                    before = await ProductHistory.ReadAsync(connection, transaction, orgId, moved, cancellationToken).ConfigureAwait(false);
                     await using var clear = EndpointHelpers.Sql(connection, transaction, """
                         delete from public.product_group_categories
                         where category_id = @id and organization_id = @org_id
@@ -423,8 +430,22 @@ public static partial class StorefrontPanelEndpoints
                 await ProductGroupWriter.AddToCategoryAsync(connection, transaction, orgId, groupIds, categoryId, cancellationToken).ConfigureAwait(false);
             }
 
+            await ProductHistory.AddAsync(connection, transaction, orgId, moved, before, ProductChangeSources.Several, callerId, cancellationToken)
+                .ConfigureAwait(false);
+
             return id is null ? Results.Ok(new StorefrontCategoryCreated(categoryId)) : Results.NoContent();
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<Guid[]> MembersAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid categoryId, CancellationToken cancellationToken)
+    {
+        await using var read = EndpointHelpers.Sql(connection, transaction, """
+            select coalesce(array_agg(group_id), '{}') from public.product_group_categories
+            where category_id = @id and organization_id = @org_id
+            """);
+        read.Parameters.AddTyped("id", NpgsqlDbType.Uuid, categoryId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return (Guid[])(await read.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
     }
 
     /// <summary>
@@ -479,6 +500,8 @@ public static partial class StorefrontPanelEndpoints
                 }
             }
 
+            var members = await MembersAsync(connection, transaction, orgId, id, cancellationToken).ConfigureAwait(false);
+            var before = await ProductHistory.ReadAsync(connection, transaction, orgId, members, cancellationToken).ConfigureAwait(false);
             await using var delete = EndpointHelpers.Sql(connection, transaction, """
                 delete from public.storefront_categories where id = @id and organization_id = @org_id
                 """);
@@ -487,6 +510,10 @@ public static partial class StorefrontPanelEndpoints
             {
                 return EndpointHelpers.NotFound("Category not found.");
             }
+
+            await ProductHistory.AddAsync(
+                connection, transaction, orgId, members, before, ProductChangeSources.Several, OrganizationAuthorization.CallerId(user), cancellationToken)
+                .ConfigureAwait(false);
 
             return Results.NoContent();
         }, cancellationToken).ConfigureAwait(false);
