@@ -323,9 +323,13 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
         await ChooseAsync(store, order, "leave");
         Assert.Equal("made, 100, cancelled 200 Price lowered", await BillAsync());
 
-        // Cancelled there after it was sent, it has its bill until someone decides.
+        // Cancelled there after it was sent, it has its bill until someone decides. Shopify's times are whole seconds, so
+        // the order came in a minute ago, and the refund is clearly newer.
         order = store.Shopify.Place(paid: true, (Honey, 2))!;
         await RoundAsync(store);
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.integration_order_imports set received_at = received_at - interval '1 minute', imported_at = imported_at - interval '1 minute' where organization_id = @id",
+            ("id", store.Brand.OrganizationId));
         await MoveAsync(store, order, "packed");
         await MoveAsync(store, order, "out_for_delivery");
         await RoundAsync(store);
@@ -333,7 +337,7 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
         await RoundAsync(store);
         Assert.Equal("made, 200", await BillAsync());
         await ChooseAsync(store, order, "leave");
-        Assert.Equal("made, 200, note 200 Order cancelled", await BillAsync());
+        Assert.Equal("made, 200, note 200 Items refunded", await BillAsync());
 
         // Cancelled there before it was sent, its bill goes too.
         order = store.Shopify.Place(paid: true, (Honey, 2))!;
