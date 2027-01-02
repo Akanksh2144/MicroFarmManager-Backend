@@ -118,7 +118,8 @@ public sealed class TenantResolutionMiddleware
 
     /// <summary>Our own team's pages. They're about every brand, and <see cref="PlatformTeam"/> decides who gets in.</summary>
     public static bool IsPlatformTeamRequest(HttpRequest request) =>
-        request.Path.StartsWithSegments("/api/v1/admin/brands", StringComparison.OrdinalIgnoreCase);
+        request.Path.StartsWithSegments("/api/v1/admin/brands", StringComparison.OrdinalIgnoreCase)
+        || request.Path.StartsWithSegments("/api/v1/admin/our-details", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsOrganizationOnboardingRequest(HttpRequest request) =>
         (HttpMethods.IsPost(request.Method)

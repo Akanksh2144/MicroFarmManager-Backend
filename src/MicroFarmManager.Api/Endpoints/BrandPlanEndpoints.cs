@@ -178,10 +178,13 @@ public static class BrandPlanEndpoints
 
         var sales = (await PlatformFees.SalesAsync(conn, tx, [brand], cancellationToken)).GetValueOrDefault(orgId, FeeSales.None);
         var months = await PlatformFees.MonthsAsync(conn, tx, orgId, cancellationToken);
+        var bills = await PlatformBills.OfAsync(conn, tx, orgId, cancellationToken);
         return Results.Ok(new BrandPlanResponse(
             brand.Price, brand.AgreedAt, brand.AgreedName, brand.StartsOn, NextOf(brand),
             brand.HasStarted ? SoFarOf(brand, sales) : null,
-            [.. months.Select(PastOf)]));
+            [.. months.Select(PastOf)],
+            [.. bills.Select(b => BrandBillEndpoints.RowOf(b, brand.Today))],
+            brand.StopsOn?.AddDays(-1), brand.ResumesOn));
     }
 
     internal static BrandPlanNextPrice? NextOf(FeeBrand brand) =>
@@ -193,12 +196,14 @@ public static class BrandPlanEndpoints
         return new(
             Written(brand.Month), brand.StartsOn is { } starts && starts > brand.Month ? starts : brand.Month, brand.Month.AddMonths(1),
             sales.Orders, sum.Sold, sum.Returned, sum.CarriedIn, sum.Sales, brand.Price.RatePercent, sum.PercentAmount, sum.MinimumDue,
-            brand.Price.MaximumAmount, sum.Amount);
+            brand.Price.MaximumAmount, sum.Amount,
+            FeeMath.DaysThatCount(brand.Month, brand.StartsOn > brand.Month ? brand.StartsOn.Value : brand.Month, brand.DaysOff));
     }
 
     internal static BrandPlanMonth PastOf(FeeMonth month) => new(
         Written(month.Month), month.From, month.Month.AddMonths(1), month.Orders, month.Sum.Sold, month.Sum.Returned, month.Sum.CarriedIn,
-        month.Sum.Sales, month.Price.RatePercent, month.Sum.PercentAmount, month.Sum.MinimumDue, month.Price.MaximumAmount, month.Sum.Amount);
+        month.Sum.Sales, month.Price.RatePercent, month.Sum.PercentAmount, month.Sum.MinimumDue, month.Price.MaximumAmount, month.Sum.Amount,
+        FeeMath.DaysThatCount(month.Month, month.From, month.DaysOff));
 
     internal static string Written(DateOnly month) => month.ToString("yyyy-MM", CultureInfo.InvariantCulture);
 
@@ -221,6 +226,9 @@ public sealed record AgreeToPlanRequest
 /// <param name="NextPrice">A price that starts in a later month.</param>
 /// <param name="ThisMonth">Null until it starts.</param>
 /// <param name="Months">The months that are over, newest first.</param>
+/// <param name="Bills">Our bills, newest first. A month that came to nothing has none.</param>
+/// <param name="LastDay">The last day that counts, when our team stopped charging the brand.</param>
+/// <param name="ResumesOn">The first day that counts again after that.</param>
 public sealed record BrandPlanResponse(
     FeePrice Price,
     DateTimeOffset? AgreedAt,
@@ -228,7 +236,10 @@ public sealed record BrandPlanResponse(
     DateOnly? StartsOn,
     BrandPlanNextPrice? NextPrice,
     BrandPlanMonth? ThisMonth,
-    IReadOnlyList<BrandPlanMonth> Months);
+    IReadOnlyList<BrandPlanMonth> Months,
+    IReadOnlyList<BrandBillRow> Bills,
+    DateOnly? LastDay,
+    DateOnly? ResumesOn);
 
 public sealed record BrandPlanNextPrice(DateOnly StartsOn, decimal RatePercent, decimal MinimumAmount, decimal MaximumAmount);
 
@@ -243,6 +254,7 @@ public sealed record BrandPlanNextPrice(DateOnly StartsOn, decimal RatePercent, 
 /// <param name="PercentAmount">The part of them that's ours, before the minimum and maximum.</param>
 /// <param name="MinimumAmount">The minimum for the days that count.</param>
 /// <param name="Amount">What it comes to, before GST.</param>
+/// <param name="Days">How many of its days count.</param>
 public sealed record BrandPlanMonth(
     string Month,
     DateOnly From,
@@ -256,7 +268,8 @@ public sealed record BrandPlanMonth(
     decimal PercentAmount,
     decimal MinimumAmount,
     decimal MaximumAmount,
-    decimal Amount);
+    decimal Amount,
+    int Days);
 
 /// <param name="Sales">What the counted rows add up to, with what the month before left over.</param>
 /// <param name="Counted">How many rows count. A refund has one of its own.</param>

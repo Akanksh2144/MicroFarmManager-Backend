@@ -388,6 +388,9 @@ app.MapPosUpiQrEndpoints();
 app.MapBillEndpoints();
 app.MapBrandPlanEndpoints();
 app.MapPlatformBrandEndpoints();
+app.MapBrandBillEndpoints();
+app.MapPlatformBillEndpoints();
+app.MapPlatformDetailsEndpoints();
 
 app.Run();
 
