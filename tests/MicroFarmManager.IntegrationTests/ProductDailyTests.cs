@@ -359,4 +359,100 @@ public sealed class ProductDailyTests(ApiFactory factory)
             "select count(distinct unit_price) from public.products where organization_id = @id", brand.OrganizationId));
         Assert.Equal(2, (await HistoryAsync(brand.Client, products[0].Id())).Count(h => h.Text("source") == "several"));
     }
+
+    private static object Photo(JsonElement product, string name, int? optionPosition = null, string? optionValue = null) => new
+    {
+        productId = product.Id(),
+        publicUrl = $"https://cdn.example/{name}.jpg",
+        storagePath = $"photos/{name}.jpg",
+        optionPosition,
+        optionValue,
+    };
+
+    private static Task<JsonElement> PhotosAsync(HttpClient client, params object[] addPhotos) =>
+        client.PostExpectingAsync($"{Path}/changes", new { changes = new[] { new { addPhotos } } }, HttpStatusCode.OK);
+
+    private static Task<JsonElement> UndoAsync(HttpClient client, JsonElement done) =>
+        client.PostExpectingAsync($"{Path}/changes", new { changes = done.GetProperty("undo") }, HttpStatusCode.OK);
+
+    /// <summary>"a|500 g b" is a photo for 500 g, then one for the whole product.</summary>
+    private static Task<string> PhotosNowAsync(JsonElement product) => IntegrationDatabase.ScalarAsync<string>("""
+        select coalesce(string_agg(concat_ws('|', sort_order || ':' || replace(replace(storage_path, 'photos/', ''), '.jpg', ''), nullif(array_to_string(option_values, ','), '')), ' ' order by sort_order), '')
+        from public.product_group_images where group_id = @id
+        """, product.Id());
+
+    [IntegrationFact]
+    public async Task ManyPhotosGoAfterTheOnesThereAndUndoTakesOnlyThemOff()
+    {
+        var brand = await factory.CreateBrandAsync("daily-photos");
+        var honey = await AddAsync(brand, "Honey", Size("250 g", 299), Size("500 g", 549));
+        var ghee = await AddAsync(brand, "Ghee", Size("500 ml", 400));
+        await PhotosAsync(brand.Client, Photo(honey, "old"));
+        var opened = await brand.Client.GetExpectingOkAsync($"{Path}/{honey.Id()}");
+
+        object[] photos = [Photo(honey, "one", 1, "500 G"), Photo(ghee, "jar"), Photo(honey, "two"), Photo(honey, "gone", 1, "2 kg")];
+        var done = await PhotosAsync(brand.Client, photos);
+        Assert.Equal(4, done.GetProperty("photos").GetInt32());
+        Assert.Equal(2, done.GetProperty("changed").GetInt32());
+        // For a variant it has, as that variant is written. One it doesn't have makes it everyone's.
+        Assert.Equal("1:old 2:one|500 g 3:two 4:gone", await PhotosNowAsync(honey));
+        Assert.Equal("1:jar", await PhotosNowAsync(ghee));
+        Assert.NotEqual(opened.Text("version"), (await brand.Client.GetExpectingOkAsync($"{Path}/{honey.Id()}")).Text("version"));
+        var line = (await HistoryAsync(brand.Client, honey.Id()))[0];
+        Assert.Equal(4, line.GetProperty("changes").GetProperty("fields").GetProperty("photos")[1].GetArrayLength());
+
+        // Sent again after a lost answer: nothing twice, and it can still be undone.
+        var again = await PhotosAsync(brand.Client, photos);
+        Assert.Equal(0, again.GetProperty("photos").GetInt32());
+        Assert.Equal("1:old 2:one|500 g 3:two 4:gone", await PhotosNowAsync(honey));
+
+        await UndoAsync(brand.Client, again);
+        Assert.Equal("1:old", await PhotosNowAsync(honey));
+        Assert.Equal("", await PhotosNowAsync(ghee));
+        Assert.Equal("undo", (await HistoryAsync(brand.Client, honey.Id()))[0].Text("source"));
+        await UndoAsync(brand.Client, done);
+        Assert.Equal("1:old", await PhotosNowAsync(honey));
+    }
+
+    [IntegrationFact]
+    public async Task PhotosThatDontFitOrArentTheirsAreLeftOut()
+    {
+        var brand = await factory.CreateBrandAsync("daily-photos-full");
+        var other = await factory.CreateBrandAsync("daily-photos-other");
+        var honey = await AddAsync(brand, "Honey", Size("250 g", 299));
+        var theirs = await AddAsync(other, "Theirs", Size("250 g", 299));
+        await PhotosAsync(brand.Client, [.. Enumerable.Range(1, 18).Select(n => Photo(honey, $"p{n}"))]);
+        var done = await PhotosAsync(brand.Client, Photo(honey, "a"), Photo(honey, "b"), Photo(honey, "c"), Photo(theirs, "sneaky"));
+        Assert.Equal(2, done.GetProperty("photos").GetInt32());
+        Assert.Equal(
+            ["A product can have 20 photos, so 1 wasn't added.", "It was deleted."],
+            done.GetProperty("skipped").EnumerateArray().Select(s => s.Text("reason")));
+        Assert.EndsWith("20:b", await PhotosNowAsync(honey));
+        Assert.Equal("", await PhotosNowAsync(theirs));
+        // Another brand can't take them off either.
+        await UndoAsync(other.Client, done);
+        Assert.EndsWith("20:b", await PhotosNowAsync(honey));
+
+        // The last photo of something on Shiso stays.
+        var ghee = await AddAsync(brand, "Ghee", Size("500 ml", 400));
+        var one = await PhotosAsync(brand.Client, Photo(ghee, "jar"));
+        await brand.Client.PostExpectingAsync(
+            $"{Path}/changes", new { changes = new[] { new { ids = new[] { ghee.Id() }, publishShiso = true, status = "on_sale" } } }, HttpStatusCode.OK);
+        var kept = await UndoAsync(brand.Client, one);
+        Assert.Equal("It's on Shiso now, which needs a photo.", kept.GetProperty("skipped")[0].Text("reason"));
+        Assert.Equal("1:jar", await PhotosNowAsync(ghee));
+
+        foreach (var wrong in new object[]
+        {
+            new { addPhotos = Array.Empty<object>() },
+            new { addPhotos = new[] { Photo(honey, "x", 1) } },
+            new { addPhotos = new[] { Photo(honey, "x", 4, "250 g") } },
+            new { addPhotos = new[] { new { productId = honey.Id(), publicUrl = "javascript:1", storagePath = "x" } } },
+            new { addPhotos = new[] { Photo(honey, "x") }, soldOut = true },
+            new { removePhotos = Array.Empty<Guid>() },
+        })
+        {
+            await brand.Client.PostExpectingAsync($"{Path}/changes", new { changes = new[] { wrong } }, HttpStatusCode.BadRequest);
+        }
+    }
 }

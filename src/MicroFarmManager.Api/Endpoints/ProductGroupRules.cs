@@ -841,6 +841,12 @@ public sealed record ProductGroupChange
     /// <summary>Changes the price and MRP of these sizes. Sent on its own, without Ids, because it's about sizes.</summary>
     public IReadOnlyList<SizePrice>? Prices { get; init; }
 
+    /// <summary>Adds these photos after the ones each product has, in the order sent. Sent on its own, without Ids.</summary>
+    public IReadOnlyList<ProductPhoto>? AddPhotos { get; init; }
+
+    /// <summary>Takes these photos off again. Undo uses it.</summary>
+    public IReadOnlyList<Guid>? RemovePhotos { get; init; }
+
     /// <summary>Set on what undoes a change. It only puts back what was there, so a missing price doesn't stop it.</summary>
     public bool Undo { get; init; }
 }
@@ -860,6 +866,9 @@ public sealed record SizeOffer(
 /// </summary>
 public sealed record SizePrice(Guid Id, decimal? Price, decimal? Mrp = null, decimal? PriceSeen = null, decimal? MrpSeen = null);
 
+/// <summary>A stored photo and its product. With an option and its value, such as 500 g, it's only for those variants.</summary>
+public sealed record ProductPhoto(Guid ProductId, string PublicUrl, string StoragePath, short? OptionPosition = null, string? OptionValue = null);
+
 public sealed record CategoryPlaces(Guid CategoryId, IReadOnlyList<CategoryPlace>? Places);
 
 public sealed record CategoryPlace(Guid Id, int Position);
@@ -869,9 +878,9 @@ public sealed record ProductGroupChangesRequest(IReadOnlyList<ProductGroupChange
 /// <summary>What was left alone, and why. For prices it's one size. For offers it's one size, or the whole product when none of its sizes could change.</summary>
 public sealed record ProductGroupSkipped(Guid Id, string Name, string Reason);
 
-/// <summary>Changed counts products, and Offers and Prices count the sizes asked for that changed. Send Undo back as Changes to put everything as it was.</summary>
+/// <summary>Changed counts products, Offers and Prices the sizes asked for that changed, and Photos the ones added. Send Undo back as Changes to put everything as it was.</summary>
 public sealed record ProductGroupChangesResponse(
-    int Changed, IReadOnlyList<ProductGroupSkipped> Skipped, IReadOnlyList<ProductGroupChange> Undo, int Offers = 0, int Prices = 0);
+    int Changed, IReadOnlyList<ProductGroupSkipped> Skipped, IReadOnlyList<ProductGroupChange> Undo, int Offers = 0, int Prices = 0, int Photos = 0);
 
 public sealed record DeleteProductGroupResponse(Guid Id, string Outcome);
 
