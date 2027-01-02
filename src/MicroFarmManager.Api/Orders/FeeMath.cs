@@ -21,22 +21,26 @@ internal static class FeeMath
 {
     public static DateOnly FirstOf(DateOnly day) => new(day.Year, day.Month, 1);
 
+    public static int DaysThatCount(DateOnly month, DateOnly from, int daysOff = 0) =>
+        Math.Max(DateTime.DaysInMonth(month.Year, month.Month) - Math.Max(from.DayNumber - month.DayNumber, 0) - daysOff, 0);
+
     /// <summary>A month that started part way through has the minimum for its days, in whole rupees and never rounded up.</summary>
     /// <param name="month">The month's first day.</param>
     /// <param name="from">The first day that counts in it.</param>
-    public static decimal MinimumDue(FeePrice price, DateOnly month, DateOnly from)
+    /// <param name="daysOff">How many days after that don't count, because the brand had left.</param>
+    public static decimal MinimumDue(FeePrice price, DateOnly month, DateOnly from, int daysOff = 0)
     {
         var days = DateTime.DaysInMonth(month.Year, month.Month);
-        var counted = days - Math.Max(from.DayNumber - month.DayNumber, 0);
-        return counted >= days ? price.MinimumAmount : Math.Floor(price.MinimumAmount * Math.Max(counted, 0) / days);
+        var counted = DaysThatCount(month, from, daysOff);
+        return counted >= days ? price.MinimumAmount : Math.Floor(price.MinimumAmount * counted / days);
     }
 
-    public static FeeSum Of(FeePrice price, DateOnly month, DateOnly from, decimal sold, decimal returned, decimal carriedIn)
+    public static FeeSum Of(FeePrice price, DateOnly month, DateOnly from, decimal sold, decimal returned, decimal carriedIn, int daysOff = 0)
     {
         var left = sold - returned + carriedIn;
         var sales = Math.Max(left, 0m);
         var percent = Math.Round(sales * price.RatePercent / 100m, 2, MidpointRounding.AwayFromZero);
-        var minimum = MinimumDue(price, month, from);
+        var minimum = MinimumDue(price, month, from, daysOff);
         return new(sold, returned, carriedIn, sales, Math.Min(left, 0m), minimum, percent, Math.Min(Math.Max(percent, minimum), price.MaximumAmount));
     }
 }
