@@ -271,17 +271,24 @@ internal static class ProductGroupWriter
     }
 
     /// <summary>A removed product or size keeps its orders, but not its SKUs and barcodes, so they can be used again.</summary>
+    private static Task FreeRemovedCodesAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, ProductDraft draft, CancellationToken cancellationToken) =>
+        FreeRemovedCodesAsync(
+            connection, transaction, orgId, groupId,
+            [.. draft.Sizes.Where(s => s.Sku is not null).Select(s => s.Sku!)],
+            [.. draft.Sizes.Where(s => s.Barcode is not null).Select(s => s.Barcode!)],
+            [.. draft.Sizes.Where(s => s.Id is not null).Select(s => s.Id!.Value)],
+            cancellationToken);
+
     private static async Task FreeRemovedCodesAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, ProductDraft draft, CancellationToken cancellationToken)
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId,
+        string[] skus, string[] barcodes, Guid[] kept, CancellationToken cancellationToken)
     {
-        var skus = draft.Sizes.Where(s => s.Sku is not null).Select(s => s.Sku!).ToArray();
-        var barcodes = draft.Sizes.Where(s => s.Barcode is not null).Select(s => s.Barcode!).ToArray();
         if (skus.Length == 0 && barcodes.Length == 0)
         {
             return;
         }
 
-        var kept = draft.Sizes.Where(s => s.Id is not null).Select(s => s.Id!.Value).ToArray();
         await using var command = EndpointHelpers.Sql(connection, transaction, """
             update public.products p
             set sku = case when p.sku = any(@skus) then left(p.sku, 41) || '-' || left(p.id::text, 8) else p.sku end,
@@ -302,6 +309,82 @@ internal static class ProductGroupWriter
             .AddTyped("barcodes", NpgsqlDbType.Array | NpgsqlDbType.Text, barcodes)
             .AddTyped("kept", NpgsqlDbType.Array | NpgsqlDbType.Uuid, kept);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Gives one size a barcode that was scanned. <paramref name="replaces"/> is the one the person saw on it, so a
+    /// barcode they didn't know about is never lost.
+    /// </summary>
+    public static async Task<IResult?> SetBarcodeAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid sizeId, string barcode, string? replaces,
+        CancellationToken cancellationToken)
+    {
+        Guid groupId;
+        await using (var find = EndpointHelpers.Sql(connection, transaction,
+            "select group_id from public.products where id = @id and organization_id = @org_id and is_active"))
+        {
+            find.Parameters.AddTyped("id", NpgsqlDbType.Uuid, sizeId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            if (await find.ExecuteScalarAsync(cancellationToken) is not Guid found)
+            {
+                return EndpointHelpers.NotFound("This product was removed.");
+            }
+
+            groupId = found;
+        }
+
+        if (await LockAsync(connection, transaction, orgId, groupId, cancellationToken) is null)
+        {
+            return EndpointHelpers.NotFound("This product was removed.");
+        }
+
+        string name;
+        string? current;
+        await using (var read = EndpointHelpers.Sql(connection, transaction,
+            "select name, barcode from public.products where id = @id and organization_id = @org_id and is_active"))
+        {
+            read.Parameters.AddTyped("id", NpgsqlDbType.Uuid, sizeId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return EndpointHelpers.NotFound("This product was removed.");
+            }
+
+            (name, current) = (reader.GetString(0), Text(reader, 1));
+        }
+
+        if (current == barcode)
+        {
+            return null;
+        }
+
+        if (current != replaces)
+        {
+            return Results.Problem(
+                title: "The barcode changed",
+                detail: current is null ? $"{name} has no barcode now. Choose it again." : $"{name} has the barcode {current} now. Choose it again.",
+                statusCode: StatusCodes.Status409Conflict,
+                extensions: new Dictionary<string, object?> { ["code"] = "barcode_changed" });
+        }
+
+        await FreeRemovedCodesAsync(connection, transaction, orgId, groupId, [], [barcode], [sizeId], cancellationToken);
+        await using (var taken = EndpointHelpers.Sql(connection, transaction,
+            "select name from public.products where organization_id = @org_id and barcode = @barcode limit 1"))
+        {
+            taken.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId).AddTyped("barcode", NpgsqlDbType.Text, barcode);
+            if (await taken.ExecuteScalarAsync(cancellationToken) is string owner)
+            {
+                return EndpointHelpers.Invalid("Barcode", $"{owner} already has this barcode.");
+            }
+        }
+
+        await using var save = EndpointHelpers.Sql(connection, transaction,
+            "update public.products set barcode = @barcode where id = @id and organization_id = @org_id");
+        save.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, sizeId)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("barcode", NpgsqlDbType.Text, barcode);
+        await save.ExecuteNonQueryAsync(cancellationToken);
+        return null;
     }
 
     /// <summary>Says which product already has a SKU or barcode, beside the size that wants it.</summary>

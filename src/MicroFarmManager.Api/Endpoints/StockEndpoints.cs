@@ -54,6 +54,8 @@ public static partial class StockEndpoints
         group.MapPost("/changes/{id:guid}/undo", UndoAsync).WithName("UndoStockChange").RequirePermission("inventory:adjust", "inventory:receive");
         group.MapPut("/warning", SetBrandWarningAsync).WithName("SetLowStockWarning").RequirePermission("inventory:adjust");
         group.MapPut("/sizes/{productId:guid}/warning", SetSizeWarningAsync).WithName("SetSizeLowStockWarning").RequirePermission("inventory:adjust");
+        // A barcode is part of the product, so it needs the same permission as changing one.
+        group.MapPut("/sizes/{productId:guid}/barcode", SetBarcodeAsync).WithName("SetStockSizeBarcode").RequirePermission("crops:manage");
         MapRestock(group);
         return app;
     }
@@ -794,6 +796,34 @@ public static partial class StockEndpoints
         return Results.NoContent();
     }
 
+    /// <summary>Remembers which size a barcode is on, when someone scans one that no product has.</summary>
+    private static async Task<IResult> SetBarcodeAsync(
+        Guid productId,
+        [FromBody] StockBarcodeRequest request,
+        ClaimsPrincipal user,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        [FromServices] IRealtimeEventService realtime,
+        CancellationToken cancellationToken)
+    {
+        if (ProductGroupRules.ReadBarcode(request.Barcode, out var problem) is not { } barcode)
+        {
+            return EndpointHelpers.Invalid(nameof(request.Barcode), problem ?? "Scan the barcode again.");
+        }
+
+        var orgId = tenant.FarmId.Value;
+        var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+            await ProductGroupWriter.SetBarcodeAsync(
+                connection, transaction, orgId, productId, barcode, EndpointHelpers.TrimOrNull(request.Replaces), cancellationToken)
+            ?? Results.Ok(new StockBarcodeResponse(barcode)), cancellationToken);
+        if (EndpointHelpers.IsSuccess(result))
+        {
+            realtime.Publish(orgId, "stock.changed", new { productIds = new[] { productId } });
+        }
+
+        return result;
+    }
+
     /// <summary>Null goes back to the brand's number. 0 is no warning for this size.</summary>
     private static async Task<IResult> SetSizeWarningAsync(
         Guid productId,
@@ -1096,6 +1126,11 @@ public sealed record ChangeStockRequest(string? Kind, int Units, string? Note = 
 public sealed record StockChangeResponse(Guid ChangeId, int Units, int Sizes);
 
 public sealed record StockMoved(Guid ProductId, int? InHand);
+
+/// <param name="Replaces">The barcode the person saw on the size. Null when it had none.</param>
+public sealed record StockBarcodeRequest(string? Barcode, string? Replaces);
+
+public sealed record StockBarcodeResponse(string Barcode);
 
 /// <param name="LowStockDays">Only for the whole brand. Null leaves it as it is.</param>
 public sealed record LowStockWarningRequest(int? LowStockAt, int? LowStockDays = null);
