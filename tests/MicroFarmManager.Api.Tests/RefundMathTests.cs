@@ -103,7 +103,11 @@ public sealed class RefundMathTests
         Assert.Equal((null, false, 50m), (unknown.Part.Id, unknown.Part.ByRazorpay, unknown.Amount));
     }
 
-    private static RefundLine Line(Random random) => new(
+    private static RefundLine Line(Random random) => random.Next(4) == 0
+        // Weighed: up to 30 kg, at a price for one gram.
+        ? new(Guid.NewGuid(), "product", random.Next(1, 30_000), 0, random.Next(0, 100000) / 100_000m, new[] { 0m, 5m, 18m }[random.Next(3)],
+            random.Next(3) == 0 ? random.Next(0, 10001) / 100m : 0m, random.Next(2) == 0, "g")
+        : new(
         Guid.NewGuid(),
         SalesKind(random),
         random.Next(1, 12),

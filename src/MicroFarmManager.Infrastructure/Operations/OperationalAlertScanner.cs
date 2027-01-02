@@ -352,7 +352,7 @@ public static class OperationalAlertScanner
     private static SystemAlertRecord StockAlert(StockFinding finding, DateTimeOffset now)
     {
         var name = finding.Name.Trim();
-        var amount = Amount(finding.Units, finding.LooseUnit);
+        var amount = LooseText.Of(finding.Units, finding.LooseUnit);
         var (severity, title, message, entity) = finding.AlertType switch
         {
             LowStock when finding.Units <= 0 => ("critical", "Sold out", $"{name} is sold out", "product"),
@@ -371,19 +371,6 @@ public static class OperationalAlertScanner
             _ => ("warning", "Expiring soon", $"{name}: {amount} {(finding.LooseUnit is null ? "expire" : "expires")} on {finding.Day:d MMM}", "stock_size"),
         };
         return NewAlert(finding.OrganizationId, null, finding.AlertType, severity, title, message, entity, finding.EntityId, now);
-    }
-
-    /// <summary>12 packs as 12, and 12,500 g of something loose as 12.5 kg.</summary>
-    internal static string Amount(int units, string? looseUnit)
-    {
-        if (looseUnit is null)
-        {
-            return units.ToString(CultureInfo.InvariantCulture);
-        }
-
-        return Math.Abs(units) < 1000
-            ? string.Create(CultureInfo.InvariantCulture, $"{units} {looseUnit}")
-            : string.Create(CultureInfo.InvariantCulture, $"{units / 1000m:#,0.###} {(looseUnit == "g" ? "kg" : Math.Abs(units) == 1000 ? "litre" : "litres")}");
     }
 
     private static (string Severity, string Title, string Message) CombinedStockAlert(string alertType, int count) => alertType switch

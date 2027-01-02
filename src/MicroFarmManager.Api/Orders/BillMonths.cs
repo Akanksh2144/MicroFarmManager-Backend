@@ -110,7 +110,7 @@ internal static class BillMonths
             order by i.invoice_date, i.created_at, i.invoice_number;
 
             select l.invoice_id, l.line_kind, l.description, coalesce(nullif(btrim(l.hsn_sac_code), ''), nullif(btrim(p.hsn_sac_code), '')),
-                   l.quantity, l.tax_rate_percent, l.line_total, p.group_id
+                   l.quantity, l.tax_rate_percent, l.line_total, p.group_id, l.unit
             from public.invoice_lines l
             left join public.products p on p.id = l.product_id and p.organization_id = l.organization_id
             where l.organization_id = @org_id and l.invoice_id in {TheBills}
@@ -129,7 +129,7 @@ internal static class BillMonths
             -- A lower price for the delivery is still for the delivery.
             select l.credit_note_id, case when l.line_kind = '{CreditMath.PriceLowered}' and b.line_kind <> 'product' then b.line_kind else l.line_kind end,
                    l.description, coalesce(nullif(btrim(b.hsn_sac_code), ''), nullif(btrim(p.hsn_sac_code), '')), l.quantity, l.tax_rate_percent, l.amount,
-                   p.group_id
+                   p.group_id, b.unit
             from public.credit_note_lines l
             join public.credit_notes n on n.id = l.credit_note_id and n.organization_id = l.organization_id
             left join public.invoice_lines b on b.id = l.invoice_line_id and b.organization_id = l.organization_id
@@ -193,6 +193,7 @@ internal static class BillMonths
                     reader.GetString(1), reader.GetString(2), Text(3), reader.GetDecimal(4), reader.GetDecimal(5), reader.GetDecimal(6))
                 {
                     ProductGroupId = reader.IsDBNull(7) ? null : reader.GetGuid(7),
+                    Unit = Text(8),
                 }));
             }
 

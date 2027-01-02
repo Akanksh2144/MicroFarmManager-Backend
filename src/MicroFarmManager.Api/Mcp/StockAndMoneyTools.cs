@@ -164,7 +164,8 @@ public sealed class MoneyTools(McpFarm farm)
         decimal Unpaid,
         decimal Refunded);
 
-    public sealed record Ranked(string Name, string Currency, decimal Quantity, decimal Revenue);
+    /// <param name="Unit">packs, kg or litres for a product. Null for a customer, whose orders are counted.</param>
+    public sealed record Ranked(string Name, string Currency, decimal Quantity, decimal Revenue, string? Unit = null);
 
     public sealed record SalesSummary(
         DateOnly From,
@@ -261,18 +262,21 @@ public sealed class MoneyTools(McpFarm farm)
 
         var products = await farm.QueryAsync(
             $"""
-            select l.product_name, o.currency, sum(l.quantity_ordered - l.refunded_quantity),
-                   sum(round(l.line_total * (l.quantity_ordered - l.refunded_quantity) / l.quantity_ordered, 2))
+            select l.product_name, o.currency,
+                   case when l.unit is null then sum(l.quantity_ordered - l.refunded_quantity)
+                        else sum(l.quantity_ordered - l.refunded_quantity) / 1000.0 end,
+                   sum(round(l.line_total * (l.quantity_ordered - l.refunded_quantity) / l.quantity_ordered, 2)),
+                   case l.unit when 'g' then 'kg' when 'ml' then 'litres' else 'packs' end
             from public.sales_order_lines l
             join public.sales_orders o on o.id = l.sales_order_id and o.organization_id = l.organization_id
             where {sold} and l.line_kind = 'product'
-            group by l.product_name, o.currency
+            group by l.product_name, o.currency, l.unit
             having sum(l.quantity_ordered - l.refunded_quantity) > 0
             order by 4 desc
             limit 10
             """,
             Bind,
-            r => new Ranked(r.GetString(0), r.GetString(1), r.GetDecimal(2), r.GetDecimal(3)),
+            r => new Ranked(r.GetString(0), r.GetString(1), r.GetDecimal(2), r.GetDecimal(3), r.GetString(4)),
             cancellationToken);
 
         var customers = await farm.QueryAsync(

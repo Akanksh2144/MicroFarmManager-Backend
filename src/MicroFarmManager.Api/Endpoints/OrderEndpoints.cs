@@ -1248,6 +1248,7 @@ public sealed record CreateOrderLineItem
 
 /// <param name="PriceToday">The offer while one runs, otherwise <paramref name="UnitPrice"/>. Null means no offer.</param>
 /// <param name="SoldOut">Someone switched it to sold out by hand. Only apps refuse it.</param>
+/// <param name="LooseUnit">g or ml when it's sold loose. Its prices are then for a kg or a litre.</param>
 public sealed record ProductPricing(
     Guid Id,
     string Name,
@@ -1261,7 +1262,8 @@ public sealed record ProductPricing(
     bool SoldOut = false,
     bool OnShiso = false,
     bool OnBranded = false,
-    string? Hsn = null);
+    string? Hsn = null,
+    string? LooseUnit = null);
 
 public sealed record PricedOrderLine(string ProductName, string ProductSku, decimal UnitPrice, decimal TaxRatePercent, bool PriceIncludesTax = false);
 
@@ -1319,6 +1321,7 @@ public static class OrderLinePricing
 
 /// <param name="Gross">Quantity times price, before the discount.</param>
 /// <param name="Subtotal">After the discount, without tax.</param>
+/// <param name="Unit">g or ml when it was weighed. The quantity is in that unit, and the price is for one of it.</param>
 public sealed record OrderLineAmounts(
     decimal UnitPrice,
     decimal TaxRatePercent,
@@ -1327,7 +1330,8 @@ public sealed record OrderLineAmounts(
     decimal Subtotal,
     decimal Tax,
     decimal Total,
-    bool PriceIncludesTax = false)
+    bool PriceIncludesTax = false,
+    string? Unit = null)
 {
     /// <summary>After the discount, the way the price was written: with GST when it is inside the price.</summary>
     public decimal Shown => PriceIncludesTax ? Total : Subtotal;
@@ -1365,10 +1369,17 @@ public static class OrderAmounts
     /// <summary>The decimals of <c>sales_order_lines.discount_percent</c>.</summary>
     private static decimal Percent(decimal value) => Math.Round(value, 8, MidpointRounding.AwayFromZero);
 
+    /// <summary>What one gram costs at a price for a kg, or one millilitre at a price for a litre.</summary>
+    public static decimal PerUnit(decimal price, string? unit) => unit is null ? price : price / 1000m;
+
+    /// <summary>The price of a kg or litre again. Packs keep the price of one.</summary>
+    public static decimal PerKgOrLitre(decimal price, string? unit) => unit is null ? price : Money(price * 1000m);
+
+    /// <param name="unit">g or ml for something weighed: <paramref name="unitPrice"/> is then for one gram, in parts of a paisa.</param>
     public static OrderLineAmounts Line(
-        int quantity, decimal unitPrice, decimal taxRatePercent, decimal discountPercent, bool priceIncludesTax = false)
+        int quantity, decimal unitPrice, decimal taxRatePercent, decimal discountPercent, bool priceIncludesTax = false, string? unit = null)
     {
-        var price = Money(unitPrice);
+        var price = unit is null ? Money(unitPrice) : Math.Round(unitPrice, 5, MidpointRounding.AwayFromZero);
         var rate = Money(taxRatePercent);
         var discount = Percent(discountPercent);
         var discounted = quantity * price * (1 - discount / 100m);
@@ -1376,7 +1387,7 @@ public static class OrderAmounts
         {
             var total = Money(discounted);
             var inside = Money(total * rate / (100m + rate));
-            return new(price, rate, discount, Money(quantity * price), total - inside, inside, total, PriceIncludesTax: true);
+            return new(price, rate, discount, Money(quantity * price), total - inside, inside, total, PriceIncludesTax: true, unit);
         }
 
         return new(
@@ -1386,7 +1397,8 @@ public static class OrderAmounts
             Money(quantity * price),
             Money(discounted),
             Money(discounted * (rate / 100m)),
-            Money(discounted * (1 + rate / 100m)));
+            Money(discounted * (1 + rate / 100m)),
+            Unit: unit);
     }
 
     /// <summary>A delivery fee line: one, undiscounted, with any tax already inside the fee.</summary>
@@ -1636,6 +1648,9 @@ public sealed record OrderLineResponse(
     /// <summary>A free gift from the order's coupon or offer. It never counts towards what they had to spend.</summary>
     public bool IsGift { get; init; }
 
+    /// <summary>g or ml when it was weighed at the counter. Its counts are then in that, and <c>UnitPrice</c> is for one of it. Null for packs.</summary>
+    public string? Unit { get; init; }
+
     /// <summary>The brand counts this size. An uncounted one never holds up an order.</summary>
     public bool CountsStock { get; init; }
 
@@ -1667,6 +1682,7 @@ public sealed record OrderLineResponse(
         record.PriceIncludesTax)
     {
         IsGift = record.IsGift,
+        Unit = record.Unit,
         RefundedQuantity = record.RefundedQuantity,
     };
 }

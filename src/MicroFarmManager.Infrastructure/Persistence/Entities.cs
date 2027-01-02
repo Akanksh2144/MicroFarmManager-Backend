@@ -458,6 +458,11 @@ public sealed class SalesOrderLineRecord
     /// <summary>A free gift a coupon put on the order, so all of it is taken off.</summary>
     public bool IsGift { get; private set; }
 
+    /// <summary>
+    /// g or ml when it was weighed at the counter. Every count of the line is then in that, and <see cref="UnitPrice"/> is for one of it.
+    /// </summary>
+    public string? Unit { get; private set; }
+
     public decimal? LineSubtotal { get; set; }
 
     public decimal? LineTax { get; set; }

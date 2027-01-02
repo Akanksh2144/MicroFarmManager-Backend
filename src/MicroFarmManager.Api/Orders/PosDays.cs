@@ -122,7 +122,12 @@ internal static class PosDays
                (select case when m.method = 'razorpay' then 'upi' else m.hand_method end from public.order_refund_payments m
                 where m.refund_id = r.id and m.organization_id = r.organization_id limit 1),
                r.reason,
-               array(select i.quantity || ' × ' || i.product_name from public.order_refund_items i
+               array(select case when l.unit is null then i.quantity || ' × ' || i.product_name
+                                 when i.quantity < 1000 then i.quantity || ' ' || l.unit || ' of ' || i.product_name
+                                 else trim_scale(i.quantity / 1000.0) || case when l.unit = 'g' then ' kg of ' when i.quantity = 1000 then ' litre of '
+                                                                           else ' litres of ' end || i.product_name end
+                     from public.order_refund_items i
+                     left join public.sales_order_lines l on l.id = i.sales_order_line_id and l.organization_id = i.organization_id
                      where i.refund_id = r.id and i.organization_id = r.organization_id order by i.product_name, i.id)
         from public.pos_days d
         join public.order_refunds r on r.pos_counter_id = d.counter_id and r.organization_id = d.organization_id and r.undone_at is null

@@ -25,6 +25,9 @@ internal sealed record BillableLine(
     /// <summary>The product it's a size of, where its GST rate and HSN code are set.</summary>
     public Guid? ProductGroupId { get; init; }
 
+    /// <summary>g or ml when it was weighed at the counter.</summary>
+    public string? Unit { get; init; }
+
     public int Left => Quantity - Refunded;
 
     public bool IsProduct => Kind == SalesOrderLineKinds.Product;
@@ -32,7 +35,7 @@ internal sealed record BillableLine(
     /// <summary>A note from a spreadsheet is a line too, but nobody sold anything with it.</summary>
     public bool IsNote => IsProduct && ProductId is null && UnitPrice == 0m;
 
-    public OrderLineAmounts Of(int quantity) => OrderAmounts.Line(quantity, UnitPrice, TaxRatePercent, DiscountPercent, PriceIncludesTax);
+    public OrderLineAmounts Of(int quantity) => OrderAmounts.Line(quantity, UnitPrice, TaxRatePercent, DiscountPercent, PriceIncludesTax, Unit);
 }
 
 /// <param name="Goods">Every product on the order, with the GST rate it has on the bill.</param>
@@ -159,7 +162,8 @@ internal static class BillMath
                 Item = item.Item with
                 {
                     Amounts = OrderAmounts.Line(
-                        item.Item.Quantity, was.UnitPrice, was.TaxRatePercent, OrderAmounts.PercentOff(was.Gross - beforeGst, was.Gross), was.PriceIncludesTax),
+                        item.Item.Quantity, was.UnitPrice, was.TaxRatePercent, OrderAmounts.PercentOff(was.Gross - beforeGst, was.Gross), was.PriceIncludesTax,
+                        was.Unit),
                 },
             };
         }).ToList();

@@ -4,6 +4,7 @@ using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
+using MicroFarmManager.Infrastructure.Operations;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
@@ -576,7 +577,7 @@ public static partial class OrderEndpoints
             where so.id = @id and so.organization_id = @org_id;
 
             select l.id, l.line_kind, l.quantity_ordered, l.refunded_quantity, l.unit_price, l.tax_rate_percent, l.discount_percent,
-                   l.price_includes_tax, l.product_id, l.product_name, l.product_sku,
+                   l.price_includes_tax, l.product_id, l.product_name, l.product_sku, l.unit,
                    -- Of the next one to come back: save_order_refund goes through the packs in this order too.
                    (select s.best_by_date
                     from (select k.best_by_date, sum(a.quantity_fulfilled) over (
@@ -625,11 +626,11 @@ public static partial class OrderEndpoints
             lines.Add(new RefundableLine(
                 new RefundLine(
                     reader.GetGuid(0), reader.GetString(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetDecimal(4), reader.GetDecimal(5),
-                    reader.GetDecimal(6), reader.GetBoolean(7)),
+                    reader.GetDecimal(6), reader.GetBoolean(7), Text(reader, 11)),
                 reader.IsDBNull(8) ? null : reader.GetGuid(8),
                 reader.GetString(9),
                 reader.GetString(10),
-                reader.IsDBNull(11) ? null : reader.GetFieldValue<DateOnly>(11)));
+                reader.IsDBNull(12) ? null : reader.GetFieldValue<DateOnly>(12)));
         }
 
         var payments = new List<RefundablePayment>();
@@ -681,7 +682,9 @@ public static partial class OrderEndpoints
             {
                 return (EndpointHelpers.Invalid($"Lines[{i}].Quantity", line.Line.Left == 0
                     ? $"{line.Name} was already refunded."
-                    : $"Choose from 1 to {line.Line.Left} of {line.Name}."), null);
+                    : line.Line.Unit is { } unit
+                        ? $"Choose at most {LooseText.Of(line.Line.Left, unit)} of {line.Name}."
+                        : $"Choose from 1 to {line.Line.Left} of {line.Name}."), null);
             }
 
             // Nothing has left yet, so it goes back on the shelf unless staff say no. After that, only when they say yes.
@@ -958,7 +961,8 @@ public static partial class OrderEndpoints
                 order.Status == SalesOrderStatus.Cancelled ? 0 : l.Line.Left,
                 RefundMath.Share(l.Line, l.Line.Left).Amount,
                 refund.Items.FirstOrDefault(i => i.Line == l)?.Share.Amount ?? 0m,
-                CanGoInStock: order.IsUnsent || l.BestBefore is null || l.BestBefore >= order.Today)).ToList(),
+                CanGoInStock: order.IsUnsent || l.BestBefore is null || l.BestBefore >= order.Today,
+                l.Line.Unit)).ToList(),
             refund.ItemsAmount,
             refund.Suggested,
             refund.Amount,
@@ -1147,7 +1151,7 @@ public sealed record TakeBackRefundRequest(Guid? PartId = null, bool Whole = fal
 /// <param name="Amount">What the chosen ones are worth.</param>
 /// <param name="CanGoInStock">False when it's past its best before date.</param>
 public sealed record RefundQuoteLine(
-    Guid LineId, string Kind, Guid? ProductId, string Name, string Sku, int Left, decimal LeftAmount, decimal Amount, bool CanGoInStock);
+    Guid LineId, string Kind, Guid? ProductId, string Name, string Sku, int Left, decimal LeftAmount, decimal Amount, bool CanGoInStock, string? Unit);
 
 /// <param name="Method">razorpay or by_hand.</param>
 /// <param name="PaidWith">How the customer paid it: cash, upi, card, bank_transfer, cheque or other. Null when nobody knows.</param>

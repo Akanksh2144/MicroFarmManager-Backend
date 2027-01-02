@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Infrastructure.Persistence;
 using Npgsql;
@@ -19,7 +20,6 @@ internal static class PosReturns
     public const string Approval = "return";
 
     private const int MaxLines = 200;
-    private const int MaxQuantity = 10_000;
     private const int NamesShown = 3;
 
     /// <summary>Razorpay sends it back to where the customer paid from. The others are by hand.</summary>
@@ -162,9 +162,12 @@ internal static class PosReturns
                 l.Name,
                 l.Line.Ordered,
                 l.Line.Left,
-                Enumerable.Range(1, l.Line.Left).Select(quantity => RefundMath.Share(l.Line, quantity).Amount).ToList(),
+                l.Line.Unit is null ? Enumerable.Range(1, l.Line.Left).Select(quantity => RefundMath.Share(l.Line, quantity).Amount).ToList() : [],
                 IsCounted: sale.Counted.Contains(l.Line.Id),
-                IsPastBestBefore: l.BestBefore < order.Today)).ToList(),
+                IsPastBestBefore: l.BestBefore < order.Today,
+                l.Line.Unit is { } unit
+                    ? new PosWeighed(unit, OrderAmounts.PerKgOrLitre(l.Line.UnitPrice, unit), l.Line.DiscountPercent)
+                    : null)).ToList(),
             sale.NeedsManager,
             order.Payments.Where(p => p.ByRazorpay && p.Left > 0m).Sum(p => p.Left));
     }
@@ -182,9 +185,9 @@ internal static class PosReturns
             return EndpointHelpers.Invalid(nameof(request.Lines), $"Choose from 1 to {MaxLines} items.");
         }
 
-        if (request.Lines.Any(l => l.Quantity is < 1 or > MaxQuantity) || request.Lines.DistinctBy(l => l.LineId).Count() < request.Lines.Count)
+        if (request.Lines.Any(l => l.Quantity is < 1 or > PosSales.MaxWeighed) || request.Lines.DistinctBy(l => l.LineId).Count() < request.Lines.Count)
         {
-            return EndpointHelpers.Invalid(nameof(request.Lines), $"Send each item once, with a quantity from 1 to {MaxQuantity}.");
+            return EndpointHelpers.Invalid(nameof(request.Lines), $"Send each item once, with a quantity from 1 to {PosSales.MaxWeighed}.");
         }
 
         if (!RefundReasons.All.ContainsKey(request.Reason ?? string.Empty))
@@ -458,11 +461,22 @@ public sealed record PosReturnBill(
 public sealed record PosPaidWith(string Method, decimal Amount);
 
 /// <param name="Left">How many can still come back.</param>
-/// <param name="Amounts">What 1, 2, 3 and so on of them cost, up to <paramref name="Left"/>.</param>
+/// <param name="Amounts">What 1, 2, 3 and so on of them cost, up to <paramref name="Left"/>. Empty for something weighed.</param>
 /// <param name="IsCounted">It can go back on the shelf and be counted there.</param>
 /// <param name="IsPastBestBefore">It can't be sold again.</param>
+/// <param name="Weighed">Null for packs.</param>
 public sealed record PosReturnLine(
-    Guid Id, string Name, int Sold, int Left, IReadOnlyList<decimal> Amounts, bool IsCounted, bool IsPastBestBefore);
+    Guid Id, string Name, int Sold, int Left, IReadOnlyList<decimal> Amounts, bool IsCounted, bool IsPastBestBefore,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] PosWeighed? Weighed = null);
+
+/// <summary>
+/// What the POS needs to work out a weight that comes back. A sack has 25,000 grams, so an amount for each would be too much to
+/// send. What q of them cost is what's left cost, less what's left after q cost, each rounded to the paisa.
+/// </summary>
+/// <param name="Unit">g or ml. How many were sold and are left is in that.</param>
+/// <param name="Price">For a kg or a litre, with any GST in it.</param>
+/// <param name="DiscountPercent">What came off it, with its share of what came off the bill.</param>
+public sealed record PosWeighed(string Unit, decimal Price, decimal DiscountPercent);
 
 /// <param name="Id">Made by the device. Sending the same one again gives the same return.</param>
 /// <param name="Reason">One of <see cref="RefundReasons"/>.</param>

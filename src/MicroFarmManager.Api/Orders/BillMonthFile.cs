@@ -277,8 +277,10 @@ internal static class BillMonthFile
 
     private static ExcelSheet Hsn(BillMonth month, string name, string title, IReadOnlyList<MonthHsnRow> rows)
     {
+        var units = rows.Select(r => r.Unit).Distinct().ToList();
+        var said = string.Join(", ", new[] { "NOS means pieces", units.Contains("g") ? "KGS kilograms" : null, units.Contains("ml") ? "LTR litres" : null }.OfType<string>());
         return Table(
-            name, title, "GSTR-1 table 12, less credit notes. Delivery is counted with the goods it was for. NOS means pieces.",
+            name, title, $"GSTR-1 table 12, less credit notes. Delivery is counted with the goods it was for. {said}.",
             ["HSN code", "Items", "Unit", "How many", "GST rate (%)", "With GST", "Without GST", .. Taxes(month)],
             [14, 48, 8, 12, 12, Amount, Amount, Amount, Amount, Amount],
             [
@@ -286,7 +288,7 @@ internal static class BillMonthFile
                 [
                     new(r.Hsn ?? "No code yet"),
                     new(Names([.. r.Items.Select(i => i.Name).Distinct()])),
-                    new("NOS"),
+                    new(r.Unit switch { null => "NOS", "g" => "KGS", _ => "LTR" }),
                     ExcelCell.Count(r.Quantity),
                     new(r.Part.TaxRatePercent, ExcelLook.Rate),
                     ExcelCell.Money(r.Value),
@@ -294,7 +296,9 @@ internal static class BillMonthFile
                 ])),
             ],
             [
-                Total("Total"), Total(null), Total(null), ExcelCell.Count(rows.Sum(r => r.Quantity), true), Total(null), ExcelCell.Money(rows.Sum(r => r.Value), true),
+                // Pieces and kilograms don't add up to anything.
+                Total("Total"), Total(null), Total(null), ExcelCell.Count(units.Count > 1 ? null : rows.Sum(r => r.Quantity), true), Total(null),
+                ExcelCell.Money(rows.Sum(r => r.Value), true),
                 .. Parts(GstMonth.Add(0m, rows.Select(r => r.Part)), isTotal: true),
             ]);
     }

@@ -148,24 +148,27 @@ internal static class OrderPlacement
     /// The sizes in an order with what they cost on <paramref name="day"/>. Ones this brand doesn't have are left out, and so
     /// are loose ones, which have no packs to order.
     /// </summary>
+    /// <param name="withLoose">Only a counter asks for these, because that's where someone weighs them.</param>
     public static async Task<Dictionary<Guid, ProductPricing>> ProductsAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
         Guid organizationId,
         IEnumerable<Guid> productIds,
         DateOnly day,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool withLoose = false)
     {
         await using var cmd = new NpgsqlCommand("""
             select id, name, sku, unit_price, tax_rate_percent, currency::text, is_active, price_includes_tax,
                    private.product_price_on(unit_price, sale_price, sale_starts_on, sale_ends_on, @day),
-                   sold_out, publish_shiso, publish_branded, hsn_sac_code
+                   sold_out, publish_shiso, publish_branded, hsn_sac_code, loose_unit
             from public.products
-            where organization_id = @org_id and id = any(@ids) and loose_unit is null
+            where organization_id = @org_id and id = any(@ids) and (loose_unit is null or @with_loose)
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("ids", productIds.Distinct().ToArray());
         cmd.Parameters.AddWithValue("day", day);
+        cmd.Parameters.AddWithValue("with_loose", withLoose);
         var products = new Dictionary<Guid, ProductPricing>();
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -183,7 +186,8 @@ internal static class OrderPlacement
                 reader.GetBoolean(9),
                 reader.GetBoolean(10),
                 reader.GetBoolean(11),
-                reader.IsDBNull(12) ? null : reader.GetString(12));
+                reader.IsDBNull(12) ? null : reader.GetString(12),
+                reader.IsDBNull(13) ? null : reader.GetString(13));
         }
 
         return products;
@@ -271,7 +275,7 @@ internal static class OrderPlacement
     private static OrderItem WithDiscount(OrderItem item, decimal percent) => item with
     {
         Amounts = OrderAmounts.Line(
-            item.Quantity, item.Amounts.UnitPrice, item.Amounts.TaxRatePercent, percent, item.Amounts.PriceIncludesTax),
+            item.Quantity, item.Amounts.UnitPrice, item.Amounts.TaxRatePercent, percent, item.Amounts.PriceIncludesTax, item.Amounts.Unit),
     };
 
     /// <summary>
@@ -498,12 +502,14 @@ internal static class OrderPlacement
             insert into public.sales_order_lines (
                 organization_id, sales_order_id, line_number, product_id, line_kind, product_name, product_sku,
                 quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, price_includes_tax, discount_percent, notes,
-                external_line_id, is_gift, updated_by_user_id)
+                external_line_id, is_gift, unit, updated_by_user_id)
             select @org_id, @order_id, l.number, l.product_id, l.kind, l.name, l.sku,
                    l.quantity, case when l.kind = @fee_kind then 1 else 0 end, l.price, l.tax, l.tax_inside, l.discount, l.notes,
-                   l.shop_line_id, l.is_gift, @user_id
-            from unnest(@product_ids, @kinds, @names, @skus, @quantities, @prices, @taxes, @taxes_inside, @discounts, @notes, @shop_line_ids, @gifts)
-                with ordinality as l(product_id, kind, name, sku, quantity, price, tax, tax_inside, discount, notes, shop_line_id, is_gift, number)
+                   l.shop_line_id, l.is_gift, l.unit, @user_id
+            from unnest(@product_ids, @kinds, @names, @skus, @quantities, @prices, @taxes, @taxes_inside, @discounts, @notes, @shop_line_ids, @gifts,
+                        @units)
+                with ordinality as l(product_id, kind, name, sku, quantity, price, tax, tax_inside, discount, notes, shop_line_id, is_gift, unit,
+                                     number)
             """);
         var lines = order.Priced.Lines;
         insert.Parameters.AddWithValue("org_id", order.OrganizationId);
@@ -522,6 +528,7 @@ internal static class OrderPlacement
         insert.Parameters.AddTyped("notes", NpgsqlDbType.Array | NpgsqlDbType.Text, lines.Select(l => l.Note).ToArray());
         insert.Parameters.AddTyped("shop_line_ids", NpgsqlDbType.Array | NpgsqlDbType.Text, lines.Select(l => l.ShopLineId).ToArray());
         insert.Parameters.AddWithValue("gifts", lines.Select(l => l.IsGift).ToArray());
+        insert.Parameters.AddTyped("units", NpgsqlDbType.Array | NpgsqlDbType.Text, lines.Select(l => l.Amounts.Unit).ToArray());
         await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 

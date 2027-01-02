@@ -176,7 +176,7 @@ public static class AnalyticsEndpoints
                 join public.sales_orders o on o.id = l.sales_order_id and o.organization_id = l.organization_id
                 left join public.products p on p.id = l.product_id and p.organization_id = l.organization_id
                 where l.organization_id = {orgId}
-                  and l.line_kind = 'product'
+                  and l.line_kind = 'product' and l.unit is null
                   and o.status in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery', 'delivered')
                   and ({allowed}::uuid[] is null or o.facility_id = any({allowed}::uuid[]))
                   and o.order_date >= {filter.From} and o.order_date <= {filter.To}
@@ -192,7 +192,7 @@ public static class AnalyticsEndpoints
                 from public.sales_order_lines l
                 join public.sales_orders o on o.id = l.sales_order_id and o.organization_id = l.organization_id
                 where l.organization_id = {orgId}
-                  and l.line_kind = 'product'
+                  and l.line_kind = 'product' and l.unit is null
                   and o.status in ('confirmed', 'in_preparation', 'packed', 'out_for_delivery', 'delivered')
                   and ({allowed}::uuid[] is null or o.facility_id = any({allowed}::uuid[]))
                   and o.order_date >= {filter.From} and o.order_date <= {filter.To}

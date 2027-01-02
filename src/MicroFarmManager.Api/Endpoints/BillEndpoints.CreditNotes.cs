@@ -52,7 +52,7 @@ public static partial class BillEndpoints
             where {filter}
             order by n.created_at, n.credit_note_number;
 
-            select n.id, l.description, b.hsn_sac_code, l.line_kind, b.line_kind, l.quantity, l.tax_rate_percent, l.line_total
+            select n.id, l.description, b.hsn_sac_code, l.line_kind, b.line_kind, l.quantity, l.tax_rate_percent, l.line_total, l.unit
             from {notes}
             join public.credit_note_lines l on l.credit_note_id = n.id and l.organization_id = n.organization_id
             left join public.invoice_lines b on b.id = l.invoice_line_id and b.organization_id = l.organization_id
@@ -121,7 +121,7 @@ public static partial class BillEndpoints
             var isLowered = reader.GetString(3) == CreditMath.PriceLowered;
             lines.Add((reader.GetGuid(0), new CreditNoteLine(
                 reader.GetString(1), Text(2), isLowered ? Text(4) ?? SalesOrderLineKinds.Product : reader.GetString(3), isLowered,
-                reader.GetDecimal(5), reader.GetDecimal(6), reader.GetDecimal(7))));
+                reader.GetDecimal(5), reader.GetDecimal(6), reader.GetDecimal(7), Text(8))));
         }
 
         var taxes = new List<(Guid Note, BillTax Tax)>();
@@ -200,8 +200,9 @@ public sealed record CreditedBill(string Number, DateOnly Date, string Code, str
 /// <param name="Kind">product, delivery_fee or kept, as on the bill.</param>
 /// <param name="IsLowered">The customer kept it and paid less for it.</param>
 /// <param name="Total">What comes off, with GST.</param>
+/// <param name="Unit">g or ml when it was weighed. The quantity is then in that. Null for packs, and for a lower price.</param>
 public sealed record CreditNoteLine(
-    string Name, string? Hsn, string Kind, bool IsLowered, decimal Quantity, decimal TaxRatePercent, decimal Total);
+    string Name, string? Hsn, string Kind, bool IsLowered, decimal Quantity, decimal TaxRatePercent, decimal Total, string? Unit = null);
 
 /// <param name="Method">razorpay, shopify or by_hand.</param>
 /// <param name="Way">How they got it, or how they had paid: cash, upi, card, bank_transfer, cheque or other. Null when nobody knows.</param>

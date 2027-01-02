@@ -387,16 +387,16 @@ internal static class OrderBills
 
             -- Each part of the delivery charge has its own rate, so the rate says which of the order's lines it is.
             insert into public.invoice_lines (
-                organization_id, invoice_id, sales_order_line_id, product_id, line_number, line_kind, description, quantity, unit_price,
+                organization_id, invoice_id, sales_order_line_id, product_id, line_number, line_kind, description, quantity, unit, unit_price,
                 discount_percent, tax_rate_percent, price_includes_tax, hsn_sac_code)
             select @org_id, @id,
                    coalesce(l.order_line_id, (select f.id from public.sales_order_lines f
                                               where l.kind = 'delivery_fee' and f.sales_order_id = @order_id and f.line_kind = 'delivery_fee'
                                                 and f.tax_rate_percent = l.rate)),
-                   l.product_id, l.number, l.kind, l.name, l.quantity, l.price, l.discount, l.rate, l.inside, l.hsn
+                   l.product_id, l.number, l.kind, l.name, l.quantity, l.unit, l.price, l.discount, l.rate, l.inside, l.hsn
             from unnest(@line_ids::uuid[], @product_ids::uuid[], @kinds::text[], @names::text[], @quantities::int[], @prices::numeric[],
-                        @discounts::numeric[], @rates::numeric[], @insides::boolean[], @hsns::text[])
-                with ordinality as l(order_line_id, product_id, kind, name, quantity, price, discount, rate, inside, hsn, number);
+                        @discounts::numeric[], @rates::numeric[], @insides::boolean[], @hsns::text[], @units::text[])
+                with ordinality as l(order_line_id, product_id, kind, name, quantity, price, discount, rate, inside, hsn, unit, number);
 
             insert into public.invoice_taxes (organization_id, invoice_id, tax_rate_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
             select @org_id, @id, g.rate, g.taxable, g.cgst, g.sgst, g.igst
@@ -444,6 +444,7 @@ internal static class OrderBills
             .AddTyped("rates", Numbers, bill.Items.Select(i => i.Amounts.TaxRatePercent).ToArray())
             .AddTyped("insides", NpgsqlDbType.Array | NpgsqlDbType.Boolean, bill.Items.Select(i => i.Amounts.PriceIncludesTax).ToArray())
             .AddTyped("hsns", Texts, bill.Items.Select(i => i.Hsn).ToArray())
+            .AddTyped("units", Texts, bill.Items.Select(i => i.Amounts.Unit).ToArray())
             .AddTyped("gst_rates", Numbers, bill.Gst.Select(g => g.TaxRatePercent).ToArray())
             .AddTyped("taxables", Numbers, bill.Gst.Select(g => g.Taxable).ToArray())
             .AddTyped("cgsts", Numbers, bill.Gst.Select(g => g.Cgst).ToArray())
@@ -500,7 +501,7 @@ internal static class OrderBills
                    l.tax_rate_percent, l.discount_percent, l.price_includes_tax,
                    coalesce(p.tax_rate_percent, o.default_tax_rate_percent),
                    case when g.id is null then coalesce(p.tax_rate_percent, o.default_tax_rate_percent) = 0 else {ProductGroupEndpoints.NeedsTaxRateSql} end,
-                   g.id, l.sales_order_id
+                   g.id, l.sales_order_id, l.unit
             from public.sales_order_lines l
             join public.organizations o on o.id = l.organization_id
             left join public.products p on p.id = l.product_id and p.organization_id = l.organization_id
@@ -555,6 +556,7 @@ internal static class OrderBills
                 reader.GetBoolean(12))
             {
                 ProductGroupId = reader.IsDBNull(13) ? null : reader.GetGuid(13),
+                Unit = Text(15),
             }));
         }
 

@@ -633,6 +633,7 @@ public static class ReportEndpoints
                 join p in db.Products.AsNoTracking() on l.ProductId equals p.Id
                 where o.Status == SalesOrderStatus.Delivered
                     && l.LineKind == SalesOrderLineKinds.Product
+                    && l.Unit == null
                     && ((o.ActualDeliveryDate >= fromDay && o.ActualDeliveryDate <= toDay)
                         || (o.ActualDeliveryDate == null && o.TargetDeliveryDate >= fromDay && o.TargetDeliveryDate <= toDay))
                 select new

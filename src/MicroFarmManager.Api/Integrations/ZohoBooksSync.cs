@@ -413,7 +413,7 @@ public sealed class ZohoBooksSync(
         string? CustomerDeliveryState, string? BillingState, string? CustomerCountry, decimal Total);
 
     private sealed record LineRow(
-        Guid? ProductId, string Name, int Quantity, decimal UnitPrice, decimal DiscountPercent, decimal TaxRate, decimal Subtotal,
+        Guid? ProductId, string Name, decimal Quantity, decimal UnitPrice, decimal DiscountPercent, decimal TaxRate, decimal Subtotal,
         bool IsDeliveryFee, string? Hsn, string? ProductName, string? ProductDescription, decimal? ProductPrice);
 
     private sealed record PaymentRow(
@@ -533,12 +533,15 @@ public sealed class ZohoBooksSync(
             select l.product_id, l.product_name, l.quantity_ordered,
                    -- Zoho adds the GST itself, so it gets the price without it. Rounded up, because
                    -- the discount that brings the line to its exact amount can't be negative.
-                   case when l.price_includes_tax then ceil(l.unit_price * 10000 / (100 + l.tax_rate_percent)) / 100 else l.unit_price end,
+                   case when l.price_includes_tax then ceil(one.price * 10000 / (100 + l.tax_rate_percent)) / 100 else one.price end,
                    coalesce(l.discount_percent, 0),
                    coalesce(l.tax_rate_percent, 0), l.line_subtotal, l.line_kind = 'delivery_fee',
                    p.hsn_sac_code, p.name, p.description,
-                   case when p.price_includes_tax then round(p.unit_price * 100 / (100 + p.tax_rate_percent), 2) else p.unit_price end
+                   case when p.price_includes_tax then round(p.unit_price * 100 / (100 + p.tax_rate_percent), 2) else p.unit_price end,
+                   l.unit
             from public.sales_order_lines l
+            -- What was weighed goes as kilograms or litres, at the price of one of those.
+            cross join lateral (select case when l.unit is null then l.unit_price else l.unit_price * 1000 end as price) one
             left join public.products p on p.id = l.product_id and p.organization_id = l.organization_id
             where l.sales_order_id = @order and l.organization_id = @org
             order by l.line_number
@@ -550,7 +553,7 @@ public sealed class ZohoBooksSync(
         while (await reader.ReadAsync(cancellationToken))
         {
             rows.Add(new LineRow(
-                reader.IsDBNull(0) ? null : reader.GetGuid(0), reader.GetString(1), reader.GetInt32(2),
+                reader.IsDBNull(0) ? null : reader.GetGuid(0), reader.GetString(1), reader.IsDBNull(12) ? reader.GetInt32(2) : reader.GetInt32(2) / 1000m,
                 reader.GetDecimal(3), reader.GetDecimal(4), reader.GetDecimal(5), reader.GetDecimal(6), reader.GetBoolean(7),
                 Str(reader, 8), Str(reader, 9), Str(reader, 10), reader.IsDBNull(11) ? null : reader.GetDecimal(11)));
         }
@@ -604,7 +607,7 @@ public sealed class ZohoBooksSync(
     /// <paramref name="unitPrice"/> to the farm's rounded <paramref name="lineSubtotal"/>, or
     /// null when there is none. A percentage would leave Zoho to round the discount its own way.
     /// </summary>
-    public static decimal? LineDiscount(decimal unitPrice, int quantity, decimal lineSubtotal) =>
+    public static decimal? LineDiscount(decimal unitPrice, decimal quantity, decimal lineSubtotal) =>
         unitPrice * quantity - lineSubtotal is var discount && discount != 0 ? discount : null;
 
     /// <summary>

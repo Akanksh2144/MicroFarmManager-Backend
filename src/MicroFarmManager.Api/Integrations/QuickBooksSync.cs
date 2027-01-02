@@ -306,7 +306,7 @@ public sealed class QuickBooksSync(
     private sealed record OrderRow(
         Guid Id, string Number, DateOnly TxnDate, string Currency, Guid CustomerId, int? TermsDays, string? Email, Address? ShipTo);
 
-    private sealed record LineRow(Guid? ProductId, string Name, int Quantity, decimal UnitPrice, decimal DiscountPercent, decimal TaxRate, decimal Subtotal, bool IsDeliveryFee);
+    private sealed record LineRow(Guid? ProductId, string Name, decimal Quantity, decimal UnitPrice, decimal DiscountPercent, decimal TaxRate, decimal Subtotal, bool IsDeliveryFee);
 
     /// <summary>
     /// The local id a farm's "Delivery fee" QuickBooks item is recorded under: stable per farm
@@ -691,10 +691,12 @@ public sealed class QuickBooksSync(
         cmd.CommandText = """
             select product_id, product_name, quantity_ordered,
                    -- QuickBooks adds the tax itself, so it gets the price without it.
-                   case when price_includes_tax then round(unit_price * 100 / (100 + tax_rate_percent), 5) else unit_price end,
+                   case when price_includes_tax then round(one.price * 100 / (100 + tax_rate_percent), 5) else one.price end,
                    coalesce(discount_percent, 0),
-                   coalesce(tax_rate_percent, 0), line_subtotal, line_kind = 'delivery_fee'
+                   coalesce(tax_rate_percent, 0), line_subtotal, line_kind = 'delivery_fee', unit
             from public.sales_order_lines
+            -- What was weighed goes as kilograms or litres, at the price of one of those.
+            cross join lateral (select case when unit is null then unit_price else unit_price * 1000 end as price) one
             where sales_order_id = @order and organization_id = @org
             order by line_number
             """;
@@ -705,7 +707,7 @@ public sealed class QuickBooksSync(
         while (await reader.ReadAsync(cancellationToken))
         {
             rows.Add(new LineRow(
-                reader.IsDBNull(0) ? null : reader.GetGuid(0), reader.GetString(1), reader.GetInt32(2),
+                reader.IsDBNull(0) ? null : reader.GetGuid(0), reader.GetString(1), reader.IsDBNull(8) ? reader.GetInt32(2) : reader.GetInt32(2) / 1000m,
                 reader.GetDecimal(3), reader.GetDecimal(4), reader.GetDecimal(5), reader.GetDecimal(6), reader.GetBoolean(7)));
         }
 
