@@ -493,7 +493,8 @@ public static partial class CustomerEndpoints
                 from public.sales_orders so
                 join public.sales_order_lines l on l.sales_order_id = so.id and l.organization_id = so.organization_id
                 join public.products i on i.id = l.product_id and i.organization_id = l.organization_id
-                where {CountedOrdersSql} and so.status <> 'cancelled' and i.group_id = any({v}))
+                where {CountedOrdersSql} and so.status <> 'cancelled' and i.group_id = any({v})
+                  and (@only::uuid[] is null or so.customer_id = any(@only)))
             """);
 
         if (filter.Place is not null)

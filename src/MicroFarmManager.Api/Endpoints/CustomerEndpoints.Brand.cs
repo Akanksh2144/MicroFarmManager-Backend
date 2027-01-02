@@ -27,7 +27,7 @@ public static partial class CustomerEndpoints
     private const int NewCustomerDays = 30;
     private const int NotBackDays = 60;
 
-    private static readonly string[] ViewCustomers = ["customers:view", "customers:manage"];
+    internal static readonly string[] ViewCustomers = ["customers:view", "customers:manage"];
 
     /// <summary>The groups above the list. Fixed SQL for a row aliased <c>p</c>.</summary>
     private static readonly Dictionary<string, string> CustomerGroups = new(StringComparer.Ordinal)
@@ -105,7 +105,7 @@ public static partial class CustomerEndpoints
             group by so.customer_id
         ),
         people as materialized (
-            select c.*, private.brand_today(@org_id) as today,
+            select c.*, (select private.brand_today(@org_id)) as today,
                    coalesce(n.orders, 0) as orders, coalesce(n.spent, 0) as spent, coalesce(n.owed, 0) as owed,
                    n.average_order, n.first_on, n.last_on, n.last_at,
                    case when not @sees_orders then null
@@ -625,14 +625,17 @@ public static partial class CustomerEndpoints
         CancellationToken cancellationToken)
     {
         var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken);
-        parameters
-            .AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
-            .AddTyped("holder", NpgsqlDbType.Text, DeliveryImport.RouteHolderAccount)
-            .AddTyped("walk_in", NpgsqlDbType.Text, PosCustomers.WalkInAccount)
-            .AddTyped("sees_orders", NpgsqlDbType.Boolean, seesOrders)
-            .AddTyped("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, scope.AllFacilities ? null : scope.FacilityIds)
-            .AddTyped("only", NpgsqlDbType.Array | NpgsqlDbType.Uuid, only);
+        BindPeople(parameters, organizationId, seesOrders, scope.AllFacilities ? null : scope.FacilityIds, only);
     }
+
+    private static void BindPeople(
+        NpgsqlParameterCollection parameters, Guid organizationId, bool seesOrders, Guid[]? facilityIds, Guid[]? only) => parameters
+        .AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
+        .AddTyped("holder", NpgsqlDbType.Text, DeliveryImport.RouteHolderAccount)
+        .AddTyped("walk_in", NpgsqlDbType.Text, PosCustomers.WalkInAccount)
+        .AddTyped("sees_orders", NpgsqlDbType.Boolean, seesOrders)
+        .AddTyped("facility_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, facilityIds)
+        .AddTyped("only", NpgsqlDbType.Array | NpgsqlDbType.Uuid, only);
 
     /// <summary>
     /// A team member's name, for <c>u</c> in auth.users and <c>m</c>, their membership. Someone who left still has
