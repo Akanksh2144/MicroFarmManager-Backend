@@ -60,9 +60,9 @@ public static partial class DeliveryDayEndpoints
 
         var orgId = tenant.FarmId.Value;
         var scope = await FacilityAccess.GetScopeAsync(http, cancellationToken);
-        // Somebody who only looks sees the whole day. A rider sees their own stops.
-        var seesAll = await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken)
-            || !await permissions.HasPermissionAsync("deliveries:complete", cancellationToken);
+        // Somebody who only looks sees the whole day, but not what riders hold. A rider sees their own stops and cash.
+        var dispatches = await permissions.HasAnyPermissionAsync(Dispatchers, cancellationToken);
+        var seesAll = dispatches || !await permissions.HasPermissionAsync("deliveries:complete", cancellationToken);
 
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         var timezone = await TimezoneAsync(conn, null, orgId, cancellationToken);
@@ -108,11 +108,15 @@ public static partial class DeliveryDayEndpoints
 
             select m.user_id, coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1), 'Rider'), nullif(btrim(m.phone), ''),
                    m.status = 'active' and 'deliveries:complete' = any(codes.held),
-                   codes.held <@ array['deliveries:view', 'deliveries:complete']
+                   codes.held <@ array['deliveries:view', 'deliveries:complete'],
+                   private.rider_is_off(m.organization_id, m.user_id, @day),
+                   case when @sees_cash or m.user_id = @user_id then coalesce(cash.holds, 0) end
             from public.organization_memberships m
             join auth.users u on u.id = m.user_id
             cross join lateral (
                 select coalesce(array_agg(code::text), array[]::text[]) as held from private.membership_permission_codes(m.id) code) codes
+            left join (
+                select c.user_id, sum(c.still_has) as holds from private.rider_cash(@org_id) c group by c.user_id) cash on cash.user_id = m.user_id
             where m.organization_id = @org_id and (@sees_all or m.user_id = @user_id)
             order by 2, 1;
             """, conn);
@@ -126,6 +130,7 @@ public static partial class DeliveryDayEndpoints
             .AddTyped("day_start", NpgsqlDbType.TimestampTz, FarmClock.ToUtc(day, TimeOnly.MinValue, timezone).ToUniversalTime())
             .AddTyped("day_end", NpgsqlDbType.TimestampTz, FarmClock.ToUtc(day.AddDays(1), TimeOnly.MinValue, timezone).ToUniversalTime())
             .AddTyped("sees_all", NpgsqlDbType.Boolean, seesAll)
+            .AddTyped("sees_cash", NpgsqlDbType.Boolean, dispatches)
             .AddTyped("limit", NpgsqlDbType.Integer, MaxStops + 1);
 
         var rows = new List<(DeliveryDayStop Stop, short? Saved)>();
@@ -141,7 +146,8 @@ public static partial class DeliveryDayEndpoints
             while (await reader.ReadAsync(cancellationToken))
             {
                 riders.Add(new DeliveryDayRider(
-                    reader.GetGuid(0), reader.GetString(1), Text(reader, 2), reader.GetBoolean(3), reader.GetBoolean(4)));
+                    reader.GetGuid(0), reader.GetString(1), Text(reader, 2), reader.GetBoolean(3), reader.GetBoolean(4),
+                    reader.GetBoolean(5), reader.IsDBNull(6) ? null : reader.GetDecimal(6)));
             }
         }
 
@@ -427,7 +433,7 @@ public static partial class DeliveryDayEndpoints
             if (method is not null)
             {
                 var (refused, status) = await OrderPayments.TakeAsync(
-                    conn, tx, orgId, id, method, amount, null, userId, ["packed", "out_for_delivery"], cancellationToken);
+                    conn, tx, orgId, id, method, amount, null, userId, ["packed", "out_for_delivery"], cancellationToken, riderHasIt: true);
                 if (refused is not null)
                 {
                     return refused;

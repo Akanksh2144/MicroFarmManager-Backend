@@ -146,7 +146,8 @@ public static class OrderPayments
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
         var (refused, newStatus) = await TakeAsync(
-            conn, tx, organizationId, orderId, method, amount, NotesText(reference, notes), userId, openStatuses, cancellationToken);
+            conn, tx, organizationId, orderId, method, amount, NotesText(reference, notes), userId, openStatuses, cancellationToken,
+            request.RiderHasIt);
         if (refused is not null)
         {
             return refused;
@@ -163,6 +164,7 @@ public static class OrderPayments
     /// Checks a payment taken by hand against the order and saves it, in a transaction of the caller, who commits.
     /// Returns what's wrong, or the order's new payment status when that changed.
     /// </summary>
+    /// <param name="riderHasIt">Cash stays with the order's rider, in a brand with its own, until they hand it over. Nothing else does.</param>
     internal static async Task<(IResult? Refused, string? NewStatus)> TakeAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
@@ -173,12 +175,14 @@ public static class OrderPayments
         string? notes,
         Guid userId,
         IReadOnlyCollection<string> openStatuses,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool riderHasIt = false)
     {
         string status;
         string paymentStatus;
+        Guid? riderId;
         await using (var load = EndpointHelpers.Sql(conn, tx, """
-            select status::text, payment_status::text
+            select status::text, payment_status::text, case when private.delivers_with_riders(organization_id) then assigned_driver_user_id end
             from public.sales_orders
             where id = @order_id and organization_id = @org_id
             for update
@@ -194,6 +198,7 @@ public static class OrderPayments
 
             status = reader.GetString(0);
             paymentStatus = reader.GetString(1);
+            riderId = reader.IsDBNull(2) ? null : reader.GetGuid(2);
         }
 
         if (!openStatuses.Contains(status))
@@ -222,7 +227,9 @@ public static class OrderPayments
             return (EndpointHelpers.Invalid("Amount", $"Only {due:0.##} is left to pay on this order."), null);
         }
 
-        await SavePaymentAsync(conn, tx, organizationId, orderId, method, amount, notes, userId, null, cancellationToken);
+        await SavePaymentAsync(
+            conn, tx, organizationId, orderId, method, amount, notes, userId, null, cancellationToken,
+            riderId: riderHasIt && method == "cash" ? riderId : null);
         return (null, await RefreshStatusAsync(conn, tx, organizationId, orderId, cancellationToken));
     }
 
@@ -235,6 +242,7 @@ public static class OrderPayments
     /// <param name="cashGiven">What the customer handed over in cash, when there was change.</param>
     /// <param name="paidAt">When they paid, if that was before now. A POS without internet sends its sales later.</param>
     /// <param name="qr">The Razorpay QR at a counter that it was paid with.</param>
+    /// <param name="riderId">The brand's own rider who has the cash and brings it back.</param>
     internal static async Task SavePaymentAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
@@ -247,7 +255,8 @@ public static class OrderPayments
         decimal? cashGiven,
         CancellationToken cancellationToken,
         DateTimeOffset? paidAt = null,
-        PosUpiQr? qr = null)
+        PosUpiQr? qr = null,
+        Guid? riderId = null)
     {
         await using var save = EndpointHelpers.Sql(conn, tx, """
             with link as (
@@ -265,13 +274,14 @@ public static class OrderPayments
                 insert into public.payments
                     (organization_id, customer_id, sales_order_id, payment_number, payment_method, status, currency, amount,
                      amount_allocated, payment_date, reference_number, notes, updated_by_user_id, cash_given, created_at,
-                     gateway_provider, gateway_transaction_id, gateway_fee, gateway_live)
+                     gateway_provider, gateway_transaction_id, gateway_fee, gateway_live, collected_by_user_id, collected_at)
                 select so.organization_id, so.customer_id, so.id, @number, @type::public.payment_method_type, 'succeeded',
                        upper(btrim(so.currency)), @amount, 0, (coalesce(@paid_at, now()) at time zone coalesce(nullif(org.timezone, ''), 'UTC'))::date,
                        so.order_number, @notes, @user_id, @cash_given,
                        -- Not now(): two payments saved together keep the order they were taken in.
                        coalesce(@paid_at, now()) + (clock_timestamp() - now()),
-                       @provider, @transaction_id, coalesce(@fee, 0), @live
+                       @provider, @transaction_id, coalesce(@fee, 0), @live,
+                       @rider_id, case when @rider_id is not null then clock_timestamp() end
                 from public.sales_orders so
                 join public.organizations org on org.id = so.organization_id
                 where so.id = @order_id and so.organization_id = @org_id
@@ -300,6 +310,7 @@ public static class OrderPayments
         save.Parameters.AddTyped("notes", NpgsqlDbType.Text, notes);
         save.Parameters.AddTyped("user_id", NpgsqlDbType.Uuid, userId);
         save.Parameters.AddTyped("cash_given", NpgsqlDbType.Numeric, cashGiven);
+        save.Parameters.AddTyped("rider_id", NpgsqlDbType.Uuid, riderId);
         save.Parameters.AddTyped("paid_at", NpgsqlDbType.TimestampTz, paidAt?.ToUniversalTime());
         save.Parameters.AddWithValue("order_id", orderId);
         save.Parameters.AddWithValue("org_id", organizationId);
@@ -347,7 +358,8 @@ public static class OrderPayments
         await using (var list = new NpgsqlCommand("""
             select p.id, p.payment_number, p.payment_method::text, p.status::text, p.amount, p.currency, p.payment_date,
                    p.gateway_provider, p.notes, p.created_at,
-                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1))
+                   coalesce(nullif(btrim(m.display_name), ''), split_part(u.email, '@', 1)),
+                   coalesce(nullif(btrim(rm.display_name), ''), split_part(ru.email, '@', 1))
             from public.payments p
             left join lateral (
                 select l.created_by_user_id from public.customer_account_ledger l
@@ -355,6 +367,8 @@ public static class OrderPayments
                 order by l.posted_at limit 1) l on true
             left join auth.users u on u.id = coalesce(l.created_by_user_id, p.updated_by_user_id)
             left join public.organization_memberships m on m.organization_id = p.organization_id and m.user_id = u.id
+            left join auth.users ru on ru.id = p.collected_by_user_id
+            left join public.organization_memberships rm on rm.organization_id = p.organization_id and rm.user_id = ru.id
             where p.organization_id = @org_id and p.sales_order_id = @order_id
             order by p.created_at desc
             limit 50
@@ -377,7 +391,8 @@ public static class OrderPayments
                     Text(7),
                     Text(8),
                     reader.GetFieldValue<DateTimeOffset>(9),
-                    Text(10)));
+                    Text(10),
+                    Text(11)));
             }
         }
 
@@ -585,8 +600,10 @@ public static class OrderPaymentEndpoints
 /// <param name="Amount">Major units, in the order's currency.</param>
 /// <param name="Method">cash, upi, card, bank_transfer, cheque or other.</param>
 /// <param name="Reference">A UPI or card reference, if the customer shows one.</param>
-public sealed record RecordPaymentRequest(decimal? Amount, string? Method, string? Reference, string? Notes);
+/// <param name="RiderHasIt">The cash is with the order's rider, who brings it back later.</param>
+public sealed record RecordPaymentRequest(decimal? Amount, string? Method, string? Reference, string? Notes, bool RiderHasIt = false);
 
+/// <param name="TakenBy">The brand's own rider who took this cash at the door.</param>
 public sealed record OrderPaymentResponse(
     Guid Id,
     string PaymentNumber,
@@ -598,7 +615,8 @@ public sealed record OrderPaymentResponse(
     string? Gateway,
     string? Notes,
     DateTimeOffset CreatedAt,
-    string? RecordedBy);
+    string? RecordedBy,
+    string? TakenBy = null);
 
 /// <param name="AmountPaid">What the customer paid, before refunds.</param>
 /// <param name="BalanceDue">What they still owe, after refunds.</param>

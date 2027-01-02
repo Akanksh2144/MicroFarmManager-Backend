@@ -769,25 +769,28 @@ public static partial class OrganizationEndpoints
 
             if (target.UserId is not { } userId)
             {
-                return Results.Ok(new OpenWorkResponse(0, 0, [], []));
+                return Results.Ok(new OpenWorkResponse(0, 0, [], [], 0m));
             }
 
             await using var count = EndpointHelpers.Sql(conn, tx, $"""
-                select (select count(*)::int from public.tasks t where {OpenTasks}), (select count(*)::int from public.sales_orders o where {OpenDeliveries});
+                select (select count(*)::int from public.tasks t where {OpenTasks}), (select count(*)::int from public.sales_orders o where {OpenDeliveries}),
+                       (select coalesce(sum(c.still_has), 0) from private.rider_cash(@org_id, @from) c);
                 """);
             count.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, caller.OrgId).AddTyped("from", NpgsqlDbType.Uuid, userId);
             int tasks, deliveries;
+            decimal holds;
             await using (var reader = await count.ExecuteReaderAsync(cancellationToken))
             {
                 await reader.ReadAsync(cancellationToken);
-                (tasks, deliveries) = (reader.GetInt32(0), reader.GetInt32(1));
+                (tasks, deliveries, holds) = (reader.GetInt32(0), reader.GetInt32(1), reader.GetDecimal(2));
             }
 
             return Results.Ok(new OpenWorkResponse(
                 tasks,
                 deliveries,
                 isSelf || tasks == 0 ? [] : await TakersAsync("tasks:view"),
-                isSelf || deliveries == 0 ? [] : await TakersAsync("deliveries:complete")));
+                isSelf || deliveries == 0 ? [] : await TakersAsync("deliveries:complete"),
+                holds));
 
             async Task<WorkTakerResponse[]> TakersAsync(string permission) =>
                 [.. (await LoadTakersAsync(conn, tx, caller.OrgId, userId, permission, null, cancellationToken)).Select(t => new WorkTakerResponse(t.Id, t.Name))];
@@ -1065,7 +1068,8 @@ public sealed record BringBackRequest(Guid[]? RoleIds = null);
 public sealed record WorkTakerResponse(Guid Id, string Name);
 
 /// <param name="TaskTakers">Who can take the tasks. Empty with no tasks, and when it's your own work.</param>
-public sealed record OpenWorkResponse(int Tasks, int Deliveries, WorkTakerResponse[] TaskTakers, WorkTakerResponse[] DeliveryTakers);
+/// <param name="Holds">Cash from customers they still have to bring back.</param>
+public sealed record OpenWorkResponse(int Tasks, int Deliveries, WorkTakerResponse[] TaskTakers, WorkTakerResponse[] DeliveryTakers, decimal Holds);
 
 /// <param name="Gained">What the person or role can do since this change, as areas and levels.</param>
 /// <param name="ByYou">The reader did it.</param>
