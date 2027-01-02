@@ -101,7 +101,7 @@ public sealed class CategoryTests(ApiFactory factory)
         var shown = await desk.Device.GetExpectingOkAsync("/api/v1/pos/products");
         Assert.Equal(offers, Assert.Single(shown.GetProperty("categories").EnumerateArray()).Id());
         var item = shown.GetProperty("items").EnumerateArray().Single(p => p.Id() == product.Id());
-        Assert.Equal(offers, Assert.Single(item.GetProperty("categoryIds").EnumerateArray()).GetGuid());
+        Assert.Equal(offers, Assert.Single(item.GetProperty("categories").EnumerateArray()).GetGuid());
     }
 
     [IntegrationFact]
