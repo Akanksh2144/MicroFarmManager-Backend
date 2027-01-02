@@ -195,6 +195,38 @@ public sealed class ProductPageTests(ApiFactory factory)
             Assert.Contains("Secret cost honey", body, StringComparison.Ordinal);
             Assert.DoesNotContain("187.65", body, StringComparison.Ordinal);
         }
+
+        using var refused = await editor.GetAsync($"{Path}/costs");
+        await refused.AssertStatusAsync(HttpStatusCode.Forbidden);
+        using var shopper = await who.Client.GetAsync($"{Path}/costs");
+        Assert.False(shopper.IsSuccessStatusCode);
+        Assert.Equal((size, 187.65m), Assert.Single(await EveryCostAsync(stock)));
+    }
+
+    private static async Task<List<(Guid Id, decimal Cost)>> EveryCostAsync(HttpClient client) =>
+        [.. (await client.GetExpectingOkAsync($"{Path}/costs")).EnumerateArray().Select(c => (c.Id(), c.GetProperty("unitCost").GetDecimal()))];
+
+    [IntegrationFact]
+    public async Task EveryCostComesAtOnceForTheWarningAboutSellingBelowIt()
+    {
+        var brand = await factory.CreateBrandAsync("page-costs");
+        Assert.Empty(await EveryCostAsync(brand.Client));
+        var honey = await AddAsync(brand, Honey(Size("250 g", 299, 180), Size("500 g", 549)));
+        var ghee = await AddAsync(brand, new { name = "Ghee", sizes = new[] { new { unitPrice = 700, unitCost = 450m } } });
+        var (small, big) = (honey.GetProperty("sizes")[0].Id(), honey.GetProperty("sizes")[1].Id());
+        var jar = ghee.GetProperty("sizes")[0].Id();
+        Assert.Equal(new[] { (small, 180m), (jar, 450m) }.Order(), (await EveryCostAsync(brand.Client)).Order());
+
+        // The newest one, typed or delivered, as on the product's own page.
+        await ReceiveAtAsync(brand, small, 175m);
+        await ReceiveAtAsync(brand, big, 340m);
+        Assert.Equal(new[] { (small, 175m), (big, 340m), (jar, 450m) }.Order(), (await EveryCostAsync(brand.Client)).Order());
+
+        // Another brand's never come along, and a product that's gone doesn't either.
+        var other = await factory.CreateBrandAsync("page-costs-other");
+        Assert.Empty(await EveryCostAsync(other.Client));
+        await brand.Client.SendExpectingAsync(HttpMethod.Delete, $"{Path}/{ghee.Id()}", null, HttpStatusCode.OK);
+        Assert.Equal(new[] { (small, 175m), (big, 340m) }.Order(), (await EveryCostAsync(brand.Client)).Order());
     }
 
     [IntegrationFact]
