@@ -75,7 +75,7 @@ public static partial class BillEndpoints
             where {filter};
 
             select l.invoice_id, l.description, l.hsn_sac_code, l.quantity, l.unit_price, l.gross_amount, l.discount_amount, l.tax_rate_percent,
-                   l.line_total, l.line_kind, l.price_includes_tax
+                   l.line_total, l.line_kind, l.price_includes_tax, l.unit
             from public.invoice_lines l
             join public.invoices i on i.id = l.invoice_id and i.organization_id = l.organization_id
             where {filter}
@@ -154,7 +154,8 @@ public static partial class BillEndpoints
                 reader.GetDecimal(7),
                 reader.GetDecimal(8),
                 reader.GetString(9),
-                reader.GetBoolean(10))));
+                reader.GetBoolean(10),
+                Text(11))));
         }
 
         var taxes = new List<(Guid Bill, BillTax Tax)>();
@@ -292,6 +293,7 @@ public sealed record BillCancelled(DateTimeOffset At, string? NewCode);
 /// <param name="Amount">Before the discount.</param>
 /// <param name="Total">After it, with GST.</param>
 /// <param name="Kind">product, delivery_fee, or kept: what the brand kept for items that came off the order.</param>
+/// <param name="Unit">g or ml when it was weighed. The quantity is then in that, and the price is for one of it. Null for packs.</param>
 public sealed record BillLine(
     string Name,
     string? Hsn,
@@ -302,7 +304,8 @@ public sealed record BillLine(
     decimal TaxRatePercent,
     decimal Total,
     string Kind = SalesOrderLineKinds.Product,
-    bool PriceIncludesTax = true);
+    bool PriceIncludesTax = true,
+    string? Unit = null);
 
 /// <param name="Taxable">What the tax is worked out on.</param>
 public sealed record BillTax(decimal TaxRatePercent, decimal Taxable, decimal Cgst, decimal Sgst, decimal Igst);

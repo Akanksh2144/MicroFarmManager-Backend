@@ -16,6 +16,10 @@ public sealed class PosTests
     private static PosLine Item(decimal price, int quantity = 1, decimal rate = 0m, PosDiscount? off = null) =>
         new(null, "Honey", "", null, quantity, price, rate, off);
 
+    /// <summary>Something weighed, in grams, at its price for a kg.</summary>
+    private static PosLine Weighed(decimal perKg, int grams, decimal rate = 0m, PosDiscount? off = null) =>
+        new(null, "Toor dal, loose", "", null, grams, OrderAmounts.PerUnit(perKg, "g"), rate, off, "g");
+
     private static PosDiscount Rupees(decimal amount) => new(amount, null);
 
     private static PosDiscount Percent(decimal percent) => new(null, percent);
@@ -167,6 +171,25 @@ public sealed class PosTests
         Assert.True(PosBill.Total(Enumerable.Range(1, 50).Select(i => Item(10.05m + i, off: Percent(10m))).ToList(), null).IsWithin(10m));
     }
 
+    [Fact]
+    public void WhatIsWeighedCostsItsShareOfAKg()
+    {
+        // 49.28, 160 and a jar at 450.
+        var totals = PosBill.Total([Weighed(128m, 385), Weighed(128m, 1_250), Item(450m)], null);
+        Assert.Equal((659.28m, 0.28m, 659m), (totals.Gross, totals.RoundedOff, totals.Total));
+        var first = totals.Lines[0].Amounts;
+        Assert.Equal((0.128m, "g", 49.28m), (first.UnitPrice, first.Unit, first.Total));
+        Assert.Null(totals.Lines[2].Amounts.Unit);
+
+        // Parts of a paisa are rounded once, for the whole weight: 391 g at 127.85 is 49.98935.
+        Assert.Equal(49.99m, PosBill.Total([Weighed(127.85m, 391)], null).Gross);
+        // Two grams of something at ₹2 a kg cost nothing, and that's still a bill.
+        Assert.Equal((0m, 0m), (PosBill.Total([Weighed(2m, 2)], null).Gross, PosBill.Total([Weighed(2m, 2)], Percent(10m)).Total));
+        // ₹10 off a bag is ₹10 off, and 10% off 999.999 kg is right to the paisa.
+        Assert.Equal(39.28m, PosBill.Total([Weighed(128m, 385, off: Rupees(10m))], null).Lines[0].Amounts.Total);
+        Assert.Equal(115_199.88m, PosBill.Total([Weighed(128m, 999_999, off: Percent(10m))], null).Lines[0].Amounts.Total);
+    }
+
     /// <summary>Whatever is sold and however much comes off, a bill adds up to the paisa.</summary>
     [Fact]
     public void EveryBillAddsUp()
@@ -184,13 +207,14 @@ public sealed class PosTests
             var lines = Enumerable.Range(0, random.Next(1, 25)).Select(_ =>
             {
                 var price = random.Next(100, 500_000) / 100m;
-                return Item(price, random.Next(1, 20), rates[random.Next(rates.Length)], Off(price));
+                var rate = rates[random.Next(rates.Length)];
+                return random.Next(3) == 0 ? Weighed(price, random.Next(1, 20_000), rate, Off(price)) : Item(price, random.Next(1, 20), rate, Off(price));
             }).ToList();
             var billOff = Off(200m);
 
             var totals = PosBill.Total(lines, billOff);
             var charged = totals.Lines.Sum(l => l.Amounts.Total);
-            var left = lines.Sum(l => OrderAmounts.Money(l.Quantity * l.Price) - Math.Min(l.Discount?.Off(OrderAmounts.Money(l.Quantity * l.Price)) ?? 0m, l.Quantity * l.Price));
+            var left = lines.Sum(l => OrderAmounts.Money(l.Quantity * l.Price) - Math.Min(l.Discount?.Off(OrderAmounts.Money(l.Quantity * l.Price)) ?? 0m, OrderAmounts.Money(l.Quantity * l.Price)));
             Assert.Equal(left - Math.Min(billOff?.Off(left) ?? 0m, left), charged);
             Assert.Equal(charged, totals.Gross - totals.Discount);
             Assert.Equal(charged, totals.Total + totals.RoundedOff);

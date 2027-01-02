@@ -4,14 +4,16 @@ namespace MicroFarmManager.Api.Orders;
 
 /// <summary>A line of an order as a refund sees it. The delivery charge is a line of one.</summary>
 /// <param name="Refunded">How many were refunded after the order was sent.</param>
+/// <param name="Unit">g or ml when it was weighed at the counter. Every count of it is then in that.</param>
 internal sealed record RefundLine(
-    Guid Id, string Kind, int Ordered, int Refunded, decimal UnitPrice, decimal TaxRatePercent, decimal DiscountPercent, bool PriceIncludesTax)
+    Guid Id, string Kind, int Ordered, int Refunded, decimal UnitPrice, decimal TaxRatePercent, decimal DiscountPercent, bool PriceIncludesTax,
+    string? Unit = null)
 {
     /// <summary>How many can still be refunded.</summary>
     public int Left => Ordered - Refunded;
 
     public OrderLineAmounts Of(int quantity) =>
-        OrderAmounts.Line(quantity, UnitPrice, TaxRatePercent, DiscountPercent, PriceIncludesTax);
+        OrderAmounts.Line(quantity, UnitPrice, TaxRatePercent, DiscountPercent, PriceIncludesTax, Unit);
 }
 
 /// <param name="Amount">What the customer was charged for them, after discount and with tax.</param>

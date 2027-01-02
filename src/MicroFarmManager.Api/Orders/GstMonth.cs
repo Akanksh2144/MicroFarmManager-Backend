@@ -12,6 +12,12 @@ internal sealed record MonthLine(string Kind, string Name, string? Hsn, decimal 
     /// <summary>The product it's a size of, where its HSN code is set.</summary>
     public Guid? ProductGroupId { get; init; }
 
+    /// <summary>g or ml when it was weighed at the counter. Its <see cref="Quantity"/> is then in that.</summary>
+    public string? Unit { get; init; }
+
+    /// <summary>The return counts pieces, kilograms or litres.</summary>
+    public decimal Counted => Unit is null ? Quantity : Quantity / 1000m;
+
     public bool IsProduct => Kind == SalesOrderLineKinds.Product;
 
     /// <summary>It's an item, or a lower price for one.</summary>
@@ -83,8 +89,9 @@ public sealed record MonthItem(Guid? ProductGroupId, string Name);
 
 /// <param name="Hsn">Null for items nobody gave a code.</param>
 /// <param name="Items">What was sold under it, the biggest first.</param>
-/// <param name="Quantity">Delivery isn't counted, and a lower price takes nothing off it.</param>
-internal sealed record MonthHsnRow(string? Hsn, IReadOnlyList<MonthItem> Items, decimal Quantity, GstPart Part)
+/// <param name="Unit">g or ml for what was weighed, which has a row of its own. Null for packs.</param>
+/// <param name="Quantity">In packs, kilograms or litres. Delivery isn't counted, and a lower price takes nothing off it.</param>
+internal sealed record MonthHsnRow(string? Hsn, string? Unit, IReadOnlyList<MonthItem> Items, decimal Quantity, GstPart Part)
 {
     public decimal Value => Part.Taxable + Part.Tax;
 }
@@ -206,19 +213,21 @@ internal sealed record GstMonth(
 
     private static List<MonthHsnRow> Hsn(IReadOnlyList<MonthPaper> papers) =>
     [
-        .. papers.SelectMany(ByHsn).GroupBy(s => (s.Hsn, s.Part.TaxRatePercent))
+        .. papers.SelectMany(ByHsn).GroupBy(s => (s.Hsn, s.Unit, s.Part.TaxRatePercent))
             .OrderBy(g => g.Key.Hsn is null).ThenBy(g => g.Key.Hsn, StringComparer.Ordinal).ThenBy(g => g.Key.TaxRatePercent)
+            .ThenBy(g => g.Key.Unit, StringComparer.Ordinal)
             .Select(g => new MonthHsnRow(
                 g.Key.Hsn,
+                g.Key.Unit,
                 [.. g.SelectMany(s => s.Items).GroupBy(i => i.Item).OrderByDescending(i => i.Sum(x => x.Amount)).ThenBy(i => i.Key.Name, StringComparer.Ordinal).Select(i => i.Key)],
                 g.Sum(s => s.IsNote ? -s.Quantity : s.Quantity),
                 Less(Add(g.Key.TaxRatePercent, g.Where(s => !s.IsNote).Select(s => s.Part)), Add(g.Key.TaxRatePercent, g.Where(s => s.IsNote).Select(s => s.Part))))),
     ];
 
-    private sealed record HsnShare(string? Hsn, bool IsNote, decimal Quantity, GstPart Part, IReadOnlyList<(MonthItem Item, decimal Amount)> Items);
+    private sealed record HsnShare(string? Hsn, string? Unit, bool IsNote, decimal Quantity, GstPart Part, IReadOnlyList<(MonthItem Item, decimal Amount)> Items);
 
     /// <summary>
-    /// A bill's GST shared between the HSN codes on it. Delivery goes with the goods, so it's shared by what those cost.
+    /// A bill's GST shared between the HSN codes on it, packs apart from what was weighed. Delivery goes with the goods, so it's shared by what those cost.
     /// For each rate the shares are exactly what the bill says.
     /// </summary>
     private static IEnumerable<HsnShare> ByHsn(MonthPaper paper)
@@ -231,27 +240,28 @@ internal sealed record GstMonth(
             // The same order every time, so a note that takes off all of a bill takes off exactly what it had.
             var billed = (paper.Bill?.Lines ?? paper.Lines).Where(l => l.IsProduct && l.TaxRatePercent == part.TaxRatePercent).ToList();
             var sold = billed
-                .GroupBy(l => l.Hsn).OrderBy(g => g.Key, StringComparer.Ordinal)
-                .Select(g => (Hsn: g.Key, Amount: g.Sum(l => l.Amount), Quantity: g.Sum(l => l.Quantity)))
+                .GroupBy(l => (l.Hsn, l.Unit)).OrderBy(g => g.Key.Hsn, StringComparer.Ordinal).ThenBy(g => g.Key.Unit, StringComparer.Ordinal)
+                .Select(g => (Of: g.Key, Amount: g.Sum(l => l.Amount), Quantity: g.Sum(l => l.Counted)))
                 .ToList();
             var worth = sold.Any(s => s.Amount > 0m) ? sold.Select(s => s.Amount).ToList() : [.. sold.Select(s => s.Quantity)];
-            var extras = sold.Count == 0 ? [(Hsn: null, Amount: extra)] : sold.Zip(Share(extra, worth), (s, share) => (s.Hsn, Amount: share));
-            var amounts = goods.Select(l => (l.Hsn, l.Amount)).Concat(extras)
-                .GroupBy(a => a.Hsn).OrderBy(g => g.Key, StringComparer.Ordinal)
-                .Select(g => (Hsn: g.Key, Amount: g.Sum(a => a.Amount)))
-                .Where(a => a.Amount != 0m || goods.Any(l => l.Hsn == a.Hsn))
+            var extras = sold.Count == 0 ? [(Of: (Hsn: (string?)null, Unit: (string?)null), Amount: extra)] : sold.Zip(Share(extra, worth), (s, share) => (s.Of, Amount: share));
+            var amounts = goods.Select(l => (Of: (l.Hsn, l.Unit), l.Amount)).Concat(extras)
+                .GroupBy(a => a.Of).OrderBy(g => g.Key.Hsn, StringComparer.Ordinal).ThenBy(g => g.Key.Unit, StringComparer.Ordinal)
+                .Select(g => (Of: g.Key, Amount: g.Sum(a => a.Amount)))
+                .Where(a => a.Amount != 0m || goods.Any(l => (l.Hsn, l.Unit) == a.Of))
                 .ToList();
 
             var values = amounts.Select(a => a.Amount).ToList();
             var (cgst, sgst, igst) = (Share(part.Cgst, values), Share(part.Sgst, values), Share(part.Igst, values));
             for (var i = 0; i < amounts.Count; i++)
             {
-                var own = goods.Where(l => l.Hsn == amounts[i].Hsn).ToList();
-                var named = own.Concat(billed.Where(l => l.Hsn == amounts[i].Hsn)).ToList();
+                var own = goods.Where(l => (l.Hsn, l.Unit) == amounts[i].Of).ToList();
+                var named = own.Concat(billed.Where(l => (l.Hsn, l.Unit) == amounts[i].Of)).ToList();
                 yield return new HsnShare(
-                    amounts[i].Hsn,
+                    amounts[i].Of.Hsn,
+                    amounts[i].Of.Unit,
                     paper.IsNote,
-                    own.Where(l => l.IsProduct).Sum(l => l.Quantity),
+                    own.Where(l => l.IsProduct).Sum(l => l.Counted),
                     new GstPart(part.TaxRatePercent, values[i] - cgst[i] - sgst[i] - igst[i], cgst[i], sgst[i], igst[i]),
                     [.. (named.Count > 0 ? named : lines).Select(l => (new MonthItem(l.ProductGroupId, l.Name.Trim()), l.Amount))]);
             }

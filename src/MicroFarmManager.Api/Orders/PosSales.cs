@@ -149,6 +149,9 @@ internal static partial class PosSales
 {
     public const decimal MostMoney = 10_000_000m;
 
+    /// <summary>The most one weighing can be: 999.999 kg, which is what its screen has room for.</summary>
+    public const int MaxWeighed = 999_999;
+
     private const int MaxLines = 200;
     private const int MaxQuantity = 10_000;
     private const int MaxPayments = 10;
@@ -183,9 +186,15 @@ internal static partial class PosSales
 
         foreach (var line in request.Lines)
         {
-            if (line.Quantity is < 1 or > MaxQuantity)
+            if (line.Unit is not (null or "g" or "ml") || (line.Unit is not null && line.ProductId is null))
             {
-                return EndpointHelpers.Invalid(nameof(line.Quantity), $"Enter a quantity from 1 to {MaxQuantity}.");
+                return EndpointHelpers.Invalid(nameof(line.Unit), "Only an item in the list is weighed, in g or ml.");
+            }
+
+            var most = line.Unit is null ? MaxQuantity : MaxWeighed;
+            if (line.Quantity < 1 || line.Quantity > most)
+            {
+                return EndpointHelpers.Invalid(nameof(line.Quantity), $"Enter a quantity from 1 to {most}.");
             }
 
             if (line.ProductId is null
@@ -630,7 +639,7 @@ internal static partial class PosSales
         NpgsqlConnection conn, NpgsqlTransaction tx, PosShop shop, PosSaleRequest request, CancellationToken cancellationToken)
     {
         var products = await OrderPlacement.ProductsAsync(
-            conn, tx, shop.OrganizationId, request.Lines!.Select(l => l.ProductId).OfType<Guid>(), shop.Today, cancellationToken);
+            conn, tx, shop.OrganizationId, request.Lines!.Select(l => l.ProductId).OfType<Guid>(), shop.Today, cancellationToken, withLoose: true);
         var lines = new List<PosLine>();
         foreach (var line in request.Lines!)
         {
@@ -651,15 +660,28 @@ internal static partial class PosSales
                     ("productId", productId)), []);
             }
 
+            // It was changed between packs and loose while it was on the bill, so 2 would be two packs or 2 g.
+            if (product.LooseUnit != line.Unit)
+            {
+                return (PosProblems.Conflict(
+                    "product_gone",
+                    "An item can't be sold",
+                    $"{product.Name.Trim()} is sold {(product.LooseUnit is null ? "in packs" : product.LooseUnit == "g" ? "by weight" : "by the litre")} now. Take it off and add it again.",
+                    ("productId", productId)), []);
+            }
+
             lines.Add(new PosLine(
                 productId,
                 product.Name.Trim(),
                 product.Sku.Trim(),
                 product.Hsn,
                 line.Quantity,
-                PosBill.CounterPrice(product.PriceToday ?? product.UnitPrice, product.TaxRatePercent, product.PriceIncludesTax, shop.GstType),
+                OrderAmounts.PerUnit(
+                    PosBill.CounterPrice(product.PriceToday ?? product.UnitPrice, product.TaxRatePercent, product.PriceIncludesTax, shop.GstType),
+                    line.Unit),
                 PosBill.RateFor(shop.GstType, product.TaxRatePercent),
-                Discount(line.Discount)));
+                Discount(line.Discount),
+                line.Unit));
         }
 
         return (null, lines);
@@ -671,13 +693,14 @@ internal static partial class PosSales
     {
         // At the prices of the day it was sold, so an offer that ended since isn't a difference.
         var products = await OrderPlacement.ProductsAsync(
-            conn, tx, shop.OrganizationId, request.Lines!.Select(l => l.ProductId).OfType<Guid>(), shop.Today, cancellationToken);
+            conn, tx, shop.OrganizationId, request.Lines!.Select(l => l.ProductId).OfType<Guid>(), shop.Today, cancellationToken, withLoose: true);
         var lines = new List<PosLine>();
         var notes = new List<PosOfflineNote>();
         foreach (var line in request.Lines!)
         {
             var (name, paid) = (line.Name!.Trim(), line.UnitPrice!.Value);
-            if (line.ProductId is not { } productId || !products.TryGetValue(productId, out var product))
+            // One that changed between packs and loose since isn't what was sold any more, so it's kept the same way as one that's gone.
+            if (line.ProductId is not { } productId || !products.TryGetValue(productId, out var product) || product.LooseUnit != line.Unit)
             {
                 if (line.ProductId is not null)
                 {
@@ -685,8 +708,8 @@ internal static partial class PosSales
                 }
 
                 lines.Add(new PosLine(
-                    null, Short(name), string.Empty, null, line.Quantity, paid,
-                    PosBill.RateFor(shop.GstType, line.TaxRatePercent ?? shop.DefaultTaxRate), Discount(line.Discount)));
+                    null, Short(name), string.Empty, null, line.Quantity, OrderAmounts.PerUnit(paid, line.Unit),
+                    PosBill.RateFor(shop.GstType, line.TaxRatePercent ?? shop.DefaultTaxRate), Discount(line.Discount), line.Unit));
                 continue;
             }
 
@@ -703,12 +726,12 @@ internal static partial class PosSales
             }
             else if (now != paid)
             {
-                notes.Add(new PosOfflineNote(PosOfflineNote.Price, name, Paid: paid, Now: now));
+                notes.Add(new PosOfflineNote(PosOfflineNote.Price, name, Paid: paid, Now: now, Unit: line.Unit));
             }
 
             lines.Add(new PosLine(
-                productId, product.Name.Trim(), product.Sku.Trim(), product.Hsn, line.Quantity, paid,
-                PosBill.RateFor(shop.GstType, rate), Discount(line.Discount)));
+                productId, product.Name.Trim(), product.Sku.Trim(), product.Hsn, line.Quantity, OrderAmounts.PerUnit(paid, line.Unit),
+                PosBill.RateFor(shop.GstType, rate), Discount(line.Discount), line.Unit));
         }
 
         return (lines, notes);
@@ -821,9 +844,9 @@ internal static partial class PosSales
                 @name, '', '', @state, '', @country);
 
             insert into public.invoice_lines (
-                organization_id, invoice_id, sales_order_line_id, product_id, line_number, description, quantity, unit_price,
+                organization_id, invoice_id, sales_order_line_id, product_id, line_number, description, quantity, unit, unit_price,
                 discount_percent, tax_rate_percent, price_includes_tax, hsn_sac_code)
-            select l.organization_id, @id, l.id, l.product_id, l.line_number, l.product_name, l.quantity_ordered, l.unit_price,
+            select l.organization_id, @id, l.id, l.product_id, l.line_number, l.product_name, l.quantity_ordered, l.unit, l.unit_price,
                    l.discount_percent, l.tax_rate_percent, l.price_includes_tax, (@hsn::text[])[l.line_number]
             from public.sales_order_lines l
             where l.sales_order_id = @order_id and l.organization_id = @org_id;
@@ -986,13 +1009,15 @@ public sealed record PosOfflineSale(Guid StaffId, DateTimeOffset SoldAt);
 /// <paramref name="Was"/>, which is long ago or still to come) or upi (staff said the customer paid <paramref name="Amount"/>
 /// on a Razorpay QR, and Razorpay didn't have it when the sale was saved).
 /// </param>
+/// <param name="Unit">g or ml when the item is weighed. Its prices are then for a kg or a litre.</param>
 public sealed record PosOfflineNote(
     string Kind,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Item = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? Paid = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? Now = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] decimal? Amount = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Was = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Was = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Unit = null)
 {
     public const string Price = "price";
     public const string Tax = "tax";
@@ -1004,10 +1029,15 @@ public sealed record PosOfflineNote(
 }
 
 /// <param name="ProductId">Null for an item that isn't in the list, which then needs a name and a price.</param>
-/// <param name="UnitPrice">Only for an item that isn't in the list, or in a sale made without internet. With GST in it.</param>
+/// <param name="Quantity">How many, or how many grams or millilitres when it has a <paramref name="Unit"/>.</param>
+/// <param name="UnitPrice">
+/// Only for an item that isn't in the list, or in a sale made without internet. With GST in it, and for a kg or a litre when it's weighed.
+/// </param>
 /// <param name="TaxRatePercent">Only in a sale made without internet: the GST rate when it was sold. Null for today's.</param>
+/// <param name="Unit">g or ml for something sold loose, as the list says. Refused with <c>product_gone</c> when that changed.</param>
 public sealed record PosSaleLine(
-    Guid? ProductId, int Quantity, string? Name = null, decimal? UnitPrice = null, PosDiscountRequest? Discount = null, decimal? TaxRatePercent = null);
+    Guid? ProductId, int Quantity, string? Name = null, decimal? UnitPrice = null, PosDiscountRequest? Discount = null, decimal? TaxRatePercent = null,
+    string? Unit = null);
 
 /// <summary>In rupees or in percent, never both.</summary>
 public sealed record PosDiscountRequest(decimal? Amount = null, decimal? Percent = null);

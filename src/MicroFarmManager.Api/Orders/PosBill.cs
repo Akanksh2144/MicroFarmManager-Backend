@@ -12,9 +12,10 @@ internal sealed record PosDiscount(decimal? Amount, decimal? Percent)
         Percent is { } percent ? OrderAmounts.Money(price * percent / 100m) : OrderAmounts.Money(Amount ?? 0m);
 }
 
-/// <param name="Price">What one costs at the counter, with any GST in it.</param>
+/// <param name="Price">What one costs at the counter, with any GST in it. For something weighed, what one gram or millilitre costs.</param>
+/// <param name="Unit">g or ml when it was weighed. <paramref name="Quantity"/> is then in that.</param>
 internal sealed record PosLine(
-    Guid? ProductId, string Name, string Sku, string? Hsn, int Quantity, decimal Price, decimal TaxRatePercent, PosDiscount? Discount);
+    Guid? ProductId, string Name, string Sku, string? Hsn, int Quantity, decimal Price, decimal TaxRatePercent, PosDiscount? Discount, string? Unit = null);
 
 /// <param name="Lines">In the order they were added, each with its share of what came off the whole bill.</param>
 /// <param name="Gross">Before any discount.</param>
@@ -50,9 +51,10 @@ internal static class PosBill
     {
         var priced = lines.Select(line =>
         {
-            var gross = OrderAmounts.Money(line.Quantity * line.Price);
+            var exact = line.Quantity * line.Price;
+            var gross = OrderAmounts.Money(exact);
             var off = Math.Min(line.Discount?.Off(gross) ?? 0m, gross);
-            return (Line: line, Gross: gross, Off: off, Left: gross - off);
+            return (Line: line, Exact: exact, Gross: gross, Off: off, Left: gross - off);
         }).ToList();
 
         var left = priced.Sum(p => p.Left);
@@ -65,6 +67,8 @@ internal static class PosBill
             soFar += p.Left;
             var share = left <= 0m ? 0m : OrderAmounts.Money(billOff * soFar / left) - given;
             given += share;
+            // A weight can come to half a paisa, so the percent is of the exact price: that lands on what's left to pay.
+            var percent = p.Off + share <= 0m ? 0m : OrderAmounts.PercentOff(p.Exact - (p.Left - share), p.Exact);
             return new OrderItem(
                 p.Line.ProductId,
                 SalesOrderLineKinds.Product,
@@ -72,7 +76,7 @@ internal static class PosBill
                 p.Line.Sku,
                 p.Line.Quantity,
                 OrderAmounts.Line(
-                    p.Line.Quantity, p.Line.Price, p.Line.TaxRatePercent, OrderAmounts.PercentOff(p.Off + share, p.Gross), priceIncludesTax: true),
+                    p.Line.Quantity, p.Line.Price, p.Line.TaxRatePercent, percent, priceIncludesTax: true, p.Line.Unit),
                 null);
         }).ToList();
 

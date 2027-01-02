@@ -385,9 +385,10 @@ public static class OrderPayments
             order by r.created_at desc, r.id;
 
             select i.refund_id, i.sales_order_line_id, i.product_id, i.line_kind, i.product_name, i.product_sku, i.quantity, i.amount,
-                   i.tax_amount, i.came_back, i.put_in_stock
+                   i.tax_amount, i.came_back, i.put_in_stock, l.unit
             from public.order_refund_items i
             join public.order_refunds r on r.id = i.refund_id and r.organization_id = i.organization_id
+            left join public.sales_order_lines l on l.id = i.sales_order_line_id and l.organization_id = i.organization_id
             where r.sales_order_id = @order_id and r.organization_id = @org_id
             order by i.line_kind = 'delivery_fee', i.product_name, i.id;
 
@@ -430,7 +431,8 @@ public static class OrderPayments
                 reader.GetDecimal(7),
                 reader.GetDecimal(8),
                 reader.IsDBNull(9) ? null : reader.GetBoolean(9),
-                reader.GetBoolean(10))));
+                reader.GetBoolean(10),
+                Text(11))));
         }
 
         var parts = new List<(Guid Refund, OrderRefundPartResponse Part)>();
@@ -633,6 +635,7 @@ public sealed record OrderRefundResponse(
 /// <param name="LineId">Null once the whole line came off the order.</param>
 /// <param name="Kind">product or delivery_fee.</param>
 /// <param name="CameBack">Null when it was never sent.</param>
+/// <param name="Unit">g or ml when it was weighed. <paramref name="Quantity"/> is then in that.</param>
 public sealed record OrderRefundItemResponse(
     Guid? LineId,
     Guid? ProductId,
@@ -643,7 +646,8 @@ public sealed record OrderRefundItemResponse(
     decimal Amount,
     decimal TaxAmount,
     bool? CameBack,
-    bool PutInStock);
+    bool PutInStock,
+    string? Unit = null);
 
 /// <param name="Method">razorpay, shopify or by_hand.</param>
 /// <param name="HandMethod">How staff gave it back.</param>

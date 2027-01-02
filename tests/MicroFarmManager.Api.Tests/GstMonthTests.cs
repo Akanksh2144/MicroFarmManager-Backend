@@ -86,6 +86,32 @@ public sealed class GstMonthTests
     }
 
     [Fact]
+    public void WhatWasWeighedHasARowOfItsOwn()
+    {
+        static MonthLine Weighed(decimal amount, int grams, string unit = "g") => Goods(amount, 5m, "0713", grams, "Toor dal, loose") with { Unit = unit };
+        var packed = Goods(210m, 5m, "0713", 2m, "Toor dal");
+        var mixed = Bill(1, Home, null, packed, Weighed(177.45m, 1_385), Delivery(40m, 5m));
+        var loose = Bill(2, Home, null, Weighed(53.13m, 415), Weighed(21m, 250, "ml"));
+        // Part of it came back, and they kept the rest for less.
+        var back = Note(1, mixed, Weighed(52.50m, 400), Weighed(10.50m, 1) with { Kind = CreditMath.PriceLowered });
+        MonthPaper[] papers = [mixed, loose, back];
+        var rows = GstMonth.Of(papers).OrdinaryHsn;
+        // 1.385 + 0.415 - 0.4 kg. The ₹40 for delivery is shared by what each cost, and a lower price takes no weight off.
+        Assert.Equal(["0713  2 231.68", "0713 g 1.400 185.90", "0713 ml 0.25 21.00"], rows.Select(h => $"{h.Hsn} {h.Unit} {h.Quantity} {h.Value:0.00}"));
+        Assert.Equal(papers.Sum(p => p.IsNote ? -p.Total : p.Total), rows.Sum(r => r.Value));
+        AssertAddsUp(papers);
+
+        var sheet = ExcelReader.Read(BillMonthFile.Write(Month(papers)))["12 HSN ordinary"];
+        Assert.Equal(["NOS 2", "KGS 1.4", "LTR 0.25", " "], sheet.Skip(4).Select(r => $"{r[2]} {r[3]:0.###}"));
+        Assert.EndsWith("NOS means pieces, KGS kilograms, LTR litres.", (string)sheet[1][0]!, StringComparison.Ordinal);
+
+        // Nothing weighed: as it always was, with the pieces added up.
+        sheet = ExcelReader.Read(BillMonthFile.Write(Month([Bill(1, Home, null, packed)])))["12 HSN ordinary"];
+        Assert.Equal(["NOS 2", " 2"], sheet.Skip(4).Select(r => $"{r[2]} {r[3]:0.###}"));
+        Assert.EndsWith("it was for. NOS means pieces.", (string)sheet[1][0]!, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void AnItemWithoutACodeIsNamed()
     {
         var month = GstMonth.Of([

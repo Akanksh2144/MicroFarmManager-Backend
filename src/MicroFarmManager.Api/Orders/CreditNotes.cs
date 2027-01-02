@@ -216,14 +216,17 @@ internal static class CreditNotes
             where i.id = @bill_id and i.organization_id = @org_id;
 
             insert into public.credit_note_lines (
-                organization_id, credit_note_id, invoice_line_id, product_id, line_number, line_kind, description, quantity, unit_price,
+                organization_id, credit_note_id, invoice_line_id, product_id, line_number, line_kind, description, quantity, unit, unit_price,
                 tax_rate_percent, price_includes_tax, amount)
-            select @org_id, @id, b.id, b.product_id, l.number, l.kind, b.description, l.quantity, round(l.amount / l.quantity, 2),
+            select @org_id, @id, b.id, b.product_id, l.number, l.kind, b.description, l.quantity, w.unit,
+                   round(l.amount / l.quantity, case when w.unit is null then 2 else 5 end),
                    -- No GST comes off once the last date is over.
                    case when @lowers_gst then b.tax_rate_percent else 0 end, true, l.amount
             from unnest(@line_ids::uuid[], @kinds::text[], @quantities::int[], @amounts::numeric[])
                 with ordinality as l(line_id, kind, quantity, amount, number)
-            join public.invoice_lines b on b.id = l.line_id and b.organization_id = @org_id;
+            join public.invoice_lines b on b.id = l.line_id and b.organization_id = @org_id
+            -- A lower price for something weighed isn't for a weight.
+            cross join lateral (select case when l.kind = b.line_kind then b.unit end as unit) w;
 
             insert into public.credit_note_taxes (organization_id, credit_note_id, tax_rate_percent, taxable_amount, cgst_amount, sgst_amount, igst_amount)
             select @org_id, @id, g.rate, g.taxable, g.cgst, g.sgst, g.igst

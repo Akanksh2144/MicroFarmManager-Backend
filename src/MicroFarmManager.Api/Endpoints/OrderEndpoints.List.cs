@@ -199,7 +199,10 @@ public static partial class OrderEndpoints
                 join public.customers c on c.id = so.customer_id and c.organization_id = so.organization_id
                 {OrderChannels.ImportJoin}
                 cross join lateral (
-                    select coalesce(sum(l.quantity_ordered - l.refunded_quantity), 0)::int as units, count(*)::int as lines,
+                    -- 385 g of dal is one item, not 385.
+                    select coalesce(sum(case when l.unit is null then l.quantity_ordered - l.refunded_quantity
+                                             else least(l.quantity_ordered - l.refunded_quantity, 1) end), 0)::int as units,
+                           count(*)::int as lines,
                            coalesce(sum(l.quantity_ordered - l.quantity_allocated)
                                filter (where p.counts_stock and l.quantity_allocated < l.quantity_ordered), 0)::int as short
                     from public.sales_order_lines l

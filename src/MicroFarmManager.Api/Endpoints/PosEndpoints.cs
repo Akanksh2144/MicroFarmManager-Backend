@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using System.Text.Json.Serialization;
 using System.Security.Cryptography;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Orders;
@@ -186,8 +187,11 @@ public static class PosEndpoints
     }
 
     /// <summary>Everything for sale, at today's price with its GST in it, which is what staff say and customers pay.</summary>
+    /// <param name="loose">
+    /// The POS can weigh things. One that was open since before that would sell a gram of dal as one pack, so it isn't told of them.
+    /// </param>
     private static async Task<IResult> ProductsAsync(
-        [FromServices] ITenantContext tenant, [FromServices] NpgsqlDataSource dataSource, CancellationToken cancellationToken)
+        bool? loose, [FromServices] ITenantContext tenant, [FromServices] NpgsqlDataSource dataSource, CancellationToken cancellationToken)
     {
         await using var command = dataSource.CreateCommand("""
             select g.id, g.name, img.public_url, p.id, nullif(concat_ws(', ', p.option1, p.option2, p.option3), ''), p.name, p.sku, p.barcode,
@@ -196,7 +200,8 @@ public static class PosEndpoints
                    p.mrp, p.tax_rate_percent, p.price_includes_tax, o.gst_type, p.sold_out,
                    case when p.counts_stock then coalesce(n.to_sell, 0) end,
                    array(select gc.category_id from public.product_group_categories gc
-                         where gc.group_id = g.id and gc.organization_id = @org_id)
+                         where gc.group_id = g.id and gc.organization_id = @org_id),
+                   p.loose_unit
             from public.products p
             join public.organizations o on o.id = p.organization_id
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
@@ -208,7 +213,7 @@ public static class PosEndpoints
                 limit 1
             ) img on true
             where p.organization_id = @org_id and p.is_active and g.removed_at is null and p.currency = o.currency
-              and p.loose_unit is null
+              and (p.loose_unit is null or @loose)
             order by lower(g.name), g.id, p.size_order, p.id;
 
             select c.id, c.name from public.storefront_categories c
@@ -216,7 +221,7 @@ public static class PosEndpoints
               and exists (select 1 from public.product_group_categories gc where gc.category_id = c.id and gc.organization_id = @org_id)
             order by c.sort_order, lower(c.name), c.id;
             """);
-        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value).AddTyped("loose", NpgsqlDbType.Boolean, loose == true);
 
         var items = new List<PosProduct>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -243,7 +248,8 @@ public static class PosEndpoints
                 reader.IsDBNull(10) ? null : reader.GetDecimal(10),
                 PosBill.RateFor(gstType, rate),
                 reader.IsDBNull(15) ? null : reader.GetInt32(15),
-                reader.GetBoolean(14)));
+                reader.GetBoolean(14),
+                Text(17)));
         }
 
         var categories = new List<PosCategory>();
@@ -432,10 +438,11 @@ public sealed record PosCategory(Guid Id, string Name);
 public sealed record PosProduct(Guid Id, string Name, string? ImageUrl, IReadOnlyList<Guid> Categories, List<PosSize> Sizes);
 
 /// <param name="Size">Null when the product comes in one size.</param>
-/// <param name="Price">Today's, with any GST in it.</param>
+/// <param name="Price">Today's, with any GST in it. For a kg or a litre when it's sold loose.</param>
 /// <param name="UsualPrice">Only while it's on offer.</param>
 /// <param name="Left">Null when the brand doesn't count it. 0 can still be sold: the item is in the customer's hand.</param>
 /// <param name="SoldOut">Someone switched it to sold out for the online stores.</param>
+/// <param name="LooseUnit">g or ml when it's weighed at the counter. <paramref name="Left"/> is then in that.</param>
 public sealed record PosSize(
     Guid Id,
     string? Size,
@@ -447,7 +454,8 @@ public sealed record PosSize(
     decimal? Mrp,
     decimal TaxRatePercent,
     int? Left,
-    bool SoldOut);
+    bool SoldOut,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? LooseUnit = null);
 
 public sealed record PosCustomerResponse(Guid Id, string Name);
 

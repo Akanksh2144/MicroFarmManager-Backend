@@ -27,7 +27,9 @@ public sealed class OrderTools(McpFarm farm)
 
     public sealed record OrderList(DateOnly From, DateOnly To, int Count, bool Truncated, IReadOnlyList<OrderSummary> Orders);
 
-    public sealed record OrderLine(string Product, string? Sku, int Ordered, int Fulfilled, int Returned, decimal UnitPrice, decimal Total);
+    /// <param name="Unit">packs, or g or ml for something weighed. The unit price is then for one gram or millilitre.</param>
+    public sealed record OrderLine(
+        string Product, string? Sku, int Ordered, int Fulfilled, int Returned, decimal UnitPrice, decimal Total, string Unit);
 
     public sealed record OrderPaymentLink(string Provider, string Status, decimal Amount, decimal AmountPaid, string Url, DateTimeOffset? ExpiresAt);
 
@@ -117,7 +119,7 @@ public sealed class OrderTools(McpFarm farm)
             select upper(o.order_number), o.status::text, o.fulfillment_status::text, o.payment_status::text,
                    o.target_delivery_date, coalesce(c.name, o.delivery_recipient_name), o.currency, o.total_amount,
                    o.total_amount - o.reduced_amount, o.refunded_amount,
-                   (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
+                   (select string_agg(l.product_name || ' x' || l.quantity_ordered || coalesce(' ' || l.unit, ''), ', ' order by l.line_number)
                       from public.sales_order_lines l
                      where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product')
             from public.sales_orders o
@@ -193,13 +195,13 @@ public sealed class OrderTools(McpFarm farm)
         var (orderId, detail) = found[0];
         var lines = await farm.QueryAsync(
             """
-            select product_name, product_sku, quantity_ordered, quantity_fulfilled, refunded_quantity, unit_price, line_total
+            select product_name, product_sku, quantity_ordered, quantity_fulfilled, refunded_quantity, unit_price, line_total, coalesce(unit, 'packs')
             from public.sales_order_lines
             where sales_order_id = @order and organization_id = @org
             order by line_number
             """,
             p => p.AddWithValue("order", NpgsqlDbType.Uuid, orderId),
-            r => new OrderLine(r.GetString(0), r.Str(1), r.GetInt32(2), r.GetInt32(3), r.GetInt32(4), r.GetDecimal(5), r.GetDecimal(6)),
+            r => new OrderLine(r.GetString(0), r.Str(1), r.GetInt32(2), r.GetInt32(3), r.GetInt32(4), r.GetDecimal(5), r.GetDecimal(6), r.GetString(7)),
             cancellationToken);
         var links = await farm.QueryAsync(
             """
@@ -332,7 +334,7 @@ public sealed class OrderTools(McpFarm farm)
             select upper(o.order_number), o.status::text, o.fulfillment_status::text, o.payment_status::text,
                    o.target_delivery_date, c.name, o.currency, o.total_amount,
                    o.total_amount - o.reduced_amount, o.refunded_amount,
-                   (select string_agg(l.product_name || ' x' || l.quantity_ordered, ', ' order by l.line_number)
+                   (select string_agg(l.product_name || ' x' || l.quantity_ordered || coalesce(' ' || l.unit, ''), ', ' order by l.line_number)
                       from public.sales_order_lines l
                      where l.sales_order_id = o.id and l.organization_id = o.organization_id and l.line_kind = 'product')
             from public.sales_orders o
