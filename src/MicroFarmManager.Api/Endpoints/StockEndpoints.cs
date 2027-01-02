@@ -175,6 +175,9 @@ public static partial class StockEndpoints
         // Only the sizes that match are listed under their product, so "Low" doesn't also show the ones that are fine.
         await using var command = dataSource.CreateCommand($"""
             with {SizesSql},
+            in_categories as materialized (
+                select category_id, group_id from private.category_products(@org_id)
+            ),
             matched as (
                 select s.* from sizes s
                 where case @show when 'low' then s.is_low when 'sold_out' then s.is_sold_out
@@ -182,8 +185,7 @@ public static partial class StockEndpoints
                   and (@search::text is null or s.group_name ilike @search or s.name ilike @search or s.sku ilike @search
                        or s.sku ilike @code or s.barcode ilike @search)
                   and (@category_id::uuid is null or exists (
-                       select 1 from public.product_group_categories c
-                       where c.group_id = s.group_id and c.organization_id = @org_id and c.category_id = @category_id))
+                       select 1 from in_categories c where c.group_id = s.group_id and c.category_id = @category_id))
             ),
             placed as (
                 select m.*, case when @show in ('low', 'sold_out', 'expiring')
@@ -207,16 +209,14 @@ public static partial class StockEndpoints
                    (select json_agg(json_build_object('id', c.id, 'name', c.name) order by c.sort_order, c.id)::text
                     from public.storefront_categories c
                     where c.organization_id = @org_id and exists (
-                        select 1 from public.product_group_categories pc join sizes s on s.group_id = pc.group_id
-                        where pc.category_id = c.id and pc.organization_id = c.organization_id)),
+                        select 1 from in_categories pc join sizes s on s.group_id = pc.group_id where pc.category_id = c.id)),
                    (select count(*)::int from public.restock_orders where organization_id = @org_id and ended is null),
                    r.*
             from counts c
             join public.organizations o on o.id = @org_id
             left join lateral (
                 select s.group_id, s.group_name, img.public_url,
-                       array(select pc.category_id from public.product_group_categories pc
-                             where pc.group_id = s.group_id and pc.organization_id = @org_id) as category_ids,
+                       array(select pc.category_id from in_categories pc where pc.group_id = s.group_id) as category_ids,
                        {SizeColumns}
                 from placed s
                 left join lateral (

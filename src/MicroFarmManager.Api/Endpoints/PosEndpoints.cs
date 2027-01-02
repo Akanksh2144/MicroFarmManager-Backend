@@ -194,13 +194,15 @@ public static class PosEndpoints
         bool? loose, [FromServices] ITenantContext tenant, [FromServices] NpgsqlDataSource dataSource, CancellationToken cancellationToken)
     {
         await using var command = dataSource.CreateCommand("""
+            with in_categories as materialized (
+                select category_id, group_id from private.category_products(@org_id)
+            )
             select g.id, g.name, img.public_url, p.id, nullif(concat_ws(', ', p.option1, p.option2, p.option3), ''), p.name, p.sku, p.barcode,
                    p.unit_price,
                    private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, private.brand_today(@org_id)),
                    p.mrp, p.tax_rate_percent, p.price_includes_tax, o.gst_type, p.sold_out,
                    case when p.counts_stock then coalesce(n.to_sell, 0) end,
-                   array(select gc.category_id from public.product_group_categories gc
-                         where gc.group_id = g.id and gc.organization_id = @org_id),
+                   array(select gc.category_id from in_categories gc where gc.group_id = g.id),
                    p.loose_unit
             from public.products p
             join public.organizations o on o.id = p.organization_id
@@ -218,7 +220,7 @@ public static class PosEndpoints
 
             select c.id, c.name from public.storefront_categories c
             where c.organization_id = @org_id
-              and exists (select 1 from public.product_group_categories gc where gc.category_id = c.id and gc.organization_id = @org_id)
+              and c.id in (select gc.category_id from private.category_products(@org_id) gc)
             order by c.sort_order, lower(c.name), c.id;
             """);
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value).AddTyped("loose", NpgsqlDbType.Boolean, loose == true);

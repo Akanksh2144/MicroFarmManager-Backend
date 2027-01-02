@@ -1038,11 +1038,12 @@ internal static class ProductGroupWriter
         return true;
     }
 
+    /// <summary>Whether products can be put in it. One that fills itself doesn't count.</summary>
     public static async Task<bool> CategoryExistsAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid categoryId, CancellationToken cancellationToken)
     {
         await using var category = EndpointHelpers.Sql(connection, transaction,
-            "select 1 from public.storefront_categories where id = @id and organization_id = @org_id for share");
+            "select 1 from public.storefront_categories where id = @id and organization_id = @org_id and rule is null for share");
         category.Parameters.AddTyped("id", NpgsqlDbType.Uuid, categoryId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         return await category.ExecuteScalarAsync(cancellationToken) is not null;
     }
