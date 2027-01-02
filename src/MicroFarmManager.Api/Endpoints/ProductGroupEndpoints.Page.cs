@@ -234,6 +234,31 @@ public static partial class ProductGroupEndpoints
         return [.. here.Concat(none).Select(s => s.Id)];
     }
 
+    /// <summary>What one of each size costs the brand now, for the warning about selling below it. Sizes without a cost are left out.</summary>
+    private static async Task<IResult> CostsAsync(
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand("""
+            select cost.product_id, cost.unit_cost
+            from private.product_cost_now(@org_id) cost
+            join public.products p on p.id = cost.product_id and p.organization_id = @org_id
+            join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
+            where p.is_active and g.removed_at is null
+            order by cost.product_id
+            """);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+        var costs = new List<ProductSizeCost>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            costs.Add(new ProductSizeCost(reader.GetGuid(0), reader.GetDecimal(1)));
+        }
+
+        return Results.Ok(costs);
+    }
+
     private static async Task<ProductGroupResponse> WithCostsAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid orgId, ProductGroupResponse product, CancellationToken cancellationToken)
     {
