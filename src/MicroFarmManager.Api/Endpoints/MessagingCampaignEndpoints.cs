@@ -21,12 +21,12 @@ public static class MessagingCampaignEndpoints
             .RequireActiveMember();
 
         group.MapGet("/", List).RequirePermission("customers:view");
-        group.MapPost("/", Create).RequirePermission("customers:edit", "organization:manage");
+        group.MapPost("/", Create).RequirePermission("customers:message", "organization:manage");
         group.MapGet("/{id:guid}", Get).RequirePermission("customers:view");
         group.MapPost("/{id:guid}/preview", Preview).RequirePermission("customers:view");
-        group.MapPost("/{id:guid}/send", Send).RequirePermission("customers:edit", "organization:manage");
+        group.MapPost("/{id:guid}/send", Send).RequirePermission("customers:message", "organization:manage");
         group.MapGet("/{id:guid}/recipients", Recipients).RequirePermission("customers:view");
-        group.MapPost("/{id:guid}/retry-failed", RetryFailed).RequirePermission("customers:edit", "organization:manage");
+        group.MapPost("/{id:guid}/retry-failed", RetryFailed).RequirePermission("customers:message", "organization:manage");
 
         return app;
     }
@@ -78,7 +78,7 @@ public static class MessagingCampaignEndpoints
                        ) s
                    ), '{}'::jsonb)::text
             from public.messaging_campaigns c
-            where c.organization_id = @org
+            where c.organization_id = @org and c.reaches = 'app_users'
             {{channelFilter}}
             order by c.created_at desc
             limit 100
@@ -222,7 +222,7 @@ public static class MessagingCampaignEndpoints
                    total_recipients, sent_count, delivered_count, failed_count, skipped_count,
                    created_at, started_at, completed_at, quiet_hours_override
             from public.messaging_campaigns
-            where id = @id and organization_id = @org
+            where id = @id and organization_id = @org and reaches = 'app_users'
             """, connection);
         cmd.Parameters.AddWithValue("id", id);
         cmd.Parameters.AddWithValue("org", tenant.FarmId.Value);
@@ -776,7 +776,7 @@ public static class MessagingCampaignEndpoints
             select id, channel_mode, status, audience_filter_json::text, quiet_hours_override,
                    push_title, push_body, push_deeplink, template_id, template_variables_json::text
             from public.messaging_campaigns
-            where id = @id and organization_id = @org
+            where id = @id and organization_id = @org and reaches = 'app_users'
             """, connection, tx);
         cmd.Parameters.AddWithValue("id", id);
         cmd.Parameters.AddWithValue("org", orgId);
@@ -978,7 +978,7 @@ public static class MessagingCampaignEndpoints
         NpgsqlTransaction? tx = null)
     {
         await using var cmd = new NpgsqlCommand("""
-            select count(distinct user_id)::int
+            select count(distinct coalesce(resolved_address, user_id::text))::int
             from public.messaging_campaign_recipients
             where organization_id = @org
               and channel = 'whatsapp'

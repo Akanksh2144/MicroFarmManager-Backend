@@ -1,8 +1,11 @@
+using System.Security.Cryptography;
 using System.Text.Json;
+using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Infrastructure.Operations;
 using MicroFarmManager.Infrastructure.Push;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace MicroFarmManager.Api.Messaging;
 
@@ -20,6 +23,8 @@ public sealed class CampaignSendWorker(
     WorkerHeartbeats? heartbeats = null) : BackgroundService
 {
     private const string Name = "CampaignSend";
+
+    private const int AtATime = 5;
 
     private readonly WorkerHeartbeats _heartbeats = heartbeats ?? new WorkerHeartbeats(TimeProvider.System);
 
@@ -62,9 +67,20 @@ public sealed class CampaignSendWorker(
                 claimed_until = null
             where state = 'sending'
               and sending_at < now() - make_interval(mins => @mins)
+            returning campaign_id
             """);
         cmd.Parameters.AddWithValue("mins", BrandedMessaging.StaleSendingMinutes);
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        var changed = new HashSet<Guid>();
+        await using (var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                changed.Add(reader.GetGuid(0));
+            }
+        }
+
+        // Without this, a campaign whose last message got stuck would say it's still sending for good.
+        await RefreshCampaignCountsAsync(changed, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<bool> DrainBatchAsync(CancellationToken cancellationToken)
@@ -73,13 +89,27 @@ public sealed class CampaignSendWorker(
         await using var tx = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
 
         await using var claim = new NpgsqlCommand("""
-            with next as (
-                select id
-                from public.messaging_campaign_recipients
-                where state = 'queued'
-                  and (claimed_until is null or claimed_until < now())
-                order by queued_at
-                for update skip locked
+            with due as (
+                -- Every campaign gets a turn, so one to thousands doesn't hold up everybody else's.
+                select r.id, row_number() over (partition by g.id order by r.queued_at, r.id) as turn
+                from public.messaging_campaigns g
+                cross join lateral (
+                    select q.id, q.queued_at
+                    from public.messaging_campaign_recipients q
+                    where q.campaign_id = g.id and q.state = 'queued'
+                      and (q.claimed_until is null or q.claimed_until < now())
+                    order by q.queued_at, q.id
+                    limit 25
+                ) r
+                where g.status in ('sending', 'cancelled')
+            ),
+            next as (
+                select r.id
+                from public.messaging_campaign_recipients r
+                join due on due.id = r.id
+                where r.state = 'queued'
+                order by due.turn, r.queued_at
+                for update of r skip locked
                 limit 25
             )
             update public.messaging_campaign_recipients r
@@ -90,7 +120,7 @@ public sealed class CampaignSendWorker(
             from next
             where r.id = next.id
             returning r.id, r.campaign_id, r.organization_id, r.user_id, r.channel,
-                      r.resolved_address, r.attempts
+                      r.resolved_address, r.attempts, r.customer_id
             """, connection, tx);
 
         var batch = new List<ClaimedRow>();
@@ -102,10 +132,11 @@ public sealed class CampaignSendWorker(
                     reader.GetGuid(0),
                     reader.GetGuid(1),
                     reader.GetGuid(2),
-                    reader.GetGuid(3),
+                    reader.IsDBNull(3) ? Guid.Empty : reader.GetGuid(3),
                     reader.GetString(4),
                     reader.IsDBNull(5) ? null : reader.GetString(5),
-                    reader.GetInt32(6)));
+                    reader.GetInt32(6),
+                    reader.IsDBNull(7) ? null : reader.GetGuid(7)));
             }
         }
 
@@ -117,18 +148,22 @@ public sealed class CampaignSendWorker(
 
         await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        foreach (var row in batch)
-        {
-            try
+        // A few at a time, so an offer to thousands takes minutes and not hours.
+        await Parallel.ForEachAsync(
+            batch,
+            new ParallelOptions { MaxDegreeOfParallelism = AtATime, CancellationToken = cancellationToken },
+            async (row, cancel) =>
             {
-                await ProcessAsync(row, cancellationToken).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                logger.LogWarning(ex, "Campaign recipient {RecipientId} send failed.", row.Id);
-                await MarkFailedAsync(row.Id, "exception", ex.Message, cancellationToken).ConfigureAwait(false);
-            }
-        }
+                try
+                {
+                    await ProcessAsync(row, cancel).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogWarning(ex, "Campaign recipient {RecipientId} send failed.", row.Id);
+                    await MarkFailedAsync(row.Id, "exception", ex.Message, cancel).ConfigureAwait(false);
+                }
+            }).ConfigureAwait(false);
 
         await RefreshCampaignCountsAsync(batch.Select(b => b.CampaignId).Distinct(), cancellationToken)
             .ConfigureAwait(false);
@@ -149,7 +184,111 @@ public sealed class CampaignSendWorker(
             return;
         }
 
+        if (row.CustomerId is not null)
+        {
+            await SendOfferAsync(row, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         await SendWhatsAppAsync(row, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// An offer to one of the brand's own customers. Whether they still want it is looked up now, because someone can say
+    /// STOP while an offer is on its way to others.
+    /// </summary>
+    private async Task SendOfferAsync(ClaimedRow row, CancellationToken cancellationToken)
+    {
+        string? skip = null, phoneNumberId = null, template = null, language = null, name = null;
+        byte[]? token = null;
+        var usesName = false;
+        await using (var load = dataSource.CreateCommand("""
+            select case
+                       when g.status = 'cancelled' then 'stopped'
+                       when not c.is_active then 'inactive'
+                       when private.offers_number(c.phone, c.delivery_country) is distinct from r.resolved_address then 'number_changed'
+                       when o.agreed is null then 'no_consent'
+                       when not o.agreed then 'opted_out'
+                       when w.id is null then 'no_whatsapp_connection'
+                   end,
+                   w.phone_number_id, w.access_token_ciphertext, t.name, t.language, c.name, position(@slot in g.message_text) > 0
+            from public.messaging_campaign_recipients r
+            join public.messaging_campaigns g on g.id = r.campaign_id
+            join public.customers c on c.id = r.customer_id and c.organization_id = r.organization_id
+            left join private.customer_offers(@org_id, array[@customer_id]) o on o.customer_id = c.id
+            left join public.whatsapp_connections w on w.organization_id = r.organization_id
+            left join public.whatsapp_templates t on t.id = g.template_id
+            where r.id = @id
+            """))
+        {
+            load.Parameters.AddTyped("id", NpgsqlDbType.Uuid, row.Id)
+                .AddTyped("org_id", NpgsqlDbType.Uuid, row.OrganizationId)
+                .AddTyped("customer_id", NpgsqlDbType.Uuid, row.CustomerId)
+                .AddTyped("slot", NpgsqlDbType.Text, WhatsAppOffers.FirstNameSlot);
+            await using var reader = await load.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            skip = reader.IsDBNull(0) ? null : reader.GetString(0);
+            if (skip is null)
+            {
+                phoneNumberId = reader.GetString(1);
+                token = reader.GetFieldValue<byte[]>(2);
+                template = reader.IsDBNull(3) ? null : reader.GetString(3);
+                language = reader.IsDBNull(4) ? null : reader.GetString(4);
+                name = reader.GetString(5);
+                usesName = reader.GetBoolean(6);
+            }
+        }
+
+        if (skip is not null)
+        {
+            await MarkSkippedAsync(row.Id, skip, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            if (template is null || language is null)
+            {
+                throw new WhatsAppApiException("The message isn't there any more.", 132001);
+            }
+
+            string accessToken;
+            try
+            {
+                accessToken = secrets.Open(token!, WhatsAppInbox.TokenContext(row.OrganizationId));
+            }
+            catch (CryptographicException)
+            {
+                throw new WhatsAppApiException("The stored WhatsApp access token could not be read.", 190);
+            }
+
+            var wamid = await whatsApp.SendMarketingTemplateAsync(
+                phoneNumberId!,
+                accessToken,
+                row.Address!.TrimStart('+'),
+                template,
+                language,
+                usesName ? [new { type = "text", text = WhatsAppOffers.FirstName(name) }] : [],
+                cancellationToken).ConfigureAwait(false);
+            await MarkSentAsync(row, wamid, cancellationToken).ConfigureAwait(false);
+        }
+        catch (WhatsAppApiException ex) when (WhatsAppOffers.WaitFor(ex.ErrorCode, row.Attempts) is { } wait)
+        {
+            await RequeueAsync(row.Id, cancellationToken, wait).ConfigureAwait(false);
+        }
+        catch (WhatsAppApiException ex)
+        {
+            // No answer at all can mean they have it, so it isn't sent again by itself.
+            var code = ex.ErrorCode?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? (ex.Status is null ? "no_answer" : "wa_error");
+            await MarkFailedAsync(row.Id, code, ex.Message, cancellationToken).ConfigureAwait(false);
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await OfferDelivery.LearnFromFailureAsync(
+                connection, row.OrganizationId, row.CampaignId, row.Address, code, ex.Message, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private async Task SendPushAsync(ClaimedRow row, CancellationToken cancellationToken)
@@ -491,16 +630,17 @@ public sealed class CampaignSendWorker(
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task RequeueAsync(Guid id, CancellationToken cancellationToken)
+    private async Task RequeueAsync(Guid id, CancellationToken cancellationToken, TimeSpan? wait = null)
     {
         await using var cmd = dataSource.CreateCommand("""
             update public.messaging_campaign_recipients
             set state = 'queued',
-                claimed_until = now() + make_interval(secs => 30 * attempts),
+                claimed_until = now() + coalesce(@wait, make_interval(secs => 30 * attempts)),
                 sending_at = null
             where id = @id and state = 'sending'
             """);
         cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddTyped("wait", NpgsqlDbType.Interval, wait);
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -508,30 +648,8 @@ public sealed class CampaignSendWorker(
     {
         foreach (var campaignId in campaignIds)
         {
-            await using var cmd = dataSource.CreateCommand("""
-                update public.messaging_campaigns c
-                set sent_count = (select count(*)::int from public.messaging_campaign_recipients where campaign_id = c.id and state in ('sent', 'delivered', 'read')),
-                    failed_count = (select count(*)::int from public.messaging_campaign_recipients where campaign_id = c.id and state = 'failed'),
-                    skipped_count = (select count(*)::int from public.messaging_campaign_recipients where campaign_id = c.id and state = 'skipped'),
-                    delivered_count = (select count(*)::int from public.messaging_campaign_recipients where campaign_id = c.id and channel = 'whatsapp' and state in ('delivered', 'read')),
-                    status = case
-                        when not exists (
-                            select 1 from public.messaging_campaign_recipients
-                            where campaign_id = c.id and state in ('queued', 'sending')
-                        ) then 'sent'
-                        else c.status
-                    end,
-                    completed_at = case
-                        when not exists (
-                            select 1 from public.messaging_campaign_recipients
-                            where campaign_id = c.id and state in ('queued', 'sending')
-                        ) then coalesce(c.completed_at, now())
-                        else c.completed_at
-                    end
-                where c.id = @id
-                """);
-            cmd.Parameters.AddWithValue("id", campaignId);
-            await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await OfferDelivery.RefreshCountsAsync(connection, campaignId, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -542,5 +660,6 @@ public sealed class CampaignSendWorker(
         Guid UserId,
         string Channel,
         string? Address,
-        int Attempts);
+        int Attempts,
+        Guid? CustomerId);
 }

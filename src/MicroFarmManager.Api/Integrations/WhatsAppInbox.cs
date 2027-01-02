@@ -229,27 +229,30 @@ public sealed partial class WhatsAppInbox(
     }
 
     /// <summary>Applies a delivery status callback to a reply the farm sent; statuses only move forward.</summary>
-    public async Task UpdateStatusAsync(WhatsAppConnection connection, string wamid, string status, string? error, CancellationToken cancellationToken)
+    public async Task<bool> UpdateStatusAsync(WhatsAppConnection connection, string wamid, string status, string? error, CancellationToken cancellationToken)
     {
         if (status is not ("sent" or "delivered" or "read" or "failed"))
         {
-            return;
+            return true;
         }
 
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            update public.whatsapp_messages
-            set status = @status, error = coalesce(@error, error)
-            where connection_id = @connection_id and wamid = @wamid and direction = 'out'
-              and (@status = 'failed'
-                or array_position(array['sent', 'delivered', 'read'], status) < array_position(array['sent', 'delivered', 'read'], @status))
+            with moved as (
+                update public.whatsapp_messages
+                set status = @status, error = coalesce(@error, error)
+                where connection_id = @connection_id and wamid = @wamid and direction = 'out'
+                  and (@status = 'failed'
+                    or array_position(array['sent', 'delivered', 'read'], status) < array_position(array['sent', 'delivered', 'read'], @status))
+            )
+            select exists (select 1 from public.whatsapp_messages where connection_id = @connection_id and wamid = @wamid and direction = 'out')
             """;
         cmd.Parameters.AddWithValue("connection_id", connection.Id);
         cmd.Parameters.AddWithValue("wamid", wamid);
         cmd.Parameters.AddWithValue("status", status);
         cmd.Parameters.AddTyped("error", NpgsqlDbType.Text, Clip(error, 1000));
-        await cmd.ExecuteNonQueryAsync(cancellationToken);
+        return (bool)(await cmd.ExecuteScalarAsync(cancellationToken))!;
     }
 
     private static async Task<Guid?> MatchCustomerAsync(

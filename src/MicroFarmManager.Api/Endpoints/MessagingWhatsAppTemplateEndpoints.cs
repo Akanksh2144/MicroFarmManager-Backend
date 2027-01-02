@@ -1,8 +1,10 @@
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Messaging;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace MicroFarmManager.Api.Endpoints;
 
@@ -101,40 +103,47 @@ public static class MessagingWhatsAppTemplateEndpoints
             return Results.BadRequest(new { error = ex.Message });
         }
 
-        await using var tx = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        foreach (var t in templates)
-        {
-            var status = t.Status.ToLowerInvariant() switch
-            {
-                "approved" => "approved",
-                "rejected" => "rejected",
-                "paused" => "paused",
-                "disabled" => "disabled",
-                _ => "pending",
-            };
-            await using var upsert = new NpgsqlCommand("""
-                insert into public.whatsapp_templates (
-                    organization_id, meta_template_id, name, language, category, status, components_json, last_synced_at)
-                values (@org, @meta, @name, @lang, @cat, @status, @components::jsonb, now())
-                on conflict (organization_id, meta_template_id) do update set
-                    name = excluded.name,
-                    language = excluded.language,
-                    category = excluded.category,
-                    status = excluded.status,
-                    components_json = excluded.components_json,
-                    last_synced_at = now()
-                """, connection, tx);
-            upsert.Parameters.AddWithValue("org", tenant.FarmId.Value);
-            upsert.Parameters.AddWithValue("meta", t.MetaTemplateId);
-            upsert.Parameters.AddWithValue("name", t.Name);
-            upsert.Parameters.AddWithValue("lang", t.Language);
-            upsert.Parameters.AddWithValue("cat", (object?)t.Category ?? DBNull.Value);
-            upsert.Parameters.AddWithValue("status", status);
-            upsert.Parameters.AddWithValue("components", t.ComponentsJson);
-            await upsert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        await SaveAsync(connection, tenant.FarmId.Value, templates, cancellationToken).ConfigureAwait(false);
         return Results.Ok(new { synced = templates.Count });
     }
+
+    /// <summary>Keeps our copy of Meta's list. One that Meta doesn't have any more can't be sent.</summary>
+    internal static async Task SaveAsync(
+        NpgsqlConnection connection, Guid organizationId, IReadOnlyList<WhatsAppTemplateInfo> templates, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            insert into public.whatsapp_templates as t (
+                organization_id, meta_template_id, name, language, category, status, components_json, rejected_reason, written_at, last_synced_at)
+            select @org, i.meta, i.name, i.language, i.category, i.status, i.components::jsonb, i.reason, case when i.ours then now() end, now()
+            from unnest(@meta, @names, @languages, @categories, @statuses, @components, @reasons, @ours)
+                as i (meta, name, language, category, status, components, reason, ours)
+            on conflict (organization_id, meta_template_id) do update set
+                name = excluded.name,
+                language = excluded.language,
+                category = excluded.category,
+                status = excluded.status,
+                components_json = excluded.components_json,
+                rejected_reason = excluded.rejected_reason,
+                written_at = coalesce(t.written_at, excluded.written_at),
+                last_synced_at = now();
+
+            -- Meta's list can be a few minutes behind on one that was only just written.
+            update public.whatsapp_templates
+            set status = 'disabled', last_synced_at = now()
+            where organization_id = @org and status <> 'disabled' and meta_template_id <> all (@meta)
+              and last_synced_at < now() - interval '15 minutes'
+            """, connection);
+        command.Parameters.AddTyped("org", NpgsqlDbType.Uuid, organizationId)
+            .AddTyped("meta", Texts, templates.Select(t => t.MetaTemplateId).ToArray())
+            .AddTyped("names", Texts, templates.Select(t => t.Name).ToArray())
+            .AddTyped("languages", Texts, templates.Select(t => t.Language).ToArray())
+            .AddTyped("categories", Texts, templates.Select(t => t.Category).ToArray())
+            .AddTyped("statuses", Texts, templates.Select(t => WhatsAppOffers.StatusOf(t.Status)).ToArray())
+            .AddTyped("components", Texts, templates.Select(t => t.ComponentsJson).ToArray())
+            .AddTyped("reasons", Texts, templates.Select(t => t.RejectedReason).ToArray())
+            .AddTyped("ours", NpgsqlDbType.Array | NpgsqlDbType.Boolean, templates.Select(t => WhatsAppOffers.IsOurName(t.Name)).ToArray());
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private const NpgsqlDbType Texts = NpgsqlDbType.Array | NpgsqlDbType.Text;
 }

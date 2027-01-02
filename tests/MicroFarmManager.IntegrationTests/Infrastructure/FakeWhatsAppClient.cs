@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Net;
+using System.Text.Json;
 using MicroFarmManager.Api.Integrations;
 
 namespace MicroFarmManager.IntegrationTests.Infrastructure;
@@ -50,9 +52,78 @@ public sealed class FakeWhatsAppClient : IWhatsAppClient
         string wabaId,
         string accessToken,
         CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<WhatsAppTemplateInfo>>([
-            new("1", "weekly_restock", "en", "MARKETING", "approved", "{\"name\":\"weekly_restock\"}"),
-        ]);
+        Refused.TryGetValue(wabaId, out var refusal)
+            ? throw refusal
+            : Task.FromResult<IReadOnlyList<WhatsAppTemplateInfo>>([
+                new("1", "weekly_restock", "en", "MARKETING", "approved", "{\"name\":\"weekly_restock\"}"),
+                .. Templates.Where(t => t.Key.Account == wabaId).Select(t => t.Value),
+            ]);
+
+    private readonly ConcurrentQueue<SentOffer> _offers = new();
+
+    /// <summary>The messages Meta has, by business account and id. Tests approve or reject them here.</summary>
+    public ConcurrentDictionary<(string Account, string Id), WhatsAppTemplateInfo> Templates { get; } = new();
+
+    /// <summary>What sending an offer to this number answers, instead of taking it.</summary>
+    public ConcurrentDictionary<string, WhatsAppApiException> Failures { get; } = new();
+
+    /// <summary>Business accounts and numbers that Meta doesn't answer for.</summary>
+    public ConcurrentDictionary<string, WhatsAppApiException> Refused { get; } = new();
+
+    /// <summary>How many people a number may reach in 24 hours. TIER_250 when it isn't here.</summary>
+    public ConcurrentDictionary<string, string> Limits { get; } = new();
+
+    public IReadOnlyList<SentOffer> OffersFrom(string phoneNumberId) => [.. _offers.Where(o => o.PhoneNumberId == phoneNumberId)];
+
+    public async Task<string> SendMarketingTemplateAsync(
+        string phoneNumberId,
+        string accessToken,
+        string to,
+        string templateName,
+        string languageCode,
+        IReadOnlyList<object> bodyParameters,
+        CancellationToken cancellationToken)
+    {
+        if (Refused.TryGetValue(phoneNumberId, out var refusal) || Failures.TryGetValue(to, out refusal))
+        {
+            throw refusal;
+        }
+
+        await Task.Yield();
+        var wamid = $"wamid.offer.{Guid.NewGuid():N}";
+        _offers.Enqueue(new SentOffer(
+            phoneNumberId, to, templateName, languageCode,
+            bodyParameters.Count == 0 ? null : JsonSerializer.SerializeToElement(bodyParameters[0]).GetProperty("text").GetString(), wamid));
+        return wamid;
+    }
+
+    public Task<WhatsAppTemplateInfo> CreateMarketingTemplateAsync(
+        string wabaId,
+        string accessToken,
+        string name,
+        string languageCode,
+        IReadOnlyList<object> components,
+        CancellationToken cancellationToken)
+    {
+        var json = JsonSerializer.Serialize(new { name, language = languageCode, components });
+        if (json.Contains("free money", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new WhatsAppApiException(
+                "WhatsApp answered 400: Meta doesn't allow this.", 100, HttpStatusCode.BadRequest, "Meta doesn't allow this.");
+        }
+
+        var made = new WhatsAppTemplateInfo(
+            Random.Shared.NextInt64(1_000_000_000, 9_999_999_999_999).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            name, languageCode, "MARKETING", "pending", json);
+        Templates[(wabaId, made.MetaTemplateId)] = made;
+        return Task.FromResult(made);
+    }
+
+    public Task<WhatsAppReach> GetReachAsync(string phoneNumberId, string accessToken, CancellationToken cancellationToken) =>
+        Task.FromResult(new WhatsAppReach(Limits.GetValueOrDefault(phoneNumberId, "TIER_250"), "GREEN"));
 
     public sealed record SentText(string PhoneNumberId, string To, string Body);
+
+    /// <param name="Name">What stands in the gap for the first name, or null when there's no gap.</param>
+    public sealed record SentOffer(string PhoneNumberId, string To, string Template, string Language, string? Name, string Wamid);
 }
