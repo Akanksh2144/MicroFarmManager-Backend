@@ -64,12 +64,45 @@ public sealed class BillSumsTests
     [Fact]
     public void AnEmailSaysHowMuchAndByWhenAndNeverWhereToSendIt()
     {
-        var (subject, html, text) = PlatformBills.Email("Salt & Seed <Tools>", new(2027, 4, 1), 36_580m, new(2027, 5, 10), "https://panel.example.com/settings?tab=plan&bill=1");
-        Assert.Equal("Your bill for April 2027 is ₹36,580", subject);
-        Assert.Contains("Your bill for April 2027 is ₹36,580. Please pay it by 10 May 2027.", text, StringComparison.Ordinal);
-        Assert.Contains("https://panel.example.com/settings?tab=plan&bill=1", text, StringComparison.Ordinal);
-        Assert.Contains("Salt &amp; Seed &lt;Tools&gt;", html, StringComparison.Ordinal);
-        Assert.Contains("href=\"https://panel.example.com/settings?tab=plan&amp;bill=1\"", html, StringComparison.Ordinal);
+        var letter = PlatformBills.Letter("Salt & Seed <Tools>", new(2027, 4, 1), 36_580m, new(2027, 5, 10), "https://panel.example.com/settings?tab=plan&bill=1");
+        Assert.Equal("Your bill for April 2027 is ₹36,580", letter.Subject);
+        Assert.Contains("Your bill for April 2027 is ₹36,580. Please pay it by 10 May 2027.", letter.Text, StringComparison.Ordinal);
+        Assert.Contains("https://panel.example.com/settings?tab=plan&bill=1", letter.Text, StringComparison.Ordinal);
+        Assert.Contains("Salt &amp; Seed &lt;Tools&gt;", letter.Html, StringComparison.Ordinal);
+        Assert.Contains("href=\"https://panel.example.com/settings?tab=plan&amp;bill=1\"", letter.Html, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AReminderSaysWhatIsOwedAndTheDayBeforeAnythingStops()
+    {
+        static OwnerLetter Of(string kind, decimal left = 4_720m) => BillNotices.Letter(
+            kind, "Test Maker", "Salt & Seed", new(2027, 4, 1), left, 4_720m, new(2027, 5, 10), new(2027, 5, 25), "https://panel.example.com", Guid.Empty);
+
+        Assert.Equal(
+            ("Your bill for April 2027 is due on 10 May 2027", "Your bill for April 2027 is ₹4,720. Please pay it by 10 May 2027."),
+            (Of(BillNoticeKinds.DueSoon).Subject, Assert.Single(Of(BillNoticeKinds.DueSoon).Lines)));
+        Assert.Equal("₹720 is still to pay on your bill for April 2027. It was due on 10 May 2027.", Assert.Single(Of(BillNoticeKinds.Late, 720m).Lines));
+        var warning = Of(BillNoticeKinds.MayPause);
+        Assert.Equal("Please pay by 24 May 2027 to keep your online orders on", warning.Subject);
+        Assert.Contains("we may pause your online orders from 25 May 2027. Your panel, your shop counter and the orders you already have keep working.", warning.Text, StringComparison.Ordinal);
+        Assert.Contains("https://panel.example.com/settings?tab=plan&bill=", warning.Text, StringComparison.Ordinal);
+        Assert.Contains("Customers can't place new online orders until it's paid.", Of(BillNoticeKinds.Paused).Text, StringComparison.Ordinal);
+        var on = Of(BillNoticeKinds.Started);
+        Assert.Equal("Customers can place online orders with Salt & Seed again.", Assert.Single(on.Lines));
+        Assert.Contains("https://panel.example.com/orders", on.Text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("2027-05-24", 100, 0, false, false)]
+    [InlineData("2027-05-25", 100, 0, false, true)]
+    [InlineData("2027-05-25", 100, 99, false, true)]
+    [InlineData("2027-05-25", 100, 100, false, false)]
+    [InlineData("2027-05-25", 100, 0, true, false)]
+    public void ABrandIsPausedOnlyForABillItWasWarnedAbout(string today, decimal total, decimal covered, bool isChecking, bool may)
+    {
+        var bill = new PlatformBill(Guid.Empty, Guid.Empty, "MFM-2728-0001", new(2027, 4, 1), new(2027, 5, 1), new(2027, 5, 10), total, covered, isChecking, false, new(2027, 5, 25));
+        Assert.Equal(may, bill.MayPauseOn(DateOnly.ParseExact(today, "yyyy-MM-dd")));
+        Assert.False((bill with { PauseFrom = null }).MayPauseOn(DateOnly.MaxValue));
     }
 
     [Theory]
@@ -81,7 +114,7 @@ public sealed class BillSumsTests
     [InlineData(0, 0, false, "2027-05-11", "paid")]
     public void ABillIsOneThingAtATime(decimal total, decimal covered, bool isChecking, string today, string step)
     {
-        var bill = new PlatformBill(Guid.Empty, Guid.Empty, "MFM-2728-0001", new(2027, 4, 1), new(2027, 5, 1), new(2027, 5, 10), total, covered, isChecking, false);
+        var bill = new PlatformBill(Guid.Empty, Guid.Empty, "MFM-2728-0001", new(2027, 4, 1), new(2027, 5, 1), new(2027, 5, 10), total, covered, isChecking, false, null);
         Assert.Equal(step, bill.StepOn(DateOnly.ParseExact(today, "yyyy-MM-dd")));
     }
 

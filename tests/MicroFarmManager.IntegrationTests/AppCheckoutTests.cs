@@ -729,6 +729,53 @@ public sealed class AppCheckoutTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task APausedBrandSellsNoNewPlanInItsOwnAppAndOneFromBeforeCanStillBePaid()
+    {
+        var shop = await ShopAsync("app-paused", "branded");
+        using var client = shop.Client;
+        var planId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.branded_subscription_plans
+                (organization_id, name, box_size_grams, delivery_count, price, is_visible)
+            values (@id, 'Single month', 100, 4, 999, true)
+            returning id
+            """, shop.Farm.OrganizationId);
+        var connected = await shop.Farm.Client.SendExpectingAsync(
+            HttpMethod.Put,
+            "/api/v1/integrations/razorpay",
+            new { keyId = FakeRazorpayClient.NewKeyId(), keySecret = FakeRazorpayClient.ValidSecret },
+            HttpStatusCode.OK);
+        await RazorpayWebhook.ProveAsync(factory, shop.Farm.OrganizationId, connected);
+        var key = Guid.NewGuid();
+        var before = await client.PostExpectingAsync("/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, key), HttpStatusCode.Created);
+
+        await IntegrationDatabase.ExecuteAsync("""
+            set session_replication_role = replica;
+            with bill as (
+                insert into public.platform_bills (organization_id, month, bill_number, billed_on, due_on, seller, buyer, subtotal)
+                values (@id, '2026-01-01', 'TSA-2526-' || lpad((random() * 9999)::int::text, 4, '0'), '2026-02-01', '2026-02-10', '{"name": "M"}', '{"name": "B"}', 1)
+                returning id)
+            insert into public.platform_pauses (organization_id, bill_id) select @id, id from bill;
+            set session_replication_role = origin;
+            """, ("id", shop.Farm.OrganizationId));
+
+        foreach (var (path, body) in new[]
+        {
+            ("prepaid-quote", PrepaidPlans(shop, [(planId, 1)])),
+            ("prepaid-checkout", Prepaid(shop, planId, null, Guid.NewGuid())),
+            ("quote", Basket(shop, DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1), 1)),
+            ("checkout", Checkout(shop, DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1), 1, "cod", Guid.NewGuid())),
+        })
+        {
+            Assert.Equal("orders_paused", (await client.PostExpectingAsync($"/api/v1/app/{path}", body, HttpStatusCode.Conflict)).Text("code"));
+        }
+
+        var again = await client.PostExpectingAsync("/api/v1/app/prepaid-checkout", Prepaid(shop, planId, null, key), HttpStatusCode.OK);
+        Assert.Equal(before.Text("orderId"), again.Text("orderId"));
+        var payment = await client.PostExpectingAsync($"/api/v1/app/orders/{before.Text("orderId")}/payment", new { }, HttpStatusCode.OK);
+        Assert.Equal(before.GetProperty("payment").Text("razorpayOrderId"), payment.Text("razorpayOrderId"));
+    }
+
+    [IntegrationFact]
     public async Task TwoPlansPayOnceAndEachGetsAPurchase()
     {
         var shop = await ShopAsync("app-multi", "branded");

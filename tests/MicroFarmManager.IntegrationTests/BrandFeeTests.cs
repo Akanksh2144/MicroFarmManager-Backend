@@ -491,6 +491,12 @@ public sealed partial class BrandFeeTests(ApiFactory factory)
     private async Task<TestFarm> AgreedAsync(string label, DateOnly? startsOn)
     {
         var brand = await factory.CreateBrandAsync(label);
+        await AgreeAsync(brand, startsOn);
+        return brand;
+    }
+
+    private static async Task AgreeAsync(TestFarm brand, DateOnly? startsOn)
+    {
         await brand.Client.PostExpectingAsync($"{Plan}/agree", UsualPrice, HttpStatusCode.OK);
         if (startsOn is not null)
         {
@@ -500,8 +506,6 @@ public sealed partial class BrandFeeTests(ApiFactory factory)
             await IntegrationDatabase.ExecuteAsync(
                 "update public.platform_fee_prices set starts_on = date_trunc('month', @day::date) where organization_id = @id", ("id", brand.OrganizationId), ("day", startsOn));
         }
-
-        return brand;
     }
 
     /// <summary>An order as the app, the web store or staff save it.</summary>

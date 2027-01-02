@@ -159,7 +159,8 @@ public static class BrandBillEndpoints
 
     internal static BrandBillRow RowOf(PlatformBill bill, DateOnly today) => new(
         bill.Id, bill.Number, BrandPlanEndpoints.Written(bill.Month), bill.BilledOn, bill.DueOn, bill.Total, bill.Left, bill.StepOn(today),
-        bill.Left > 0m ? Math.Max(today.DayNumber - bill.DueOn.DayNumber, 0) : 0, bill.NotFound && bill.Left > 0m);
+        bill.Left > 0m ? Math.Max(today.DayNumber - bill.DueOn.DayNumber, 0) : 0, bill.NotFound && bill.Left > 0m,
+        bill.Left > 0m ? bill.PauseFrom : null);
 
     internal static IResult NoBill() => EndpointHelpers.NotFound("There's no bill like that.");
 
@@ -237,8 +238,10 @@ public sealed record TellPaidRequest
 /// <param name="Step">to_pay, late, checking or paid.</param>
 /// <param name="DaysLate">0 until the day after it's due.</param>
 /// <param name="NotFound">Our team couldn't find the last payment the brand told us about.</param>
+/// <param name="PauseFrom">From when the brand's online orders may be paused for it. Null until its owner is told, and once it's paid.</param>
 public sealed record BrandBillRow(
-    Guid Id, string Number, string Month, DateOnly BilledOn, DateOnly DueOn, decimal Total, decimal Left, string Step, int DaysLate, bool NotFound);
+    Guid Id, string Number, string Month, DateOnly BilledOn, DateOnly DueOn, decimal Total, decimal Left, string Step, int DaysLate, bool NotFound,
+    DateOnly? PauseFrom);
 
 /// <param name="Sales">How our part of the month's sales was worked out. Null when the bill only has extra lines.</param>
 /// <param name="GstRatePercent">Null when we charge no GST.</param>

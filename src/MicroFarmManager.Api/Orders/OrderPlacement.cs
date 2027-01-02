@@ -303,6 +303,11 @@ internal static class OrderPlacement
     public static async Task<IResult?> SaveAsync(
         NpgsqlConnection conn, NpgsqlTransaction tx, NewOrder order, CancellationToken cancellationToken)
     {
+        if (order.ShopperId is not null && await BrandPauses.RefuseAsync(conn, tx, order.OrganizationId, cancellationToken) is { } paused)
+        {
+            return paused;
+        }
+
         var coupon = order.Priced.Coupon;
         if (coupon is not null
             && await StorefrontCouponPricing.HoldLimitedAsync(
