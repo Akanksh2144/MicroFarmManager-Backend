@@ -424,7 +424,7 @@ public static partial class CustomerEndpoints
         Guid offerId, [FromServices] NpgsqlDataSource dataSource, [FromServices] ITenantContext tenant, CancellationToken cancellationToken)
     {
         await using var command = dataSource.CreateCommand($"""
-            select {OfferColumns}, g.button_text, g.button_url, g.price_each, g.left_out::text, g.completed_at
+            select {OfferColumns}, g.button_text, g.button_url, g.price_each, g.left_out::text, g.completed_at, t.components_json::text
             {OfferFrom}
             where g.id = @id and g.organization_id = @org_id and g.reaches = 'customers';
 
@@ -453,6 +453,7 @@ public static partial class CustomerEndpoints
             ? []
             : JsonSerializer.Deserialize<Dictionary<string, int>>(reader.GetString(OfferColumnCount + 3), FilterJson)!;
         var finishedAt = reader.IsDBNull(OfferColumnCount + 4) ? (DateTimeOffset?)null : reader.GetFieldValue<DateTimeOffset>(OfferColumnCount + 4);
+        var footer = Text(reader, OfferColumnCount + 5) is { } components ? WhatsAppOffers.Read(components, writtenHere: false)?.Footer : null;
 
         var reasons = new Dictionary<string, int>(StringComparer.Ordinal);
         await reader.NextResultAsync(cancellationToken);
@@ -466,6 +467,7 @@ public static partial class CustomerEndpoints
         await reader.ReadAsync(cancellationToken);
         return Results.Ok(new OfferPage(
             offer,
+            footer,
             buttonText,
             buttonUrl,
             leftOut,
@@ -988,6 +990,7 @@ public sealed record OfferMiss(string Reason, int People, bool CanTryAgain);
 /// <param name="NextAt">When the next ones go out, if the rest waits for another day.</param>
 public sealed record OfferPage(
     SentOffer Offer,
+    string? Footer,
     string? ButtonText,
     string? ButtonUrl,
     IReadOnlyDictionary<string, int> LeftOut,

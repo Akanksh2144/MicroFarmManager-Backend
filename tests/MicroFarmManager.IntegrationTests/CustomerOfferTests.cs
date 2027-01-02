@@ -133,6 +133,7 @@ public sealed class CustomerOfferTests(ApiFactory factory)
         var page = await FinishedAsync(brand, sent.Id());
         AssertLeftOut(page, ("not_asked", 1), ("said_no", 1), ("no_number", 1), ("same_number", 1));
         Assert.Equal(("sent", "Hyderabad", Hello), (page.GetProperty("offer").Text("state"), page.GetProperty("offer").Text("group"), page.GetProperty("offer").Text("text")));
+        Assert.Equal("Reply STOP to get no more offers", page.Text("footer"));
         Assert.Equal(0m, page.GetProperty("cost").GetDecimal());
 
         var offers = factory.WhatsApp.OffersFrom(number.PhoneNumberId);
