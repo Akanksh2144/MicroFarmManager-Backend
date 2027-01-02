@@ -183,6 +183,30 @@ public static partial class OrderEndpoints
                 : null;
     }
 
+    /// <summary>Only a brand that delivers itself can say which of its riders has an order.</summary>
+    private static async Task<IResult?> InvalidCarrierAsync(
+        NpgsqlDataSource dataSource, Guid orgId, string? carriedBy, Guid? riderId, CancellationToken cancellationToken)
+    {
+        if (carriedBy is not (null or DeliveryCarriers.Own or DeliveryCarriers.Courier))
+        {
+            return EndpointHelpers.Invalid("carriedBy", "Say own or courier.");
+        }
+
+        if (riderId is not { } rider || rider == Guid.Empty)
+        {
+            return null;
+        }
+
+        if (carriedBy != DeliveryCarriers.Own)
+        {
+            return EndpointHelpers.Invalid("riderId", "A rider can only take what the brand delivers itself.");
+        }
+
+        return await DeliveryRiders.CanDeliverAsync(dataSource, orgId, [rider], cancellationToken)
+            ? null
+            : EndpointHelpers.Invalid("riderId", "They can't deliver for you any more. Pick someone else.");
+    }
+
     private static IResult? InvalidCancelReason(string? reason) =>
         reason?.Trim().Length > MaxCancelReason
             ? EndpointHelpers.Invalid("reason", $"Keep the reason to {MaxCancelReason} characters.")

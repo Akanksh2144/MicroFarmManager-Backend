@@ -37,6 +37,9 @@ public sealed class GoogleRoutesException(string message, HttpStatusCode? status
 /// <summary>Geocoding and driving directions. The key stays on the API.</summary>
 public interface IGoogleRoutes
 {
+    /// <summary>False until the server has a Google Maps key. Nothing else here works without one.</summary>
+    bool IsReady { get; }
+
     /// <summary>
     /// Forward lookup. Geocoding first; a miss falls through to Places Text Search.
     /// <paramref name="near"/> biases that search, about 30 km around a pin the caller already has.
@@ -933,6 +936,8 @@ public sealed class GoogleRoutesClient(HttpClient http, IConfiguration configura
     private sealed record PlaceCircle(PlaceLatLng Center, double Radius);
 
     private sealed record PlaceLatLng(double Latitude, double Longitude);
+
+    public bool IsReady => configuration["GOOGLE_MAPS_API_KEY"] is { Length: > 0 };
 
     private string Key() =>
         configuration["GOOGLE_MAPS_API_KEY"] is { Length: > 0 } key

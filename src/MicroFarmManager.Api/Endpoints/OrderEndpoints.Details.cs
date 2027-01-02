@@ -16,6 +16,8 @@ public static partial class OrderEndpoints
         DateTimeOffset? PayBy,
         bool NeverPaid,
         string? DriverName,
+        Guid? DriverId,
+        string CarriedBy,
         IReadOnlyDictionary<Guid, string> Photos,
         IReadOnlyList<DeliveryProofResponse> Proofs,
         IReadOnlyList<OrderEventResponse> History,
@@ -41,7 +43,7 @@ public static partial class OrderEndpoints
                    so.pos_counter_id is null and so.status not in ('delivered', 'cancelled') and upper(so.delivery_country) = 'IN',
                    buyer.account_number is not distinct from '{PosCustomers.WalkInAccount}',
                    offline.sold_at, offline.saved_at, offline.notes::text,
-                   so.delivery_choice, so.carried_by, area.name, so.promised_from, so.promised_until,
+                   so.delivery_choice, so.carried_by, area.name, so.promised_from, so.promised_until, so.assigned_driver_user_id,
                    {OrderCouponSql}
             from public.sales_orders so
             join public.organizations org on org.id = so.organization_id
@@ -95,10 +97,12 @@ public static partial class OrderEndpoints
             reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3),
             reader.GetBoolean(4),
             Text(reader, 5),
+            reader.IsDBNull(30) ? null : reader.GetGuid(30),
+            Text(reader, 26) ?? DeliveryCarriers.Own,
             new Dictionary<Guid, string>(),
             [],
             [],
-            new OrderItemsChange(false, Text(reader, 6), reader.GetString(7), ReadCoupon(reader, 30)?.ToResponse()),
+            new OrderItemsChange(false, Text(reader, 6), reader.GetString(7), ReadCoupon(reader, 31)?.ToResponse()),
             new OrderRefundAccess(false, Text(reader, 8)),
             Text(reader, 9) is { } counter
                 ? new OrderPosSale(

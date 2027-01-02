@@ -259,6 +259,8 @@ public static partial class OrderEndpoints
                 PayBy = extras.PayBy,
                 NeverPaid = extras.NeverPaid,
                 DriverName = extras.DriverName,
+                DriverId = extras.DriverId,
+                CarriedBy = extras.CarriedBy,
                 Delivery = extras.Delivery,
                 Pos = extras.Pos,
                 OtherState = isBrand ? extras.OtherState : null,
@@ -552,7 +554,8 @@ public static partial class OrderEndpoints
                     statusCode: StatusCodes.Status409Conflict);
             }
 
-            if ((ValidateOrderUpdate(request, order.OrderDate) ?? BuyerBusiness.Check(request.BusinessName, request.BusinessGstNumber)) is { } invalid)
+            if ((ValidateOrderUpdate(request, order.OrderDate) ?? BuyerBusiness.Check(request.BusinessName, request.BusinessGstNumber)
+                ?? await InvalidCarrierAsync(dataSource, order.OrganizationId, request.CarriedBy, request.RiderId, cancellationToken).ConfigureAwait(false)) is { } invalid)
             {
                 return invalid;
             }
@@ -574,6 +577,8 @@ public static partial class OrderEndpoints
             if (request.CourierName is not null) order.CourierName = EndpointHelpers.TrimOrNull(request.CourierName);
             if (request.TrackingNumber is not null) order.TrackingNumber = EndpointHelpers.TrimOrNull(request.TrackingNumber);
             if (request.TrackingUrl is not null) order.TrackingUrl = EndpointHelpers.TrimOrNull(request.TrackingUrl);
+            if (request.CarriedBy is not null) order.CarriedBy = request.CarriedBy;
+            if (request.RiderId is { } rider) order.AssignedDriverUserId = rider == Guid.Empty ? null : rider;
             if (request.BusinessName is not null || request.BusinessGstNumber is not null)
             {
                 order.BillingName = EndpointHelpers.TrimOrNull(request.BusinessName);
@@ -738,7 +743,8 @@ public static partial class OrderEndpoints
             }
 
             var sending = targetStatus == SalesOrderStatus.OutForDelivery;
-            if (sending && InvalidCourier(request.CourierName, request.TrackingNumber, request.TrackingUrl) is { } invalidCourier)
+            if (sending && (InvalidCourier(request.CourierName, request.TrackingNumber, request.TrackingUrl)
+                ?? await InvalidCarrierAsync(dataSource, tenant.FarmId.Value, request.CarriedBy, request.RiderId, cancellationToken).ConfigureAwait(false)) is { } invalidCourier)
             {
                 return invalidCourier;
             }
@@ -789,6 +795,9 @@ public static partial class OrderEndpoints
 
             var currentStatus = order.Status;
             var now = DateTimeOffset.UtcNow;
+            var carriedBy = request.CarriedBy;
+            var saysWho = request.RiderId is not null;
+            var riderId = request.RiderId == Guid.Empty ? null : request.RiderId;
             var (courier, trackingNumber, trackingUrl) = (
                 EndpointHelpers.TrimOrNull(request.CourierName),
                 EndpointHelpers.TrimOrNull(request.TrackingNumber),
@@ -800,6 +809,9 @@ public static partial class OrderEndpoints
                     .SetProperty(o => o.CourierName, o => sending ? courier : o.CourierName)
                     .SetProperty(o => o.TrackingNumber, o => sending ? trackingNumber : o.TrackingNumber)
                     .SetProperty(o => o.TrackingUrl, o => sending ? trackingUrl : o.TrackingUrl)
+                    .SetProperty(o => o.CarriedBy, o => sending && carriedBy != null ? carriedBy : o.CarriedBy)
+                    .SetProperty(o => o.AssignedDriverUserId, o => sending && saysWho ? riderId : o.AssignedDriverUserId)
+                    .SetProperty(o => o.DeliveryStartedAt, o => sending && riderId != null ? now : o.DeliveryStartedAt)
                     .SetProperty(o => o.UpdatedByUserId, (Guid?)userId)
                     .SetProperty(o => o.UpdatedAt, now), cancellationToken)
                 .ConfigureAwait(false);
@@ -979,8 +991,24 @@ public static partial class OrderEndpoints
     /// order that no stock has left for cannot be delivered.
     /// </summary>
 
-    internal static async Task<IResult> DeliverViaDatabaseAsync(
+    internal static Task<IResult> DeliverViaDatabaseAsync(
         NpgsqlDataSource dataSource,
+        Guid orgId,
+        Guid userId,
+        Guid orderId,
+        string expectedStatus,
+        string? notes,
+        CancellationToken cancellationToken) =>
+        EndpointHelpers.ExecuteAsCallerAsync(
+            dataSource,
+            userId,
+            (connection, transaction) => DeliverAsync(connection, transaction, orgId, userId, orderId, expectedStatus, notes, cancellationToken),
+            cancellationToken);
+
+    /// <summary>The same in a transaction of the caller, who commits. Money taken at the door is saved with it.</summary>
+    internal static async Task<IResult> DeliverAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
         Guid orgId,
         Guid userId,
         Guid orderId,
@@ -988,137 +1016,121 @@ public static partial class OrderEndpoints
         string? notes,
         CancellationToken cancellationToken)
     {
-        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        try
+        string? lockedStatus;
+        string? internalNotes;
+        bool subscriptionDelivery;
+        await using (var lockOrder = new NpgsqlCommand(
+            "select status::text, internal_notes, subscription_delivery_purchase_id is not null, subscription_delivery_hidden from public.sales_orders where id = @id and organization_id = @org_id for update",
+            connection, transaction))
         {
-            await using (var identity = new NpgsqlCommand("select set_config('request.jwt.claim.sub', @sub, true)", connection, transaction))
+            lockOrder.Parameters.AddWithValue("id", orderId);
+            lockOrder.Parameters.AddWithValue("org_id", orgId);
+            await using var locked = await lockOrder.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            if (!await locked.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                identity.Parameters.AddWithValue("sub", userId.ToString());
-                await identity.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                return Results.NotFound();
             }
 
-            string? lockedStatus;
-            string? internalNotes;
-            bool subscriptionDelivery;
-            await using (var lockOrder = new NpgsqlCommand(
-                "select status::text, internal_notes, subscription_delivery_purchase_id is not null, subscription_delivery_hidden from public.sales_orders where id = @id and organization_id = @org_id for update",
-                connection, transaction))
-            {
-                lockOrder.Parameters.AddWithValue("id", orderId);
-                lockOrder.Parameters.AddWithValue("org_id", orgId);
-                await using var locked = await lockOrder.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                if (!await locked.ReadAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    return Results.NotFound();
-                }
-
-                lockedStatus = locked.GetString(0);
-                internalNotes = locked.IsDBNull(1) ? null : locked.GetString(1);
-                subscriptionDelivery = locked.GetBoolean(2);
-                if (locked.GetBoolean(3))
-                {
-                    return Results.Problem(
-                        "This subscription delivery is paused.",
-                        statusCode: StatusCodes.Status409Conflict);
-                }
-            }
-
-            if (lockedStatus != expectedStatus)
+            lockedStatus = locked.GetString(0);
+            internalNotes = locked.IsDBNull(1) ? null : locked.GetString(1);
+            subscriptionDelivery = locked.GetBoolean(2);
+            if (locked.GetBoolean(3))
             {
                 return Results.Problem(
-                    title: "Order changed",
-                    detail: "The order status changed while this request was in flight. Reload and try again.",
+                    "This subscription delivery is paused.",
                     statusCode: StatusCodes.Status409Conflict);
             }
+        }
 
-            bool hasAllocations;
-            bool hasDispatches;
-            bool grows;
-            bool hasHarvestedPacks;
-            await using (var check = new NpgsqlCommand(
-                """
-                select
-                    exists (select 1 from public.sales_order_allocations where sales_order_id = @id and organization_id = @org_id),
-                    exists (select 1 from public.packaged_stock_transactions
-                            where sales_order_id = @id and organization_id = @org_id and transaction_type = 'order_fulfillment'),
-                    'farm' in (select private.organization_module_codes(@org_id)),
-                    exists (select 1 from public.sales_order_allocations a
-                            join public.packaged_stock s on s.id = a.packaged_stock_id
-                            where a.sales_order_id = @id and a.organization_id = @org_id and s.primary_harvest_log_id is not null)
-                """, connection, transaction))
-            {
-                check.Parameters.AddWithValue("id", orderId);
-                check.Parameters.AddWithValue("org_id", orgId);
-                await using var reader = await check.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-                hasAllocations = reader.GetBoolean(0);
-                hasDispatches = reader.GetBoolean(1);
-                grows = reader.GetBoolean(2);
-                hasHarvestedPacks = reader.GetBoolean(3);
-            }
+        if (lockedStatus != expectedStatus)
+        {
+            return Results.Problem(
+                title: "Order changed",
+                detail: "The order status changed while this request was in flight. Reload and try again.",
+                statusCode: StatusCodes.Status409Conflict);
+        }
 
-            // Spreadsheet stops skip inventory on purpose; they only need a status change.
-            var spreadsheetImport = DeliveryImport.IsSpreadsheetNotes(internalNotes);
-            const string StatusOnlyDeliver = """
-                update public.sales_orders so
-                set status = 'delivered', fulfillment_status = 'fulfilled',
-                    actual_delivery_date = greatest((now() at time zone coalesce((
-                        select z.name from pg_catalog.pg_timezone_names z
-                        where z.name = (
-                            select coalesce(nullif(btrim(f.timezone), ''), nullif(btrim(o.timezone), ''))
-                            from public.organizations o
-                            left join public.facilities f on f.id = so.facility_id and f.organization_id = o.id
-                            where o.id = so.organization_id)
-                        limit 1), 'UTC'))::date, so.order_date),
-                    updated_by_user_id = @user_id, updated_at = now()
-                where so.id = @id and so.organization_id = @org_id
-                """;
+        bool hasAllocations;
+        bool hasDispatches;
+        bool grows;
+        bool hasHarvestedPacks;
+        await using (var check = new NpgsqlCommand(
+            """
+            select
+                exists (select 1 from public.sales_order_allocations where sales_order_id = @id and organization_id = @org_id),
+                exists (select 1 from public.packaged_stock_transactions
+                        where sales_order_id = @id and organization_id = @org_id and transaction_type = 'order_fulfillment'),
+                'farm' in (select private.organization_module_codes(@org_id)),
+                exists (select 1 from public.sales_order_allocations a
+                        join public.packaged_stock s on s.id = a.packaged_stock_id
+                        where a.sales_order_id = @id and a.organization_id = @org_id and s.primary_harvest_log_id is not null)
+            """, connection, transaction))
+        {
+            check.Parameters.AddWithValue("id", orderId);
+            check.Parameters.AddWithValue("org_id", orgId);
+            await using var reader = await check.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            hasAllocations = reader.GetBoolean(0);
+            hasDispatches = reader.GetBoolean(1);
+            grows = reader.GetBoolean(2);
+            hasHarvestedPacks = reader.GetBoolean(3);
+        }
 
-            // What a brand counts leaves with the status change, in the database, and what it doesn't
-            // count needs nothing. Only packs it harvested while it still grew go the older way.
-            var sql = !grows && !hasHarvestedPacks
+        // Spreadsheet stops skip inventory on purpose; they only need a status change.
+        var spreadsheetImport = DeliveryImport.IsSpreadsheetNotes(internalNotes);
+        const string StatusOnlyDeliver = """
+            update public.sales_orders so
+            set status = 'delivered', fulfillment_status = 'fulfilled',
+                actual_delivery_date = greatest((now() at time zone coalesce((
+                    select z.name from pg_catalog.pg_timezone_names z
+                    where z.name = (
+                        select coalesce(nullif(btrim(f.timezone), ''), nullif(btrim(o.timezone), ''))
+                        from public.organizations o
+                        left join public.facilities f on f.id = so.facility_id and f.organization_id = o.id
+                        where o.id = so.organization_id)
+                    limit 1), 'UTC'))::date, so.order_date),
+                updated_by_user_id = @user_id, updated_at = now()
+            where so.id = @id and so.organization_id = @org_id
+            """;
+
+        // What a brand counts leaves with the status change, in the database, and what it doesn't
+        // count needs nothing. Only packs it harvested while it still grew go the older way.
+        var sql = !grows && !hasHarvestedPacks
+            ? StatusOnlyDeliver
+            : hasAllocations
+            ? "select public.fulfill_sales_order(@org_id, @id, @notes)"
+            : hasDispatches || spreadsheetImport || subscriptionDelivery
                 ? StatusOnlyDeliver
-                : hasAllocations
-                ? "select public.fulfill_sales_order(@org_id, @id, @notes)"
-                : hasDispatches || spreadsheetImport || subscriptionDelivery
-                    ? StatusOnlyDeliver
-                    : null;
+                : null;
 
-            if (sql is null)
-            {
-                return Results.Problem(
-                    title: "Nothing to deliver",
-                    detail: "Set aside packs for this order before marking it delivered.",
-                    statusCode: StatusCodes.Status409Conflict);
-            }
-
-            await using (var deliver = new NpgsqlCommand(sql, connection, transaction))
-            {
-                deliver.Parameters.AddWithValue("org_id", orgId);
-                deliver.Parameters.AddWithValue("id", orderId);
-                deliver.Parameters.AddWithValue("user_id", userId);
-                deliver.Parameters.AddWithValue("notes", NpgsqlTypes.NpgsqlDbType.Text, string.IsNullOrWhiteSpace(notes) ? DBNull.Value : notes.Trim());
-                await deliver.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            await using (var stamp = new NpgsqlCommand(
-                "update public.sales_orders set delivered_at = now(), delivered_by_user_id = @user_id where id = @id and organization_id = @org_id",
-                connection, transaction))
-            {
-                stamp.Parameters.AddWithValue("org_id", orgId);
-                stamp.Parameters.AddWithValue("id", orderId);
-                stamp.Parameters.AddWithValue("user_id", userId);
-                await stamp.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return Results.Ok();
-        }
-        catch (PostgresException postgres)
+        if (sql is null)
         {
-            return EndpointHelpers.DatabaseProblem(postgres);
+            return Results.Problem(
+                title: "Nothing to deliver",
+                detail: "Set aside packs for this order before marking it delivered.",
+                statusCode: StatusCodes.Status409Conflict);
         }
+
+        await using (var deliver = new NpgsqlCommand(sql, connection, transaction))
+        {
+            deliver.Parameters.AddWithValue("org_id", orgId);
+            deliver.Parameters.AddWithValue("id", orderId);
+            deliver.Parameters.AddWithValue("user_id", userId);
+            deliver.Parameters.AddWithValue("notes", NpgsqlTypes.NpgsqlDbType.Text, string.IsNullOrWhiteSpace(notes) ? DBNull.Value : notes.Trim());
+            await deliver.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await using (var stamp = new NpgsqlCommand(
+            "update public.sales_orders set delivered_at = now(), delivered_by_user_id = @user_id where id = @id and organization_id = @org_id",
+            connection, transaction))
+        {
+            stamp.Parameters.AddWithValue("org_id", orgId);
+            stamp.Parameters.AddWithValue("id", orderId);
+            stamp.Parameters.AddWithValue("user_id", userId);
+            await stamp.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        return Results.Ok();
     }
 
     private static async Task<IResult> OrderSummaryAsync(
@@ -1513,6 +1525,12 @@ public sealed record UpdateOrderRequest
     public string? TrackingNumber { get; init; }
     public string? TrackingUrl { get; init; }
 
+    /// <summary>own or courier. Null leaves it.</summary>
+    public string? CarriedBy { get; init; }
+
+    /// <summary>Which of the brand's riders has it. An empty id takes it from them, null leaves it.</summary>
+    public Guid? RiderId { get; init; }
+
     /// <summary>The business the bill is for, with its GST number. Both blank makes it an ordinary customer's again.</summary>
     public string? BusinessName { get; init; }
     public string? BusinessGstNumber { get; init; }
@@ -1527,6 +1545,12 @@ public sealed record UpdateOrderStatusRequest
     public string? CourierName { get; init; }
     public string? TrackingNumber { get; init; }
     public string? TrackingUrl { get; init; }
+
+    /// <summary>For "out_for_delivery": own or courier. Null when nobody was asked.</summary>
+    public string? CarriedBy { get; init; }
+
+    /// <summary>For "out_for_delivery" with the brand's own people: which rider. An empty id means someone who isn't a rider.</summary>
+    public Guid? RiderId { get; init; }
 
     /// <summary>
     /// For "packed" when the order is short: staff have the items in their hand, so they are added to the
@@ -1792,6 +1816,11 @@ public sealed record OrderDetailResponse(
 
     /// <summary>The brand's own person who takes it.</summary>
     public string? DriverName { get; init; }
+
+    public Guid? DriverId { get; init; }
+
+    /// <summary>own or courier. Null only in lists, which don't need it.</summary>
+    public string? CarriedBy { get; init; }
 
     /// <summary>The counter, who sold it and the bill. Null unless it was sold at a counter.</summary>
     public OrderPosSale? Pos { get; init; }

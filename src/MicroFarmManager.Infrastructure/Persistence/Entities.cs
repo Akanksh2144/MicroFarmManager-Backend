@@ -390,6 +390,13 @@ public sealed class SalesOrderRecord
 
     public string? TrackingUrl { get; set; }
 
+    /// <summary>own or courier. Null on an order nobody chose for.</summary>
+    public string? CarriedBy { get; set; }
+
+    public Guid? AssignedDriverUserId { get; set; }
+
+    public DateTimeOffset? DeliveryStartedAt { get; set; }
+
     public string? CancelReason { get; set; }
 
     public string? SubscriptionDeliverySource { get; set; }
