@@ -87,6 +87,7 @@ public sealed class TenantResolutionMiddleware
     /// </summary>
     public static bool IsPreTenantRequest(HttpRequest request) =>
         IsOrganizationOnboardingRequest(request) || IsSelfContextRequest(request) || IsReferralPlatformRequest(request)
+        || IsPlatformTeamRequest(request)
         || IsAppCheckoutRequest(request)
         || IsDeliveryPathRequest(request)
         || IsDeliveryStopOrderRequest(request) || IsDemoDeliveryNoticeRequest(request);
@@ -114,6 +115,10 @@ public sealed class TenantResolutionMiddleware
         (HttpMethods.IsGet(request.Method)
             && request.Path.StartsWithSegments("/api/v1/referrals/validate", StringComparison.OrdinalIgnoreCase))
         || request.Path.StartsWithSegments("/api/v1/admin/referrals", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Our own team's pages. They're about every brand, and <see cref="PlatformTeam"/> decides who gets in.</summary>
+    public static bool IsPlatformTeamRequest(HttpRequest request) =>
+        request.Path.StartsWithSegments("/api/v1/admin/brands", StringComparison.OrdinalIgnoreCase);
 
     public static bool IsOrganizationOnboardingRequest(HttpRequest request) =>
         (HttpMethods.IsPost(request.Method)

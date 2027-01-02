@@ -188,6 +188,7 @@ public static class MeEndpoints
         await using var batch = dataSource.CreateBatch();
         batch.BatchCommands.Add(UserCommand(MembershipsSql, userId));
         batch.BatchCommands.Add(UserCommand(ActiveSelectionSql, userId));
+        batch.BatchCommands.Add(UserCommand($"select {PlatformTeam.IsMemberSql}", userId));
         batch.BatchCommands.Add(UserCommand(SeenSql, userId));
 
         var memberships = new List<MembershipSummary>();
@@ -195,6 +196,7 @@ public static class MeEndpoints
         Guid? activeMembershipId = null;
         List<string> permissions = [];
         List<string> modules = [];
+        var isPlatformTeam = false;
         await using (var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false))
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -210,6 +212,9 @@ public static class MeEndpoints
                 permissions = [.. reader.GetFieldValue<string[]>(2)];
                 modules = [.. reader.GetFieldValue<string[]>(3)];
             }
+
+            await reader.NextResultAsync(cancellationToken).ConfigureAwait(false);
+            isPlatformTeam = await reader.ReadAsync(cancellationToken).ConfigureAwait(false) && reader.GetBoolean(0);
         }
 
         var activeMembership = memberships.FirstOrDefault(m => m.MembershipId == activeMembershipId);
@@ -226,7 +231,8 @@ public static class MeEndpoints
             modules,
             RequiresOnboarding: !memberships.Any(m => m.Status == "active"),
             // Someone paused has no brand to be let in to, so a new token would say the same as this one.
-            TokenRefreshRequired: activeMembership is not null && tokenFarmId != activeMembership.OrganizationId));
+            TokenRefreshRequired: activeMembership is not null && tokenFarmId != activeMembership.OrganizationId,
+            IsPlatformTeam: isPlatformTeam));
     }
 
     private static NpgsqlBatchCommand UserCommand(string sql, Guid userId)
@@ -435,6 +441,7 @@ public sealed record MembershipSummary(
     string? LogoUrl,
     string? AskName);
 
+/// <param name="IsPlatformTeam">They run this product, so the menu shows our own pages. Those check it again.</param>
 public sealed record SessionResponse(
     Guid UserId,
     string? Email,
@@ -445,7 +452,8 @@ public sealed record SessionResponse(
     IReadOnlyList<string> Permissions,
     IReadOnlyList<string> Modules,
     bool RequiresOnboarding,
-    bool TokenRefreshRequired);
+    bool TokenRefreshRequired,
+    bool IsPlatformTeam);
 
 public sealed record SetActiveOrganizationRequest
 {
