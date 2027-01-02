@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using MicroFarmManager.IntegrationTests.Infrastructure;
 using Xunit;
@@ -112,6 +113,25 @@ public sealed partial class DeliveryDayTests
 
         await shop.PostAsync($"riders/{shop.Ravi}/cash", new { held = 100, counted = 100 }, HttpStatusCode.OK);
         Assert.Equal("handed_over", (await MoveAsync(shop.Ravi, null, HttpStatusCode.Conflict)).Text("code"));
+    }
+
+    [IntegrationFact]
+    public async Task TheSameCashIsTakenOnceWhenTwoPeopleCountIt()
+    {
+        var shop = await OpenAsync("rider-race");
+        await shop.DeliverAsync(shop.Morning, "cash");
+        await shop.DeliverAsync(shop.Morning, "cash");
+        var payments = (await shop.RiderAsync(shop.Ravi)).GetProperty("cash").EnumerateArray().Select(c => c.GetProperty("paymentId").GetGuid()).ToList();
+
+        // Four people press at once, and a fifth moves one of the payments to the shop meanwhile.
+        var takes = Enumerable.Range(0, 4).Select(_ => shop.Brand.Client.PostAsJsonAsync($"{Deliveries}/riders/{shop.Ravi}/cash", new { held = 200, counted = 200 })).ToList();
+        var move = shop.Brand.Client.PutAsJsonAsync($"{Deliveries}/riders/cash/{payments[0]}", new { from = (Guid?)shop.Ravi, to = (Guid?)null });
+        var taken = (await Task.WhenAll(takes)).Count(answer => answer.StatusCode == HttpStatusCode.OK);
+        var hasMoved = (await move).StatusCode == HttpStatusCode.NoContent;
+
+        // Either the whole lot was taken once, or one payment was moved first and nobody could take both.
+        Assert.Equal(hasMoved ? 0 : 1, taken);
+        Assert.Equal(hasMoved ? 100m : 0m, Of(await shop.RidersAsync(), shop.Ravi, "holds").GetDecimal());
     }
 
     [IntegrationFact]
