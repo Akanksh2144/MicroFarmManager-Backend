@@ -7,6 +7,8 @@ internal static class DeliveryStopFilters
         and not o.subscription_delivery_hidden
         -- Handed over at the counter, so nobody delivers it.
         and o.channel <> 'pos'
+        -- A courier has it, so no rider does.
+        and o.carried_by is distinct from 'courier'
         and (
             o.status = 'delivered'
             or exists (

@@ -321,11 +321,12 @@ public static class DeliveryRouting
         var continueFrom = await LastDeliveredPinAsync(dataSource, orgId, driverUserId, stops, day, cancellationToken).ConfigureAwait(false);
         var startLat = continueFrom?.Latitude ?? originLatitude;
         var startLng = continueFrom?.Longitude ?? originLongitude;
-        var (ordered, fromGoogle) = await ArrangeAsync(
+        var (ordered, fromGoogle) = await ArrangeRunsAsync(
             google,
             logger,
             driverUserId,
             placed,
+            day,
             startLat,
             startLng,
             keepSavedOrderOnFailure,
@@ -452,6 +453,55 @@ public static class DeliveryRouting
             logger.LogWarning(ex, "Could not estimate completed route for driver {DriverId}", driverId);
             return null;
         }
+    }
+
+    /// <summary>
+    /// The best order inside each part of a brand's day, one after the other, so the morning's stops all come before the
+    /// evening's. A farm's stops are all in one part.
+    /// </summary>
+    private static async Task<(List<RouteStop> Ordered, bool FromGoogle)> ArrangeRunsAsync(
+        IGoogleRoutes google,
+        ILogger logger,
+        Guid driverUserId,
+        List<RouteStop> placed,
+        DateOnly day,
+        double startLatitude,
+        double startLongitude,
+        bool keepSavedOrderOnFailure,
+        CancellationToken cancellationToken)
+    {
+        var all = new List<RouteStop>();
+        foreach (var run in placed.GroupBy(stop => stop.RunOn(day)).OrderBy(run => run.Key))
+        {
+            var (ordered, fromGoogle) = await ArrangeAsync(
+                google, logger, driverUserId, run.ToList(), startLatitude, startLongitude, keepSavedOrderOnFailure, cancellationToken)
+                .ConfigureAwait(false);
+            if (!fromGoogle)
+            {
+                // One part that couldn't be ordered would leave the rest guessing where the rider starts.
+                if (keepSavedOrderOnFailure && placed.Any(stop => stop.Sequence is not null))
+                {
+                    return ([], false);
+                }
+
+                var nearest = new List<RouteStop>();
+                var (latitude, longitude) = (startLatitude, startLongitude);
+                foreach (var rest in placed.Except(all).GroupBy(stop => stop.RunOn(day)).OrderBy(rest => rest.Key))
+                {
+                    nearest.AddRange(NearestFrom(latitude, longitude, rest.ToList()));
+                    (latitude, longitude) = (nearest[^1].Latitude!.Value, nearest[^1].Longitude!.Value);
+                }
+
+                all.AddRange(nearest);
+                MarkApproximate(all);
+                return (all, false);
+            }
+
+            all.AddRange(ordered);
+            (startLatitude, startLongitude) = (all[^1].Latitude!.Value, all[^1].Longitude!.Value);
+        }
+
+        return (all, true);
     }
 
     private static async Task<(List<RouteStop> Ordered, bool FromGoogle)> ArrangeAsync(
@@ -1086,7 +1136,8 @@ public static class DeliveryRouting
                    o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
                    o.delivery_state_province, o.delivery_postal_code, o.delivery_country,
                    o.delivery_latitude, o.delivery_longitude, o.delivery_geocoded_address,
-                   o.delivery_geocode_partial, o.delivery_geocoded_place, o.assigned_driver_user_id
+                   o.delivery_geocode_partial, o.delivery_geocoded_place, o.assigned_driver_user_id,
+                   (select private.delivers_with_riders(@org_id)), o.target_delivery_date, o.delivery_choice, o.promised_from, o.promised_until
             from public.sales_orders o
             where o.organization_id = @org_id
               and o.assigned_driver_user_id = @driver
@@ -1119,7 +1170,8 @@ public static class DeliveryRouting
                    o.delivery_address_line1, o.delivery_address_line2, o.delivery_city,
                    o.delivery_state_province, o.delivery_postal_code, o.delivery_country,
                    o.delivery_latitude, o.delivery_longitude, o.delivery_geocoded_address,
-                   o.delivery_geocode_partial, o.delivery_geocoded_place, o.assigned_driver_user_id
+                   o.delivery_geocode_partial, o.delivery_geocoded_place, o.assigned_driver_user_id,
+                   (select private.delivers_with_riders(@org_id)), o.target_delivery_date, o.delivery_choice, o.promised_from, o.promised_until
             from public.sales_orders o
             where o.organization_id = @org_id and o.id = any(@ids)
               {DeliveryStopFilters.NotAwaitingPrepaid}
@@ -1162,6 +1214,11 @@ public static class DeliveryRouting
                 Partial = reader.GetBoolean(14),
                 Place = Text(15),
                 DriverUserId = reader.IsDBNull(16) ? null : reader.GetGuid(16),
+                HasRuns = reader.GetBoolean(17),
+                Date = reader.GetFieldValue<DateOnly>(18),
+                Choice = Text(19),
+                PromisedFrom = reader.IsDBNull(20) ? null : reader.GetFieldValue<DateTimeOffset>(20),
+                PromisedUntil = reader.IsDBNull(21) ? null : reader.GetFieldValue<DateTimeOffset>(21),
             });
         }
 
@@ -1321,6 +1378,19 @@ public static class DeliveryRouting
         public int? LegMeters { get; set; }
 
         public Guid? DriverUserId { get; init; }
+
+        /// <summary>A brand with its own riders promises times. A farm's route is one line.</summary>
+        public bool HasRuns { get; init; }
+
+        public DateOnly Date { get; init; }
+
+        public string? Choice { get; init; }
+
+        public DateTimeOffset? PromisedFrom { get; init; }
+
+        public DateTimeOffset? PromisedUntil { get; init; }
+
+        public DeliveryRun RunOn(DateOnly day) => HasRuns ? DeliveryRun.Of(day, Date, Choice, PromisedFrom, PromisedUntil) : default;
     }
 }
 

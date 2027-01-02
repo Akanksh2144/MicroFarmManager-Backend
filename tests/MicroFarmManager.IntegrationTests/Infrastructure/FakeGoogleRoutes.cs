@@ -16,6 +16,8 @@ public sealed class FakeGoogleRoutes : IGoogleRoutes
 
     private int _geocodeCalls;
 
+    public bool IsReady => true;
+
     public int GeocodeCalls => _geocodeCalls;
 
     public ConcurrentQueue<DriveCall> Drives { get; } = [];

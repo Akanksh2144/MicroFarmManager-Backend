@@ -145,6 +145,36 @@ public static class OrderPayments
 
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+        var (refused, newStatus) = await TakeAsync(
+            conn, tx, organizationId, orderId, method, amount, NotesText(reference, notes), userId, openStatuses, cancellationToken);
+        if (refused is not null)
+        {
+            return refused;
+        }
+
+        await tx.CommitAsync(cancellationToken);
+
+        realtime.Publish(organizationId, GatewayPayments.PaymentEvent, new { orderId, linkStatus = (string?)null, paymentStatus = newStatus });
+        var summary = await LoadSummaryAsync(dataSource, organizationId, orderId, cancellationToken);
+        return Results.Ok(summary);
+    }
+
+    /// <summary>
+    /// Checks a payment taken by hand against the order and saves it, in a transaction of the caller, who commits.
+    /// Returns what's wrong, or the order's new payment status when that changed.
+    /// </summary>
+    internal static async Task<(IResult? Refused, string? NewStatus)> TakeAsync(
+        NpgsqlConnection conn,
+        NpgsqlTransaction tx,
+        Guid organizationId,
+        Guid orderId,
+        string method,
+        decimal amount,
+        string? notes,
+        Guid userId,
+        IReadOnlyCollection<string> openStatuses,
+        CancellationToken cancellationToken)
+    {
         string status;
         string paymentStatus;
         await using (var load = EndpointHelpers.Sql(conn, tx, """
@@ -159,7 +189,7 @@ public static class OrderPayments
             await using var reader = await load.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
             {
-                return EndpointHelpers.NotFound("Order not found.");
+                return (EndpointHelpers.NotFound("Order not found."), null);
             }
 
             status = reader.GetString(0);
@@ -168,37 +198,32 @@ public static class OrderPayments
 
         if (!openStatuses.Contains(status))
         {
-            return Conflict(status switch
+            return (Conflict(status switch
             {
                 "cancelled" => "This order is cancelled, so it cannot be paid.",
                 "draft" => "Confirm this order before taking payment for it.",
                 _ => "This order can't take a payment here yet.",
-            });
+            }), null);
         }
 
         if (paymentStatus is "paid" or "refunded" or "voided")
         {
-            return Conflict("This order is already settled.");
+            return (Conflict("This order is already settled."), null);
         }
 
         var due = await DueAsync(conn, tx, organizationId, orderId, cancellationToken);
         if (due <= 0)
         {
-            return Conflict("Nothing is left to pay on this order.");
+            return (Conflict("Nothing is left to pay on this order."), null);
         }
 
         if (amount > due)
         {
-            return EndpointHelpers.Invalid(nameof(request.Amount), $"Only {due:0.##} is left to pay on this order.");
+            return (EndpointHelpers.Invalid("Amount", $"Only {due:0.##} is left to pay on this order."), null);
         }
 
-        await SavePaymentAsync(conn, tx, organizationId, orderId, method, amount, NotesText(reference, notes), userId, null, cancellationToken);
-        var newStatus = await RefreshStatusAsync(conn, tx, organizationId, orderId, cancellationToken);
-        await tx.CommitAsync(cancellationToken);
-
-        realtime.Publish(organizationId, GatewayPayments.PaymentEvent, new { orderId, linkStatus = (string?)null, paymentStatus = newStatus });
-        var summary = await LoadSummaryAsync(dataSource, organizationId, orderId, cancellationToken);
-        return Results.Ok(summary);
+        await SavePaymentAsync(conn, tx, organizationId, orderId, method, amount, notes, userId, null, cancellationToken);
+        return (null, await RefreshStatusAsync(conn, tx, organizationId, orderId, cancellationToken));
     }
 
     /// <summary>

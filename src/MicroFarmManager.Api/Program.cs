@@ -360,6 +360,7 @@ app.MapNotificationEndpoints();
 app.MapRealtimeEndpoints();
 app.MapDeviceEndpoints();
 app.MapDeliveryEndpoints();
+app.MapDeliveryDayEndpoints();
 app.MapShopifyEndpoints();
 app.MapWooCommerceEndpoints();
 app.MapRazorpayEndpoints();
