@@ -43,7 +43,7 @@ public sealed class SetupListTests(ApiFactory factory)
             HttpStatusCode.OK);
         Assert.Equal(["delivery", "logo", "payments", "product"], await DoneAsync(brand));
 
-        await InviteAsync(brand);
+        await brand.InviteAsync("Packer", await brand.RoleIdAsync("Packer"));
         Assert.Equal(["delivery", "logo", "payments", "product", "team"], await DoneAsync(brand));
 
         Assert.Empty(await DoneAsync(other));
@@ -67,14 +67,7 @@ public sealed class SetupListTests(ApiFactory factory)
     public async Task OnlyPeopleWhoManageTheBrandCanUseTheList()
     {
         var brand = await factory.CreateBrandAsync("setup-access");
-        var (email, membershipId) = await InviteAsync(brand);
-        var userId = await IntegrationDatabase.CreateAuthUserAsync(email);
-        using (var preTenant = factory.CreateClient(TestTokens.Issue(userId, email)))
-        {
-            await preTenant.PostExpectingAsync($"/api/v1/me/invitations/{membershipId}/accept", new { }, HttpStatusCode.OK);
-        }
-
-        using var packer = factory.CreateClient(TestTokens.Issue(userId, email, brand.OrganizationId, membershipId));
+        var (packer, _) = await factory.PersonAsync(brand, "Packer");
         await packer.SendExpectingAsync(HttpMethod.Get, SetupList, null, HttpStatusCode.Forbidden);
         await packer.SendExpectingAsync(HttpMethod.Put, SetupList, new { hidden = true }, HttpStatusCode.Forbidden);
         Assert.False(await HiddenAsync(brand));
@@ -95,16 +88,4 @@ public sealed class SetupListTests(ApiFactory factory)
 
     private static Task HideAsync(TestFarm brand, bool hidden) =>
         brand.Client.SendExpectingAsync(HttpMethod.Put, SetupList, new { hidden }, HttpStatusCode.NoContent);
-
-    private static async Task<(string Email, Guid MembershipId)> InviteAsync(TestFarm brand)
-    {
-        var email = $"packer-{Guid.NewGuid():N}@integration.test";
-        var invite = await brand.Client.PostExpectingAsync("/api/v1/organization/members", new
-        {
-            email,
-            displayName = "Packer",
-            areas = new Dictionary<string, string> { ["pack"] = "edit" },
-        }, HttpStatusCode.Created);
-        return (email, invite.Id());
-    }
 }

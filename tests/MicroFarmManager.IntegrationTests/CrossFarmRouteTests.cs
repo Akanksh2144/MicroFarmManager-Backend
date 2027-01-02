@@ -321,6 +321,10 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         var productGroupId = await IntegrationDatabase.ScalarAsync<Guid>(
             "select group_id from public.products where id = @id", productId);
         // A farm can't use the Stock pages, so its change comes from the database. StockTests has two brands try each other's.
+        var restockOrderId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "insert into public.restock_orders (organization_id, kind) values (@org_id, 'make') returning id", ("org_id", farm.OrganizationId));
+        var supplierId = await IntegrationDatabase.ScalarAsync<Guid>(
+            "insert into public.suppliers (organization_id, name) values (@org_id, 'Sri Lakshmi Oils') returning id", ("org_id", farm.OrganizationId));
         var stockChangeId = await IntegrationDatabase.ScalarAsync<Guid>(
             "insert into public.stock_changes (organization_id, kind) values (@org_id, 'counted') returning id",
             ("org_id", farm.OrganizationId));
@@ -338,6 +342,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         {
             changes = new[] { new { name = "VIP", customerIds = new[] { customerId }, add = true } },
         }, HttpStatusCode.OK);
+        var (messageId, offerId, testId) = await OfferAsync(farm, customerId);
         var customerImport = await farm.Client.PostExpectingAsync(
             "/api/v1/customers/imports", new { source = "spreadsheet", fileName = "customers.xlsx" }, HttpStatusCode.Created);
         await farm.Client.PostExpectingAsync("/api/v1/pos-settings/counters", new { name = "Counter 1" }, HttpStatusCode.OK);
@@ -402,6 +407,9 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["savedGroupId"] = savedGroup.Id(),
             ["tagId"] = tagged.GetProperty("undo")[0].GetProperty("tagId").GetGuid(),
             ["roleId"] = role.Id(),
+            ["messageId"] = messageId,
+            ["offerId"] = offerId,
+            ["testId"] = testId,
         };
 
         var segments = new Dictionary<string, Guid>(StringComparer.OrdinalIgnoreCase)
@@ -439,6 +447,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["customer-groups"] = group.Id(),
             ["members"] = farm.MembershipId,
             ["memberships"] = farm.MembershipId,
+            ["team"] = farm.MembershipId,
             ["users"] = farm.UserId,
             ["organizations"] = farm.OrganizationId,
             ["banners"] = bannerId,
@@ -450,6 +459,8 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["sizes"] = catalogSizeId,
             ["cards"] = catalogCardId,
             ["changes"] = stockChangeId,
+            ["restock-orders"] = restockOrderId,
+            ["suppliers"] = supplierId,
             ["plans"] = catalogPlanId,
             ["counters"] = pos.GetProperty("counters")[0].Id(),
             ["staff"] = pos.GetProperty("staff")[0].Id(),
@@ -554,6 +565,28 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
     private static bool IsGuidParameter(string name, string constraint) =>
         constraint.Contains("guid", StringComparison.OrdinalIgnoreCase)
         || constraint.Length == 0 && (name.Equals("id", StringComparison.OrdinalIgnoreCase) || name.EndsWith("Id", StringComparison.Ordinal));
+
+    /// <summary>A message and an offer that was sent with it, and a test.</summary>
+    private static async Task<(Guid MessageId, Guid OfferId, Guid TestId)> OfferAsync(TestFarm farm, Guid customerId)
+    {
+        var messageId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            insert into public.whatsapp_templates (organization_id, meta_template_id, name, language, category, status, components_json, written_at)
+            values (@org_id, 'm1', 'offer_20270102_0a1b2c3d', 'en', 'MARKETING', 'approved', '{"components":[{"type":"BODY","text":"Hello"}]}', now())
+            returning id
+            """, ("org_id", farm.OrganizationId));
+        var offerId = await IntegrationDatabase.ScalarAsync<Guid>("""
+            with offer as (
+                insert into public.messaging_campaigns
+                    (organization_id, name, channel_mode, reaches, audience_name, template_id, message_text, status, started_at, total_recipients, sent_count)
+                values (@org_id, 'All', 'whatsapp', 'customers', 'All', @message_id, 'Hello', 'sent', now(), 1, 1) returning id
+            )
+            insert into public.messaging_campaign_recipients (campaign_id, organization_id, customer_id, channel, resolved_address, state)
+            select id, @org_id, @customer_id, 'whatsapp', '+919812345678', 'sent' from offer returning campaign_id
+            """, ("org_id", farm.OrganizationId), ("message_id", messageId), ("customer_id", customerId));
+        return (messageId, offerId, await IntegrationDatabase.ScalarAsync<Guid>(
+            "insert into public.messaging_send_audit (organization_id, channel, outcome) values (@org_id, 'whatsapp', 'sent') returning id",
+            ("org_id", farm.OrganizationId)));
+    }
 
     private static async Task<HttpResponseMessage> SendAsync(TestFarm farm, HttpMethod method, string url, object? body)
     {

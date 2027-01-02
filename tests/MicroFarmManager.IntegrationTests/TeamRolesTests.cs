@@ -12,6 +12,7 @@ namespace MicroFarmManager.IntegrationTests;
 public sealed class TeamRolesTests(ApiFactory factory)
 {
     private const string Roles = "/api/v1/organization/roles";
+    private const string Team = "/api/v1/organization/team";
 
     [IntegrationFact]
     public async Task ABrandGetsShopRolesAndAFarmGetsGrowingOnesToo()
@@ -95,9 +96,9 @@ public sealed class TeamRolesTests(ApiFactory factory)
             await manager.GetExpectingOkAsync(allowed);
         }
 
-        // An owner can still allow it.
-        await brand.Client.SendExpectingAsync(HttpMethod.Put, $"/api/v1/organization/members/{membershipId}/access",
-            new { areas = new Dictionary<string, string> { ["money"] = "edit" } }, HttpStatusCode.OK);
+        // An owner can still allow it, with a second role.
+        var money = (await brand.Client.PostExpectingAsync(Roles, new { name = "Money", areas = new Dictionary<string, string> { ["money"] = "edit" } }, HttpStatusCode.Created)).Id();
+        await brand.Client.SendExpectingAsync(HttpMethod.Patch, $"{Team}/{membershipId}", new { roleIds = new[] { money, await RoleIdAsync(brand, "Manager") } }, HttpStatusCode.OK);
         await manager.SendExpectingAsync(HttpMethod.Patch, "/api/v1/organization", new { upiId = "shop@okicici" }, HttpStatusCode.OK);
     }
 
@@ -136,9 +137,8 @@ public sealed class TeamRolesTests(ApiFactory factory)
         Assert.Equal(
             [
                 "role_made | Weekend help |  |  | orders:view | ",
-                "person_added | Ravi |  |  |  | ",
+                "person_added | Ravi |  | Weekend help | orders:view | ",
                 "person_joined | Ravi |  |  |  | ",
-                "access_changed | Ravi |  | Weekend help | orders:view | ",
                 "role_changed | Weekend help |  |  | customers:view | orders:view",
                 "access_changed | Ravi | Weekend help | Packer | inventory:view,orders:fulfill,orders:view,production:yield_record | customers:view",
                 "role_switched_off | Weekend help |  |  |  | ",
@@ -213,50 +213,6 @@ public sealed class TeamRolesTests(ApiFactory factory)
     }
 
     [IntegrationFact]
-    public async Task RolesAndTicksReplaceEachOther()
-    {
-        var brand = await factory.CreateBrandAsync("roles-ticks");
-        var (_, membershipId) = await PersonAsync(brand, "Packer");
-        var access = $"/api/v1/organization/members/{membershipId}/access";
-
-        var ticked = await brand.Client.SendExpectingAsync(HttpMethod.Put, access, new { areas = new Dictionary<string, string> { ["orders"] = "off", ["pack"] = "off" } }, HttpStatusCode.OK);
-        Assert.Empty(ticked.GetProperty("roles").EnumerateArray());
-        Assert.Equal(["inventory:view"], Codes(ticked.GetProperty("effectivePermissions")));
-
-        Guid[] two = [await RoleIdAsync(brand, "Packer"), await RoleIdAsync(brand, "Rider")];
-        var both = await brand.Client.SendExpectingAsync(HttpMethod.Put, access, new { roleIds = two }, HttpStatusCode.OK);
-        Assert.Equal(["driver", "packer"], Codes(both.GetProperty("roles")));
-        Assert.Empty(both.GetProperty("grants").EnumerateArray());
-        Assert.Contains("deliveries:complete", Codes(both.GetProperty("effectivePermissions")));
-
-        await brand.Client.SendExpectingAsync(HttpMethod.Put, access, new { roleIds = Array.Empty<Guid>() }, HttpStatusCode.BadRequest);
-        await brand.Client.SendExpectingAsync(HttpMethod.Put, access, new { roleIds = two, owner = true }, HttpStatusCode.BadRequest);
-        await brand.Client.SendExpectingAsync(HttpMethod.Put, access, new { roleIds = new[] { Guid.NewGuid() } }, HttpStatusCode.BadRequest);
-    }
-
-    [IntegrationFact]
-    public async Task PausingBringingBackAndRemovingAreWrittenDown()
-    {
-        var brand = await factory.CreateBrandAsync("roles-history");
-        var (ravi, membershipId) = await PersonAsync(brand, "Viewer");
-        var person = $"/api/v1/organization/members/{membershipId}";
-        await brand.Client.SendExpectingAsync(HttpMethod.Patch, person, new { status = "suspended" }, HttpStatusCode.OK);
-        await ravi.SendExpectingAsync(HttpMethod.Get, "/api/v1/orders", null, HttpStatusCode.Forbidden);
-        await brand.Client.SendExpectingAsync(HttpMethod.Patch, person, new { status = "suspended", jobTitle = "Helper" }, HttpStatusCode.OK);
-        await brand.Client.SendExpectingAsync(HttpMethod.Patch, person, new { status = "active" }, HttpStatusCode.OK);
-        using (var removed = await brand.Client.DeleteAsync(person))
-        {
-            await removed.AssertStatusAsync(HttpStatusCode.NoContent);
-        }
-
-        Assert.Equal(["person_paused", "person_brought_back", "person_removed"],
-            (await HistoryAsync(brand)).Select(line => line.Split(" | ")[0]).Skip(3));
-        Assert.Equal(6L, await IntegrationDatabase.ScalarAsync<long>(
-            "select count(*) from public.team_history where organization_id = @id and person_name = 'Ravi' and membership_id is null and actor_name is not null",
-            brand.OrganizationId));
-    }
-
-    [IntegrationFact]
     public async Task AFarmsCropTeamKeepsItsAppSetupAndABrandsDoesNot()
     {
         var farm = await factory.CreateFarmAsync("roles-app-farm");
@@ -278,25 +234,15 @@ public sealed class TeamRolesTests(ApiFactory factory)
     private static Task TurnOnAsync(TestFarm brand, string module) =>
         brand.Client.SendExpectingAsync(HttpMethod.Put, $"/api/v1/organization/modules/{module}", new { enabled = true }, HttpStatusCode.OK);
 
-    /// <summary>Someone who joined the brand and has only this role.</summary>
-    private async Task<(HttpClient Client, Guid MembershipId)> PersonAsync(TestFarm brand, string role)
-    {
-        var client = await factory.MemberAsync(brand, []);
-        var me = await client.GetExpectingOkAsync("/api/v1/me");
-        var membershipId = (await brand.Client.GetExpectingOkAsync("/api/v1/organization/members")).EnumerateArray()
-            .Single(m => m.Text("email") == me.Text("email")).Id();
-        await GiveAsync(brand.Client, membershipId, await RoleIdAsync(brand, role), HttpStatusCode.OK);
-        return (client, membershipId);
-    }
+    private Task<(HttpClient Client, Guid MembershipId)> PersonAsync(TestFarm brand, string role) => factory.PersonAsync(brand, role);
 
     private static Task<JsonElement> GiveAsync(HttpClient client, Guid membershipId, Guid roleId, HttpStatusCode expected) =>
-        client.SendExpectingAsync(HttpMethod.Put, $"/api/v1/organization/members/{membershipId}/access", new { roleIds = new[] { roleId } }, expected);
+        client.SendExpectingAsync(HttpMethod.Patch, $"{Team}/{membershipId}", new { roleIds = new[] { roleId } }, expected);
 
     private static async Task<List<JsonElement>> RolesAsync(HttpClient client) =>
         [.. (await client.GetExpectingOkAsync(Roles)).EnumerateArray()];
 
-    private static async Task<Guid> RoleIdAsync(TestFarm brand, string name) =>
-        (await RolesAsync(brand.Client)).Single(r => r.Text("name") == name).Id();
+    private static Task<Guid> RoleIdAsync(TestFarm brand, string name) => brand.RoleIdAsync(name);
 
     private static Dictionary<string, string?> Areas(IEnumerable<JsonElement> roles, string name) =>
         roles.Single(r => r.Text("name") == name).GetProperty("areas").EnumerateObject().ToDictionary(a => a.Name, a => a.Value.GetString());

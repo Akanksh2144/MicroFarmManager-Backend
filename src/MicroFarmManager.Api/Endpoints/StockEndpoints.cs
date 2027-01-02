@@ -17,7 +17,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <c>change_stock</c>, <c>undo_stock_change</c>), so checkout, orders and these pages can't disagree.
 /// Brands with the farm part on keep <see cref="PackagedStockEndpoints"/>.
 /// </summary>
-public static class StockEndpoints
+public static partial class StockEndpoints
 {
     private const int DefaultPageSize = 50;
     private const int MaxPageSize = 100;
@@ -54,6 +54,7 @@ public static class StockEndpoints
         group.MapPost("/changes/{id:guid}/undo", UndoAsync).WithName("UndoStockChange").RequirePermission("inventory:adjust", "inventory:receive");
         group.MapPut("/warning", SetBrandWarningAsync).WithName("SetLowStockWarning").RequirePermission("inventory:adjust");
         group.MapPut("/sizes/{productId:guid}/warning", SetSizeWarningAsync).WithName("SetSizeLowStockWarning").RequirePermission("inventory:adjust");
+        MapRestock(group);
         return app;
     }
 
@@ -89,12 +90,14 @@ public static class StockEndpoints
                        select 1 from public.integration_shop_items i join public.integration_connections c on c.id = i.connection_id
                        where i.product_id = p.id and i.gone_at is null and i.stock_told is not null and i.stock_problem is null
                          and c.stock_shared_at is not null) as is_shared,
-                   n.held_back, pace.lasts, pace.lasts <= o.low_stock_days as goes_soon, coalesce(sales.units_sold, 0) as units_sold
+                   n.held_back, pace.lasts, pace.lasts <= o.low_stock_days as goes_soon, coalesce(sales.units_sold, 0) as units_sold, sales.sold_over,
+                   coalesce(coming.bought, 0) as coming, coalesce(coming.made, 0) as being_made
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             join public.organizations o on o.id = p.organization_id
             left join private.stock_numbers(@org_id) n on n.product_id = p.id
             left join private.stock_sales(@org_id) sales on sales.product_id = p.id
+            left join private.stock_coming(@org_id) coming on coming.product_id = p.id
             cross join lateral (select private.stock_days_left(n.to_sell, sales.units_sold, sales.sold_over) as lasts) pace
             where p.organization_id = @org_id and p.is_active and g.removed_at is null
         )
@@ -104,10 +107,10 @@ public static class StockEndpoints
         s.id, s.name, s.label, s.sku, s.barcode, s.counts_stock, s.marked_sold_out, coalesce(s.in_hand, 0), coalesce(s.for_orders, 0),
         coalesce(s.to_sell, 0), coalesce(s.expired, 0), coalesce(s.short, 0), s.next_expiry, s.low_stock_at,
         s.is_low, s.is_sold_out, s.is_expiring, s.is_shared, coalesce(s.held_back, 0),
-        case when s.is_low and s.goes_soon then s.lasts end
+        case when s.is_low and s.goes_soon then s.lasts end, s.coming, s.being_made
         """;
 
-    private const int SizeColumnCount = 20;
+    private const int SizeColumnCount = 22;
 
     private static StockSize ReadSize(NpgsqlDataReader reader, int at = 0) => new(
         reader.GetGuid(at),
@@ -129,7 +132,9 @@ public static class StockEndpoints
         reader.GetBoolean(at + 16),
         reader.GetBoolean(at + 17),
         reader.GetInt32(at + 18),
-        reader.IsDBNull(at + 19) ? null : reader.GetInt32(at + 19));
+        reader.IsDBNull(at + 19) ? null : reader.GetInt32(at + 19),
+        reader.GetInt32(at + 20),
+        reader.GetInt32(at + 21));
 
     /// <summary>
     /// The lists of what needs someone start with the most urgent size: the one that runs out first, sold
@@ -193,6 +198,7 @@ public static class StockEndpoints
                     where c.organization_id = @org_id and exists (
                         select 1 from public.product_group_categories pc join sizes s on s.group_id = pc.group_id
                         where pc.category_id = c.id and pc.organization_id = c.organization_id)),
+                   (select count(*)::int from public.restock_orders where organization_id = @org_id and ended is null),
                    r.*
             from counts c
             join public.organizations o on o.id = @org_id
@@ -226,6 +232,7 @@ public static class StockEndpoints
         var total = 0;
         var (lowStockAt, lowStockDays) = (0, 0);
         var shopify = false;
+        var openOrders = 0;
         List<StockCategory> categories = [];
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -239,22 +246,23 @@ public static class StockEndpoints
                 categories = JsonSerializer.Deserialize<List<StockCategory>>(reader.GetString(10), JsonSerializerOptions.Web) ?? [];
             }
 
-            if (reader.IsDBNull(11))
+            openOrders = reader.GetInt32(11);
+            if (reader.IsDBNull(12))
             {
                 break;
             }
 
-            var groupId = reader.GetGuid(11);
+            var groupId = reader.GetGuid(12);
             if (items.Count == 0 || items[^1].Id != groupId)
             {
                 items.Add(new StockProduct(
-                    groupId, reader.GetString(12), reader.IsDBNull(13) ? null : reader.GetString(13), reader.GetFieldValue<Guid[]>(14), []));
+                    groupId, reader.GetString(13), reader.IsDBNull(14) ? null : reader.GetString(14), reader.GetFieldValue<Guid[]>(15), []));
             }
 
-            items[^1].Sizes.Add(ReadSize(reader, 15));
+            items[^1].Sizes.Add(ReadSize(reader, 16));
         }
 
-        return Results.Ok(new StockListResponse(items, total, number, take, counts, lowStockAt, lowStockDays, categories, shopify));
+        return Results.Ok(new StockListResponse(items, total, number, take, counts, lowStockAt, lowStockDays, categories, shopify, openOrders));
     }
 
     /// <summary>What each counted size has left to sell. A size that isn't here isn't counted, so it never runs out.</summary>
@@ -299,9 +307,12 @@ public static class StockEndpoints
         {
             $"""
             with {SizesSql}
-            select {SizeColumns}, s.group_id, s.group_name, o.low_stock_at, img.public_url, o.low_stock_days
+            select {SizeColumns}, s.group_id, s.group_name, o.low_stock_at, img.public_url, o.low_stock_days,
+                   coalesce(src.made_here, false), u.id, u.name
             from sizes s
             join public.organizations o on o.id = @org_id
+            left join private.size_sources(@org_id, array[@id]) src on src.product_id = s.id
+            left join public.suppliers u on u.id = src.supplier_id and u.organization_id = @org_id
             left join lateral (
                 select i.public_url
                 from public.product_group_images i join public.products p on p.id = s.id
@@ -361,6 +372,8 @@ public static class StockEndpoints
         var brandWarning = reader.GetInt32(SizeColumnCount + 2);
         var image = reader.IsDBNull(SizeColumnCount + 3) ? null : reader.GetString(SizeColumnCount + 3);
         var brandDays = reader.GetInt32(SizeColumnCount + 4);
+        var madeHere = reader.GetBoolean(SizeColumnCount + 5);
+        var supplier = reader.IsDBNull(SizeColumnCount + 6) ? null : new StockSupplier(reader.GetGuid(SizeColumnCount + 6), reader.GetString(SizeColumnCount + 7));
 
         var deliveries = new List<StockDelivery>();
         await reader.NextResultAsync(cancellationToken);
@@ -390,7 +403,7 @@ public static class StockEndpoints
             orders.Add(new StockOrder(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), size.CountsStock ? reader.GetInt32(4) : 0));
         }
 
-        return Results.Ok(new StockSizeResponse(size, groupId, groupName, image, brandWarning, brandDays, deliveries, orders));
+        return Results.Ok(new StockSizeResponse(size, groupId, groupName, image, brandWarning, brandDays, madeHere, supplier, deliveries, orders));
     }
 
     /// <summary>
@@ -558,15 +571,24 @@ public static class StockEndpoints
         var productIds = request.Lines.Select(l => l.ProductId).Distinct().ToArray();
         var result = await SaveAsync(dataSource, user, async (connection, transaction) =>
         {
-            var (supplierId, supplierError) = await SupplierAsync(connection, transaction, orgId, request, cancellationToken);
+            var (supplierId, supplierError) = await SupplierAsync(connection, transaction, orgId, request.SupplierId, request.SupplierName, cancellationToken);
             if (supplierError is not null)
             {
                 return supplierError;
             }
 
-            await using var receive = EndpointHelpers.Sql(connection, transaction, $"""
-                select private.receive_stock(@org_id, {PlaceSql}, @lines, @supplier_id, @received_on, @bill_number, @note)
-                """);
+            var function = request.RestockOrderId is null
+                ? $"private.receive_stock(@org_id, {PlaceSql}, @lines,"
+                : $"private.receive_restock_order(@org_id, {PlaceSql}, @order_id, @keep_waiting, @lines,";
+            await using var receive = EndpointHelpers.Sql(
+                connection, transaction, $"select {function} @supplier_id, @received_on, @bill_number, @note)");
+            if (request.RestockOrderId is { } orderId)
+            {
+                receive.Parameters
+                    .AddTyped("order_id", NpgsqlDbType.Uuid, orderId)
+                    .AddTyped("keep_waiting", NpgsqlDbType.Boolean, request.KeepWaiting);
+            }
+
             receive.Parameters
                 .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                 .AddTyped("lines", NpgsqlDbType.Jsonb, payload)
@@ -893,9 +915,9 @@ public static class StockEndpoints
 
     /// <summary>A supplier by id, or by name: a name that isn't known yet becomes a new supplier.</summary>
     private static async Task<(Guid? Id, IResult? Error)> SupplierAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, ReceiveStockRequest request, CancellationToken cancellationToken)
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid? supplierId, string? supplierName, CancellationToken cancellationToken)
     {
-        if (request.SupplierId is { } id)
+        if (supplierId is { } id)
         {
             await using var check = EndpointHelpers.Sql(connection, transaction,
                 "select exists (select 1 from public.suppliers where id = @id and organization_id = @org_id)");
@@ -905,7 +927,7 @@ public static class StockEndpoints
                 : (null, EndpointHelpers.Invalid("supplierId", "That supplier was not found."));
         }
 
-        if (EndpointHelpers.TrimOrNull(request.SupplierName) is not { } name)
+        if (EndpointHelpers.TrimOrNull(supplierName) is not { } name)
         {
             return (null, null);
         }
@@ -931,6 +953,8 @@ public static class StockEndpoints
 /// <param name="NextExpiry">The earliest expiry date of what's in hand. In the past when some has expired.</param>
 /// <param name="LowStockAt">This size's own warning number. Null uses the brand's, 0 is no warning.</param>
 /// <param name="DaysLeft">How many days it lasts at the speed it sells. Only when that's within the brand's days.</param>
+/// <param name="Coming">Ordered from a supplier and not here yet.</param>
+/// <param name="BeingMade">Asked for from the brand's own kitchen and not ready yet.</param>
 public sealed record StockSize(
     Guid ProductId,
     string Name,
@@ -951,7 +975,9 @@ public sealed record StockSize(
     bool IsExpiring,
     bool IsShared,
     int HeldBack,
-    int? DaysLeft);
+    int? DaysLeft,
+    int Coming,
+    int BeingMade);
 
 public sealed record StockProduct(Guid Id, string Name, string? ImageUrl, IReadOnlyList<Guid> CategoryIds, List<StockSize> Sizes);
 
@@ -966,9 +992,10 @@ public sealed record StockCounts(int All, int Counted, int Low, int SoldOut, int
 /// <param name="LowStockDays">Also warns when a size lasts this many days or fewer. 0 is no warning.</param>
 /// <param name="Categories">The ones with something on this list, whatever is searched for.</param>
 /// <param name="SellsOnShopify">A Shopify store is connected that doesn't know this count, so the page says so.</param>
+/// <param name="OpenOrders">How many restock orders are on their way.</param>
 public sealed record StockListResponse(
     IReadOnlyList<StockProduct> Items, int Total, int Page, int PageSize, StockCounts Counts, int LowStockAt, int LowStockDays,
-    IReadOnlyList<StockCategory> Categories, bool SellsOnShopify);
+    IReadOnlyList<StockCategory> Categories, bool SellsOnShopify, int OpenOrders);
 
 public sealed record StockLeft(Guid ProductId, int ToSell);
 
@@ -998,6 +1025,7 @@ public sealed record StockDelivery(
 /// <param name="Short">What it still waits for.</param>
 public sealed record StockOrder(Guid Id, string OrderNumber, string Status, int Kept, int Short);
 
+/// <param name="Supplier">Who it comes from. Null when it's made here, or when nobody has said.</param>
 public sealed record StockSizeResponse(
     StockSize Size,
     Guid GroupId,
@@ -1005,6 +1033,8 @@ public sealed record StockSizeResponse(
     string? ImageUrl,
     int BrandLowStockAt,
     int BrandLowStockDays,
+    bool MadeHere,
+    StockSupplier? Supplier,
     IReadOnlyList<StockDelivery> Deliveries,
     IReadOnlyList<StockOrder> Orders);
 
@@ -1041,13 +1071,17 @@ public sealed record StockHistoryResponse(IReadOnlyList<StockHistoryLine> Items,
 public sealed record ReceiveStockLine(Guid ProductId, int Units, decimal? UnitCost = null, DateOnly? BestBy = null);
 
 /// <param name="SupplierName">A new supplier only needs a name. Ignored when SupplierId is sent.</param>
+/// <param name="RestockOrderId">The order it came for. Other sizes can be in the same delivery.</param>
+/// <param name="KeepWaiting">When less came than was ordered: true if the rest is still coming, false if it isn't.</param>
 public sealed record ReceiveStockRequest(
     List<ReceiveStockLine>? Lines,
     Guid? SupplierId = null,
     string? SupplierName = null,
     DateOnly? ReceivedOn = null,
     string? BillNumber = null,
-    string? Note = null);
+    string? Note = null,
+    Guid? RestockOrderId = null,
+    bool KeepWaiting = false);
 
 /// <param name="Expected">What the person saw as in hand. Null for a size that wasn't counted yet.</param>
 public sealed record CountStockLine(Guid ProductId, int Counted, int? Expected = null);

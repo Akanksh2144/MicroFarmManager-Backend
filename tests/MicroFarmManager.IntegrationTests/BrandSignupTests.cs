@@ -46,12 +46,7 @@ public sealed class BrandSignupTests(ApiFactory factory)
         // The old free plan allowed one person.
         for (var i = 0; i < 3; i++)
         {
-            await brand.Client.PostExpectingAsync("/api/v1/organization/members", new
-            {
-                email = $"packer-{Guid.NewGuid():N}@integration.test",
-                displayName = "Packer",
-                areas = new Dictionary<string, string> { ["pack"] = "edit" },
-            }, HttpStatusCode.Created);
+            await brand.InviteAsync("Packer", await brand.RoleIdAsync("Packer"));
         }
     }
 

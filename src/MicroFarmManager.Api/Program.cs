@@ -148,6 +148,7 @@ builder.Services.AddHttpClient<IPhotoLinks, PhotoLinks>(client => client.Timeout
 builder.Services.AddHttpClient<IRazorpayClient, RazorpayClient>(client => client.Timeout = TimeSpan.FromSeconds(20));
 builder.Services.AddScoped<GatewayRefunds>();
 builder.Services.AddHostedService<RefundCheckWorker>();
+builder.Services.AddHostedService<PlatformFeeWorker>();
 builder.Services.AddScoped<PosUpiQrs>();
 builder.Services.AddHostedService<PosUpiQrWorker>();
 builder.Services.AddSingleton<CustomerImportBell>();
@@ -322,6 +323,8 @@ app.MapSupabaseSendSmsHookEndpoints();
 app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
+app.MapTeamEndpoints();
+app.MapTeamJoinEndpoints();
 app.MapRoleEndpoints();
 app.MapModuleEndpoints();
 app.MapSetupListEndpoints();
@@ -386,6 +389,8 @@ app.MapPosDayEndpoints();
 app.MapPosReturnEndpoints();
 app.MapPosUpiQrEndpoints();
 app.MapBillEndpoints();
+app.MapBrandPlanEndpoints();
+app.MapPlatformBrandEndpoints();
 
 app.Run();
 

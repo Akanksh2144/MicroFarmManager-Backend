@@ -54,6 +54,9 @@ public static class AccessLevels
     public static bool IsValid(string? level) => level is Off or View or Edit;
 }
 
+/// <param name="Level">"view" for seeing, "edit" for changing.</param>
+public sealed record AreaLevel(string Area, string Level);
+
 /// <summary>
 /// What a team member can see and do, and who may change it. Owners hold every
 /// permission through the owner role. Everyone else holds either the codes of
@@ -118,6 +121,9 @@ public static class MemberAccess
         new(DownloadsArea, "Download customers", "Save the customer list as a file",
             [],
             ["customers:view", "customers:export"]),
+        new(OffersArea, "Send offers", "Send offers to customers on WhatsApp, which the brand pays Meta for",
+            [],
+            ["customers:view", "customers:message"]),
         new(MoneyArea, "Money settings", "Payment accounts, the UPI ID, connected apps and GST",
             [],
             MoneySettings.Permissions),
@@ -146,6 +152,9 @@ public static class MemberAccess
 
     /// <summary>The area shown as the "Can download customers" toggle: off or edit only.</summary>
     public const string DownloadsArea = "customer_downloads";
+
+    /// <summary>The area shown as the "Can send offers" toggle: off or edit only.</summary>
+    public const string OffersArea = "customer_offers";
 
     /// <summary>Each area at the highest level <paramref name="permissions"/> fully covers.</summary>
     public static Dictionary<string, string> LevelsOf(IReadOnlySet<string> permissions) =>
@@ -242,6 +251,22 @@ public static class MemberAccess
 
         return null;
     }
+
+    /// <summary>
+    /// What some permissions mean in the words people see: which areas, and whether it's seeing or
+    /// changing. A code only needed for looking, such as orders:view, never counts as changing.
+    /// </summary>
+    public static AreaLevel[] Describe(IReadOnlyCollection<string> codes) =>
+    [
+        .. Areas
+            .Select(area => new AreaLevel(area.Code,
+                area.Edit.Any(code => !LookingCodes.Contains(code) && codes.Contains(code)) ? AccessLevels.Edit
+                : area.View.Any(codes.Contains) ? AccessLevels.View
+                : AccessLevels.Off))
+            .Where(area => area.Level != AccessLevels.Off),
+    ];
+
+    private static readonly HashSet<string> LookingCodes = Areas.SelectMany(area => area.View).ToHashSet(StringComparer.Ordinal);
 
     /// <summary>
     /// Per-member access: owners always keep full access, nobody changes their

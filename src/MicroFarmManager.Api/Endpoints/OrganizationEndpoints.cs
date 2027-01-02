@@ -21,7 +21,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// or staff:manage_roles. Members are owners (full access) or carry the access
 /// areas ticked for them (see <see cref="MemberAccess"/>). Only owners may make,
 /// change or remove an owner, and nobody may give access or facilities beyond
-/// their own.
+/// their own. The team routes here are for farms; brands use OrganizationEndpoints.Team.cs.
 /// </summary>
 public static partial class OrganizationEndpoints
 {
@@ -56,6 +56,7 @@ public static partial class OrganizationEndpoints
 
         group.MapPost("/members", InviteOrganizationMemberAsync)
             .WithName("InviteOrganizationMember")
+            .ForTeamsOf(farms: true)
             .Produces<OrgMemberResponse>(StatusCodes.Status201Created)
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status403Forbidden)
@@ -63,6 +64,7 @@ public static partial class OrganizationEndpoints
 
         group.MapPost("/members/{id:guid}/invite-email", ResendInviteAsync)
             .WithName("ResendOrganizationInvite")
+            .ForTeamsOf(farms: true)
             .RequirePermission("staff:invite")
             .Produces<InviteEmailResponse>(StatusCodes.Status200OK)
             .ProducesProblem(StatusCodes.Status403Forbidden)
@@ -73,6 +75,7 @@ public static partial class OrganizationEndpoints
 
         group.MapPatch("/members/{id:guid}", UpdateOrganizationMemberAsync)
             .WithName("UpdateOrganizationMember")
+            .ForTeamsOf(farms: true)
             .Produces(StatusCodes.Status200OK)
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status403Forbidden)
@@ -94,6 +97,7 @@ public static partial class OrganizationEndpoints
 
         group.MapPut("/members/{id:guid}/access", ReplaceMemberAccessAsync)
             .WithName("ReplaceOrganizationMemberAccess")
+            .ForTeamsOf(farms: true)
             .Produces<MemberAccessResponse>(StatusCodes.Status200OK)
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status403Forbidden)
@@ -102,6 +106,7 @@ public static partial class OrganizationEndpoints
 
         group.MapDelete("/members/{id:guid}", RemoveOrganizationMemberAsync)
             .WithName("RemoveOrganizationMember")
+            .ForTeamsOf(farms: true)
             .Produces(StatusCodes.Status204NoContent)
             .ProducesProblem(StatusCodes.Status403Forbidden)
             .ProducesProblem(StatusCodes.Status404NotFound)
@@ -278,7 +283,7 @@ public static partial class OrganizationEndpoints
             select
                 m.id,
                 m.user_id,
-                m.invited_email,
+                coalesce(m.invited_email, u.email, ''),
                 m.status::text,
                 m.display_name,
                 m.job_title,
@@ -306,10 +311,11 @@ public static partial class OrganizationEndpoints
                 m.delivery_pay_per_stop_minor,
                 m.delivery_pay_combine
             from public.organization_memberships m
+            left join auth.users u on u.id = m.user_id
             left join public.membership_roles mr on mr.membership_id = m.id and mr.organization_id = m.organization_id
             left join public.roles r on r.id = mr.role_id and r.is_active
             where m.organization_id = @org_id
-            group by m.id
+            group by m.id, u.email
             order by m.created_at;
         """;
         cmd.Parameters.AddWithValue("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
@@ -821,16 +827,6 @@ public static partial class OrganizationEndpoints
             return areaViolation.ToResult();
         }
 
-        if (request.RoleIds is not null && (areas.Count > 0 || request.Owner is not null))
-        {
-            return EndpointHelpers.Invalid(nameof(request.RoleIds), "Choose roles, or tick what they can do. Not both.");
-        }
-
-        if (request.RoleIds is { Length: 0 })
-        {
-            return EndpointHelpers.Invalid(nameof(request.RoleIds), "Choose at least one role.");
-        }
-
         if (OrganizationAuthorization.CallerId(user) is not { } callerId)
         {
             return Results.Unauthorized();
@@ -849,15 +845,9 @@ public static partial class OrganizationEndpoints
                 return Results.NotFound();
             }
 
-            var chosenCodes = request.RoleIds is null ? null : await HoldRolesAsync(conn, transaction, orgId, request.RoleIds, cancellationToken);
-            if (chosenCodes is not null && chosenCodes.Count != request.RoleIds!.Distinct().Count())
-            {
-                return EndpointHelpers.Invalid(nameof(request.RoleIds), "That role isn't there any more. Choose another.");
-            }
-
             var roles = await LoadRolesAsync(
                 conn, transaction, orgId,
-                target.RoleCodes.Append(TeamAuthorization.OwnerRole).Concat(chosenCodes ?? []).Distinct().ToArray(), cancellationToken);
+                target.RoleCodes.Append(TeamAuthorization.OwnerRole).Distinct().ToArray(), cancellationToken);
             if (!roles.TryGetValue(TeamAuthorization.OwnerRole, out var ownerRole))
             {
                 return EndpointHelpers.Invalid(nameof(request.Owner), "This organization has no owner role.");
@@ -867,7 +857,7 @@ public static partial class OrganizationEndpoints
             var callerPermissions = await TeamAuthorization.GetCallerPermissionsAsync(conn, transaction, orgId, callerId, cancellationToken);
             var isSelf = target.UserId == callerId;
             var isOwner = target.RoleCodes.Contains(TeamAuthorization.OwnerRole);
-            var becomesOwner = chosenCodes?.Contains(TeamAuthorization.OwnerRole) ?? request.Owner ?? isOwner;
+            var becomesOwner = request.Owner ?? isOwner;
 
             if (!isSelf && await EvaluateFacilityReachAsync(conn, transaction, orgId, callerId, target, cancellationToken) is { } reach)
             {
@@ -895,12 +885,12 @@ public static partial class OrganizationEndpoints
             var currentBase = PermissionsOf(target.RoleCodes.Where(roles.ContainsKey).Select(c => roles[c]));
             var currentEffective = MemberAccess.ComputeEffective(currentBase, currentGrants, currentDenies, new Dictionary<string, string>(), reset: false);
 
-            // Owners hold only the owner role. Without chosen roles, access is what's ticked.
-            List<string> newCodes = becomesOwner ? [TeamAuthorization.OwnerRole] : chosenCodes ?? [];
+            // Owners hold only the owner role. Everyone else's access is what's ticked.
+            List<string> newCodes = becomesOwner ? [TeamAuthorization.OwnerRole] : [];
 
             // A demoted owner starts from nothing rather than keeping every permission.
-            var newEffective = becomesOwner || chosenCodes is not null
-                ? PermissionsOf(newCodes.Select(c => roles[c]))
+            var newEffective = becomesOwner
+                ? PermissionsOf([ownerRole])
                 : MemberAccess.ComputeEffective(isOwner ? new HashSet<string>() : currentEffective, [], [], areas, reset: false);
 
             var accessViolation = MemberAccess.EvaluateAccessChange(
@@ -917,7 +907,7 @@ public static partial class OrganizationEndpoints
 
             var removed = target.RoleCodes.Except(newCodes).ToList();
             var added = newCodes.Except(target.RoleCodes).Select(c => roles[c]).ToList();
-            string[] grants = newCodes.Count > 0 ? [] : newEffective.Order(StringComparer.Ordinal).ToArray();
+            string[] grants = becomesOwner ? [] : newEffective.Order(StringComparer.Ordinal).ToArray();
             await ApplyRoleChangesAsync(conn, transaction, orgId, id, removed, added, cancellationToken);
             await ReplaceAdjustmentsAsync(conn, transaction, orgId, id, callerId, grants, [], cancellationToken);
 
@@ -1795,11 +1785,9 @@ public static class DeliveryPayValidator
 
 /// <param name="Areas">Area code to off, view or edit. Areas left out keep their current access; ignored for owners.</param>
 /// <param name="Owner">True makes the member an owner, false makes an owner a regular member; owners only.</param>
-/// <param name="RoleIds">The roles the person has from now on, in place of anything ticked for them.</param>
 public sealed record ReplaceMemberAccessRequest(
     Dictionary<string, string>? Areas = null,
-    bool? Owner = null,
-    Guid[]? RoleIds = null);
+    bool? Owner = null);
 
 public sealed record AccessAreaResponse(string Code, string Label, string Description, string[] View, string[] Edit);
 

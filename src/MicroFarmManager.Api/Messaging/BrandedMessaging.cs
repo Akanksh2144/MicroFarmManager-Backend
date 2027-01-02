@@ -120,6 +120,11 @@ public static class BrandedMessaging
             return 10_000;
         }
 
+        if (t.Contains("2K", StringComparison.Ordinal))
+        {
+            return 2_000;
+        }
+
         if (t.Contains("1K", StringComparison.Ordinal) || t.Contains("TIER_1K", StringComparison.Ordinal))
         {
             return 1_000;

@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Api.Messaging;
 using MicroFarmManager.Application.Abstractions;
 using Npgsql;
 using NpgsqlTypes;
@@ -24,7 +25,8 @@ public sealed record WhatsAppConnection(
     string? LastError);
 
 /// <param name="Body">Text the customer sent; other message types arrive as a bracketed placeholder such as "[Voice message]".</param>
-public sealed record WhatsAppInboundMessage(string WaId, string? ProfileName, string Wamid, string Body);
+/// <param name="SentAt">When they sent it. Meta can deliver a message again hours later.</param>
+public sealed record WhatsAppInboundMessage(string WaId, string? ProfileName, string Wamid, string Body, DateTimeOffset? SentAt = null);
 
 public static class WhatsAppRequestStatuses
 {
@@ -64,7 +66,8 @@ public sealed partial class WhatsAppInbox(
     {
         if (OffersReply(message.Body) is { } wantsOffers)
         {
-            await RecordOffersReplyAsync(connection.OrganizationId, message.WaId, wantsOffers, cancellationToken)
+            await using var open = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await OfferDelivery.SaveReplyAsync(open, connection.OrganizationId, message.WaId, wantsOffers, message.SentAt, cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
@@ -229,27 +232,30 @@ public sealed partial class WhatsAppInbox(
     }
 
     /// <summary>Applies a delivery status callback to a reply the farm sent; statuses only move forward.</summary>
-    public async Task UpdateStatusAsync(WhatsAppConnection connection, string wamid, string status, string? error, CancellationToken cancellationToken)
+    public async Task<bool> UpdateStatusAsync(WhatsAppConnection connection, string wamid, string status, string? error, CancellationToken cancellationToken)
     {
         if (status is not ("sent" or "delivered" or "read" or "failed"))
         {
-            return;
+            return true;
         }
 
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            update public.whatsapp_messages
-            set status = @status, error = coalesce(@error, error)
-            where connection_id = @connection_id and wamid = @wamid and direction = 'out'
-              and (@status = 'failed'
-                or array_position(array['sent', 'delivered', 'read'], status) < array_position(array['sent', 'delivered', 'read'], @status))
+            with moved as (
+                update public.whatsapp_messages
+                set status = @status, error = coalesce(@error, error)
+                where connection_id = @connection_id and wamid = @wamid and direction = 'out'
+                  and (@status = 'failed'
+                    or array_position(array['sent', 'delivered', 'read'], status) < array_position(array['sent', 'delivered', 'read'], @status))
+            )
+            select exists (select 1 from public.whatsapp_messages where connection_id = @connection_id and wamid = @wamid and direction = 'out')
             """;
         cmd.Parameters.AddWithValue("connection_id", connection.Id);
         cmd.Parameters.AddWithValue("wamid", wamid);
         cmd.Parameters.AddWithValue("status", status);
         cmd.Parameters.AddTyped("error", NpgsqlDbType.Text, Clip(error, 1000));
-        await cmd.ExecuteNonQueryAsync(cancellationToken);
+        return (bool)(await cmd.ExecuteScalarAsync(cancellationToken))!;
     }
 
     private static async Task<Guid?> MatchCustomerAsync(
@@ -335,15 +341,6 @@ public sealed partial class WhatsAppInbox(
         "START" or "UNSTOP" => true,
         _ => null,
     };
-
-    private async Task RecordOffersReplyAsync(Guid organizationId, string waId, bool wantsOffers, CancellationToken cancellationToken)
-    {
-        await using var command = dataSource.CreateCommand("select private.record_offers_reply(@org, @phone, @wants)");
-        command.Parameters.AddWithValue("org", organizationId);
-        command.Parameters.AddWithValue("phone", waId);
-        command.Parameters.AddWithValue("wants", wantsOffers);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
 
     [GeneratedRegex(@"^\s*\[[^\]]*\]\s*$")]
     private static partial Regex PlaceholderLine();

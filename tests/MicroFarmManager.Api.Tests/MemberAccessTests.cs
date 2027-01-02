@@ -293,7 +293,7 @@ public sealed class MemberAccessTests
             "orders:view", "orders:fulfill", "orders:create", "orders:edit", "orders:refund", "bills:manage", "bills:download",
             "payments:manage", "apps:manage", "gst:manage",
             "inventory:view", "inventory:receive", "inventory:adjust", "inventory:consume",
-            "customers:view", "customers:manage", "customers:export", "deliveries:view", "deliveries:complete", "deliveries:assign", "deliveries:manage",
+            "customers:view", "customers:manage", "customers:export", "customers:message", "deliveries:view", "deliveries:complete", "deliveries:assign", "deliveries:manage",
             "analytics:view", "analytics:production_view", "analytics:financial_view",
             "audit:traceability_view", "staff:view", "staff:invite", "staff:manage_roles", "staff:remove",
         ];
