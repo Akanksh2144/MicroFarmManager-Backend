@@ -441,6 +441,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["surplus-lots"] = surplus.Id(),
             ["standing-orders"] = standing.Id(),
             ["deliveries"] = orderId,
+            ["riders"] = farm.UserId,
             ["delivery-zones"] = deliveryZone.Id(),
             ["delivery-areas"] = deliveryZone.Id(),
             ["locations"] = locationId,

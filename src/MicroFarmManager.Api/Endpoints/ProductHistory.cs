@@ -161,13 +161,15 @@ public static partial class ProductGroupEndpoints
             from public.product_groups g
             where g.organization_id = @org_id and g.removed_at is null
               and (g.id = any(@ids)
-                   or g.id in (select p.group_id from public.products p where p.organization_id = @org_id and p.id = any(@sizes) and p.is_active))
+                   or g.id in (select p.group_id from public.products p where p.organization_id = @org_id and p.id = any(@sizes) and p.is_active)
+                   or g.id in (select i.group_id from public.product_group_images i where i.organization_id = @org_id and i.id = any(@photos)))
             order by g.id
             for update of g
             """);
         command.Parameters
             .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
-            .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, changes.SelectMany(c => c.Ids ?? []).Distinct().ToArray())
+            .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, changes.SelectMany(c => (c.Ids ?? []).Concat((c.AddPhotos ?? []).Select(p => p.ProductId))).Distinct().ToArray())
+            .AddTyped("photos", NpgsqlDbType.Array | NpgsqlDbType.Uuid, changes.SelectMany(c => c.RemovePhotos ?? []).Distinct().ToArray())
             .AddTyped("sizes", NpgsqlDbType.Array | NpgsqlDbType.Uuid, changes
                 .SelectMany(c => (c.Offers ?? []).Select(o => o.Id).Concat((c.Prices ?? []).Select(p => p.Id)))
                 .Distinct().ToArray());

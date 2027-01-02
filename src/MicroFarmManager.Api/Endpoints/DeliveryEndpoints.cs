@@ -941,7 +941,9 @@ public static class DeliveryEndpoints
                 return denied;
             }
 
-            return await OrderPayments.RecordAsync(dataSource, realtime, orgId, id, userId, request, CollectStatuses, cancellationToken)
+            // Taken at the door, so the rider has it.
+            return await OrderPayments.RecordAsync(
+                    dataSource, realtime, orgId, id, userId, request with { RiderHasIt = true }, CollectStatuses, cancellationToken)
                 .ConfigureAwait(false);
         })
         .WithName("CollectDeliveryPayment")
