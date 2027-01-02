@@ -36,7 +36,8 @@ public static partial class ProductGroupEndpoints
         group.MapGet("/costs", CostsAsync).WithName("ListProductCosts").RequirePermission(CostPermissions);
         group.MapGet("/{id:guid}", GetAsync).WithName("GetProductGroup").RequirePermission(ViewPermissions);
         group.MapGet("/{id:guid}/neighbours", NeighboursAsync).WithName("GetProductGroupNeighbours").RequirePermission(ViewPermissions);
-        group.MapGet("/{id:guid}/sales", SalesAsync).WithName("GetProductGroupSales").RequirePermission("analytics:financial_view", "analytics:view");
+        group.MapGet("/{id:guid}/changes", HistoryAsync).WithName("ListProductGroupChanges").RequirePermission(ViewPermissions);
+        group.MapGet("/{id:guid}/sales", SalesAsync).WithName("GetProductGroupSales").RequirePermission(SalesPermissions);
         group.MapPost("/", CreateAsync).WithName("CreateProductGroup").RequirePermission("crops:manage").WithIdempotency();
         group.MapPut("/{id:guid}", UpdateAsync).WithName("UpdateProductGroup").RequirePermission("crops:manage");
         group.MapDelete("/{id:guid}", DeleteAsync).WithName("DeleteProductGroup").RequirePermission("crops:manage");
@@ -45,98 +46,20 @@ public static partial class ProductGroupEndpoints
         return app;
     }
 
-    /// <summary>Shoppers can't buy it: someone switched it off, or it's counted and none are left. Stock and the shop say the same.</summary>
-    private const string IsSoldOutSql = """
-        (s.sold_out or s.id in (select n.product_id from private.stock_numbers(@org_id) n where n.to_sell <= 0))
-        """;
-
-    /// <summary>
-    /// Nobody said what its GST is: it has no rate of its own, and the brand has no usual one. A loose product needs its
-    /// own, because loose and packed food often have different rates.
-    /// </summary>
-    internal const string NeedsTaxRateSql = """
-        (g.tax_rate_percent is null
-         and (g.loose_unit is not null
-              or exists (select 1 from public.organizations b where b.id = g.organization_id and b.default_tax_rate_percent = 0)))
-        """;
-
-    /// <summary>What the list was narrowed to. The arrows on a product use it too, so the two always agree.</summary>
-    private sealed record ListFilter(
-        Guid OrgId, string? Search, string? Status, string? SoldIn, Guid? CategoryId, bool NeedsPhoto, bool SoldOut, bool NeedsTaxRate, bool Newest)
-    {
-        public const string Sql = $"""
-            g.organization_id = @org_id and g.removed_at is null
-            and (@status::text is null or g.status = @status)
-            and (@sold_in::text is null
-                 or case @sold_in when 'shiso' then g.publish_shiso else g.publish_branded end)
-            and (@category_id::uuid is null or exists (
-                 select 1 from public.product_group_categories c
-                 where c.group_id = g.id and c.organization_id = g.organization_id and c.category_id = @category_id))
-            and (not @needs_photo or g.loose_unit is null and not exists (
-                 select 1 from public.product_group_images i
-                 where i.group_id = g.id and i.organization_id = g.organization_id))
-            and (not @sold_out or exists (
-                 select 1 from public.products s
-                 where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active and {IsSoldOutSql}))
-            and (not @needs_tax_rate or {NeedsTaxRateSql})
-            and (@search::text is null or g.name ilike @search or exists (
-                 select 1 from public.products s
-                 where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active
-                   and (s.name ilike @search or s.sku ilike @search or s.sku ilike @code or s.barcode ilike @search)))
-            """;
-
-        public string OrderSql => $"{(Newest ? "g.created_at desc" : "lower(g.name)")}, g.id";
-
-        public static IResult? Read(
-            Guid orgId, string? search, string? status, string? soldIn, Guid? categoryId, bool? needsPhoto, bool? soldOut, bool? needsTaxRate, string? sort,
-            out ListFilter filter)
-        {
-            filter = new ListFilter(
-                orgId, search, EndpointHelpers.TrimOrNull(status)?.ToLowerInvariant(), EndpointHelpers.TrimOrNull(soldIn)?.ToLowerInvariant(),
-                categoryId, needsPhoto == true, soldOut == true, needsTaxRate == true, string.Equals(sort?.Trim(), "newest", StringComparison.OrdinalIgnoreCase));
-            if (filter.Status is not (null or "on_sale" or "hidden"))
-            {
-                return EndpointHelpers.Invalid(nameof(status), "Choose on_sale or hidden.");
-            }
-
-            return filter.SoldIn is null or "shiso" or "branded"
-                ? null
-                : EndpointHelpers.Invalid(nameof(soldIn), "Choose shiso or branded.");
-        }
-
-        public void AddTo(NpgsqlParameterCollection parameters)
-        {
-            var code = EndpointHelpers.ToCode(Search ?? string.Empty);
-            parameters
-                .AddTyped("org_id", NpgsqlDbType.Uuid, OrgId)
-                .AddTyped("status", NpgsqlDbType.Text, Status)
-                .AddTyped("sold_in", NpgsqlDbType.Text, SoldIn)
-                .AddTyped("category_id", NpgsqlDbType.Uuid, CategoryId)
-                .AddTyped("needs_photo", NpgsqlDbType.Boolean, NeedsPhoto)
-                .AddTyped("sold_out", NpgsqlDbType.Boolean, SoldOut)
-                .AddTyped("needs_tax_rate", NpgsqlDbType.Boolean, NeedsTaxRate)
-                .AddTyped("search", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(Search))
-                .AddTyped("code", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(code.Length > 1 ? code : null));
-        }
-    }
-
     private static async Task<IResult> ListAsync(
-        [FromServices] NpgsqlDataSource dataSource,
-        [FromServices] ITenantContext tenant,
-        string? search,
-        string? status,
-        string? soldIn,
-        Guid? categoryId,
-        bool? needsPhoto,
-        bool? soldOut,
-        bool? needsTaxRate,
-        string? sort,
+        [AsParameters] ListQuery query,
         int? page,
         int? pageSize,
+        HttpContext http,
+        [FromServices] NpgsqlDataSource dataSource,
+        [FromServices] ITenantContext tenant,
+        [FromServices] IPermissionChecker permissions,
         CancellationToken cancellationToken)
     {
         var orgId = tenant.FarmId.Value;
-        if (ListFilter.Read(orgId, search, status, soldIn, categoryId, needsPhoto, soldOut, needsTaxRate, sort, out var filter) is { } problem)
+        var seesSales = await permissions.HasAnyPermissionAsync(SalesPermissions, cancellationToken);
+        var (filter, problem) = await ListFilter.ReadAsync(orgId, query, seesSales, http, cancellationToken);
+        if (problem is not null)
         {
             return problem;
         }
@@ -158,7 +81,10 @@ public static partial class ProductGroupEndpoints
 
         AddCommand($"select count(*)::int from public.product_groups g where {ListFilter.Sql}");
         AddCommand($"""
-            select g.id from public.product_groups g where {ListFilter.Sql}
+            select g.id from (
+                select g.id, g.name, {filter.SortKeySql} as sort_key
+                from public.product_groups g {filter.SortFromSql}
+                where {ListFilter.Sql}) g
             order by {filter.OrderSql}
             limit @take offset @skip
             """);
@@ -171,7 +97,10 @@ public static partial class ProductGroupEndpoints
                        where i.group_id = g.id and i.organization_id = g.organization_id))::int,
                    count(*) filter (where exists (
                        select 1 from public.products s
-                       where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active and {IsSoldOutSql}))::int
+                       where s.group_id = g.id and s.organization_id = g.organization_id and s.is_active and {IsSoldOutSql}))::int,
+                   case when {ChargesGstSql} then count(*) filter (where {NeedsTaxRateSql})::int end,
+                   case when {ChargesGstSql} then count(*) filter (where {NeedsHsnSql})::int end,
+                   count(*) filter (where {NeedsFoodSql})::int
             from public.product_groups g
             where g.organization_id = @org_id and g.removed_at is null
             """);
@@ -191,10 +120,21 @@ public static partial class ProductGroupEndpoints
 
             await reader.NextResultAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
-            counts = new ProductGroupCounts(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4));
+            counts = new ProductGroupCounts(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4))
+            {
+                NeedsTaxRate = reader.IsDBNull(5) ? null : reader.GetInt32(5),
+                NeedsHsn = reader.IsDBNull(6) ? null : reader.GetInt32(6),
+                NeedsFood = reader.GetInt32(7),
+            };
         }
 
         var items = await ReadListItemsAsync(connection, null, orgId, ids, cancellationToken);
+        if (seesSales && items.Count > 0)
+        {
+            var sold = await ReadSoldAsync(connection, filter, ids, cancellationToken);
+            items = items.ConvertAll(item => item with { Sold30Days = sold.GetValueOrDefault(item.Id) });
+        }
+
         return Results.Ok(new ProductGroupListResponse(items, total, number, take, counts));
     }
 
@@ -300,6 +240,12 @@ public static partial class ProductGroupEndpoints
         var counted = Array.Empty<Guid>();
         var result = await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
         {
+            var before = ProductHistory.Nothing;
+            if (id is { } existing && await ProductGroupWriter.LockAsync(connection, transaction, orgId, existing, cancellationToken) is not null)
+            {
+                before = await ProductHistory.ReadAsync(connection, transaction, orgId, [existing], cancellationToken);
+            }
+
             var (savedId, problem) = await ProductGroupWriter.SaveAsync(connection, transaction, orgId, id, request, draft, cancellationToken);
             if (problem is not null)
             {
@@ -307,6 +253,7 @@ public static partial class ProductGroupEndpoints
             }
 
             counted = await SaveCostsAndStockAsync(connection, transaction, orgId, savedId, draft, seesCosts, callerId, cancellationToken);
+            await ProductHistory.AddAsync(connection, transaction, orgId, [savedId], before, ProductChangeSources.Form, callerId, cancellationToken);
             var saved = (await ReadAsync(connection, transaction, orgId, savedId, cancellationToken))!;
             if (seesCosts)
             {
@@ -391,7 +338,8 @@ public static partial class ProductGroupEndpoints
         }
 
         var orgId = tenant.FarmId.Value;
-        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        var callerId = OrganizationAuthorization.CallerId(user);
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
         {
             // The same order of locks as a save, so the two wait for each other instead of colliding.
             if (await ProductGroupWriter.LockAsync(connection, transaction, orgId, id, cancellationToken) is null)
@@ -399,6 +347,7 @@ public static partial class ProductGroupEndpoints
                 return EndpointHelpers.NotFound("Product not found.");
             }
 
+            var before = await ProductHistory.ReadAsync(connection, transaction, orgId, [id], cancellationToken);
             await using (var update = EndpointHelpers.Sql(connection, transaction, """
                 update public.products p
                 set sold_out = @sold_out, back_on = case when @sold_out then @back_on end
@@ -420,6 +369,7 @@ public static partial class ProductGroupEndpoints
                 }
             }
 
+            await ProductHistory.AddAsync(connection, transaction, orgId, [id], before, ProductChangeSources.Form, callerId, cancellationToken);
             return Results.Ok((await ReadListItemsAsync(connection, transaction, orgId, [id], cancellationToken)).Single());
         }, cancellationToken);
     }
@@ -453,7 +403,8 @@ public static partial class ProductGroupEndpoints
         }
 
         var orgId = tenant.FarmId.Value;
-        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        var callerId = OrganizationAuthorization.CallerId(user);
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
         {
             if (changes.Any(c => c.PublishBranded == true)
                 && !await ProductEndpoints.BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken))
@@ -464,9 +415,25 @@ public static partial class ProductGroupEndpoints
             var changed = new HashSet<Guid>();
             var skipped = new List<ProductGroupSkipped>();
             var undo = new List<ProductGroupChange>();
-            var offers = 0;
+            var (offers, prices) = (0, 0);
+            var locked = await LockChangedAsync(connection, transaction, orgId, changes, cancellationToken);
+            var was = await ProductHistory.ReadAsync(connection, transaction, orgId, locked, cancellationToken);
             foreach (var change in changes)
             {
+                if (change.Prices is not null)
+                {
+                    var done = await ChangePricesAsync(connection, transaction, orgId, change, cancellationToken);
+                    changed.UnionWith(done.Products);
+                    skipped.AddRange(done.Skipped);
+                    prices += done.Undo.Count;
+                    if (done.Undo.Count > 0)
+                    {
+                        undo.Insert(0, new ProductGroupChange { Prices = done.Undo, Undo = true });
+                    }
+
+                    continue;
+                }
+
                 if (change.Offers is not null)
                 {
                     var done = await ChangeOffersAsync(connection, transaction, orgId, change, cancellationToken);
@@ -511,7 +478,10 @@ public static partial class ProductGroupEndpoints
                 undo.InsertRange(0, UndoOf(change, ready));
             }
 
-            return Results.Ok(new ProductGroupChangesResponse(changed.Count, skipped, undo, offers));
+            await ProductHistory.AddAsync(
+                connection, transaction, orgId, [.. changed], was,
+                changes.All(c => c.Undo) ? ProductChangeSources.Undo : ProductChangeSources.Several, callerId, cancellationToken);
+            return Results.Ok(new ProductGroupChangesResponse(changed.Count, skipped, undo, offers, prices));
         }, cancellationToken);
     }
 
@@ -520,6 +490,11 @@ public static partial class ProductGroupEndpoints
         if (change.Offers is not null)
         {
             return CheckOffers(change);
+        }
+
+        if (change.Prices is not null)
+        {
+            return CheckPrices(change);
         }
 
         if (change.Ids is not { Count: > 0 and <= MaxChangedProducts })
@@ -880,7 +855,7 @@ public static partial class ProductGroupEndpoints
                    private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on, day.today),
                    p.mrp, p.sale_price, p.sale_starts_on, p.sale_ends_on, p.sold_out, p.back_on,
                    p.net_amount, p.net_unit, p.pack_count, p.parcel_weight_grams,
-                   {usage}, coalesce(n.to_sell <= 0, false)
+                   {usage}, n.to_sell
             from public.products p
             join public.organizations o on o.id = p.organization_id
             left join private.stock_numbers(@org_id, array(
@@ -934,7 +909,7 @@ public static partial class ProductGroupEndpoints
                 UnitsInStock = reader.GetInt32(23),
                 OfferBeganOn = Day(24),
                 PriceStretches = JsonSerializer.Deserialize<List<PriceStretch>>(Text(reader, 25) ?? "[]", Json) ?? [],
-                NoneLeft = reader.GetBoolean(26),
+                ToSell = reader.IsDBNull(26) ? null : reader.GetInt32(26),
             });
         }
 
