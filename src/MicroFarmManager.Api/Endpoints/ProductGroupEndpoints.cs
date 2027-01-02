@@ -415,7 +415,7 @@ public static partial class ProductGroupEndpoints
             var changed = new HashSet<Guid>();
             var skipped = new List<ProductGroupSkipped>();
             var undo = new List<ProductGroupChange>();
-            var (offers, prices) = (0, 0);
+            var (offers, prices, photos) = (0, 0, 0);
             var locked = await LockChangedAsync(connection, transaction, orgId, changes, cancellationToken);
             var was = await ProductHistory.ReadAsync(connection, transaction, orgId, locked, cancellationToken);
             foreach (var change in changes)
@@ -429,6 +429,22 @@ public static partial class ProductGroupEndpoints
                     if (done.Undo.Count > 0)
                     {
                         undo.Insert(0, new ProductGroupChange { Prices = done.Undo, Undo = true });
+                    }
+
+                    continue;
+                }
+
+                if (change.AddPhotos is not null || change.RemovePhotos is not null)
+                {
+                    var done = change.AddPhotos is { } added
+                        ? await AddPhotosAsync(connection, transaction, orgId, added, cancellationToken)
+                        : await RemovePhotosAsync(connection, transaction, orgId, change.RemovePhotos!, cancellationToken);
+                    changed.UnionWith(done.Products);
+                    skipped.AddRange(done.Skipped);
+                    photos += done.Added;
+                    if (done.Undo.Count > 0)
+                    {
+                        undo.Insert(0, new ProductGroupChange { RemovePhotos = done.Undo, Undo = true });
                     }
 
                     continue;
@@ -481,7 +497,7 @@ public static partial class ProductGroupEndpoints
             await ProductHistory.AddAsync(
                 connection, transaction, orgId, [.. changed], was,
                 changes.All(c => c.Undo) ? ProductChangeSources.Undo : ProductChangeSources.Several, callerId, cancellationToken);
-            return Results.Ok(new ProductGroupChangesResponse(changed.Count, skipped, undo, offers, prices));
+            return Results.Ok(new ProductGroupChangesResponse(changed.Count, skipped, undo, offers, prices, photos));
         }, cancellationToken);
     }
 
@@ -495,6 +511,11 @@ public static partial class ProductGroupEndpoints
         if (change.Prices is not null)
         {
             return CheckPrices(change);
+        }
+
+        if (change.AddPhotos is not null || change.RemovePhotos is not null)
+        {
+            return CheckPhotos(change);
         }
 
         if (change.Ids is not { Count: > 0 and <= MaxChangedProducts })
