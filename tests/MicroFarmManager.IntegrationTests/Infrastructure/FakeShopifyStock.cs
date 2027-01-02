@@ -189,8 +189,25 @@ public sealed partial class FakeShopifyClient
         string shopDomain, string accessToken, string address, CancellationToken cancellationToken) =>
         Task.FromResult<IReadOnlyList<ShopifyWebhook>>([.. _webhooks.GetValueOrDefault(shopDomain, [])]);
 
+    private readonly HashSet<(string, string)> _refusedTopics = [];
+
+    /// <summary>What this store tells us about.</summary>
+    public IReadOnlyList<ShopifyWebhook> Webhooks(string shopDomain) => [.. _webhooks.GetValueOrDefault(shopDomain, [])];
+
+    /// <summary>The store forgets every alert, and won't send this one any more.</summary>
+    public void ForgetAlertsAndRefuse(string shopDomain, string topic)
+    {
+        _webhooks.TryRemove(shopDomain, out _);
+        _refusedTopics.Add((shopDomain, topic));
+    }
+
     public Task<long> CreateWebhookAsync(string shopDomain, string accessToken, string topic, string address, CancellationToken cancellationToken)
     {
+        if (_refusedTopics.Contains((shopDomain, topic)))
+        {
+            throw new ShopifyApiException("Shopify doesn't send this to our app.", System.Net.HttpStatusCode.UnprocessableEntity);
+        }
+
         var id = Interlocked.Increment(ref _webhookId);
         _webhooks.GetOrAdd(shopDomain, _ => []).Add(new(id, topic));
         return Task.FromResult(id);

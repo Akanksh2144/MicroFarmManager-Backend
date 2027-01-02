@@ -32,9 +32,16 @@ internal sealed record ShopifyConnection(
     int StockKeepBack,
     DateTimeOffset? StockLookedAt,
     DateTimeOffset? StockFailingSince,
-    string? StockError)
+    string? StockError,
+    bool TellWhenSent,
+    DateTimeOffset? OrdersLookedAt,
+    DateTimeOffset? OrdersFailingSince,
+    string? OrdersError)
 {
-    public StorefrontConnectionTarget Target => new(Id, OrganizationId, FacilityId, AutoConfirm, StorefrontProviders.Shopify);
+    /// <summary>A brand's orders stay the same as in Shopify. A farm's come in once, and then they're its own.</summary>
+    public bool Follows => LocationId is not null;
+
+    public StorefrontConnectionTarget Target => new(Id, OrganizationId, FacilityId, AutoConfirm, StorefrontProviders.Shopify, Follows);
 }
 
 /// <summary>Everything needed to get a working Admin API token for a stored connection.</summary>
@@ -76,7 +83,8 @@ internal static class ShopifyConnections
                    access_token_ciphertext, api_secret_ciphertext, refresh_token_ciphertext, access_token_expires_at,
                    webhook_ids, last_synced_at, last_error, granted_scopes, location_id, location_name, customer_details,
                    items_read_at, connected_at, stock_shared_at, stock_paused_at, stock_keep_back,
-                   stock_looked_at, stock_failing_since, stock_error
+                   stock_looked_at, stock_failing_since, stock_error,
+                   tell_when_sent, orders_looked_at, orders_failing_since, orders_error
             from public.integration_connections
             where {where}
             """;
@@ -114,7 +122,11 @@ internal static class ShopifyConnections
             reader.GetInt32(23),
             reader.IsDBNull(24) ? null : reader.GetFieldValue<DateTimeOffset>(24),
             reader.IsDBNull(25) ? null : reader.GetFieldValue<DateTimeOffset>(25),
-            reader.IsDBNull(26) ? null : reader.GetString(26));
+            reader.IsDBNull(26) ? null : reader.GetString(26),
+            reader.GetBoolean(27),
+            reader.IsDBNull(28) ? null : reader.GetFieldValue<DateTimeOffset>(28),
+            reader.IsDBNull(29) ? null : reader.GetFieldValue<DateTimeOffset>(29),
+            reader.IsDBNull(30) ? null : reader.GetString(30));
     }
 
     public static Task<string> AccessTokenAsync(ShopifyTokenSource source, ShopifyConnection connection, CancellationToken cancellationToken)

@@ -68,10 +68,10 @@ public sealed class ShopifyStockApiTests
     [Fact]
     public void SaysWhoseFaultItIs()
     {
-        Assert.Equal(ShopifyStockErrors.NotAnswering, ShopifyStockErrors.Of(new OperationCanceledException()));
-        Assert.Equal(ShopifyStockErrors.NotAnswering, ShopifyStockErrors.Of(new ShopifyApiException("Shopify did not answer in time. Try again.")));
-        Assert.Equal(ShopifyStockErrors.Refused, ShopifyStockErrors.Of(new ShopifyRefusedStockException("No")));
-        Assert.Equal(ShopifyStockErrors.Trouble, ShopifyStockErrors.Of(new InvalidOperationException()));
+        Assert.Equal(ShopifyErrors.NotAnswering, ShopifyErrors.Of(new OperationCanceledException()));
+        Assert.Equal(ShopifyErrors.NotAnswering, ShopifyErrors.Of(new ShopifyApiException("Shopify did not answer in time. Try again.")));
+        Assert.Equal(ShopifyErrors.Refused, ShopifyErrors.Of(new ShopifyRefusedException("No")));
+        Assert.Equal(ShopifyErrors.Trouble, ShopifyErrors.Of(new InvalidOperationException()));
     }
 
     [Fact]

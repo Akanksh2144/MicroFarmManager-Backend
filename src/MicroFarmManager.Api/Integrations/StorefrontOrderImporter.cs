@@ -11,7 +11,9 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Integrations;
 
 /// <param name="Provider">A <see cref="StorefrontProviders"/> value.</param>
-public sealed record StorefrontConnectionTarget(Guid Id, Guid OrganizationId, Guid FacilityId, bool AutoConfirm, string Provider)
+/// <param name="Follows">Its orders stay the same as in the store, so one comes in as it is now and not as it was placed.</param>
+public sealed record StorefrontConnectionTarget(
+    Guid Id, Guid OrganizationId, Guid FacilityId, bool AutoConfirm, string Provider, bool Follows = false)
 {
     public string Label => StorefrontProviders.Label(Provider);
 }
@@ -28,9 +30,9 @@ public static class StorefrontProviders
         _ => provider,
     };
 
-    public static StorefrontOrder Parse(string provider, JsonElement payload) => provider switch
+    public static StorefrontOrder Parse(string provider, JsonElement payload, bool asItIsNow = false) => provider switch
     {
-        Shopify => ShopifyOrder.Parse(payload),
+        Shopify => ShopifyOrder.Parse(payload, asItIsNow),
         WooCommerce => WooCommerceOrder.Parse(payload),
         _ => throw new InvalidOperationException($"Unknown store provider {provider}."),
     };
@@ -154,7 +156,7 @@ public sealed partial class StorefrontOrderImporter(
         StorefrontOrder order;
         try
         {
-            order = StorefrontProviders.Parse(connection.Provider, payload);
+            order = StorefrontProviders.Parse(connection.Provider, payload, connection.Follows);
         }
         catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException)
         {
@@ -196,7 +198,7 @@ public sealed partial class StorefrontOrderImporter(
         }
 
         await using (var existingCmd = EndpointHelpers.Sql(conn, tx, """
-            select status, sales_order_id from public.integration_order_imports
+            select status, sales_order_id, shop_updated_at from public.integration_order_imports
             where connection_id = @connection_id and external_order_id = @order_id
             """))
         {
@@ -211,6 +213,12 @@ public sealed partial class StorefrontOrderImporter(
                 {
                     return new(status, existingOrderId, [], null, AlreadyRecorded: true);
                 }
+
+                // Alerts can arrive late. What it was before doesn't replace what it is now.
+                if (connection.Follows && !reader.IsDBNull(2) && ShopifyOrderNow.UpdatedAtOf(payload) < reader.GetFieldValue<DateTimeOffset>(2))
+                {
+                    return new(status, existingOrderId, [], null, AlreadyRecorded: true);
+                }
             }
         }
 
@@ -222,6 +230,14 @@ public sealed partial class StorefrontOrderImporter(
             return new(ImportStatuses.Skipped, null, [], cancelled);
         }
 
+        if (order.Lines.Count == 0 && connection.Follows)
+        {
+            var nothingLeft = $"Everything on it was taken off in {connection.Label}.";
+            await UpsertImportAsync(conn, tx, connection, order, payload, ImportStatuses.Skipped, null, [], nothingLeft, cancellationToken);
+            await tx.CommitAsync(cancellationToken);
+            return new(ImportStatuses.Skipped, null, [], nothingLeft);
+        }
+
         if (order.Lines.Count == 0)
         {
             var noLines = $"The {connection.Label} order has no items to fulfil.";
@@ -230,7 +246,7 @@ public sealed partial class StorefrontOrderImporter(
             return new(ImportStatuses.Failed, null, [], noLines);
         }
 
-        var products = await ResolveProductsAsync(conn, tx, connection, order, cancellationToken);
+        var products = await ResolveProductsAsync(conn, tx, connection, order.Lines, cancellationToken);
         var unmatched = order.Lines.Where(l => !products.ContainsKey(l.Match)).Select(l => l.Key).Distinct().ToArray();
         if (unmatched.Length > 0)
         {
@@ -250,18 +266,19 @@ public sealed partial class StorefrontOrderImporter(
         return new(ImportStatuses.Imported, salesOrderId, [], null);
     }
 
-    private sealed record FarmProduct(Guid Id, string Sku);
+    internal sealed record FarmProduct(Guid Id, string Sku);
 
     private sealed record FacilityInfo(string? Line1, string? City, string? PostalCode, string Country, DateOnly Today);
 
-    private static async Task<Dictionary<(string Key, string? ItemId), FarmProduct>> ResolveProductsAsync(
+    /// <summary>The products an order's lines are linked to. Ones that aren't linked are left out.</summary>
+    internal static async Task<Dictionary<(string Key, string? ItemId), FarmProduct>> ResolveProductsAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction tx,
         StorefrontConnectionTarget connection,
-        StorefrontOrder order,
+        IEnumerable<StorefrontLine> orderLines,
         CancellationToken cancellationToken)
     {
-        var lines = order.Lines.Select(l => l.Match).Distinct().ToArray();
+        var lines = orderLines.Select(l => l.Match).Distinct().ToArray();
         var result = new Dictionary<(string Key, string? ItemId), FarmProduct>();
 
         // What the item was linked to wins, because two items can share a SKU. One that somebody unlinked or
@@ -396,15 +413,7 @@ public sealed partial class StorefrontOrderImporter(
         CancellationToken cancellationToken)
     {
         var isWooCommerce = connection.Provider == StorefrontProviders.WooCommerce;
-        var address = DeliveryAddress(order, facility);
-        var items = order.Lines.Select(line => new OrderItem(
-            products[line.Match].Id,
-            SalesOrderLineKinds.Product,
-            line.Title,
-            products[line.Match].Sku,
-            line.Quantity,
-            OrderAmounts.Line(line.Quantity, line.UnitPrice, line.TaxRatePercent, line.DiscountPercent, line.PriceIncludesTax),
-            Note: null)).ToList();
+        var items = order.Lines.Select(line => Item(line, products[line.Match])).ToList();
         var charge = DeliveryCharge(order);
         var priced = OrderPlacement.Total(items, charge.Amount, deliveryTaxPercent: charge.TaxPercent);
         var salesOrderId = Guid.NewGuid();
@@ -418,22 +427,14 @@ public sealed partial class StorefrontOrderImporter(
             Channel = connection.Provider,
             Status = connection.AutoConfirm ? SalesOrderStatus.Confirmed : SalesOrderStatus.Draft,
             PaymentStatus = order.PaymentStatus,
-            Refunded = order.PaymentStatus == OrderPaymentStatus.Refunded ? priced.Total : Math.Min(order.Refunded, priced.Total),
+            // What a store we follow gave back comes in right after, one refund at a time.
+            Refunded = connection.Follows ? 0m
+                : order.PaymentStatus == OrderPaymentStatus.Refunded ? priced.Total : Math.Min(order.Refunded, priced.Total),
             PaymentMethod = order.CashOnDelivery ? "cod" : null,
             OrderDate = facility.Today,
             DeliveryDate = facility.Today.AddDays(1),
             Currency = order.Currency,
-            Address = new OrderAddress(
-                Clip(order.Address?.Name ?? order.CustomerName ?? order.Email ?? $"{connection.Label} customer", 150)!,
-                Clip(order.Phone, 50),
-                order.Email is { } e && EmailPattern().IsMatch(e) ? Clip(e, 255) : null,
-                address.Line1,
-                address.Line2,
-                address.City,
-                address.Province,
-                address.PostalCode,
-                address.Country,
-                Instructions: null),
+            Address = WhereTo(connection, order, facility),
             CustomerNotes = order.Note,
             InternalNotes = Note(connection, order, charge.HasFees, priced.Total),
             Priced = priced,
@@ -441,11 +442,43 @@ public sealed partial class StorefrontOrderImporter(
         return salesOrderId;
     }
 
+    /// <summary>A line of the store's order, at the price the store charged.</summary>
+    internal static OrderItem Item(StorefrontLine line, FarmProduct product) => new(
+        product.Id,
+        SalesOrderLineKinds.Product,
+        line.Title,
+        product.Sku,
+        line.Quantity,
+        OrderAmounts.Line(line.Quantity, line.UnitPrice, line.TaxRatePercent, line.DiscountPercent, line.PriceIncludesTax),
+        Note: null,
+        line.LineId);
+
+    /// <summary>Who the order goes to and where, as it's kept here.</summary>
+    internal static async Task<OrderAddress> WhereToAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, StorefrontConnectionTarget connection, StorefrontOrder order, CancellationToken cancellationToken) =>
+        WhereTo(connection, order, await LoadFacilityAsync(conn, tx, connection, cancellationToken));
+
+    private static OrderAddress WhereTo(StorefrontConnectionTarget connection, StorefrontOrder order, FacilityInfo facility)
+    {
+        var address = DeliveryAddress(order, facility);
+        return new(
+            Clip(order.Address?.Name ?? order.CustomerName ?? order.Email ?? $"{connection.Label} customer", 150)!,
+            Clip(order.Phone, 50),
+            order.Email is { } e && EmailPattern().IsMatch(e) ? Clip(e, 255) : null,
+            address.Line1,
+            address.Line2,
+            address.City,
+            address.Province,
+            address.PostalCode,
+            address.Country,
+            Instructions: null);
+    }
+
     /// <summary>
     /// Delivery and the store's other fees in one, because an order has one line for them. Fees that take off more than
     /// there is to take it from are left out, and the note then says what the store's own total was.
     /// </summary>
-    private static (decimal Amount, decimal TaxPercent, bool HasFees) DeliveryCharge(StorefrontOrder order)
+    internal static (decimal Amount, decimal TaxPercent, bool HasFees) DeliveryCharge(StorefrontOrder order)
     {
         var fees = order.Fees.Where(f => f.Amount != 0m).ToList();
         var charges = order.Delivery.Concat(fees).ToList();
@@ -517,11 +550,15 @@ public sealed partial class StorefrontOrderImporter(
         await using var cmd = EndpointHelpers.Sql(conn, tx, """
             insert into public.integration_order_imports (
                 organization_id, connection_id, external_order_id, external_order_name, status,
-                sales_order_id, payload, unmatched_keys, error, imported_at)
+                sales_order_id, payload, unmatched_keys, error, imported_at, shop_updated_at, follow_at)
             values (@org_id, @connection_id, @order_id, @order_name, @status,
                     @sales_order_id, @payload, @unmatched, @error,
-                    case when @status = 'imported' then now() end)
+                    case when @status = 'imported' then now() end, @updated_at,
+                    -- It's followed at once. This is for when the server stops in between.
+                    case when @status = 'imported' and @follows then now() + interval '1 minute' end)
             on conflict (connection_id, external_order_id) do update set
+                shop_updated_at = excluded.shop_updated_at,
+                follow_at = excluded.follow_at,
                 status = excluded.status,
                 sales_order_id = excluded.sales_order_id,
                 payload = excluded.payload,
@@ -537,6 +574,8 @@ public sealed partial class StorefrontOrderImporter(
         cmd.Parameters.AddTyped("sales_order_id", NpgsqlDbType.Uuid, salesOrderId);
         cmd.Parameters.AddTyped("payload", NpgsqlDbType.Jsonb, payload.GetRawText());
         cmd.Parameters.AddWithValue("unmatched", unmatched);
+        cmd.Parameters.AddWithValue("follows", connection.Follows);
+        cmd.Parameters.AddTyped("updated_at", NpgsqlDbType.TimestampTz, connection.Follows ? ShopifyOrderNow.UpdatedAtOf(payload) : null);
         cmd.Parameters.AddTyped("error", NpgsqlDbType.Text, Clip(error, 1000));
         await cmd.ExecuteNonQueryAsync(cancellationToken);
     }

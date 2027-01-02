@@ -6,7 +6,9 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Orders;
 
 /// <summary>One line of an order, priced: a size, a card, or the delivery charge.</summary>
-internal sealed record OrderItem(Guid? ProductId, string Kind, string Name, string Sku, int Quantity, OrderLineAmounts Amounts, string? Note);
+/// <param name="ShopLineId">The line's number in the online store it came from.</param>
+internal sealed record OrderItem(
+    Guid? ProductId, string Kind, string Name, string Sku, int Quantity, OrderLineAmounts Amounts, string? Note, string? ShopLineId = null);
 
 /// <param name="ProductSubtotalBeforeCoupon">What the items add up to as the shopper sees them, before a coupon.</param>
 /// <param name="Coupon">The one it gets: a code they typed, or an offer that started by itself.</param>
@@ -485,12 +487,12 @@ internal static class OrderPlacement
             insert into public.sales_order_lines (
                 organization_id, sales_order_id, line_number, product_id, line_kind, product_name, product_sku,
                 quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, price_includes_tax, discount_percent, notes,
-                updated_by_user_id)
+                external_line_id, updated_by_user_id)
             select @org_id, @order_id, l.number, l.product_id, l.kind, l.name, l.sku,
                    l.quantity, case when l.kind = @fee_kind then 1 else 0 end, l.price, l.tax, l.tax_inside, l.discount, l.notes,
-                   @user_id
-            from unnest(@product_ids, @kinds, @names, @skus, @quantities, @prices, @taxes, @taxes_inside, @discounts, @notes)
-                with ordinality as l(product_id, kind, name, sku, quantity, price, tax, tax_inside, discount, notes, number)
+                   l.shop_line_id, @user_id
+            from unnest(@product_ids, @kinds, @names, @skus, @quantities, @prices, @taxes, @taxes_inside, @discounts, @notes, @shop_line_ids)
+                with ordinality as l(product_id, kind, name, sku, quantity, price, tax, tax_inside, discount, notes, shop_line_id, number)
             """);
         var lines = order.Priced.Lines;
         insert.Parameters.AddWithValue("org_id", order.OrganizationId);
@@ -507,6 +509,7 @@ internal static class OrderPlacement
         insert.Parameters.AddWithValue("taxes_inside", lines.Select(l => l.Amounts.PriceIncludesTax).ToArray());
         insert.Parameters.AddWithValue("discounts", lines.Select(l => l.Amounts.DiscountPercent).ToArray());
         insert.Parameters.AddTyped("notes", NpgsqlDbType.Array | NpgsqlDbType.Text, lines.Select(l => l.Note).ToArray());
+        insert.Parameters.AddTyped("shop_line_ids", NpgsqlDbType.Array | NpgsqlDbType.Text, lines.Select(l => l.ShopLineId).ToArray());
         await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 
