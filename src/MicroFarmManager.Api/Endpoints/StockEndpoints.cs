@@ -74,25 +74,28 @@ public static class StockEndpoints
 
     /// <summary>
     /// Every size on the list, with its numbers and what needs a look. Low leaves out sold out, because
-    /// they need different things done. Needs @org_id.
+    /// they need different things done. lasts is how many days it has left, when enough was sold to say. Needs @org_id.
     /// </summary>
     private static readonly string SizesSql = $"""
         sizes as materialized (
             select p.id, p.group_id, g.name as group_name, p.name, nullif(concat_ws(', ', p.option1, p.option2, p.option3), '') as label,
                    p.sku, p.barcode, p.size_order, p.counts_stock, p.sold_out as marked_sold_out,
                    n.in_hand, n.for_orders, n.to_sell, n.expired, n.short, n.next_expiry, p.low_stock_at,
-                   p.counts_stock and n.to_sell > 0 and n.to_sell <= coalesce(p.low_stock_at, o.low_stock_at) as is_low,
+                   p.counts_stock and n.to_sell > 0
+                       and private.stock_runs_low(n.to_sell, p.low_stock_at, o.low_stock_at, o.low_stock_days, pace.lasts) as is_low,
                    p.counts_stock and n.to_sell <= 0 as is_sold_out,
                    p.counts_stock and coalesce(n.next_expiry <= private.brand_today(o.id) + {ExpiringWithinDays}, false) as is_expiring,
                    exists (
                        select 1 from public.integration_shop_items i join public.integration_connections c on c.id = i.connection_id
                        where i.product_id = p.id and i.gone_at is null and i.stock_told is not null and i.stock_problem is null
                          and c.stock_shared_at is not null) as is_shared,
-                   n.held_back
+                   n.held_back, pace.lasts, pace.lasts <= o.low_stock_days as goes_soon, coalesce(sales.units_sold, 0) as units_sold
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             join public.organizations o on o.id = p.organization_id
             left join private.stock_numbers(@org_id) n on n.product_id = p.id
+            left join private.stock_sales(@org_id) sales on sales.product_id = p.id
+            cross join lateral (select private.stock_days_left(n.to_sell, sales.units_sold, sales.sold_over) as lasts) pace
             where p.organization_id = @org_id and p.is_active and g.removed_at is null
         )
         """;
@@ -100,10 +103,11 @@ public static class StockEndpoints
     private const string SizeColumns = """
         s.id, s.name, s.label, s.sku, s.barcode, s.counts_stock, s.marked_sold_out, coalesce(s.in_hand, 0), coalesce(s.for_orders, 0),
         coalesce(s.to_sell, 0), coalesce(s.expired, 0), coalesce(s.short, 0), s.next_expiry, s.low_stock_at,
-        s.is_low, s.is_sold_out, s.is_expiring, s.is_shared, coalesce(s.held_back, 0)
+        s.is_low, s.is_sold_out, s.is_expiring, s.is_shared, coalesce(s.held_back, 0),
+        case when s.is_low and s.goes_soon then s.lasts end
         """;
 
-    private const int SizeColumnCount = 19;
+    private const int SizeColumnCount = 20;
 
     private static StockSize ReadSize(NpgsqlDataReader reader, int at = 0) => new(
         reader.GetGuid(at),
@@ -124,13 +128,20 @@ public static class StockEndpoints
         reader.GetBoolean(at + 15),
         reader.GetBoolean(at + 16),
         reader.GetBoolean(at + 17),
-        reader.GetInt32(at + 18));
+        reader.GetInt32(at + 18),
+        reader.IsDBNull(at + 19) ? null : reader.GetInt32(at + 19));
 
+    /// <summary>
+    /// The lists of what needs someone start with the most urgent size: the one that runs out first, sold
+    /// most, or expires first. Their pages count sizes, so one product can be in two places. The other
+    /// lists go by product, A to Z.
+    /// </summary>
     private static async Task<IResult> ListAsync(
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
         string? search,
         string? show,
+        Guid? categoryId,
         int? page,
         int? pageSize,
         CancellationToken cancellationToken)
@@ -154,10 +165,17 @@ public static class StockEndpoints
                                  when 'expiring' then s.is_expiring when 'not_counted' then not s.counts_stock else true end
                   and (@search::text is null or s.group_name ilike @search or s.name ilike @search or s.sku ilike @search
                        or s.sku ilike @code or s.barcode ilike @search)
+                  and (@category_id::uuid is null or exists (
+                       select 1 from public.product_group_categories c
+                       where c.group_id = s.group_id and c.organization_id = @org_id and c.category_id = @category_id))
             ),
-            products as (
-                select group_id, group_name, row_number() over (order by lower(group_name), group_id) as place
-                from matched group by group_id, group_name
+            placed as (
+                select m.*, case when @show in ('low', 'sold_out', 'expiring')
+                    then row_number() over (order by
+                        case @show when 'low' then m.lasts when 'sold_out' then -m.units_sold else m.next_expiry - date '2000-01-01' end nulls last,
+                        m.to_sell, lower(m.group_name), m.group_id, m.size_order, m.id)
+                    else dense_rank() over (order by lower(m.group_name), m.group_id) end as place
+                from matched m
             ),
             counts as (
                 select count(*)::int as every, count(*) filter (where counts_stock)::int as counted,
@@ -166,24 +184,32 @@ public static class StockEndpoints
                 from sizes
             )
             select c.every, c.counted, c.low, c.sold_out, c.expiring, c.not_counted,
-                   (select count(*) from products)::int,
-                   (select low_stock_at from public.organizations where id = @org_id),
+                   coalesce((select max(place) from placed), 0)::int,
+                   o.low_stock_at, o.low_stock_days,
                    exists (select 1 from public.integration_connections where organization_id = @org_id and provider = 'shopify' and disconnected_at is null
                            and stock_shared_at is null),
+                   (select json_agg(json_build_object('id', c.id, 'name', c.name) order by c.sort_order, c.id)::text
+                    from public.storefront_categories c
+                    where c.organization_id = @org_id and exists (
+                        select 1 from public.product_group_categories pc join sizes s on s.group_id = pc.group_id
+                        where pc.category_id = c.id and pc.organization_id = c.organization_id)),
                    r.*
             from counts c
+            join public.organizations o on o.id = @org_id
             left join lateral (
-                select p.group_id, p.group_name, img.public_url, {SizeColumns}
-                from products p
-                join matched s on s.group_id = p.group_id
+                select s.group_id, s.group_name, img.public_url,
+                       array(select pc.category_id from public.product_group_categories pc
+                             where pc.group_id = s.group_id and pc.organization_id = @org_id) as category_ids,
+                       {SizeColumns}
+                from placed s
                 left join lateral (
                     select public_url from public.product_group_images i
-                    where i.group_id = p.group_id and i.organization_id = @org_id
+                    where i.group_id = s.group_id and i.organization_id = @org_id
                     order by i.option_position is not null, i.sort_order
                     limit 1
                 ) img on true
-                where p.place > @skip and p.place <= @skip + @take
-                order by p.place, s.size_order, s.id
+                where s.place > @skip and s.place <= @skip + @take
+                order by s.place, s.size_order, s.id
             ) r on true
             """);
         command.Parameters
@@ -191,36 +217,44 @@ public static class StockEndpoints
             .AddTyped("show", NpgsqlDbType.Text, showKey)
             .AddTyped("search", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(search))
             .AddTyped("code", NpgsqlDbType.Text, EndpointHelpers.ContainsPattern(code.Length > 1 ? code : null))
+            .AddTyped("category_id", NpgsqlDbType.Uuid, categoryId)
             .AddTyped("take", NpgsqlDbType.Integer, take)
             .AddTyped("skip", NpgsqlDbType.Integer, (int)Math.Min((long)(number - 1) * take, int.MaxValue - MaxPageSize));
 
         var items = new List<StockProduct>();
         StockCounts counts = new(0, 0, 0, 0, 0, 0);
         var total = 0;
-        var lowStockAt = 0;
+        var (lowStockAt, lowStockDays) = (0, 0);
         var shopify = false;
+        List<StockCategory> categories = [];
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             counts = new(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5));
             total = reader.GetInt32(6);
-            lowStockAt = reader.GetInt32(7);
-            shopify = reader.GetBoolean(8);
-            if (reader.IsDBNull(9))
+            (lowStockAt, lowStockDays) = (reader.GetInt32(7), reader.GetInt32(8));
+            shopify = reader.GetBoolean(9);
+            if (categories.Count == 0 && !reader.IsDBNull(10))
+            {
+                categories = JsonSerializer.Deserialize<List<StockCategory>>(reader.GetString(10), JsonSerializerOptions.Web) ?? [];
+            }
+
+            if (reader.IsDBNull(11))
             {
                 break;
             }
 
-            var groupId = reader.GetGuid(9);
+            var groupId = reader.GetGuid(11);
             if (items.Count == 0 || items[^1].Id != groupId)
             {
-                items.Add(new StockProduct(groupId, reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11), []));
+                items.Add(new StockProduct(
+                    groupId, reader.GetString(12), reader.IsDBNull(13) ? null : reader.GetString(13), reader.GetFieldValue<Guid[]>(14), []));
             }
 
-            items[^1].Sizes.Add(ReadSize(reader, 12));
+            items[^1].Sizes.Add(ReadSize(reader, 15));
         }
 
-        return Results.Ok(new StockListResponse(items, total, number, take, counts, lowStockAt, shopify));
+        return Results.Ok(new StockListResponse(items, total, number, take, counts, lowStockAt, lowStockDays, categories, shopify));
     }
 
     /// <summary>What each counted size has left to sell. A size that isn't here isn't counted, so it never runs out.</summary>
@@ -265,7 +299,7 @@ public static class StockEndpoints
         {
             $"""
             with {SizesSql}
-            select {SizeColumns}, s.group_id, s.group_name, o.low_stock_at, img.public_url
+            select {SizeColumns}, s.group_id, s.group_name, o.low_stock_at, img.public_url, o.low_stock_days
             from sizes s
             join public.organizations o on o.id = @org_id
             left join lateral (
@@ -326,6 +360,7 @@ public static class StockEndpoints
         var groupName = reader.GetString(SizeColumnCount + 1);
         var brandWarning = reader.GetInt32(SizeColumnCount + 2);
         var image = reader.IsDBNull(SizeColumnCount + 3) ? null : reader.GetString(SizeColumnCount + 3);
+        var brandDays = reader.GetInt32(SizeColumnCount + 4);
 
         var deliveries = new List<StockDelivery>();
         await reader.NextResultAsync(cancellationToken);
@@ -355,7 +390,7 @@ public static class StockEndpoints
             orders.Add(new StockOrder(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), size.CountsStock ? reader.GetInt32(4) : 0));
         }
 
-        return Results.Ok(new StockSizeResponse(size, groupId, groupName, image, brandWarning, deliveries, orders));
+        return Results.Ok(new StockSizeResponse(size, groupId, groupName, image, brandWarning, brandDays, deliveries, orders));
     }
 
     /// <summary>
@@ -722,8 +757,17 @@ public static class StockEndpoints
             return EndpointHelpers.Invalid("lowStockAt", "Type a number from 1 to 100,000, or 0 for no warning.");
         }
 
-        await using var command = dataSource.CreateCommand("update public.organizations set low_stock_at = @number where id = @org_id");
-        command.Parameters.AddTyped("number", NpgsqlDbType.Integer, number).AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
+        if (request.LowStockDays is < 0 or > 365)
+        {
+            return EndpointHelpers.Invalid("lowStockDays", "Type a number of days from 1 to 365, or 0 for no warning.");
+        }
+
+        await using var command = dataSource.CreateCommand(
+            "update public.organizations set low_stock_at = @number, low_stock_days = coalesce(@days, low_stock_days) where id = @org_id");
+        command.Parameters
+            .AddTyped("number", NpgsqlDbType.Integer, number)
+            .AddTyped("days", NpgsqlDbType.Integer, request.LowStockDays)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
         return Results.NoContent();
     }
@@ -886,6 +930,7 @@ public static class StockEndpoints
 /// <param name="Short">What open orders still wait for.</param>
 /// <param name="NextExpiry">The earliest expiry date of what's in hand. In the past when some has expired.</param>
 /// <param name="LowStockAt">This size's own warning number. Null uses the brand's, 0 is no warning.</param>
+/// <param name="DaysLeft">How many days it lasts at the speed it sells. Only when that's within the brand's days.</param>
 public sealed record StockSize(
     Guid ProductId,
     string Name,
@@ -905,18 +950,25 @@ public sealed record StockSize(
     bool IsSoldOut,
     bool IsExpiring,
     bool IsShared,
-    int HeldBack);
+    int HeldBack,
+    int? DaysLeft);
 
-public sealed record StockProduct(Guid Id, string Name, string? ImageUrl, List<StockSize> Sizes);
+public sealed record StockProduct(Guid Id, string Name, string? ImageUrl, IReadOnlyList<Guid> CategoryIds, List<StockSize> Sizes);
+
+public sealed record StockCategory(Guid Id, string Name);
 
 /// <summary>How many sizes, whatever is searched for.</summary>
 public sealed record StockCounts(int All, int Counted, int Low, int SoldOut, int Expiring, int NotCounted);
 
-/// <param name="Total">How many products match, for the pages.</param>
+/// <param name="Items">A product is here twice when its sizes aren't next to each other on a list that starts with the most urgent.</param>
+/// <param name="Total">How many products match, or sizes on a list that starts with the most urgent, for the pages.</param>
 /// <param name="LowStockAt">The brand's warning number. 0 is no warning.</param>
+/// <param name="LowStockDays">Also warns when a size lasts this many days or fewer. 0 is no warning.</param>
+/// <param name="Categories">The ones with something on this list, whatever is searched for.</param>
 /// <param name="SellsOnShopify">A Shopify store is connected that doesn't know this count, so the page says so.</param>
 public sealed record StockListResponse(
-    IReadOnlyList<StockProduct> Items, int Total, int Page, int PageSize, StockCounts Counts, int LowStockAt, bool SellsOnShopify);
+    IReadOnlyList<StockProduct> Items, int Total, int Page, int PageSize, StockCounts Counts, int LowStockAt, int LowStockDays,
+    IReadOnlyList<StockCategory> Categories, bool SellsOnShopify);
 
 public sealed record StockLeft(Guid ProductId, int ToSell);
 
@@ -952,6 +1004,7 @@ public sealed record StockSizeResponse(
     string GroupName,
     string? ImageUrl,
     int BrandLowStockAt,
+    int BrandLowStockDays,
     IReadOnlyList<StockDelivery> Deliveries,
     IReadOnlyList<StockOrder> Orders);
 
@@ -1010,4 +1063,5 @@ public sealed record StockChangeResponse(Guid ChangeId, int Units, int Sizes);
 
 public sealed record StockMoved(Guid ProductId, int? InHand);
 
-public sealed record LowStockWarningRequest(int? LowStockAt);
+/// <param name="LowStockDays">Only for the whole brand. Null leaves it as it is.</param>
+public sealed record LowStockWarningRequest(int? LowStockAt, int? LowStockDays = null);

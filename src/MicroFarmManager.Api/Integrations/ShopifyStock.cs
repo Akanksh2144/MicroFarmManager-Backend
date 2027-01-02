@@ -47,8 +47,8 @@ internal sealed record ShopStockReading(
 /// <param name="Waiting">How many have to be looked at again in a minute.</param>
 internal sealed record ShopStockFollowed(IReadOnlyList<Guid> Changed, int Waiting);
 
-/// <summary>Why one count isn't working now, for <c>integration_connections.stock_error</c>.</summary>
-internal static class ShopifyStockErrors
+/// <summary>Why Shopify can't be kept in step now, for <c>stock_error</c> and <c>orders_error</c> of <c>integration_connections</c>.</summary>
+internal static class ShopifyErrors
 {
     public const string NotAnswering = "not_answering";
     public const string NoPermission = "no_permission";
@@ -58,9 +58,13 @@ internal static class ShopifyStockErrors
     /// <summary>It was us, not Shopify.</summary>
     public const string Trouble = "trouble";
 
+    /// <summary>Something between us and Shopify, which passes or which they can fix. Anything else is a fault of ours.</summary>
+    public static bool IsShopifys(Exception exception) =>
+        exception is ShopifyApiException or ShopifyRefusedException or CryptographicException or OperationCanceledException or JsonException;
+
     public static string Of(Exception exception) => exception switch
     {
-        ShopifyRefusedStockException => Refused,
+        ShopifyRefusedException => Refused,
         CryptographicException => SignedOut,
         ShopifyApiException { Reason: not null } or ShopifyApiException { Status: HttpStatusCode.Unauthorized } => SignedOut,
         ShopifyApiException { Status: HttpStatusCode.Forbidden } => NoPermission,
@@ -68,9 +72,6 @@ internal static class ShopifyStockErrors
         _ => Trouble,
     };
 }
-
-/// <summary>Shopify answered, and won't change a count without saying what's wrong with it.</summary>
-internal sealed class ShopifyRefusedStockException(string message) : Exception(message);
 
 /// <summary>
 /// Keeps one count with a brand's Shopify store. The database knows what Shopify was told and works out what it hasn't
@@ -83,15 +84,13 @@ internal sealed class ShopifyStock(
     SecretBox secrets,
     ShopifyAccessTokens tokens,
     ShopifyOAuth oauth,
-    StorefrontOrderImporter importer,
+    ShopifyOrders orders,
+    ShopifyAlerts alerts,
     IRealtimeEventService realtime,
-    IConfiguration configuration,
     TimeProvider time,
     ShopifyStockBell bell,
     ILogger<ShopifyStock> logger)
 {
-    public const string WebhookTopic = "inventory_levels/update";
-
     /// <summary>How long a shopper waits for Shopify. After that the order goes by our own count.</summary>
     public static readonly TimeSpan LongestWait = TimeSpan.FromSeconds(3);
 
@@ -155,7 +154,7 @@ internal sealed class ShopifyStock(
                         [.. Ordered(asked.Items, item => item.VariantId).Select(item => new ShopifyStockChange(item.VariantId, item.StockItemId, item.Units))],
                         limit.Token);
                 }
-                catch (Exception exception) when (!cancellationToken.IsCancellationRequested && IsShopifys(exception))
+                catch (Exception exception) when (!cancellationToken.IsCancellationRequested && ShopifyErrors.IsShopifys(exception))
                 {
                     logger.LogWarning(exception, "Shopify didn't answer checkout {OrderId} in time. It goes by our own count.", orderId);
                     await NoteFailureAsync(connectionId, exception);
@@ -209,8 +208,7 @@ internal sealed class ShopifyStock(
 
     public Task<ShopifySyncResult> BringInOrdersAsync(
         ShopifyConnection connection, string token, TimeSpan budget, CancellationToken cancellationToken) =>
-        ShopifyOrderSync.RunAsync(
-            shopify, token, dataSource, importer, connection, time, time.GetTimestamp(), budget, cancellationToken);
+        orders.BringInAsync(connection, token, time.GetTimestamp(), budget, cancellationToken);
 
     /// <summary>What every linked size has here and in Shopify now.</summary>
     public async Task<ShopStockReading> ReadAsync(ShopifyConnection connection, string token, CancellationToken cancellationToken)
@@ -312,7 +310,7 @@ internal sealed class ShopifyStock(
             rest.Parameters.AddWithValue("id", connection.Id);
             return await rest.ExecuteScalarAsync(limit.Token) is true;
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested && IsShopifys(exception))
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested && ShopifyErrors.IsShopifys(exception))
         {
             logger.LogWarning(exception, "Shopify didn't hear the last changes of connection {ConnectionId} before sharing stopped.", connection.Id);
             return false;
@@ -390,14 +388,14 @@ internal sealed class ShopifyStock(
                 return;
             }
 
-            await ListenAsync(connection, token, cancellationToken);
+            await alerts.KeepListeningAsync(connection, token, connection.StockLookedAt, cancellationToken);
             var reading = await ReadAsync(connection, token, cancellationToken);
-            var orders = await BringInOrdersAsync(connection, token, OrdersBudget, cancellationToken);
-            var followed = orders.IsComplete ? await FollowAsync(connection, "follow_shop_stock", reading, cancellationToken) : null;
+            var broughtIn = await BringInOrdersAsync(connection, token, OrdersBudget, cancellationToken);
+            var followed = broughtIn.IsComplete ? await FollowAsync(connection, "follow_shop_stock", reading, cancellationToken) : null;
             await SendAsync(connection, token, null, cancellationToken);
-            await LookedAsync(connection.Id, lookAt.Value, orders.IsComplete, followed?.Waiting > 0, cancellationToken);
+            await LookedAsync(connection.Id, lookAt.Value, broughtIn.IsComplete, followed?.Waiting > 0, cancellationToken);
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested && IsShopifys(exception))
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested && ShopifyErrors.IsShopifys(exception))
         {
             logger.LogWarning(exception, "One count with Shopify isn't working for connection {ConnectionId}.", connection.Id);
             await NoteFailureAsync(connection.Id, exception);
@@ -432,61 +430,6 @@ internal sealed class ShopifyStock(
         done.Parameters.AddWithValue("complete", isComplete);
         done.Parameters.AddWithValue("waiting", isWaiting);
         await done.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    /// <summary>Shopify stops its alerts when we don't answer for hours, so once an hour they're put back.</summary>
-    private async Task ListenAsync(ShopifyConnection connection, string token, CancellationToken cancellationToken)
-    {
-        if (connection.StockLookedAt is { } last && last.UtcDateTime.ToString("yyyyMMddHH", CultureInfo.InvariantCulture)
-                == time.GetUtcNow().UtcDateTime.ToString("yyyyMMddHH", CultureInfo.InvariantCulture)
-            && connection.WebhookIds.Length >= Topics.Length)
-        {
-            return;
-        }
-
-        if (EndpointHelpers.TrimOrNull(configuration["Integrations:PublicBaseUrl"]) is not { } address)
-        {
-            return;
-        }
-
-        try
-        {
-            await ListenAsync(connection, token, address, cancellationToken);
-        }
-        catch (ShopifyApiException exception)
-        {
-            // Counts are compared every few minutes anyway.
-            logger.LogWarning(exception, "Couldn't ask Shopify for alerts for connection {ConnectionId}.", connection.Id);
-        }
-    }
-
-    private static readonly string[] Topics = [ShopifyEndpoints.WebhookTopic, ShopifyEndpoints.UninstalledTopic, WebhookTopic];
-
-    public async Task ListenAsync(ShopifyConnection connection, string token, string baseUrl, CancellationToken cancellationToken)
-    {
-        var address = ShopifyEndpoints.WebhookAddress(baseUrl, connection.Id);
-        if (!address.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-        {
-            return;
-        }
-
-        var alerts = (await shopify.ListWebhooksAsync(connection.ShopDomain, token, address, cancellationToken)).ToList();
-        foreach (var topic in Topics.Where(topic => alerts.TrueForAll(alert => alert.Topic != topic)))
-        {
-            alerts.Add(new(await shopify.CreateWebhookAsync(connection.ShopDomain, token, topic, address, cancellationToken), topic));
-        }
-
-        var ids = alerts.Select(alert => alert.Id).Order().ToArray();
-        if (ids.SequenceEqual(connection.WebhookIds.Order()))
-        {
-            return;
-        }
-
-        await using var save = dataSource.CreateCommand(
-            "update public.integration_connections set webhook_ids = @ids where id = @id and disconnected_at is null");
-        save.Parameters.AddWithValue("id", connection.Id);
-        save.Parameters.AddWithValue("ids", ids);
-        await save.ExecuteNonQueryAsync(cancellationToken);
     }
 
     /// <param name="function">follow_shop_stock or share_shop_stock.</param>
@@ -568,7 +511,7 @@ internal sealed class ShopifyStock(
 
             if (error is not null)
             {
-                throw new ShopifyRefusedStockException(error);
+                throw new ShopifyRefusedException(error);
             }
         }
     }
@@ -610,7 +553,7 @@ internal sealed class ShopifyStock(
                 connection.ShopDomain, token, requestId, locationId, kind == "order" ? OrderReason : ChangeReason,
                 [.. Ordered(changes, change => change.Change.VariantId).Select(change => change.Change)], cancellationToken);
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested && IsShopifys(exception))
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested && ShopifyErrors.IsShopifys(exception))
         {
             await PutOffAsync(requestId, exception.Message);
             throw;
@@ -693,7 +636,7 @@ internal sealed class ShopifyStock(
             where id = @id and stock_shared_at is not null
             """);
         note.Parameters.AddWithValue("id", connectionId);
-        note.Parameters.AddWithValue("error", ShopifyStockErrors.Of(exception));
+        note.Parameters.AddWithValue("error", ShopifyErrors.Of(exception));
         await note.ExecuteNonQueryAsync(CancellationToken.None);
     }
 
@@ -716,9 +659,6 @@ internal sealed class ShopifyStock(
         start.Parameters.AddTyped("shopper_id", NpgsqlDbType.Uuid, shopperId);
         return await start.ExecuteScalarAsync(cancellationToken) is string started ? JsonSerializer.Deserialize<StartedTake>(started, Json) : null;
     }
-
-    private static bool IsShopifys(Exception exception) =>
-        exception is ShopifyApiException or ShopifyRefusedStockException or CryptographicException or OperationCanceledException or JsonException;
 
     /// <summary>The same code has to ask for exactly the same, in the same order.</summary>
     private static IOrderedEnumerable<T> Ordered<T>(IEnumerable<T> items, Func<T, string> variantId) => items.OrderBy(variantId, StringComparer.Ordinal);

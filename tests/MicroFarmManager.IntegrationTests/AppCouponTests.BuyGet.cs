@@ -228,7 +228,7 @@ public sealed partial class AppCouponTests
 
         // Three pickles are 900. With a ghee it's enough, and that isn't even what the offer is about.
         await PatchAsync(shop, Offer(2, 1, buys: pickle, minAmount: 1000m));
-        Assert.Equal((null, null, 0m, null), await PriceAsync(shop, Cart(shop, null, three)));
+        Assert.Equal((null, null, 0m, "spend 100"), await PriceAsync(shop, Cart(shop, null, three)));
         await GivesAsync(300m, Cart(shop, null, three, (ghee.Size, 1)));
 
         // New customers, and then not any more.
@@ -253,7 +253,7 @@ public sealed partial class AppCouponTests
     }
 
     [IntegrationFact]
-    public async Task APrepaidPlanNeverGetsAnOffer()
+    public async Task APrepaidPlanNeverCountsForBuyAndGet()
     {
         var shop = await ShopAsync("offer-plan", "shiso");
         var variantId = await CreatePrepaidCardAsync(shop, price: 800m, deliveryFee: 25m);
@@ -292,9 +292,8 @@ public sealed partial class AppCouponTests
         await RefusedAsync("BuyGet.GetProductIds", Offer(1, 1, buys: pickle, gives: pickle));
         await RefusedAsync("BuyGet", new { kind = "buy_get", publishShiso = true });
         await RefusedAsync("BuyGet", new { kind = "buy_get", percent = 10, buyGet = new { buyQuantity = 1, getQuantity = 1, percent = 100, getFrom = "same" }, publishShiso = true });
-        await RefusedAsync("Kind", new { kind = "gift", code = "X", percent = 10, publishShiso = true });
-        // Only an offer starts by itself.
-        await RefusedAsync("Code", new { kind = "percent", percent = 10, publishShiso = true });
+        await RefusedAsync("Kind", new { kind = "shipping", code = "X", percent = 10, publishShiso = true });
+        // A page from before offers existed doesn't say the kind, and has no way to start one by itself.
         await RefusedAsync("Code", new { percent = 10, publishShiso = true });
         await RefusedAsync("Code", Offer(1, 1, code: "TWO WORDS"));
         Assert.Empty((await shop.Farm.Client.GetExpectingOkAsync(Coupons)).EnumerateArray());
@@ -414,7 +413,10 @@ public sealed partial class AppCouponTests
         expectedTotal,
     };
 
-    /// <summary>What a basket is told: the offer, the code, what comes off, and how many more to buy and get for the next offer.</summary>
+    /// <summary>
+    /// What a basket is told: the offer, the code, what comes off, and what the next offer needs. That's how many more to
+    /// buy and to get, or "spend 119".
+    /// </summary>
     private static async Task<(string? Offer, string? Code, decimal Off, string? Next)> PriceAsync(Shop shop, object cart, string? notUsed = null)
     {
         var quote = await shop.Client.PostExpectingAsync(Quote, cart, HttpStatusCode.OK);
@@ -427,7 +429,9 @@ public sealed partial class AppCouponTests
             quote.GetProperty("appliedOffer").GetString(),
             quote.GetProperty("appliedCouponCode").GetString(),
             quote.GetProperty("discount").GetDecimal(),
-            next.ValueKind == JsonValueKind.Null ? null : $"{next.GetProperty("buyMore")} {next.GetProperty("getMore")}");
+            next.ValueKind == JsonValueKind.Null ? null
+                : next.GetProperty("spendMore").GetDecimal() is > 0m and var spend ? $"spend {spend:0.##}"
+                : $"{next.GetProperty("buyMore")} {next.GetProperty("getMore")}");
     }
 
     private static Task<string> LineTotalsAsync(Guid orderId) => IntegrationDatabase.ScalarAsync<string>("""

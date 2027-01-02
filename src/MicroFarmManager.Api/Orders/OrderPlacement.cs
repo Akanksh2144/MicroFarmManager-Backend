@@ -6,12 +6,17 @@ using NpgsqlTypes;
 namespace MicroFarmManager.Api.Orders;
 
 /// <summary>One line of an order, priced: a size, a card, or the delivery charge.</summary>
-internal sealed record OrderItem(Guid? ProductId, string Kind, string Name, string Sku, int Quantity, OrderLineAmounts Amounts, string? Note);
+/// <param name="ShopLineId">The line's number in the online store it came from.</param>
+/// <param name="IsGift">A coupon put it in for free. It never counts towards what they have to spend.</param>
+internal sealed record OrderItem(
+    Guid? ProductId, string Kind, string Name, string Sku, int Quantity, OrderLineAmounts Amounts, string? Note, string? ShopLineId = null,
+    bool IsGift = false);
 
-/// <param name="ProductSubtotalBeforeCoupon">What the items add up to as the shopper sees them, before a coupon.</param>
+/// <param name="ProductSubtotalBeforeCoupon">What the items add up to as the shopper sees them, before a coupon and without a free gift.</param>
 /// <param name="Coupon">The one it gets: a code they typed, or an offer that started by itself.</param>
 /// <param name="CodeNotUsed">Why a good code they typed was left out.</param>
 /// <param name="NextOffer">What to add for an offer, when they have nothing off yet.</param>
+/// <param name="GiftNotUsed">Why the free gift they'd have without their code was left out.</param>
 internal sealed record PricedOrder(
     decimal ProductSubtotalBeforeCoupon,
     decimal DeliveryFee,
@@ -19,7 +24,8 @@ internal sealed record PricedOrder(
     IReadOnlyList<OrderItem> Lines,
     StorefrontCouponPricing.AppliedCoupon? Coupon,
     string? CodeNotUsed = null,
-    StorefrontCouponPricing.NextOffer? NextOffer = null)
+    StorefrontCouponPricing.NextOffer? NextOffer = null,
+    string? GiftNotUsed = null)
 {
     public decimal Total => Header.Total;
 
@@ -30,8 +36,11 @@ internal sealed record PricedOrder(
 /// <param name="Scope">shiso or branded.</param>
 /// <param name="PaymentMethod">online or cod. Null while they are still choosing.</param>
 /// <param name="ReplacesUnpaid">This order takes the place of one they never paid for, so that one's use doesn't count.</param>
+/// <param name="GiftProductId">The free gift they picked. Another one goes in when it's sold out.</param>
+/// <param name="NoGift">They took the gift out, so the ones that start by themselves are left out.</param>
 internal sealed record CouponRequest(
-    string? Code, string Scope, Guid UserId, DateOnly Today, string? PaymentMethod, bool ReplacesUnpaid);
+    string? Code, string Scope, Guid UserId, DateOnly Today, string? PaymentMethod, bool ReplacesUnpaid,
+    Guid? GiftProductId = null, bool NoGift = false);
 
 /// <param name="Geocoded">The address the map point was found for, when it is already known.</param>
 internal sealed record OrderAddress(
@@ -281,9 +290,10 @@ internal static class OrderPlacement
             return (used.Error, null);
         }
 
+        IReadOnlyList<OrderItem> all = used.Applied?.Gift is { } gift ? [.. items, gift.Given.Item] : items;
         var priced = Total(
-            used.Applied?.Rule.TakeOff(items) ?? items, deliveryFee, items.Sum(i => i.Amounts.Shown), used.Applied, gstType: gstType);
-        return (null, priced with { CodeNotUsed = used.CodeNotUsed, NextOffer = used.Next });
+            used.Applied?.Rule.TakeOff(all) ?? all, deliveryFee, items.Sum(i => i.Amounts.Shown), used.Applied, gstType: gstType);
+        return (null, priced with { CodeNotUsed = used.CodeNotUsed, NextOffer = used.Next, GiftNotUsed = used.GiftNotUsed });
     }
 
     /// <summary>
@@ -485,12 +495,12 @@ internal static class OrderPlacement
             insert into public.sales_order_lines (
                 organization_id, sales_order_id, line_number, product_id, line_kind, product_name, product_sku,
                 quantity_ordered, quantity_allocated, unit_price, tax_rate_percent, price_includes_tax, discount_percent, notes,
-                updated_by_user_id)
+                external_line_id, is_gift, updated_by_user_id)
             select @org_id, @order_id, l.number, l.product_id, l.kind, l.name, l.sku,
                    l.quantity, case when l.kind = @fee_kind then 1 else 0 end, l.price, l.tax, l.tax_inside, l.discount, l.notes,
-                   @user_id
-            from unnest(@product_ids, @kinds, @names, @skus, @quantities, @prices, @taxes, @taxes_inside, @discounts, @notes)
-                with ordinality as l(product_id, kind, name, sku, quantity, price, tax, tax_inside, discount, notes, number)
+                   l.shop_line_id, l.is_gift, @user_id
+            from unnest(@product_ids, @kinds, @names, @skus, @quantities, @prices, @taxes, @taxes_inside, @discounts, @notes, @shop_line_ids, @gifts)
+                with ordinality as l(product_id, kind, name, sku, quantity, price, tax, tax_inside, discount, notes, shop_line_id, is_gift, number)
             """);
         var lines = order.Priced.Lines;
         insert.Parameters.AddWithValue("org_id", order.OrganizationId);
@@ -507,6 +517,8 @@ internal static class OrderPlacement
         insert.Parameters.AddWithValue("taxes_inside", lines.Select(l => l.Amounts.PriceIncludesTax).ToArray());
         insert.Parameters.AddWithValue("discounts", lines.Select(l => l.Amounts.DiscountPercent).ToArray());
         insert.Parameters.AddTyped("notes", NpgsqlDbType.Array | NpgsqlDbType.Text, lines.Select(l => l.Note).ToArray());
+        insert.Parameters.AddTyped("shop_line_ids", NpgsqlDbType.Array | NpgsqlDbType.Text, lines.Select(l => l.ShopLineId).ToArray());
+        insert.Parameters.AddWithValue("gifts", lines.Select(l => l.IsGift).ToArray());
         await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 

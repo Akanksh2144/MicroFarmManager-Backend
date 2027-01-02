@@ -921,6 +921,22 @@ public sealed class RefundTests(ApiFactory factory)
         }
     }
 
+    [IntegrationFact]
+    public async Task AFreeGiftGivesNothingBack()
+    {
+        var shop = await factory.ShopAsync("refund-gift");
+        var ghee = await SizeAsync(shop.Brand, "Ghee", "100 g");
+        await shop.Brand.Client.PostExpectingAsync(
+            "/api/v1/storefront/coupons", new { kind = "gift", minAmount = 300, gift = new { sizeIds = new[] { ghee } }, publishShiso = true }, HttpStatusCode.NoContent);
+        var (id, _) = await PaidOrderAsync(shop, 3);
+        var lines = (await GetAsync(shop.Brand, id)).GetProperty("lines");
+        Assert.True(lines[1].GetProperty("isGift").GetBoolean());
+
+        object Back(params int[] which) => new { lines = which.Select(i => new { lineId = lines[i].Id(), quantity = lines[i].GetProperty("quantityOrdered").GetInt32() }), reason = "quality" };
+        Assert.Equal(300m, Money(await QuoteAsync(shop.Brand, id, Back(0, 1)), "back"));
+        Assert.Equal(300m, Money(await QuoteAsync(shop.Brand, id, Back(0)), "back"));
+    }
+
     private async Task<(Guid Id, string Payment)> PaidOrderAsync(Shop shop, int quantity)
     {
         var who = await factory.ShopperAsync();

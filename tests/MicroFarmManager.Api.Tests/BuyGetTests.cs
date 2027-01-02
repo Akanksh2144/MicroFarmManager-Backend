@@ -79,7 +79,7 @@ public sealed class BuyGetTests
     [Theory]
     [InlineData("2 1 100", "Buy 2, get 1 free")]
     [InlineData("1 1 50 ghee once", "Buy 1, get 1 at 50% off")]
-    public void ItSaysWhatItIs(string offer, string title) => Assert.Equal(title, Rule(offer, "all").BuyGet!.Title);
+    public void ItSaysWhatItIs(string offer, string title) => Assert.Equal(title, Rule(offer, "all").Title("INR"));
 
     [Fact]
     public void EveryRupeeComesOffAndAddingWhatsMissingAlwaysReachesIt()

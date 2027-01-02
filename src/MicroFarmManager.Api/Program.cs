@@ -133,8 +133,11 @@ builder.Services.AddHttpClient<IInviteEmailSender, SupabaseInviteEmailSender>(cl
 builder.Services.AddHttpClient<IAuthUserAdmin, SupabaseAuthUserAdmin>(client => client.Timeout = TimeSpan.FromSeconds(10));
 builder.Services.AddScoped<StorefrontOrderImporter>();
 builder.Services.AddSingleton<ShopifyStockBell>();
+builder.Services.AddScoped<ShopifyAlerts>();
+builder.Services.AddScoped<ShopifyOrders>();
 builder.Services.AddScoped<ShopifyStock>();
 builder.Services.AddHostedService<ShopifyStockWorker>();
+builder.Services.AddHostedService<ShopifyOrderWorker>();
 builder.Services.AddSingleton<ShopifyAccessTokens>();
 builder.Services.AddSingleton<ShopifyOAuth>();
 builder.Services.AddHttpClient<IWooCommerceClient, WooCommerceClient>(client => client.Timeout = TimeSpan.FromSeconds(20))

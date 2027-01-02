@@ -287,8 +287,11 @@ public static partial class AppCheckoutEndpoints
             offers = available.Where(c => c.Code is null).Select(c => new
             {
                 id = c.Id,
-                title = c.Rule.BuyGet!.Title,
+                title = c.Title,
                 description = c.Description,
+                percent = c.Rule.Percent,
+                amount = c.Rule.Amount,
+                maxDiscount = c.Rule.MaxDiscount,
                 minAmount = c.MinAmount,
                 paymentMethod = c.PaymentMethod,
                 endsOn = c.EndsOn,
@@ -296,6 +299,8 @@ public static partial class AppCheckoutEndpoints
                 appliesTo = c.Rule.Reach.AppliesTo,
                 productIds = c.Rule.Reach.ProductIds,
                 buyGet = BuyGetRule.Of(c.Rule.BuyGet),
+                set = PriceSetRule.Of(c.Rule.Set),
+                gift = FreeGiftRule.Of(c.Rule.Gift),
             }),
             coupons = available.Where(c => c.Code is not null).Select(c => new
             {
@@ -311,6 +316,8 @@ public static partial class AppCheckoutEndpoints
                 appliesTo = c.Rule.Reach.AppliesTo,
                 productIds = c.Rule.Reach.ProductIds,
                 buyGet = BuyGetRule.Of(c.Rule.BuyGet),
+                set = PriceSetRule.Of(c.Rule.Set),
+                gift = FreeGiftRule.Of(c.Rule.Gift),
             }),
         });
     }
@@ -584,7 +591,9 @@ public static partial class AppCheckoutEndpoints
         // Left out while they are still choosing. An unknown one is the same as none: nothing is placed here.
         var method = NormalizeMethod(request.Method);
         var priced = await PriceBasketAsync(
-            conn, farm, scope, userId, request.Lines!, quoteAddress, request.CouponCode, method, cancellationToken);
+            conn, farm, request.Lines!, quoteAddress,
+            new CouponRequest(request.CouponCode, scope, userId, farm.Today, method, ReplacesUnpaid: true, request.GiftProductId, request.NoGift),
+            cancellationToken);
         if (priced.Error is not null)
         {
             return priced.Error;
@@ -666,7 +675,9 @@ public static partial class AppCheckoutEndpoints
         }
 
         var priced = await PriceBasketAsync(
-            conn, farm, scope, userId, request.Lines!, address, request.CouponCode, method, cancellationToken);
+            conn, farm, request.Lines!, address,
+            new CouponRequest(request.CouponCode, scope, userId, farm.Today, method, ReplacesUnpaid: true, request.GiftProductId, request.NoGift),
+            cancellationToken);
         if (priced.Error is not null)
         {
             return priced.Error;
@@ -700,7 +711,8 @@ public static partial class AppCheckoutEndpoints
             request.Lines!.Select(l => (l.ProductId, l.Quantity)).ToArray(),
             null,
             "basket",
-            StorefrontCouponPricing.NormalizeCode(request.CouponCode));
+            StorefrontCouponPricing.NormalizeCode(request.CouponCode),
+            request.GiftProductId);
         return await PlaceAsync(
             conn, userId, person, farm, address, intent, priced.Basket, request.ClientRequestId!.Value,
             http, configuration, dataSource, secrets, razorpay, stripe, shopStock, realtime, cancellationToken, request.ExpectedTotal);
@@ -840,7 +852,8 @@ public static partial class AppCheckoutEndpoints
             stripe,
             shopStock,
             realtime,
-            cancellationToken);
+            cancellationToken,
+            request.ExpectedTotal);
     }
 
     /// <summary>
@@ -1228,9 +1241,11 @@ public static partial class AppCheckoutEndpoints
             return Conflict(PaymentOnItsWayMessage);
         }
 
-        // A second tap already has its items, and a new total has to be seen first. Prepaid cards keep none.
+        // A second tap already has its items, and a new total or another gift has to be seen first. Prepaid cards keep none.
         var isTotalChanged = expectedTotal is { } expected && expected != basket.Total;
-        ShopTakeLine[] takes = KeepsItems(intent, farm) && !isTotalChanged
+        var gift = basket.Coupon?.Gift?.Given.Item.ProductId;
+        var isGiftChanged = intent.GiftProductId is not null && intent.GiftProductId != gift;
+        ShopTakeLine[] takes = KeepsItems(intent, farm) && !isTotalChanged && !isGiftChanged
             && await LoadPlacedAsync(conn, null, userId, null, clientRequestId, farm.Id, cancellationToken) is null or { Status: "cancelled", NotPaidInTime: true }
                 ? [.. basket.Lines.Where(l => l.ProductId is not null).Select(l => new ShopTakeLine(l.ProductId!.Value, l.Quantity))]
                 : [];
@@ -1282,6 +1297,10 @@ public static partial class AppCheckoutEndpoints
                 {
                     // Not for an order that is already placed: that one keeps the price it was placed at.
                     return StorefrontCouponPricing.TotalChanged(basket.Total);
+                }
+                else if (isGiftChanged)
+                {
+                    return StorefrontCouponPricing.GiftChanged(gift);
                 }
                 else if (take.NotEnough is { } notEnough)
                 {
@@ -1459,7 +1478,7 @@ public static partial class AppCheckoutEndpoints
     /// order keeps. That order is replaced when they check out again, so it never stands in their way. Needs @org_id
     /// and @user_id.
     /// </summary>
-    private const string LeftToSellSql = """
+    private const string LeftSql = """
         select n.product_id, n.to_sell - n.held_back + coalesce((
                    select sum(l.quantity_allocated)
                    from public.sales_orders so
@@ -1467,8 +1486,12 @@ public static partial class AppCheckoutEndpoints
                    where so.organization_id = @org_id and so.consumer_user_id = @user_id
                      and so.status = 'draft' and so.pay_by is not null and so.payment_status = 'pending'
                      and l.product_id = n.product_id), 0) as left_to_sell
-        from private.stock_numbers(@org_id) n
         """;
+
+    private const string LeftToSellSql = $"{LeftSql} from private.stock_numbers(@org_id) n";
+
+    /// <summary>The same, for the sizes in @ids only.</summary>
+    internal const string LeftOfSomeSql = $"{LeftSql} from private.stock_numbers(@org_id, @ids) n";
 
     private static async Task<string?> NotEnoughAsync(
         NpgsqlConnection conn, Guid organizationId, Guid userId, List<AppLineRequest> lines, CancellationToken cancellationToken)
@@ -1970,8 +1993,10 @@ public static partial class AppCheckoutEndpoints
         }
 
         var lines = new List<(Guid? ProductId, int Quantity)>();
+        AppOrderGift? gift = null;
+        var giftPrice = 0m;
         await using (var cmd = new NpgsqlCommand("""
-            select product_id, quantity_ordered
+            select product_id, quantity_ordered, is_gift, product_name, unit_price * quantity_ordered
             from public.sales_order_lines
             where sales_order_id = @id and organization_id = @org_id and line_kind = 'product'
             order by line_number
@@ -1982,6 +2007,13 @@ public static partial class AppCheckoutEndpoints
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
+                if (reader.GetBoolean(2))
+                {
+                    gift = new AppOrderGift(reader.GetGuid(0), reader.GetString(3).Trim());
+                    giftPrice = reader.GetDecimal(4);
+                    continue;
+                }
+
                 lines.Add((reader.IsDBNull(0) ? null : reader.GetGuid(0), reader.GetInt32(1)));
             }
         }
@@ -2103,21 +2135,19 @@ public static partial class AppCheckoutEndpoints
             Lines = lines,
             CouponCode = usedCode ?? placed.CouponCode,
             Offer = usedOffer,
-            Discount = discount,
-            // Products before the coupon, the way their prices were written.
-            Subtotal = placed.Subtotal + discount,
+            Gift = gift,
+            // Products before the coupon, the way their prices were written. A free gift is in neither, as on the quote.
+            Discount = discount - giftPrice,
+            Subtotal = placed.Subtotal + discount - giftPrice,
         };
     }
 
     private static async Task<(IResult? Error, PricedOrder? Basket, HouseholdDeliveryPricing.Resolution? Resolution)> PriceBasketAsync(
         NpgsqlConnection conn,
         FarmContext farm,
-        string scope,
-        Guid userId,
         List<AppLineRequest> lines,
         SavedAddress address,
-        string? couponCode,
-        string? paymentMethod,
+        CouponRequest coupon,
         CancellationToken cancellationToken)
     {
         var products = await OrderPlacement.ProductsAsync(
@@ -2126,7 +2156,7 @@ public static partial class AppCheckoutEndpoints
         foreach (var line in lines)
         {
             if (!products.TryGetValue(line.ProductId, out var product)
-                || !(scope == "shiso" ? product.OnShiso : product.OnBranded)
+                || !(coupon.Scope == "shiso" ? product.OnShiso : product.OnBranded)
                 || OrderLinePricing.Resolve(new CreateOrderLineItem(), product, farm.Currency, canOverride: false).Line is not { } priced)
             {
                 return (Conflict("That product is not for sale."), null, null);
@@ -2152,8 +2182,7 @@ public static partial class AppCheckoutEndpoints
             preCouponSubtotal);
 
         var (error, order) = await OrderPlacement.TotalWithCouponAsync(
-            conn, farm.Id, items, resolution.AppliedFee, farm.GstType,
-            new CouponRequest(couponCode, scope, userId, farm.Today, paymentMethod, ReplacesUnpaid: true), cancellationToken);
+            conn, farm.Id, items, resolution.AppliedFee, farm.GstType, coupon, cancellationToken);
         return error is not null ? (error, null, null) : (null, order, resolution);
     }
 
@@ -3043,7 +3072,8 @@ public static partial class AppCheckoutEndpoints
     {
         if (placed.Method != intent.Method || placed.Kind != intent.Kind || placed.NoteScope != intent.Scope
             || (intent.Kind == "basket" && placed.AddressId != intent.AddressId)
-            || !string.Equals(placed.CouponCode, intent.CouponCode, StringComparison.OrdinalIgnoreCase))
+            || !string.Equals(placed.CouponCode, intent.CouponCode, StringComparison.OrdinalIgnoreCase)
+            || (intent.GiftProductId is { } gift && gift != placed.Gift?.ProductId))
         {
             return false;
         }
@@ -3143,7 +3173,7 @@ public static partial class AppCheckoutEndpoints
         basket.ProductSubtotalBeforeCoupon,
         basket.Tax,
         basket.DeliveryFee,
-        basket.Coupon?.DiscountAmount ?? basket.Header.Discount,
+        basket.Coupon is { Gift: null } coupon ? coupon.DiscountAmount : 0m,
         basket.Total,
         farm.Currency,
         farm.OnlineFlag && gateway,
@@ -3157,7 +3187,9 @@ public static partial class AppCheckoutEndpoints
         basket.Header.TaxIncluded,
         basket.Coupon?.Offer,
         basket.CodeNotUsed,
-        basket.NextOffer is { } next ? new AppNextOffer(next.Id, next.Title, next.BuyMore, next.GetMore) : null);
+        basket.NextOffer is { } next ? new AppNextOffer(next.Id, next.Title, next.BuyMore, next.GetMore, next.SpendMore) : null,
+        AppGift.Of(basket.Coupon?.Gift),
+        basket.GiftNotUsed);
 
     private static AppOrderResponse ToResponse(PlacedOrder order, CheckoutPaymentResponse? payment) => new(
         order.Id,
@@ -3176,7 +3208,8 @@ public static partial class AppCheckoutEndpoints
         order.Offer is null ? order.CouponCode : null,
         order.SubscriptionConfirmations ?? [],
         order.TaxIncluded,
-        order.Offer);
+        order.Offer,
+        order.Gift);
 
     private static IResult Conflict(string detail) =>
         Results.Problem(detail, statusCode: StatusCodes.Status409Conflict, title: "Cannot check out");
@@ -3251,7 +3284,8 @@ public static partial class AppCheckoutEndpoints
         IReadOnlyList<(Guid ProductId, int Quantity)>? Lines,
         IReadOnlyList<PurchaseDraft>? Purchases,
         string Kind,
-        string? CouponCode);
+        string? CouponCode,
+        Guid? GiftProductId = null);
 
     private sealed record PlacedOrder(
         Guid Id,
@@ -3280,11 +3314,14 @@ public static partial class AppCheckoutEndpoints
         IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null,
         decimal TaxIncluded = 0m,
         bool NotPaidInTime = false,
-        string? Offer = null);
+        string? Offer = null,
+        AppOrderGift? Gift = null);
 }
 
 public sealed record AppLineRequest(Guid ProductId, int Quantity);
 
+/// <param name="GiftProductId">The free gift they picked. Left out, the first one in stock goes in.</param>
+/// <param name="NoGift">They took the free gift out. One they typed a code for stays until the code is removed.</param>
 public sealed record AppQuoteRequest(
     string? Scope,
     Guid OrganizationId,
@@ -3292,9 +3329,13 @@ public sealed record AppQuoteRequest(
     DateOnly DeliveryDate,
     List<AppLineRequest>? Lines,
     string? CouponCode = null,
-    string? Method = null);
+    string? Method = null,
+    Guid? GiftProductId = null,
+    bool NoGift = false);
 
 /// <param name="ExpectedTotal">The total the shopper saw. Another one is refused with <c>total_changed</c>, so nobody pays a price they weren't told.</param>
+/// <param name="GiftProductId">The free gift the shopper saw. When they'd get another one or none, it's refused with <c>gift_changed</c>.</param>
+/// <param name="NoGift">As on <see cref="AppQuoteRequest"/>.</param>
 public sealed record AppCheckoutRequest(
     string? Scope,
     Guid OrganizationId,
@@ -3304,7 +3345,9 @@ public sealed record AppCheckoutRequest(
     string? Method,
     Guid? ClientRequestId,
     string? CouponCode = null,
-    decimal? ExpectedTotal = null);
+    decimal? ExpectedTotal = null,
+    Guid? GiftProductId = null,
+    bool NoGift = false);
 
 public sealed record AppPrepaidPlanRequest(Guid VariantId, int Quantity);
 
@@ -3318,6 +3361,7 @@ public sealed record AppPrepaidQuoteRequest(
     string? CouponCode = null,
     List<AppPrepaidPlanRequest>? Plans = null);
 
+/// <param name="ExpectedTotal">As on <see cref="AppCheckoutRequest"/>: the total the shopper saw.</param>
 public sealed record AppPrepaidRequest(
     string? Scope,
     Guid OrganizationId,
@@ -3328,14 +3372,17 @@ public sealed record AppPrepaidRequest(
     Guid? ClientRequestId,
     string? Method,
     string? CouponCode = null,
-    List<AppPrepaidPlanRequest>? Plans = null);
+    List<AppPrepaidPlanRequest>? Plans = null,
+    decimal? ExpectedTotal = null);
 
-/// <param name="Subtotal">Products before the coupon, at the prices shoppers see. The delivery fee is separate.</param>
+/// <param name="Subtotal">Products before the coupon, at the prices shoppers see. The delivery fee and a free gift aren't in it.</param>
 /// <param name="Tax">Tax to add on top. Zero when every price already includes it.</param>
 /// <param name="TaxIncluded">GST already inside <paramref name="Subtotal"/>, so not added to the total.</param>
-/// <param name="Discount">Rupees taken off product lines by the coupon or offer. Zero when none.</param>
+/// <param name="Discount">Rupees taken off product lines by the coupon or offer. Zero when none, and for a free gift.</param>
 /// <param name="AppliedOffer">What the offer that started by itself says. Null when there is none.</param>
 /// <param name="CouponNotUsed">better_offer when an offer was worth more than the code they typed.</param>
+/// <param name="Gift">The free gift that's in the order. Null when there's none.</param>
+/// <param name="GiftNotUsed">better_code when the code they typed is worth more than the free gift they'd have.</param>
 public sealed record AppQuoteResponse(
     decimal Subtotal,
     decimal Tax,
@@ -3354,10 +3401,30 @@ public sealed record AppQuoteResponse(
     decimal TaxIncluded = 0m,
     string? AppliedOffer = null,
     string? CouponNotUsed = null,
-    AppNextOffer? NextOffer = null);
+    AppNextOffer? NextOffer = null,
+    AppGift? Gift = null,
+    string? GiftNotUsed = null);
 
-/// <summary>What to add to reach an offer: this many more to buy, and this many of what they get.</summary>
-public sealed record AppNextOffer(Guid Id, string Title, int BuyMore, int GetMore);
+/// <summary>A free gift in the basket. It isn't one of the lines the app sends, and it's ₹0.</summary>
+/// <param name="Choices">Every gift they can have instead, in the brand's order, with this one among them.</param>
+public sealed record AppGift(Guid ProductId, string Name, IReadOnlyList<AppGiftChoice> Choices)
+{
+    internal static AppGift? Of(StorefrontCouponPricing.GiftPick? gift) => gift is null
+        ? null
+        : new(
+            gift.Given.Item.ProductId!.Value,
+            gift.Given.Item.Name,
+            [.. gift.Choices.Select(c => new AppGiftChoice(c.Item.ProductId!.Value, c.Item.Name, c.Item.Amounts.UnitPrice, c.ImageUrl))]);
+}
+
+/// <param name="Price">What it costs to buy today. It's free here.</param>
+public sealed record AppGiftChoice(Guid ProductId, string Name, decimal Price, string? ImageUrl);
+
+/// <summary>The free gift on a placed order.</summary>
+public sealed record AppOrderGift(Guid ProductId, string Name);
+
+/// <summary>What to add to reach an offer: this many more to buy, and this many of what they get. Or how much more to spend, and then no items.</summary>
+public sealed record AppNextOffer(Guid Id, string Title, int BuyMore, int GetMore, decimal SpendMore);
 
 /// <param name="Price">What it costs today: the offer while one runs. With GST when <paramref name="PriceIncludesTax"/>.</param>
 /// <param name="GroupId">The product this is a size of. Sizes of one product share it.</param>
@@ -3438,4 +3505,5 @@ public sealed record AppOrderResponse(
     string? AppliedCouponCode = null,
     IReadOnlyList<AppSubscriptionConfirmation>? SubscriptionConfirmations = null,
     decimal TaxIncluded = 0m,
-    string? AppliedOffer = null);
+    string? AppliedOffer = null,
+    AppOrderGift? Gift = null);

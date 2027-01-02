@@ -242,9 +242,13 @@ public static partial class OrderEndpoints
             var bill = isBrand
                 ? await LoadBillAsync(dataSource, found.Order.OrganizationId, id, canFulfill, canManageBills, cancellationToken).ConfigureAwait(false)
                 : null;
+            var shop = isBrand && found.Order.Channel == StorefrontProviders.Shopify
+                ? await LoadShopAsync(dataSource, found.Order.OrganizationId, id, cancellationToken).ConfigureAwait(false)
+                : null;
             var response = OrderDetailResponse.From(found.Order, found.CustomerName ?? "Unknown Customer", found.Lines, found.Counted);
             return Results.Ok(response with
             {
+                Shop = shop,
                 Channel = extras.Channel,
                 ExternalOrderName = extras.ExternalOrderName,
                 Proofs = extras.Proofs,
@@ -790,6 +794,11 @@ public static partial class OrderEndpoints
                 return OrderChanged();
             }
 
+            if (sending && !request.TellCustomer)
+            {
+                await DontTellCustomerAsync(dataSource, order.OrganizationId, id).ConfigureAwait(false);
+            }
+
             // The step is saved, so the bill can't stop it. One that couldn't be made when it was packed is tried again.
             var bill = grows || targetStatus is not (SalesOrderStatus.Packed or SalesOrderStatus.OutForDelivery)
                 ? null
@@ -853,6 +862,7 @@ public static partial class OrderEndpoints
         group.MapPatch("/{id:guid}/items", ChangeItemsAsync).WithName("ChangeOrderItems").RequirePermission("orders:edit").WithIdempotency();
         MapRefundRoutes(group);
         MapBillRoutes(group);
+        MapShopRoutes(group);
 
         return app;
     }
@@ -1490,6 +1500,9 @@ public sealed record UpdateOrderStatusRequest
     /// count and packed. Without it a short order is refused with code "short_of_stock".
     /// </summary>
     public bool PackAnyway { get; init; }
+
+    /// <summary>For "out_for_delivery" on an order from Shopify: whether Shopify writes to the customer that it's on its way.</summary>
+    public bool TellCustomer { get; init; } = true;
 }
 
 public sealed record CancelOrderRequest
@@ -1620,6 +1633,9 @@ public sealed record OrderLineResponse(
     string? Notes,
     bool PriceIncludesTax = false)
 {
+    /// <summary>A free gift from the order's coupon or offer. It never counts towards what they had to spend.</summary>
+    public bool IsGift { get; init; }
+
     /// <summary>The brand counts this size. An uncounted one never holds up an order.</summary>
     public bool CountsStock { get; init; }
 
@@ -1650,6 +1666,7 @@ public sealed record OrderLineResponse(
         record.Notes,
         record.PriceIncludesTax)
     {
+        IsGift = record.IsGift,
         RefundedQuantity = record.RefundedQuantity,
     };
 }
@@ -1762,6 +1779,9 @@ public sealed record OrderDetailResponse(
 
     /// <summary>Whether this person can give money back on it. Null for farms.</summary>
     public OrderRefundAccess? Refund { get; init; }
+
+    /// <summary>Its Shopify order, and what waits for a person. Null for farms and for orders from anywhere else.</summary>
+    public OrderShop? Shop { get; init; }
 
     public static OrderDetailResponse From(
         SalesOrderRecord record,

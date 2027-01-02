@@ -19,6 +19,9 @@ public sealed class ShopifyApiException(string message, HttpStatusCode? status =
     public string? Reason { get; } = reason;
 }
 
+/// <summary>Shopify understood, and won't do it. The message is its own.</summary>
+public sealed class ShopifyRefusedException(string message) : Exception(message);
+
 /// <summary>Why Shopify wouldn't let an app in, so the panel can point at the step that fixes it.</summary>
 public static class ShopifyRefusals
 {
@@ -50,6 +53,33 @@ public interface IShopifyClient
         DateTimeOffset createdAtMin,
         string? pageInfo,
         CancellationToken cancellationToken);
+
+    /// <summary>The same by when something last happened to them, whenever they were placed.</summary>
+    Task<ShopifyOrderPage> ListChangedOrdersAsync(
+        string shopDomain, string accessToken, DateTimeOffset updatedAtMin, string? pageInfo, CancellationToken cancellationToken);
+
+    /// <summary>One order, or null when the store doesn't have it any more.</summary>
+    Task<JsonElement?> ReadOrderAsync(string shopDomain, string accessToken, string orderId, CancellationToken cancellationToken);
+
+    Task<ShopifyOrderMoney?> ReadOrderMoneyAsync(string shopDomain, string accessToken, string orderId, CancellationToken cancellationToken);
+
+    /// <summary>What's left to send of an order, and what was sent. Null when the store doesn't have it any more.</summary>
+    Task<ShopifySending?> ReadSendingAsync(string shopDomain, string accessToken, string orderId, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Marks items as sent, all from one place, and returns the parcel's number. Asked twice it makes two parcels, so look
+    /// at what's left first. Throws <see cref="ShopifyRefusedException"/> when Shopify says no.
+    /// </summary>
+    /// <param name="notify">Shopify writes to the customer.</param>
+    Task<string> SendOrderAsync(
+        string shopDomain, string accessToken, IReadOnlyList<ShopifyToSend> parts, string? courier, string? number, string? url, bool notify,
+        CancellationToken cancellationToken);
+
+    Task ChangeTrackingAsync(
+        string shopDomain, string accessToken, string parcelId, string? courier, string? number, string? url, bool notify, CancellationToken cancellationToken);
+
+    /// <summary>The parcel wasn't sent after all.</summary>
+    Task UndoSendingAsync(string shopDomain, string accessToken, string parcelId, CancellationToken cancellationToken);
 
     /// <summary>Active and draft products by title, one page at a time. Pass the previous page's cursor to continue.</summary>
     Task<ShopifyCatalogPage> ListProductsAsync(string shopDomain, string accessToken, string? cursor, CancellationToken cancellationToken);
@@ -191,6 +221,11 @@ public sealed partial class ShopifyClient(HttpClient http, IConfiguration config
         var path = pageInfo is null
             ? $"orders.json?status=any&limit={PageSize}&order=created_at%20asc&created_at_min={Uri.EscapeDataString(createdAtMin.ToString("o"))}"
             : $"orders.json?limit={PageSize}&page_info={Uri.EscapeDataString(pageInfo)}";
+        return await ReadOrdersAsync(shopDomain, accessToken, path, cancellationToken);
+    }
+
+    private async Task<ShopifyOrderPage> ReadOrdersAsync(string shopDomain, string accessToken, string path, CancellationToken cancellationToken)
+    {
         using var response = await SendAsync(HttpMethod.Get, shopDomain, accessToken, path, null, cancellationToken);
         var body = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
         var orders = body.GetProperty("orders").EnumerateArray().Select(o => o.Clone()).ToList();

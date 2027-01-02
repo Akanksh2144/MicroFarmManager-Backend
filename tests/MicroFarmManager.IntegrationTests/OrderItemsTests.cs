@@ -251,6 +251,103 @@ public sealed class OrderItemsTests(ApiFactory factory)
     }
 
     [IntegrationFact]
+    public async Task ASetAndAnAutomaticAmountFollowTheItems()
+    {
+        var shop = await factory.ShopAsync("items-set");
+        var dal = await SizeAsync(shop.Brand, "Black dal", null);
+        await IntegrationDatabase.ExecuteAsync("""
+            insert into public.storefront_coupons (organization_id, amount, min_amount, publish_shiso, publish_branded, buy_quantity, set_takes)
+            values (@id, 250, null, true, true, 3, 'costliest'), (@id, 30, 200, true, true, null, null)
+            """, ("id", shop.Brand.OrganizationId));
+        var who = await factory.ShopperAsync();
+        async Task<Guid> PlacedAsync(int quantity) => (await who.Client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, who, quantity, "cod", Guid.NewGuid()), HttpStatusCode.Created)).GetProperty("orderId").GetGuid();
+        async Task<decimal> UsedAsync(Guid id) => await IntegrationDatabase.ScalarAsync<decimal>(
+            "select coalesce(sum(discount_amount), 0) from public.storefront_coupon_redemptions where sales_order_id = @id", id);
+
+        // Three honeys at 100 are 250 together.
+        var three = await PlacedAsync(3);
+        var order = await GetAsync(shop.Brand, three);
+        var coupon = Change(order).GetProperty("coupon");
+        Assert.Equal((250m, "Any 3 for ₹250", JsonValueKind.Null, JsonValueKind.Null), (Money(order, "totalAmount"), coupon.Text("offer"), coupon.GetProperty("amount").ValueKind, coupon.GetProperty("buyGet").ValueKind));
+        var set = coupon.GetProperty("set");
+        Assert.Equal((3, 250m, "costliest", JsonValueKind.Null),
+            (set.GetProperty("quantity").GetInt32(), Money(set, "price"), set.Text("takes"), set.GetProperty("maxPerOrder").ValueKind));
+        // Six make two sets, a dal is a seventh at full price, and two are none.
+        await ChangeAsync(shop.Brand, order, 600, Keep(order, 0, 6), Add(dal, 1));
+        Assert.Equal(100m, await UsedAsync(three));
+        order = await GetAsync(shop.Brand, three);
+        await SendAsync(shop.Brand, order, HttpStatusCode.OK, [], Keep(order, 0, 2));
+        order = await GetAsync(shop.Brand, three);
+        Assert.Equal((200m, 0m, "Any 3 for ₹250"), (Money(order, "totalAmount"), await UsedAsync(three), order.GetProperty("history")[0].GetProperty("detail").Text("coupon_off")));
+
+        // Two are exactly the 200 the other one needs, and one is less.
+        var two = await PlacedAsync(2);
+        order = await GetAsync(shop.Brand, two);
+        Assert.Equal((170m, "₹30 off"), (Money(order, "totalAmount"), Change(order).GetProperty("coupon").Text("offer")));
+        await ChangeAsync(shop.Brand, order, 100, Keep(order, 0, 1));
+        Assert.Equal(0m, await UsedAsync(two));
+    }
+
+    [IntegrationFact]
+    public async Task AFreeGiftStaysWhileTheyBuyEnough()
+    {
+        var shop = await factory.ShopAsync("items-gift");
+        var brand = shop.Brand;
+        var dal = await SizeAsync(brand, "Black dal", null);
+        var ghee = await SizeAsync(brand, "Ghee", "100 g");
+        await ReceiveAsync(brand, ghee, 5);
+        await SqlAsync("update public.products set unit_price = 150 where id = @id", ghee);
+        await brand.Client.PostExpectingAsync(
+            "/api/v1/storefront/coupons", new { kind = "gift", minAmount = 300, gift = new { sizeIds = new[] { ghee } }, publishShiso = true }, HttpStatusCode.NoContent);
+        var who = await factory.ShopperAsync();
+        async Task<Guid> PlacedAsync() => (await who.Client.PostExpectingAsync(
+            "/api/v1/app/checkout", Checkout(shop, who, 4, "cod", Guid.NewGuid()), HttpStatusCode.Created)).GetProperty("orderId").GetGuid();
+        async Task<decimal> UsedAsync(Guid id) => await IntegrationDatabase.ScalarAsync<decimal>(
+            "select coalesce(sum(discount_amount), 0) from public.storefront_coupon_redemptions where sales_order_id = @id", id);
+
+        // Four honeys at 100, and the gift.
+        var id = await PlacedAsync();
+        var order = await GetAsync(brand, id);
+        Assert.Equal((400m, 150m, "Free gift"), (Money(order, "totalAmount"), await UsedAsync(id), Change(order).GetProperty("coupon").Text("offer")));
+        await AssertNumbersAsync(brand, ghee, 5, 1, 4);
+
+        // It can only stay as it is or come off.
+        await SendAsync(brand, order, HttpStatusCode.BadRequest, [], Keep(order, 0, 4), Keep(order, 1, 2));
+        await SendAsync(brand, order, HttpStatusCode.BadRequest, [], Keep(order, 0, 4), Keep(order, 1, 1, 10m));
+        await SendAsync(brand, order, HttpStatusCode.BadRequest, [], Keep(order, 1, 1));
+
+        // 300 is exactly enough, whatever else changes. A dal that's added isn't free.
+        await ChangeAsync(brand, order, 300, Keep(order, 0, 2), Keep(order, 1, 1), Add(dal, 1));
+        order = await GetAsync(brand, id);
+        Assert.Equal([(0m, false), (100m, true), (0m, false)], order.GetProperty("lines").EnumerateArray().Select(l => (Money(l, "discountPercent"), l.GetProperty("isGift").GetBoolean())));
+        Assert.Equal(150m, await UsedAsync(id));
+
+        // The coupon is something else now. This order still has its gift.
+        await SqlAsync("""
+            update public.storefront_coupons set get_from = null, percent = 10 where organization_id = @id
+            """, brand.OrganizationId);
+        await ChangeAsync(brand, order, 400, Keep(order, 0, 3), Keep(order, 1, 1), Keep(order, 2, 1));
+        Assert.Equal(150m, await UsedAsync(id));
+
+        // 200 isn't enough, so the gift goes back on the shelf even though the page still sent it.
+        order = await GetAsync(brand, id);
+        await ChangeAsync(brand, order, 200, Keep(order, 0, 1), Keep(order, 1, 1), Keep(order, 2, 1));
+        order = await GetAsync(brand, id);
+        Assert.Equal((2, 200m, 0m, "Free gift", JsonValueKind.Null),
+            (order.GetProperty("lines").GetArrayLength(), Money(order, "totalAmount"), await UsedAsync(id),
+             order.GetProperty("history")[0].GetProperty("detail").Text("coupon_off"), Change(order).GetProperty("coupon").ValueKind));
+        await AssertNumbersAsync(brand, ghee, 5, 0, 5);
+
+        // Staff can take it off too, and then whoever had it can use the offer again.
+        await SqlAsync("update public.storefront_coupons set get_from = 'gift', percent = 100 where organization_id = @id", brand.OrganizationId);
+        id = await PlacedAsync();
+        order = await GetAsync(brand, id);
+        await ChangeAsync(brand, order, 400, Keep(order, 0, 4));
+        Assert.Equal((1, 0m), ((await GetAsync(brand, id)).GetProperty("lines").GetArrayLength(), await UsedAsync(id)));
+    }
+
+    [IntegrationFact]
     public async Task ItSaysWhyAnOrderCantChange()
     {
         var shop = await factory.ShopAsync("items-locked");

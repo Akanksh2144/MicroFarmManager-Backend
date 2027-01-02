@@ -324,14 +324,14 @@ public static class StorefrontImportEndpoints
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            select id, facility_id, auto_confirm from public.integration_connections
+            select id, facility_id, auto_confirm, provider = 'shopify' and location_id is not null from public.integration_connections
             where organization_id = @org_id and provider = @provider and disconnected_at is null
             """;
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("provider", provider);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
-            ? new StorefrontConnectionTarget(reader.GetGuid(0), organizationId, reader.GetGuid(1), reader.GetBoolean(2), provider)
+            ? new StorefrontConnectionTarget(reader.GetGuid(0), organizationId, reader.GetGuid(1), reader.GetBoolean(2), provider, reader.GetBoolean(3))
             : null;
     }
 

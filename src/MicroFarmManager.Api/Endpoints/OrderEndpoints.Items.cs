@@ -77,7 +77,7 @@ public static partial class OrderEndpoints
     private sealed record CouponOnOrder(string? Code, string? Offer, decimal? MinAmount, CouponRule Rule)
     {
         public OrderCoupon ToResponse() => new(
-            Code, Offer, Rule.Percent, Rule.Amount, Rule.MaxDiscount, MinAmount, Rule.Reach.AppliesTo, Rule.Reach.ProductIds, BuyGetRule.Of(Rule.BuyGet));
+            Code, Offer, Rule.Percent, Rule.Amount, Rule.MaxDiscount, MinAmount, Rule.Reach.AppliesTo, Rule.Reach.ProductIds, BuyGetRule.Of(Rule.BuyGet), PriceSetRule.Of(Rule.Set));
     }
 
     private static CouponOnOrder? ReadCoupon(NpgsqlDataReader reader, int at) => reader.IsDBNull(at) && reader.IsDBNull(at + 1)
@@ -243,7 +243,7 @@ public static partial class OrderEndpoints
     {
         if (request.Lines is not { Count: > 0 } lines)
         {
-            return EndpointHelpers.Invalid(nameof(request.Lines), "An order needs at least one item. To drop everything, cancel the order.");
+            return NoItemsLeft();
         }
 
         if (lines.Count > MaxOrderLines)
@@ -285,11 +285,14 @@ public static partial class OrderEndpoints
             : null;
     }
 
+    private static IResult NoItemsLeft() => EndpointHelpers.Invalid(
+        nameof(ChangeOrderItemsRequest.Lines), "An order needs at least one item. To drop everything, cancel the order.");
+
     private sealed record ItemsOnOrder(
         string? Locked, string Version, string Currency, DateOnly Today, CouponOnOrder? Coupon, string? GstType, IReadOnlyList<LineOnOrder> Lines);
 
     private sealed record LineOnOrder(
-        Guid Id, string Kind, Guid? ProductId, string Name, string Sku, int Quantity, decimal Price, decimal Tax, bool TaxInside, decimal Discount);
+        Guid Id, string Kind, Guid? ProductId, string Name, string Sku, int Quantity, decimal Price, decimal Tax, bool TaxInside, decimal Discount, bool IsGift);
 
     private static async Task<ItemsOnOrder> LoadItemsAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid orderId, CancellationToken cancellationToken)
@@ -303,7 +306,7 @@ public static partial class OrderEndpoints
             where so.id = @id and so.organization_id = @org_id;
 
             select l.id, l.line_kind, l.product_id, l.product_name, l.product_sku, l.quantity_ordered, l.unit_price, l.tax_rate_percent,
-                   l.price_includes_tax, l.discount_percent
+                   l.price_includes_tax, l.discount_percent, l.is_gift
             from public.sales_order_lines l
             where l.sales_order_id = @id and l.organization_id = @org_id
             order by l.line_number;
@@ -327,7 +330,8 @@ public static partial class OrderEndpoints
                 reader.GetDecimal(6),
                 reader.GetDecimal(7),
                 reader.GetBoolean(8),
-                reader.GetDecimal(9)));
+                reader.GetDecimal(9),
+                reader.GetBoolean(10)));
         }
 
         return order with { Lines = lines };
@@ -344,7 +348,7 @@ public static partial class OrderEndpoints
                 && items.TryGetValue(id, out var was)
                 && line.Quantity == was.Quantity
                 && (line.UnitPrice ?? was.Price) == was.Price
-                && (request.DiscountPercent ?? was.Discount) == was.Discount);
+                && (was.IsGift || (request.DiscountPercent ?? was.Discount) == was.Discount));
     }
 
     /// <param name="LineIds">The line each of <c>Priced.Lines</c> already is, or null for a new one.</param>
@@ -366,7 +370,7 @@ public static partial class OrderEndpoints
             connection, transaction, orgId, request.Lines!.Where(l => l.ProductId is not null).Select(l => l.ProductId!.Value), order.Today, cancellationToken);
 
         // What's added gets the discount the whole order has. When its lines have different ones, there's none to give.
-        var discounts = before.Values.Select(l => l.Discount).Distinct().ToList();
+        var discounts = before.Values.Where(l => !l.IsGift).Select(l => l.Discount).Distinct().ToList();
         var newDiscount = request.DiscountPercent ?? (order.Coupon is null && discounts.Count == 1 ? discounts[0] : 0m);
         var items = new List<OrderItem>();
         for (var i = 0; i < request.Lines!.Count; i++)
@@ -379,8 +383,14 @@ public static partial class OrderEndpoints
                     return (EndpointHelpers.Invalid($"Lines[{i}].LineId", "That line isn't on this order."), null);
                 }
 
+                if (was.IsGift && (line.Quantity != was.Quantity || (line.UnitPrice ?? was.Price) != was.Price))
+                {
+                    return (EndpointHelpers.Invalid($"Lines[{i}]", "A free gift can't be changed. Take it off instead."), null);
+                }
+
+                var lineDiscount = was.IsGift ? was.Discount : request.DiscountPercent ?? was.Discount;
                 items.Add(new OrderItem(was.ProductId, SalesOrderLineKinds.Product, was.Name, was.Sku, line.Quantity,
-                    OrderAmounts.Line(line.Quantity, line.UnitPrice ?? was.Price, was.Tax, request.DiscountPercent ?? was.Discount, was.TaxInside), null));
+                    OrderAmounts.Line(line.Quantity, line.UnitPrice ?? was.Price, was.Tax, lineDiscount, was.TaxInside), null, IsGift: was.IsGift));
                 continue;
             }
 
@@ -396,15 +406,28 @@ public static partial class OrderEndpoints
             items.Add(OrderPlacement.Item(productId, priced, line.Quantity, newDiscount));
         }
 
+        var bought = items.Where(i => !i.IsGift).ToList();
+        if (bought.Count == 0)
+        {
+            return (NoItemsLeft(), null);
+        }
+
+        List<Guid?> lineIds = [.. request.Lines.Select(l => l.LineId)];
         string? couponOff = null;
         decimal? couponDiscount = null;
         if (order.Coupon is { } coupon)
         {
             // They already used it, so it stays whatever its last day is, as long as all the items still reach its
-            // minimum and it works on one of them.
-            var discount = items.Sum(i => i.Amounts.Gross) < coupon.MinAmount ? 0m : coupon.Rule.Worth(items);
+            // minimum and it works on one of them. A gift stays one even if the coupon has become something else.
+            var rule = before.Values.Any(l => l.IsGift) ? coupon.Rule with { Counted = new FreeGift([]) } : coupon.Rule;
+            var discount = bought.Sum(i => i.Amounts.Gross) < coupon.MinAmount ? 0m : rule.Worth(items);
             (couponOff, couponDiscount) = discount > 0m ? (null, discount) : (coupon.Code ?? coupon.Offer, (decimal?)null);
-            items = [.. discount > 0m ? coupon.Rule.TakeOff(items) : OrderPlacement.TakeOff(items, 0m, null)];
+            if (discount == 0m)
+            {
+                lineIds = [.. lineIds.Where((_, i) => !items[i].IsGift)];
+            }
+
+            items = [.. discount > 0m ? rule.TakeOff(items) : OrderPlacement.TakeOff(bought, 0m, null)];
         }
 
         var total = OrderPlacement.Total(items, request.DeliveryFee ?? fees.Sum(f => f.Price * f.Quantity), gstType: order.GstType);
@@ -413,7 +436,7 @@ public static partial class OrderEndpoints
             .FirstOrDefault(f => f.Tax == charge.Amounts.TaxRatePercent && f.TaxInside == charge.Amounts.PriceIncludesTax)?.Id);
         return (null, new ItemsChange(
             total,
-            [.. request.Lines.Select(l => l.LineId), .. charges],
+            [.. lineIds, .. charges],
             couponOff,
             couponDiscount));
     }
@@ -534,6 +557,7 @@ public sealed record OrderItemsChange(bool CanChange, string? Locked, string Ver
 /// <param name="Code">What the shopper typed. Null for an offer that started by itself.</param>
 /// <param name="Offer">What such an offer said when they ordered. Null for a code.</param>
 /// <param name="BuyGet">Filled for a buy X, get Y, with or without a code. Then there's no percent or amount.</param>
+/// <param name="Set">Filled for a set at one price, the same way.</param>
 /// <param name="AppliesTo">all, only or except.</param>
 /// <param name="ProductIds">Every size of the products it works on, or leaves out.</param>
 public sealed record OrderCoupon(
@@ -545,4 +569,5 @@ public sealed record OrderCoupon(
     decimal? MinAmount,
     string AppliesTo,
     IReadOnlyCollection<Guid> ProductIds,
-    BuyGetRule? BuyGet);
+    BuyGetRule? BuyGet,
+    PriceSetRule? Set);
