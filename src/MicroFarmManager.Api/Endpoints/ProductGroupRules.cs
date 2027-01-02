@@ -136,6 +136,14 @@ public static class ProductGroupRules
 
     public static bool IsRate(decimal rate) => rate is >= 0 and <= 100 && decimal.Round(rate, 2) == rate;
 
+    /// <summary>A barcode as it's kept, without the spaces printed between its digits. Null when there is none, or when it's too long.</summary>
+    internal static string? ReadBarcode(string? text, out string? problem)
+    {
+        var barcode = EndpointHelpers.TrimOrNull(text)?.Replace(" ", "", StringComparison.Ordinal);
+        problem = barcode?.Length > 100 ? "Keep the barcode to 100 characters." : null;
+        return problem is null ? barcode : null;
+    }
+
     private static string[] CheckOptionNames(IReadOnlyList<string>? names, Action<string, string> add)
     {
         var tidy = names?.Select(n => n?.Trim() ?? string.Empty).ToArray() ?? [];
@@ -251,10 +259,10 @@ public static class ProductGroupRules
                 }
             }
 
-            var barcode = EndpointHelpers.TrimOrNull(size.Barcode)?.Replace(" ", "", StringComparison.Ordinal);
-            if (barcode?.Length > 100)
+            var barcode = ReadBarcode(size.Barcode, out var barcodeProblem);
+            if (barcodeProblem is not null)
             {
-                Add(nameof(size.Barcode), "Keep the barcode to 100 characters.");
+                Add(nameof(size.Barcode), barcodeProblem);
             }
             else if (barcode is not null && !barcodes.Add(barcode))
             {
