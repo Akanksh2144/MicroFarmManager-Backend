@@ -203,6 +203,30 @@ public sealed class DeliveryDayTests(ApiFactory factory)
         await shop.Brand.Client.SendExpectingAsync(
             HttpMethod.Patch, $"/api/v1/orders/{order}", new { courierName = "", carriedBy = "own", riderId = shop.Suresh }, HttpStatusCode.OK);
         Assert.Equal(order, Assert.Single(Of(await shop.DayAsync(Tomorrow), shop.Suresh)).Id());
+        Assert.Equal(("own", shop.Suresh), await TakerAsync(shop, order));
+        // Undoing that leaves it with nobody again.
+        await shop.Brand.Client.SendExpectingAsync(
+            HttpMethod.Patch, $"/api/v1/orders/{order}", new { carriedBy = "own", riderId = Guid.Empty }, HttpStatusCode.OK);
+        Assert.Equal(("own", null), await TakerAsync(shop, order));
+    }
+
+    private static async Task<(string?, Guid?)> TakerAsync(DayShop shop, Guid order)
+    {
+        var page = await shop.Brand.Client.GetExpectingOkAsync($"/api/v1/orders/{order}");
+        var rider = page.GetProperty("driverId");
+        return (page.Text("carriedBy"), rider.ValueKind == JsonValueKind.Null ? null : rider.GetGuid());
+    }
+
+    [IntegrationFact]
+    public async Task SomebodyElseCanTakeWhatTheUsualRiderHad()
+    {
+        var shop = await OpenAsync("day-other");
+        var order = await shop.PlaceAsync(shop.Morning);
+        Assert.Equal(("own", shop.Ravi), await TakerAsync(shop, order));
+        await StatusAsync(shop.Brand, order, "packed");
+        await shop.Brand.Client.PostExpectingAsync(
+            $"/api/v1/orders/{order}/status", new { status = "out_for_delivery", carriedBy = "own", riderId = Guid.Empty }, HttpStatusCode.OK);
+        Assert.Equal(("own", null), await TakerAsync(shop, order));
     }
 
     [IntegrationFact]

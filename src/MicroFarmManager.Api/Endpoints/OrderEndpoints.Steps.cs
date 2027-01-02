@@ -192,7 +192,7 @@ public static partial class OrderEndpoints
             return EndpointHelpers.Invalid("carriedBy", "Say own or courier.");
         }
 
-        if (riderId is not { } rider)
+        if (riderId is not { } rider || rider == Guid.Empty)
         {
             return null;
         }

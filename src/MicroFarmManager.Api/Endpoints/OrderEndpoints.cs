@@ -259,6 +259,8 @@ public static partial class OrderEndpoints
                 PayBy = extras.PayBy,
                 NeverPaid = extras.NeverPaid,
                 DriverName = extras.DriverName,
+                DriverId = extras.DriverId,
+                CarriedBy = extras.CarriedBy,
                 Delivery = extras.Delivery,
                 Pos = extras.Pos,
                 OtherState = isBrand ? extras.OtherState : null,
@@ -576,7 +578,7 @@ public static partial class OrderEndpoints
             if (request.TrackingNumber is not null) order.TrackingNumber = EndpointHelpers.TrimOrNull(request.TrackingNumber);
             if (request.TrackingUrl is not null) order.TrackingUrl = EndpointHelpers.TrimOrNull(request.TrackingUrl);
             if (request.CarriedBy is not null) order.CarriedBy = request.CarriedBy;
-            if (request.RiderId is not null) order.AssignedDriverUserId = request.RiderId;
+            if (request.RiderId is { } rider) order.AssignedDriverUserId = rider == Guid.Empty ? null : rider;
             if (request.BusinessName is not null || request.BusinessGstNumber is not null)
             {
                 order.BillingName = EndpointHelpers.TrimOrNull(request.BusinessName);
@@ -793,7 +795,9 @@ public static partial class OrderEndpoints
 
             var currentStatus = order.Status;
             var now = DateTimeOffset.UtcNow;
-            var (carriedBy, riderId) = (request.CarriedBy, request.RiderId);
+            var carriedBy = request.CarriedBy;
+            var saysWho = request.RiderId is not null;
+            var riderId = request.RiderId == Guid.Empty ? null : request.RiderId;
             var (courier, trackingNumber, trackingUrl) = (
                 EndpointHelpers.TrimOrNull(request.CourierName),
                 EndpointHelpers.TrimOrNull(request.TrackingNumber),
@@ -806,7 +810,7 @@ public static partial class OrderEndpoints
                     .SetProperty(o => o.TrackingNumber, o => sending ? trackingNumber : o.TrackingNumber)
                     .SetProperty(o => o.TrackingUrl, o => sending ? trackingUrl : o.TrackingUrl)
                     .SetProperty(o => o.CarriedBy, o => sending && carriedBy != null ? carriedBy : o.CarriedBy)
-                    .SetProperty(o => o.AssignedDriverUserId, o => sending && riderId != null ? riderId : o.AssignedDriverUserId)
+                    .SetProperty(o => o.AssignedDriverUserId, o => sending && saysWho ? riderId : o.AssignedDriverUserId)
                     .SetProperty(o => o.DeliveryStartedAt, o => sending && riderId != null ? now : o.DeliveryStartedAt)
                     .SetProperty(o => o.UpdatedByUserId, (Guid?)userId)
                     .SetProperty(o => o.UpdatedAt, now), cancellationToken)
@@ -1524,7 +1528,7 @@ public sealed record UpdateOrderRequest
     /// <summary>own or courier. Null leaves it.</summary>
     public string? CarriedBy { get; init; }
 
-    /// <summary>Which of the brand's riders has it. Null leaves it.</summary>
+    /// <summary>Which of the brand's riders has it. An empty id takes it from them, null leaves it.</summary>
     public Guid? RiderId { get; init; }
 
     /// <summary>The business the bill is for, with its GST number. Both blank makes it an ordinary customer's again.</summary>
@@ -1545,7 +1549,7 @@ public sealed record UpdateOrderStatusRequest
     /// <summary>For "out_for_delivery": own or courier. Null when nobody was asked.</summary>
     public string? CarriedBy { get; init; }
 
-    /// <summary>For "out_for_delivery" with the brand's own people: which rider.</summary>
+    /// <summary>For "out_for_delivery" with the brand's own people: which rider. An empty id means someone who isn't a rider.</summary>
     public Guid? RiderId { get; init; }
 
     /// <summary>
@@ -1812,6 +1816,11 @@ public sealed record OrderDetailResponse(
 
     /// <summary>The brand's own person who takes it.</summary>
     public string? DriverName { get; init; }
+
+    public Guid? DriverId { get; init; }
+
+    /// <summary>own or courier. Null only in lists, which don't need it.</summary>
+    public string? CarriedBy { get; init; }
 
     /// <summary>The counter, who sold it and the bill. Null unless it was sold at a counter.</summary>
     public OrderPosSale? Pos { get; init; }
