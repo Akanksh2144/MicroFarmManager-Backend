@@ -28,7 +28,7 @@ public static class MessagingCustomerEndpoints
         group.MapGet("/", ListCustomers).RequirePermission("customers:view");
         group.MapGet("/export.csv", ExportCsv).RequirePermission("customers:export");
         group.MapGet("/{userId:guid}", GetCustomer).RequirePermission("customers:view");
-        group.MapPatch("/{userId:guid}", PatchCustomer).RequirePermission("customers:edit", "organization:manage");
+        group.MapPatch("/{userId:guid}", PatchCustomer).RequirePermission("customers:manage", "organization:manage");
 
         // App reach for the unified Customers table. Not gated on branded_app_status so Shiso
         // customers still show their source and WhatsApp reach; messagingEnabled means the
@@ -191,7 +191,7 @@ public static class MessagingCustomerEndpoints
         }
 
         var scope = BrandedMessaging.AppScope(tenant.FarmId.Value);
-        await using var cmd = new NpgsqlCommand("""
+        await using var cmd = new NpgsqlCommand($"""
             with base as (
                 select a.user_id,
                        a.orders_count,

@@ -145,6 +145,7 @@ public static partial class CustomerEndpoints
         group.MapPost("/downloads", DownloadAsync).WithName("DownloadCustomers").RequirePermission("customers:export");
         MapGroupRoutes(group);
         MapJoinRoutes(group);
+        MapOfferRoutes(group);
     }
 
     /// <summary>
