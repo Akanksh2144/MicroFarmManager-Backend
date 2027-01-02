@@ -115,6 +115,9 @@ public static class MemberAccess
         new(DownloadsArea, "Download customers", "Save the customer list as a file",
             [],
             ["customers:view", "customers:export"]),
+        new(OffersArea, "Send offers", "Send offers to customers on WhatsApp, which the brand pays Meta for",
+            [],
+            ["customers:view", "customers:message"]),
         new(MoneyArea, "Money settings", "Payment accounts, the UPI ID, connected apps and GST",
             [],
             MoneySettings.Permissions),
@@ -140,6 +143,9 @@ public static class MemberAccess
 
     /// <summary>The area shown as the "Can download customers" toggle: off or edit only.</summary>
     public const string DownloadsArea = "customer_downloads";
+
+    /// <summary>The area shown as the "Can send offers" toggle: off or edit only.</summary>
+    public const string OffersArea = "customer_offers";
 
     /// <summary>Each area at the highest level <paramref name="permissions"/> fully covers.</summary>
     public static Dictionary<string, string> LevelsOf(IReadOnlySet<string> permissions) =>

@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Messaging;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
@@ -34,7 +35,8 @@ public static partial class WhatsAppEndpoints
         Guid? FacilityId,
         bool? AcknowledgeOrders);
 
-    public sealed record UpdateRequest(bool? AcknowledgeOrders, Guid? FacilityId);
+    /// <param name="BusinessAccountId">Offers need it. It can be added later, without the token and secret again.</param>
+    public sealed record UpdateRequest(bool? AcknowledgeOrders, Guid? FacilityId, string? BusinessAccountId = null);
 
     public sealed record PhraseMapping(string? Phrase, Guid ProductId);
 
@@ -168,6 +170,7 @@ public static partial class WhatsAppEndpoints
             [FromServices] ITenantContext tenant,
             [FromServices] NpgsqlDataSource dataSource,
             [FromServices] SecretBox secrets,
+            [FromServices] IWhatsAppClient whatsApp,
             [FromServices] IConfiguration configuration,
             CancellationToken cancellationToken) =>
         {
@@ -190,10 +193,42 @@ public static partial class WhatsAppEndpoints
                 facilityId = resolved.Value;
             }
 
+            var businessAccountId = EndpointHelpers.TrimOrNull(request.BusinessAccountId);
+            if (businessAccountId is not null)
+            {
+                if (!MetaIdPattern().IsMatch(businessAccountId))
+                {
+                    return EndpointHelpers.Invalid("businessAccountId", "The WhatsApp Business Account ID is digits only.");
+                }
+
+                try
+                {
+                    // Listing its messages is what offers do first, so it shows the ID is right and the token may use it.
+                    var token = secrets.Open(connection.AccessToken, WhatsAppInbox.TokenContext(orgId));
+                    await whatsApp.ListTemplatesAsync(businessAccountId, token, cancellationToken);
+                }
+                catch (WhatsAppApiException exception) when (exception is { ErrorCode: null, Status: null })
+                {
+                    return Results.Problem(exception.Message, statusCode: StatusCodes.Status502BadGateway, title: "Couldn't reach Meta");
+                }
+                catch (Exception exception) when (exception is WhatsAppApiException or CryptographicException)
+                {
+                    return EndpointHelpers.Invalid(
+                        "businessAccountId",
+                        "Meta didn't accept this ID. Check it, and that your token has whatsapp_business_management.");
+                }
+            }
+
             await using (var conn = await dataSource.OpenConnectionAsync(cancellationToken))
             await using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "update public.whatsapp_connections set acknowledge_orders = @acknowledge, facility_id = @facility_id where id = @id and organization_id = @org_id";
+                cmd.CommandText = """
+                    update public.whatsapp_connections
+                    set acknowledge_orders = @acknowledge, facility_id = @facility_id,
+                        business_account_id = coalesce(@business_account_id, business_account_id)
+                    where id = @id and organization_id = @org_id
+                    """;
+                cmd.Parameters.AddTyped("business_account_id", NpgsqlDbType.Varchar, businessAccountId);
                 cmd.Parameters.AddWithValue("id", connection.Id);
                 cmd.Parameters.AddWithValue("org_id", orgId);
                 cmd.Parameters.AddWithValue("acknowledge", request.AcknowledgeOrders ?? connection.AcknowledgeOrders);
@@ -539,10 +574,8 @@ public static partial class WhatsAppEndpoints
                 await inbox.ReceiveAsync(connection, message, cancellationToken);
             }
 
-            foreach (var status in batch.Statuses)
-            {
-                await inbox.UpdateStatusAsync(connection, status.Wamid, status.Status, status.Error, cancellationToken);
-            }
+            await SaveStatusesAsync(dataSource, inbox, connection, batch.Statuses, cancellationToken);
+            await SaveOfferNewsAsync(dataSource, connection, batch, cancellationToken);
 
             if (batch.Messages.Count > 0)
             {
@@ -579,18 +612,103 @@ public static partial class WhatsAppEndpoints
         return CryptographicOperations.FixedTimeEquals(expected, provided);
     }
 
-    public sealed record WebhookStatus(string Wamid, string Status, string? Error);
+    /// <summary>
+    /// Meta can tell us that a message arrived before we've written down its id. So news about one we don't know is tried
+    /// once more, a moment later.
+    /// </summary>
+    private static async Task SaveStatusesAsync(
+        NpgsqlDataSource dataSource,
+        WhatsAppInbox inbox,
+        WhatsAppConnection connection,
+        IReadOnlyList<WebhookStatus> statuses,
+        CancellationToken cancellationToken)
+    {
+        var unknown = await TryAsync(statuses);
+        if (unknown.Any(status => status.Status != "sent"))
+        {
+            await Task.Delay(1500, cancellationToken);
+            await TryAsync(unknown);
+        }
 
-    public sealed record WebhookBatch(IReadOnlyList<WhatsAppInboundMessage> Messages, IReadOnlyList<WebhookStatus> Statuses);
+        async Task<List<WebhookStatus>> TryAsync(IReadOnlyList<WebhookStatus> tried)
+        {
+            var missing = new List<WebhookStatus>();
+            foreach (var status in tried)
+            {
+                if (await inbox.UpdateStatusAsync(connection, status.Wamid, status.Status, status.Error, cancellationToken))
+                {
+                    continue;
+                }
 
-    /// <summary>Pulls customer messages and delivery statuses for this phone number out of a Cloud API webhook body.</summary>
+                await using var open = await dataSource.OpenConnectionAsync(cancellationToken);
+                if (!await OfferDelivery.ApplyAsync(
+                    open, connection.OrganizationId, status.Wamid, status.Status, status.ErrorCode, status.Error, cancellationToken))
+                {
+                    missing.Add(status);
+                }
+            }
+
+            return missing;
+        }
+    }
+
+    /// <summary>Who turned offers off or on inside WhatsApp, and which messages Meta approved or not.</summary>
+    private static async Task SaveOfferNewsAsync(
+        NpgsqlDataSource dataSource, WhatsAppConnection connection, WebhookBatch batch, CancellationToken cancellationToken)
+    {
+        if (batch.Choices.Count == 0 && batch.Templates.Count == 0)
+        {
+            return;
+        }
+
+        await using var open = await dataSource.OpenConnectionAsync(cancellationToken);
+        foreach (var choice in batch.Choices)
+        {
+            await OfferDelivery.SaveReplyAsync(open, connection.OrganizationId, $"+{choice.WaId}", choice.Wants, choice.At, cancellationToken);
+        }
+
+        foreach (var template in batch.Templates)
+        {
+            await using var command = new NpgsqlCommand("""
+                update public.whatsapp_templates set status = @status, rejected_reason = @reason, last_synced_at = now()
+                where organization_id = @org_id and meta_template_id = @meta_id
+                """, open);
+            command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, connection.OrganizationId)
+                .AddTyped("meta_id", NpgsqlDbType.Text, template.MetaTemplateId)
+                .AddTyped("status", NpgsqlDbType.Text, template.Status)
+                .AddTyped("reason", NpgsqlDbType.Text, template.Reason);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    /// <param name="ErrorCode">Meta's number for why it failed.</param>
+    public sealed record WebhookStatus(string Wamid, string Status, string? Error, string? ErrorCode = null);
+
+    /// <summary>Somebody turned offers from the brand off or on in WhatsApp itself.</summary>
+    public sealed record WebhookChoice(string WaId, bool Wants, DateTimeOffset? At = null);
+
+    /// <param name="Status">In our own words, as <see cref="WhatsAppOffers.StatusOf"/> gives them.</param>
+    public sealed record WebhookTemplate(string MetaTemplateId, string Status, string? Reason);
+
+    public sealed record WebhookBatch(
+        IReadOnlyList<WhatsAppInboundMessage> Messages,
+        IReadOnlyList<WebhookStatus> Statuses,
+        IReadOnlyList<WebhookChoice> Choices,
+        IReadOnlyList<WebhookTemplate> Templates);
+
+    /// <summary>
+    /// Pulls customer messages, delivery statuses and choices about offers for this phone number out of a Cloud API webhook
+    /// body, and what Meta decided about messages. That last news is about the account, so it names no number.
+    /// </summary>
     public static WebhookBatch ReadWebhook(JsonElement root, string phoneNumberId)
     {
         var messages = new List<WhatsAppInboundMessage>();
         var statuses = new List<WebhookStatus>();
+        var choices = new List<WebhookChoice>();
+        var templates = new List<WebhookTemplate>();
         if (!root.TryGetProperty("entry", out var entries) || entries.ValueKind != JsonValueKind.Array)
         {
-            return new(messages, statuses);
+            return new(messages, statuses, choices, templates);
         }
 
         foreach (var entry in entries.EnumerateArray())
@@ -602,13 +720,41 @@ public static partial class WhatsAppEndpoints
 
             foreach (var change in changes.EnumerateArray())
             {
-                if (Text(change, "field") != "messages" || !change.TryGetProperty("value", out var value))
+                var field = Text(change, "field");
+                if (field is not ("messages" or "user_preferences" or "message_template_status_update") || !change.TryGetProperty("value", out var value))
                 {
+                    continue;
+                }
+
+                if (field == "message_template_status_update")
+                {
+                    if (TextOrNumber(value, "message_template_id") is { } templateId && Text(value, "event") is { } decided)
+                    {
+                        templates.Add(new WebhookTemplate(
+                            templateId, WhatsAppOffers.StatusOf(decided), Text(value, "reason") is { Length: > 0 } reason && reason != "NONE" ? reason : null));
+                    }
+
                     continue;
                 }
 
                 if (!value.TryGetProperty("metadata", out var metadata) || Text(metadata, "phone_number_id") != phoneNumberId)
                 {
+                    continue;
+                }
+
+                if (field == "user_preferences")
+                {
+                    if (value.TryGetProperty("user_preferences", out var preferences) && preferences.ValueKind == JsonValueKind.Array)
+                    {
+                        choices.AddRange(
+                            from preference in preferences.EnumerateArray()
+                            let who = Text(preference, "wa_id")
+                            let choice = Text(preference, "value")
+                            where Text(preference, "category") == "marketing_messages" && (choice is "stop" or "resume")
+                                && who is not null && WaIdPattern().IsMatch(who)
+                            select new WebhookChoice(who, choice == "resume", When(preference)));
+                    }
+
                     continue;
                 }
 
@@ -638,7 +784,7 @@ public static partial class WhatsAppEndpoints
                             continue;
                         }
 
-                        messages.Add(new WhatsAppInboundMessage(from, names.GetValueOrDefault(from), wamid, messageBody));
+                        messages.Add(new WhatsAppInboundMessage(from, names.GetValueOrDefault(from), wamid, messageBody, When(item)));
                     }
                 }
 
@@ -651,23 +797,35 @@ public static partial class WhatsAppEndpoints
                             continue;
                         }
 
-                        string? error = null;
+                        string? error = null, errorCode = null;
                         if (update.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Array && errors.GetArrayLength() > 0)
                         {
                             var first = errors[0];
                             error = (first.TryGetProperty("error_data", out var data) ? Text(data, "details") : null)
                                 ?? Text(first, "message")
                                 ?? Text(first, "title");
+                            errorCode = TextOrNumber(first, "code");
                         }
 
-                        statuses.Add(new WebhookStatus(wamid, status, error));
+                        statuses.Add(new WebhookStatus(wamid, status, error, errorCode));
                     }
                 }
             }
         }
 
-        return new(messages, statuses);
+        return new(messages, statuses, choices, templates);
     }
+
+    /// <summary>Meta's seconds since 1970, which it writes as text in one place and as a number in another.</summary>
+    private static DateTimeOffset? When(JsonElement item) =>
+        long.TryParse(TextOrNumber(item, "timestamp"), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) && seconds is > 0 and < 99_999_999_999
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds)
+            : null;
+
+    private static string? TextOrNumber(JsonElement element, string property) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number
+            ? value.GetRawText()
+            : Text(element, property);
 
     private static string? MessageBody(JsonElement message)
     {
