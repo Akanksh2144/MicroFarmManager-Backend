@@ -17,6 +17,7 @@ public static class StorefrontPanelEndpoints
 {
     private static readonly string[] ViewPermissions = ["crops:view", "crops:manage"];
     private static readonly string[] ManagePermissions = ["crops:manage"];
+    private const int CouponUseDays = 30;
     private const int MaxCategories = 100;
 
     private const int MaxCategoryProducts = 2000;
@@ -85,6 +86,11 @@ public static class StorefrontPanelEndpoints
         group.MapGet("/coupons/{id:guid}/redemptions", (Guid id, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
             ListCouponRedemptionsAsync(id, dataSource, tenant.FarmId.Value, cancellationToken))
             .WithName("ListStorefrontCouponRedemptions")
+            .RequirePermission(ViewPermissions);
+
+        group.MapGet("/coupons/{id:guid}/daily-uses", (Guid id, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            CouponDailyUsesAsync(id, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("GetStorefrontCouponDailyUses")
             .RequirePermission(ViewPermissions);
 
         group.MapPost("/coupons", (StorefrontCouponWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
@@ -762,6 +768,49 @@ public static class StorefrontPanelEndpoints
         return Results.Ok(rows);
     }
 
+    /// <summary>
+    /// How often a coupon was used on each of the last days, with every one counted: the list of uses stops at 200.
+    /// A day is the brand's own, and the last one is today.
+    /// </summary>
+    private static async Task<IResult> CouponDailyUsesAsync(
+        Guid couponId, NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
+    {
+        await using var command = dataSource.CreateCommand($"""
+            with coupon as materialized (
+                select c.id, c.organization_id, private.brand_today(c.organization_id) as today,
+                       coalesce(nullif(btrim(o.timezone), ''), 'UTC') as zone
+                from public.storefront_coupons c
+                join public.organizations o on o.id = c.organization_id
+                where c.id = @id and c.organization_id = @org_id
+            ),
+            used as (
+                select (r.created_at at time zone coupon.zone)::date as day, count(*)::int as uses
+                from coupon
+                join public.storefront_coupon_redemptions r on r.coupon_id = coupon.id and r.organization_id = coupon.organization_id
+                where {StorefrontCouponPricing.UsedSql}
+                group by 1
+            )
+            select coupon.today - ago.days as day, coalesce(used.uses, 0)
+            from coupon
+            cross join generate_series(0, @days - 1) as ago(days)
+            left join used on used.day = coupon.today - ago.days
+            order by day
+            """);
+        command.Parameters
+            .AddTyped("id", NpgsqlDbType.Uuid, couponId)
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("days", NpgsqlDbType.Integer, CouponUseDays);
+
+        var days = new List<StorefrontCouponDay>(CouponUseDays);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            days.Add(new StorefrontCouponDay(reader.GetFieldValue<DateOnly>(0), reader.GetInt32(1)));
+        }
+
+        return days.Count == 0 ? EndpointHelpers.NotFound("Coupon not found.") : Results.Ok(days);
+    }
+
     private static async Task<IResult> SaveCouponAsync(
         Guid? id,
         StorefrontCouponWrite request,
@@ -1369,6 +1418,9 @@ public sealed record StorefrontCouponRedemptionDto(
     string CustomerName,
     decimal DiscountAmount,
     DateTimeOffset CreatedAt);
+
+/// <summary>How often a coupon was used on one day. Cancelled orders don't count.</summary>
+public sealed record StorefrontCouponDay(DateOnly Day, int Uses);
 
 /// <param name="Code">Left out for one that starts by itself.</param>
 /// <param name="Kind">percent, amount, buy_get, set or gift. A page from before offers existed leaves it out.</param>

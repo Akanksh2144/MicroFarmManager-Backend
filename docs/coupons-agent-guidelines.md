@@ -26,6 +26,8 @@ There are five kinds of discount: a percentage, an amount, buy X, get Y, a set a
 | Method | Path | Permission | Success |
 | --- | --- | --- | --- |
 | GET | `/api/v1/storefront/coupons` | `crops:view` or `crops:manage` | 200 list |
+| GET | `/api/v1/storefront/coupons/{id}/redemptions` | `crops:view` or `crops:manage` | 200, the latest 200 uses |
+| GET | `/api/v1/storefront/coupons/{id}/daily-uses` | `crops:view` or `crops:manage` | 200, 30 rows of `day` and `uses`, oldest first. Every use is counted, in the brand's own days |
 | POST | `/api/v1/storefront/coupons` | `crops:manage` | 204 |
 | PATCH | `/api/v1/storefront/coupons/{id}` | `crops:manage` | 204 |
 | DELETE | `/api/v1/storefront/coupons/{id}` | `crops:manage` | 204 |

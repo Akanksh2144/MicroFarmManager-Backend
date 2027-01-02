@@ -33,6 +33,7 @@ public static partial class ProductGroupEndpoints
 
         group.MapGet("/", ListAsync).WithName("ListProductGroups").RequirePermission(ViewPermissions);
         group.MapGet("/full", ListFullAsync).WithName("ListFullProductGroups").RequirePermission(ViewPermissions);
+        group.MapGet("/costs", CostsAsync).WithName("ListProductCosts").RequirePermission(CostPermissions);
         group.MapGet("/{id:guid}", GetAsync).WithName("GetProductGroup").RequirePermission(ViewPermissions);
         group.MapGet("/{id:guid}/neighbours", NeighboursAsync).WithName("GetProductGroupNeighbours").RequirePermission(ViewPermissions);
         group.MapGet("/{id:guid}/sales", SalesAsync).WithName("GetProductGroupSales").RequirePermission("analytics:financial_view", "analytics:view");

@@ -796,6 +796,9 @@ public sealed record ProductGroupNeighboursResponse(
 /// <summary>What one size sold. A size that was taken off the product is still here if it sold.</summary>
 public sealed record ProductSizeSales(Guid Id, IReadOnlyList<string> Options, int Units, decimal Amount);
 
+/// <summary>What one of a size costs the brand now. Only for people who can open Stock.</summary>
+public sealed record ProductSizeCost(Guid Id, decimal UnitCost);
+
 /// <summary>Amount is what customers pay for the items: after discounts, with GST, without delivery.</summary>
 public sealed record ProductGroupSalesResponse(
     int Days, DateOnly From, DateOnly To, int Units, decimal Amount, string Currency, IReadOnlyList<ProductSizeSales> Sizes);
