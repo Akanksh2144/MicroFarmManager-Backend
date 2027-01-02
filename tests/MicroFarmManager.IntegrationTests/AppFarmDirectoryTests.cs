@@ -13,7 +13,7 @@ public sealed class AppFarmDirectoryTests(ApiFactory factory)
     [
         "categories", "city", "cod", "currency", "cutoffTime", "deliveryDays", "deliveryFee", "deliveryFeeFrom",
         "freeDeliveryAbove", "heroUrl", "logoUrl", "minimumOrder", "name", "nextDeliveryDate", "online",
-        "organizationId", "productCount",
+        "organizationId", "productCount", "takesOrders",
     ];
 
     [IntegrationFact]

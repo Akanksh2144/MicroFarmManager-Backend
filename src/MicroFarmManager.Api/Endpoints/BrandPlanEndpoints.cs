@@ -26,6 +26,8 @@ public static class BrandPlanEndpoints
         group.MapPost("/agree", AgreeAsync).WithName("AgreeToBrandPlan").RequirePermission("billing:manage")
             .Produces<BrandPlanResponse>().ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status404NotFound).ProducesProblem(StatusCodes.Status409Conflict);
+        // Everybody in the brand may wonder why no orders come in, so this one isn't only for who sees the bills.
+        group.MapGet("/online-orders", OnlineOrdersAsync).WithName("GetBrandOnlineOrders").Produces<BrandOnlineOrdersResponse>();
         group.MapGet("/orders", ListOrdersAsync).WithName("ListBrandPlanOrders").RequirePermission("billing:view", "billing:manage")
             .Produces<BrandPlanOrdersResponse>().ProducesValidationProblem().ProducesProblem(StatusCodes.Status404NotFound);
         return app;
@@ -36,6 +38,12 @@ public static class BrandPlanEndpoints
         CancellationToken cancellationToken) =>
         EndpointHelpers.ExecuteAsCallerAsync(dataSource, caller.UserId, (conn, tx) =>
             PlanAsync(conn, tx, tenant.FarmId.Value, cancellationToken), cancellationToken);
+
+    private static Task<IResult> OnlineOrdersAsync(
+        [FromServices] ITenantContext tenant, [FromServices] ICallerContext caller, [FromServices] NpgsqlDataSource dataSource,
+        CancellationToken cancellationToken) =>
+        EndpointHelpers.ExecuteAsCallerAsync(dataSource, caller.UserId, async (conn, tx) =>
+            Results.Ok(new BrandOnlineOrdersResponse((await BrandPauses.OpenAsync(conn, tx, tenant.FarmId.Value, cancellationToken))?.At)), cancellationToken);
 
     private static async Task<IResult> AgreeAsync(
         AgreeToPlanRequest request,
@@ -178,13 +186,14 @@ public static class BrandPlanEndpoints
 
         var sales = (await PlatformFees.SalesAsync(conn, tx, [brand], cancellationToken)).GetValueOrDefault(orgId, FeeSales.None);
         var months = await PlatformFees.MonthsAsync(conn, tx, orgId, cancellationToken);
+        await BillNotices.MakeDueAsync(conn, tx, orgId, cancellationToken);
         var bills = await PlatformBills.OfAsync(conn, tx, orgId, cancellationToken);
         return Results.Ok(new BrandPlanResponse(
             brand.Price, brand.AgreedAt, brand.AgreedName, brand.StartsOn, NextOf(brand),
             brand.HasStarted ? SoFarOf(brand, sales) : null,
             [.. months.Select(PastOf)],
             [.. bills.Select(b => BrandBillEndpoints.RowOf(b, brand.Today))],
-            brand.StopsOn?.AddDays(-1), brand.ResumesOn));
+            brand.StopsOn?.AddDays(-1), brand.ResumesOn, (await BrandPauses.OpenAsync(conn, tx, orgId, cancellationToken))?.At));
     }
 
     internal static BrandPlanNextPrice? NextOf(FeeBrand brand) =>
@@ -229,6 +238,7 @@ public sealed record AgreeToPlanRequest
 /// <param name="Bills">Our bills, newest first. A month that came to nothing has none.</param>
 /// <param name="LastDay">The last day that counts, when our team stopped charging the brand.</param>
 /// <param name="ResumesOn">The first day that counts again after that.</param>
+/// <param name="PausedAt">When our team paused its online orders because of a bill. Null while it takes them.</param>
 public sealed record BrandPlanResponse(
     FeePrice Price,
     DateTimeOffset? AgreedAt,
@@ -239,7 +249,11 @@ public sealed record BrandPlanResponse(
     IReadOnlyList<BrandPlanMonth> Months,
     IReadOnlyList<BrandBillRow> Bills,
     DateOnly? LastDay,
-    DateOnly? ResumesOn);
+    DateOnly? ResumesOn,
+    DateTimeOffset? PausedAt);
+
+/// <param name="PausedAt">Null while customers can place online orders.</param>
+public sealed record BrandOnlineOrdersResponse(DateTimeOffset? PausedAt);
 
 public sealed record BrandPlanNextPrice(DateOnly StartsOn, decimal RatePercent, decimal MinimumAmount, decimal MaximumAmount);
 

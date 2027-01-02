@@ -5,8 +5,8 @@ using Npgsql;
 namespace MicroFarmManager.Api.Integrations;
 
 /// <summary>
-/// Works out what each brand pays once a month is over, makes its bill and emails its owner. The pages that show a bill make it
-/// first too, so they're right even when this server was asleep on the 1st.
+/// Works out what each brand pays once a month is over, makes its bill, reminds its owner while it isn't paid, and sends the
+/// emails. The pages that show a bill do the first three too, so they're right even when this server was asleep.
 /// </summary>
 public sealed class PlatformFeeWorker(
     ILogger<PlatformFeeWorker> logger,
@@ -31,15 +31,22 @@ public sealed class PlatformFeeWorker(
                     allRight = false;
                     logger.LogError(exception, "Working out a month for {Organization} failed.", id);
                 }, stoppingToken).ConfigureAwait(false);
+                await using (var connection = await dataSource.OpenConnectionAsync(stoppingToken).ConfigureAwait(false))
+                {
+                    await BillNotices.MakeDueAsync(connection, null, null, stoppingToken).ConfigureAwait(false);
+                }
+
                 await using (var scope = scopes.CreateAsyncScope())
                 {
-                    await PlatformBills.EmailDueAsync(
-                        dataSource, scope.ServiceProvider.GetRequiredService<IEmailSender>(), SupabaseInviteEmailSender.WebUrl(configuration),
-                        (id, exception) =>
-                        {
-                            allRight = false;
-                            logger.LogError(exception, "Emailing a brand about bill {Bill} failed.", id);
-                        }, stoppingToken).ConfigureAwait(false);
+                    var (email, webUrl) = (scope.ServiceProvider.GetRequiredService<IEmailSender>(), SupabaseInviteEmailSender.WebUrl(configuration));
+                    void Failed(Guid id, Exception exception)
+                    {
+                        allRight = false;
+                        logger.LogError(exception, "Emailing a brand about bill or notice {Id} failed.", id);
+                    }
+
+                    await PlatformBills.EmailDueAsync(dataSource, email, webUrl, Failed, stoppingToken).ConfigureAwait(false);
+                    await BillNotices.EmailDueAsync(dataSource, email, webUrl, null, Failed, stoppingToken).ConfigureAwait(false);
                 }
 
                 if (allRight)
