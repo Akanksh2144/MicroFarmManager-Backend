@@ -259,6 +259,7 @@ public static partial class OrderEndpoints
                 PayBy = extras.PayBy,
                 NeverPaid = extras.NeverPaid,
                 DriverName = extras.DriverName,
+                Delivery = extras.Delivery,
                 Pos = extras.Pos,
                 OtherState = isBrand ? extras.OtherState : null,
                 History = extras.History,
@@ -422,8 +423,21 @@ public static partial class OrderEndpoints
                     return error;
                 }
 
-                var gstType = request.DeliveryFee > 0m ? await GstTypes.OfAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false) : null;
-                var priced = OrderPlacement.Total(items!, request.DeliveryFee ?? 0m, gstType: gstType);
+                DeliveryPromise? promise = null;
+                if (request.Delivery is { } pick)
+                {
+                    var (refused, picked) = await DeliveryChoices.PickAsync(connection, transaction, orgId, postal, pick, cancellationToken).ConfigureAwait(false);
+                    if (refused is not null)
+                    {
+                        return refused;
+                    }
+
+                    promise = picked;
+                }
+
+                var deliveryFee = request.DeliveryFee ?? promise?.Price(items!.Sum(i => i.Amounts.Shown)) ?? 0m;
+                var gstType = deliveryFee > 0m ? await GstTypes.OfAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false) : null;
+                var priced = OrderPlacement.Total(items!, deliveryFee, gstType: gstType);
                 if (request.ExpectedTotal is { } expected && expected != priced.Total)
                 {
                     return TotalChanged(priced.Total);
@@ -446,7 +460,8 @@ public static partial class OrderEndpoints
                     PaymentStatus = isFree ? OrderPaymentStatus.Paid : OrderPaymentStatus.Pending,
                     PaymentMethod = request.PaymentMethod,
                     OrderDate = today,
-                    DeliveryDate = targetDeliveryDate,
+                    DeliveryDate = promise?.Day ?? targetDeliveryDate,
+                    Promise = promise,
                     RouteCode = request.DeliveryRouteCode ?? customer.DeliveryRouteCode,
                     Currency = currency,
                     Address = new OrderAddress(
@@ -1434,7 +1449,13 @@ public sealed record CreateOrderRequest
     public string? CustomerNotes { get; init; }
     public string? InternalNotes { get; init; }
 
-    /// <summary>What the customer pays for delivery, untaxed. Null or 0 for none.</summary>
+    /// <summary>
+    /// The delivery that was picked, from <c>/delivery-areas/choices</c>. It sets the day, so <see cref="TargetDeliveryDate"/>
+    /// isn't used. Refused when it's full or closed by now. Null for an order with only a date.
+    /// </summary>
+    public DeliveryPick? Delivery { get; init; }
+
+    /// <summary>What the customer pays for delivery, untaxed. Null is what the picked delivery costs, or none without one.</summary>
     public decimal? DeliveryFee { get; init; }
 
     /// <summary>Taken off every line that doesn't name its own. Null gives the customer's usual discount.</summary>
@@ -1729,6 +1750,9 @@ public sealed record OrderDetailResponse(
 
     /// <summary>How the customer chose to pay: online, cod, link, by_hand or later. Null when nobody said.</summary>
     public string? PaymentMethod { get; init; }
+
+    /// <summary>What was promised for delivery. Null when the order has only a date.</summary>
+    public OrderDelivery? Delivery { get; init; }
 
     public string? CourierName { get; init; }
 

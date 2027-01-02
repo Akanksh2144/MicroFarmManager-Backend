@@ -35,11 +35,11 @@ public static class DeliveryZoneEndpoints
     {
         var group = app.MapGroup("/api/v1/delivery-zones").RequireAuthorization().RequireActiveMember();
         group.MapGet("/", ListAsync).WithName("ListDeliveryZones").RequirePermission("customers:view", "customers:manage", "orders:view");
-        group.MapGet("/cities", ListCitiesAsync).WithName("ListServiceCities").RequirePermission("customers:view", "customers:manage", "orders:view");
+        group.MapGet("/cities", ListCitiesAsync).WithName("ListServiceCities").RequirePermission("customers:view", "customers:manage", "orders:view", "deliveries:manage");
         group.MapGet("/match", MatchAsync).WithName("MatchDeliveryZone").RequirePermission("customers:view", "customers:manage", "orders:view");
-        group.MapPost("/", CreateAsync).WithName("CreateDeliveryZone").RequirePermission("customers:manage");
-        group.MapPatch("/{id:guid}", UpdateAsync).WithName("UpdateDeliveryZone").RequirePermission("customers:manage");
-        group.MapDelete("/{id:guid}", DeleteAsync).WithName("DeleteDeliveryZone").RequirePermission("customers:manage");
+        group.MapPost("/", CreateAsync).WithName("CreateDeliveryZone").RequirePermission("deliveries:manage");
+        group.MapPatch("/{id:guid}", UpdateAsync).WithName("UpdateDeliveryZone").RequirePermission("deliveries:manage");
+        group.MapDelete("/{id:guid}", DeleteAsync).WithName("DeleteDeliveryZone").RequirePermission("deliveries:manage");
         return app;
     }
 
@@ -119,14 +119,28 @@ public static class DeliveryZoneEndpoints
 
     private static async Task<IResult> SaveAsync(Guid? id, ZoneRequest request, Guid orgId, NpgsqlDataSource dataSource, CancellationToken cancellationToken)
     {
-        var (error, values) = Validate(request);
+        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+        var (error, zoneId) = await WriteAsync(conn, tx, id, request, orgId, cancellationToken);
         if (error is not null)
         {
             return error;
         }
 
-        await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
-        await using var tx = await conn.BeginTransactionAsync(cancellationToken);
+        var zone = (await LoadAsync(conn, tx, orgId, zoneId, cancellationToken)).Single();
+        await tx.CommitAsync(cancellationToken);
+        return id is null ? Results.Created($"/api/v1/delivery-zones/{zoneId}", zone) : Results.Ok(zone);
+    }
+
+    /// <summary>Adds an area, or changes what <paramref name="request"/> names. The caller commits.</summary>
+    internal static async Task<(IResult? Error, Guid ZoneId)> WriteAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid? id, ZoneRequest request, Guid orgId, CancellationToken cancellationToken)
+    {
+        var (error, values) = Validate(request);
+        if (error is not null)
+        {
+            return (error, default);
+        }
 
         if (request.FacilityId is { } facilityId)
         {
@@ -135,7 +149,7 @@ public static class DeliveryZoneEndpoints
             facility.Parameters.AddWithValue("org_id", orgId);
             if (await facility.ExecuteScalarAsync(cancellationToken) is null)
             {
-                return EndpointHelpers.Invalid("facilityId", "Pick one of your active facilities.");
+                return (EndpointHelpers.Invalid("facilityId", "Pick one of your active facilities."), default);
             }
         }
 
@@ -162,7 +176,7 @@ public static class DeliveryZoneEndpoints
 
             if (clashes.Count > 0)
             {
-                return EndpointHelpers.Invalid("postalCodes", $"A pincode can be in one area only: {string.Join("; ", clashes)}.");
+                return (EndpointHelpers.Invalid("postalCodes", $"A pincode can be in one area only: {string.Join("; ", clashes)}."), default);
             }
         }
 
@@ -182,7 +196,7 @@ public static class DeliveryZoneEndpoints
 
             if (slugs.FirstOrDefault(slug => !found.ContainsKey(slug)) is { } unknown)
             {
-                return EndpointHelpers.Invalid("cities", $"{unknown} is not a city we deliver to yet.");
+                return (EndpointHelpers.Invalid("cities", $"{unknown} is not a city we deliver to yet."), default);
             }
 
             cityIds = found.Values.ToArray();
@@ -208,7 +222,7 @@ public static class DeliveryZoneEndpoints
 
             if (cityClashes.Count > 0)
             {
-                return EndpointHelpers.Invalid("cities", $"A city can be in one area only: {string.Join("; ", cityClashes)}.");
+                return (EndpointHelpers.Invalid("cities", $"A city can be in one area only: {string.Join("; ", cityClashes)}."), default);
             }
         }
 
@@ -253,7 +267,7 @@ public static class DeliveryZoneEndpoints
                 update.Parameters.AddWithValue("clear_free", request.ClearFreeDeliveryAbove == true);
                 if (await update.ExecuteScalarAsync(cancellationToken) is not Guid found)
                 {
-                    return EndpointHelpers.NotFound("No delivery area with that id.");
+                    return (EndpointHelpers.NotFound("No delivery area with that id."), default);
                 }
 
                 zoneId = found;
@@ -325,21 +339,19 @@ public static class DeliveryZoneEndpoints
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
-            return exception.ConstraintName switch
+            return (exception.ConstraintName switch
             {
                 "uq_zone_postal_codes_org" => EndpointHelpers.Invalid("postalCodes", "One of these pincodes is already in another area."),
                 "uq_zone_cities_org" => EndpointHelpers.Invalid("cities", "One of these cities is already in another area."),
                 _ => EndpointHelpers.Invalid("name", "You already have an area with that name."),
-            };
+            }, default);
         }
         catch (PostgresException exception)
         {
-            return EndpointHelpers.DatabaseProblem(exception);
+            return (EndpointHelpers.DatabaseProblem(exception), default);
         }
 
-        var zone = (await LoadAsync(conn, tx, orgId, zoneId, cancellationToken)).Single();
-        await tx.CommitAsync(cancellationToken);
-        return id is null ? Results.Created($"/api/v1/delivery-zones/{zoneId}", zone) : Results.Ok(zone);
+        return (null, zoneId);
     }
 
     private static async Task<IResult> DeleteAsync(

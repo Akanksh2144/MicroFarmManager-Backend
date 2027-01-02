@@ -46,6 +46,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
         foreach (var farm in new[] { mine, other })
         {
             await farm.Client.SendExpectingAsync(HttpMethod.Put, "/api/v1/organization/modules/pos", new { enabled = true }, HttpStatusCode.OK);
+            await farm.Client.SendExpectingAsync(HttpMethod.Put, "/api/v1/organization/modules/riders", new { enabled = true }, HttpStatusCode.OK);
         }
 
         var seeded = await SeedAsync(mine);
@@ -441,6 +442,7 @@ public sealed class CrossFarmRouteTests(ApiFactory factory)
             ["standing-orders"] = standing.Id(),
             ["deliveries"] = orderId,
             ["delivery-zones"] = deliveryZone.Id(),
+            ["delivery-areas"] = deliveryZone.Id(),
             ["locations"] = locationId,
             ["customer-groups"] = group.Id(),
             ["members"] = farm.MembershipId,

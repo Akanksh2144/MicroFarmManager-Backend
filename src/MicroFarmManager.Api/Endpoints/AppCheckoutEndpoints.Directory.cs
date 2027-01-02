@@ -236,7 +236,8 @@ public static partial class AppCheckoutEndpoints
         {
             var profile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
                 conn, farm.Id, HouseholdDeliveryPricing.ChannelOneTime, cancellationToken);
-            var feeFrom = profile is { Rates.Count: > 0 }
+            var from = await DeliveryChoices.FromAsync(conn, farm.Id, cancellationToken);
+            var feeFrom = from is null && profile is { Rates.Count: > 0 }
                 && profile.Rates.All(r => r.PricingMode != "flat")
                 && profile.Rates.Any(r => r.PricingMode == "distance_bands" && r.Bands.Count > 0);
             farms.Add(new DirectoryFarm(
@@ -246,10 +247,10 @@ public static partial class AppCheckoutEndpoints
                 farm.HeroUrl,
                 farm.City,
                 farm.Currency,
-                HouseholdDeliveryPricing.DisplayCharge(profile),
+                from?.Charge ?? HouseholdDeliveryPricing.DisplayCharge(profile),
                 feeFrom,
-                profile?.FreeDeliveryLimit,
-                profile?.MinimumOrderAmount,
+                from is null ? profile?.FreeDeliveryLimit : from.FreeAbove,
+                from is null ? profile?.MinimumOrderAmount : from.MinimumOrder,
                 farm.Zone.DeliveryDays,
                 next?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 farm.Zone.CutoffText,

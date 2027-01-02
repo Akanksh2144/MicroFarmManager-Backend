@@ -106,6 +106,9 @@ public static class MemberAccess
         new(DispatchArea, "Assign deliveries", "Give delivery stops to drivers",
             [],
             ["deliveries:view", "deliveries:assign"]),
+        new(DeliverySetupArea, "Set up deliveries", "Change delivery areas, times and charges",
+            [],
+            ["deliveries:view", "deliveries:manage"]),
         new(RefundsArea, "Refund orders", "Give customers their money back",
             [],
             ["orders:view", "orders:refund"]),
@@ -131,6 +134,9 @@ public static class MemberAccess
 
     /// <summary>The area shown as the "Can assign deliveries" toggle: off or edit only.</summary>
     public const string DispatchArea = "dispatch";
+
+    /// <summary>The area shown as the "Can set up deliveries" toggle: off or edit only.</summary>
+    public const string DeliverySetupArea = "delivery_setup";
 
     /// <summary>The area shown as the "Can refund orders" toggle: off or edit only.</summary>
     public const string RefundsArea = "refunds";

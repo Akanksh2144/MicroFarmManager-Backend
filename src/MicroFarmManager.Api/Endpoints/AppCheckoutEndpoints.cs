@@ -589,18 +589,20 @@ public static partial class AppCheckoutEndpoints
             return Conflict("Pick today or a later delivery day.");
         }
 
-        if (await AppDeliveryCoverage.RequireAsync(
-                conn, farm.Id, farm.Name, quoteAddress.Pincode, request.DeliveryDate, null, cancellationToken) is { } undeliverable)
+        var (undeliverable, promise) = await DeliveryForAsync(conn, farm, quoteAddress.Pincode, request.DeliveryDate, cancellationToken);
+        if (undeliverable is not null)
         {
             return undeliverable;
         }
+
+        farm = farm.With(promise);
 
         // Left out while they are still choosing. An unknown one is the same as none: nothing is placed here.
         var method = NormalizeMethod(request.Method);
         var priced = await PriceBasketAsync(
             conn, farm, request.Lines!, quoteAddress,
             new CouponRequest(request.CouponCode, scope, userId, farm.Today, method, ReplacesUnpaid: true, request.GiftProductId, request.NoGift),
-            cancellationToken);
+            promise, cancellationToken);
         if (priced.Error is not null)
         {
             return priced.Error;
@@ -680,16 +682,18 @@ public static partial class AppCheckoutEndpoints
             return Conflict("Pick today or a later delivery day.");
         }
 
-        if (await AppDeliveryCoverage.RequireAsync(
-                conn, farm.Id, farm.Name, address.Pincode, request.DeliveryDate, null, cancellationToken) is { } undeliverable)
+        var (undeliverable, promise) = await DeliveryForAsync(conn, farm, address.Pincode, request.DeliveryDate, cancellationToken);
+        if (undeliverable is not null)
         {
             return undeliverable;
         }
 
+        farm = farm.With(promise);
+
         var priced = await PriceBasketAsync(
             conn, farm, request.Lines!, address,
             new CouponRequest(request.CouponCode, scope, userId, farm.Today, method, ReplacesUnpaid: true, request.GiftProductId, request.NoGift),
-            cancellationToken);
+            promise, cancellationToken);
         if (priced.Error is not null)
         {
             return priced.Error;
@@ -724,7 +728,8 @@ public static partial class AppCheckoutEndpoints
             null,
             "basket",
             StorefrontCouponPricing.NormalizeCode(request.CouponCode),
-            request.GiftProductId);
+            request.GiftProductId,
+            promise);
         return await PlaceAsync(
             conn, userId, person, farm, address, intent, priced.Basket, request.ClientRequestId!.Value,
             http, configuration, dataSource, secrets, razorpay, stripe, shopStock, realtime, cancellationToken, request.ExpectedTotal);
@@ -1785,6 +1790,7 @@ public static partial class AppCheckoutEndpoints
             PaymentMethod = paysOnline ? "online" : "cod",
             OrderDate = farm.Today,
             DeliveryDate = intent.DeliveryDate,
+            Promise = intent.Promise,
             Currency = farm.Currency,
             Address = new OrderAddress(
                 Clip(person.Name, 150),
@@ -2164,12 +2170,32 @@ public static partial class AppCheckoutEndpoints
         };
     }
 
+    /// <summary>
+    /// Why a day can't be had at a pincode, or what it promises there. Neither when the brand hasn't set delivery
+    /// choices for the area, so the old charges apply.
+    /// </summary>
+    private static async Task<(IResult? Error, DeliveryPromise? Promise)> DeliveryForAsync(
+        NpgsqlConnection conn, FarmContext farm, string pincode, DateOnly day, CancellationToken cancellationToken)
+    {
+        var setup = await DeliveryChoices.LoadAsync(conn, null, farm.Id, pincode, cancellationToken);
+        var (problem, promise) = setup.Area is null ? (null, null) : DeliveryChoices.ForDay(setup, DateTimeOffset.UtcNow, day);
+        if (problem is not null)
+        {
+            return (AppDeliveryCoverage.DayNotAvailable(problem), null);
+        }
+
+        return promise is not null
+            ? (null, promise)
+            : (await AppDeliveryCoverage.RequireAsync(conn, farm.Id, farm.Name, pincode, day, null, cancellationToken), null);
+    }
+
     private static async Task<(IResult? Error, PricedOrder? Basket, HouseholdDeliveryPricing.Resolution? Resolution)> PriceBasketAsync(
         NpgsqlConnection conn,
         FarmContext farm,
         List<AppLineRequest> lines,
         SavedAddress address,
         CouponRequest coupon,
+        DeliveryPromise? promise,
         CancellationToken cancellationToken)
     {
         var products = await OrderPlacement.ProductsAsync(
@@ -2192,16 +2218,17 @@ public static partial class AppCheckoutEndpoints
             items.Add(OrderPlacement.Item(product.Id, priced, line.Quantity, discountPercent: 0m));
         }
 
-        var profile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
-            conn, farm.Id, HouseholdDeliveryPricing.ChannelOneTime, cancellationToken);
         // Free delivery and minimum order compare the prices shoppers see, before the coupon.
         var preCouponSubtotal = items.Sum(i => i.Amounts.Shown);
-        var resolution = HouseholdDeliveryPricing.Resolve(
-            profile,
-            farm.Origin,
-            address.Latitude is { } la ? (double)la : null,
-            address.Longitude is { } lo ? (double)lo : null,
-            preCouponSubtotal);
+        var resolution = promise is not null
+            ? new HouseholdDeliveryPricing.Resolution(promise.Charge, promise.Price(preCouponSubtotal), null, null)
+            : HouseholdDeliveryPricing.Resolve(
+                await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
+                    conn, farm.Id, HouseholdDeliveryPricing.ChannelOneTime, cancellationToken),
+                farm.Origin,
+                address.Latitude is { } la ? (double)la : null,
+                address.Longitude is { } lo ? (double)lo : null,
+                preCouponSubtotal);
 
         var (error, order) = await OrderPlacement.TotalWithCouponAsync(
             conn, farm.Id, items, resolution.AppliedFee, farm.GstType, coupon, cancellationToken);
@@ -2937,6 +2964,7 @@ public static partial class AppCheckoutEndpoints
             ? new HouseholdDeliveryPricing.Origin(la, lo)
             : null;
 
+        var from = await DeliveryChoices.FromAsync(conn, organizationId, cancellationToken);
         return new FarmContext(
             organizationId,
             name,
@@ -2944,9 +2972,9 @@ public static partial class AppCheckoutEndpoints
             branded,
             today,
             facilityId,
-            HouseholdDeliveryPricing.DisplayCharge(profile),
-            profile?.FreeDeliveryLimit,
-            profile?.MinimumOrderAmount,
+            from?.Charge ?? HouseholdDeliveryPricing.DisplayCharge(profile),
+            from is null ? profile?.FreeDeliveryLimit : from.FreeAbove,
+            from is null ? profile?.MinimumOrderAmount : from.MinimumOrder,
             online,
             cod,
             origin,
@@ -3288,6 +3316,11 @@ public static partial class AppCheckoutEndpoints
         decimal UsualTaxRate,
         bool IsPaused)
     {
+        /// <summary>With the charges of the delivery that was picked, when the area has its own.</summary>
+        public FarmContext With(DeliveryPromise? promise) => promise is null
+            ? this
+            : this with { DeliveryCharge = promise.Charge, FreeDeliveryLimit = promise.FreeAbove, MinimumOrderAmount = promise.MinimumOrder };
+
         /// <summary>A prepaid card isn't one product, so a brand that charges GST has its usual rate in the card's price.</summary>
         public OrderLineAmounts Card(decimal price) => GstType == GstTypes.Registered && UsualTaxRate > 0m
             ? OrderAmounts.Line(1, price, UsualTaxRate, 0m, priceIncludesTax: true)
@@ -3321,7 +3354,8 @@ public static partial class AppCheckoutEndpoints
         IReadOnlyList<PurchaseDraft>? Purchases,
         string Kind,
         string? CouponCode,
-        Guid? GiftProductId = null);
+        Guid? GiftProductId = null,
+        DeliveryPromise? Promise = null);
 
     private sealed record PlacedOrder(
         Guid Id,

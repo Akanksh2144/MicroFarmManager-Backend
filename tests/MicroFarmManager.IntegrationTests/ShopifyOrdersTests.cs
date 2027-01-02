@@ -689,10 +689,14 @@ public sealed class ShopifyOrdersTests(ApiFactory factory)
         var store = await StoreAsync("same-busy");
         factory.Shopify.SetPaging(store.Domain, pageSize: 1, TimeSpan.Zero);
         var orders = Enumerable.Range(0, 14).Select(_ => store.Shopify.Place(paid: true, (Honey, 1))!).ToList();
-        await RoundAsync(store);
+
+        // Only the orders' own look. The stock job reads on from there, but not when they were placed in the second it read last.
+        await IntegrationDatabase.ExecuteAsync(
+            "update public.integration_connections set orders_look_at = now() where organization_id = @id", ("id", store.Brand.OrganizationId));
+        await ShopifyOrderWorker.RunDueAsync(factory.Services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, default);
         var status = await store.Client.GetExpectingOkAsync(Url);
         Assert.Equal(JsonValueKind.Null, status.GetProperty("lastError").ValueKind);
-        Assert.InRange(await CountAsync(store), 10, 13);
+        Assert.Equal(10, await CountAsync(store));
         await RoundAsync(store);
         Assert.Equal(14, await CountAsync(store));
 

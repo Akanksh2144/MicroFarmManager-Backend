@@ -22,7 +22,8 @@ public static partial class OrderEndpoints
         OrderItemsChange ItemsChange,
         OrderRefundAccess Refund,
         OrderPosSale? Pos,
-        OrderOtherState? OtherState);
+        OrderOtherState? OtherState,
+        OrderDelivery? Delivery);
 
     private static async Task<OrderExtras> LoadExtrasAsync(
         NpgsqlDataSource dataSource, Guid orgId, Guid orderId, CancellationToken cancellationToken)
@@ -40,6 +41,7 @@ public static partial class OrderEndpoints
                    so.pos_counter_id is null and so.status not in ('delivered', 'cancelled') and upper(so.delivery_country) = 'IN',
                    buyer.account_number is not distinct from '{PosCustomers.WalkInAccount}',
                    offline.sold_at, offline.saved_at, offline.notes::text,
+                   so.delivery_choice, so.carried_by, area.name, so.promised_from, so.promised_until,
                    {OrderCouponSql}
             from public.sales_orders so
             join public.organizations org on org.id = so.organization_id
@@ -55,6 +57,7 @@ public static partial class OrderEndpoints
             left join public.pos_counters counter on counter.id = so.pos_counter_id and counter.organization_id = so.organization_id
             left join public.pos_staff seller on seller.id = so.pos_staff_id and seller.organization_id = so.organization_id
             left join public.pos_offline_sales offline on offline.sales_order_id = so.id and offline.organization_id = so.organization_id
+            left join public.delivery_zones area on area.id = so.delivery_zone_id and area.organization_id = so.organization_id
             left join public.customers buyer on buyer.id = so.customer_id and buyer.organization_id = so.organization_id
             left join public.invoices bill
                 on bill.sales_order_id = so.id and bill.organization_id = so.organization_id and bill.public_code is not null
@@ -95,7 +98,7 @@ public static partial class OrderEndpoints
             new Dictionary<Guid, string>(),
             [],
             [],
-            new OrderItemsChange(false, Text(reader, 6), reader.GetString(7), ReadCoupon(reader, 25)?.ToResponse()),
+            new OrderItemsChange(false, Text(reader, 6), reader.GetString(7), ReadCoupon(reader, 30)?.ToResponse()),
             new OrderRefundAccess(false, Text(reader, 8)),
             Text(reader, 9) is { } counter
                 ? new OrderPosSale(
@@ -110,6 +113,12 @@ public static partial class OrderEndpoints
                 ? OrderOtherState.For(
                     Text(reader, 14), Gstin.HomeState(Text(reader, 14), Text(reader, 15), Text(reader, 16), Text(reader, 17)),
                     IndianStates.Of(Text(reader, 18), Text(reader, 19)))
+                : null,
+            Text(reader, 25) is { } choice
+                ? new OrderDelivery(
+                    choice, reader.GetString(26), Text(reader, 27),
+                    reader.IsDBNull(28) ? null : reader.GetFieldValue<DateTimeOffset>(28),
+                    reader.IsDBNull(29) ? null : reader.GetFieldValue<DateTimeOffset>(29))
                 : null);
 
         var photos = new Dictionary<Guid, string>();
@@ -186,6 +195,13 @@ public static partial class OrderEndpoints
 /// <param name="BackStatus">Where <c>/back</c> would put the order; null when it can't go back.</param>
 /// <param name="CanEdit">May change the address, the date, the notes and the courier.</param>
 public sealed record OrderActions(string? NextStatus, string? BackStatus, bool CanCancel, bool CanEdit);
+
+/// <summary>What was promised for delivery when the order was placed. Changing the settings later doesn't change it.</summary>
+/// <param name="Choice">express, today, tomorrow, pick_day or standard.</param>
+/// <param name="CarriedBy">own or courier.</param>
+/// <param name="Area">Null when the area was removed since.</param>
+/// <param name="From">When the promised time starts. Null when only the day was promised.</param>
+public sealed record OrderDelivery(string Choice, string CarriedBy, string? Area, DateTimeOffset? From, DateTimeOffset? Until);
 
 /// <summary>What only a sale at a counter has.</summary>
 /// <param name="RoundedOff">Paise left off the bill. The total is already without them.</param>
