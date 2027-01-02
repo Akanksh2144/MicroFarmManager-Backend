@@ -95,6 +95,9 @@ internal sealed record NewOrder
 
     public string? RouteCode { get; init; }
 
+    /// <summary>What was chosen for delivery. Null when the order has only a date.</summary>
+    public DeliveryPromise? Promise { get; init; }
+
     public required string Currency { get; init; }
 
     public required OrderAddress Address { get; init; }
@@ -410,7 +413,8 @@ internal static class OrderPlacement
                         delivery_address_line1, delivery_address_line2, delivery_city, delivery_state_province, delivery_postal_code,
                         delivery_country, delivery_instructions, delivery_latitude, delivery_longitude, delivery_geocoded_address,
                         assigned_driver_user_id, customer_notes, internal_notes, updated_by_user_id, consumer_user_id, app_scope, client_request_id, pay_by,
-                        billing_name, billing_tax_identifier)
+                        billing_name, billing_tax_identifier,
+                        delivery_choice, carried_by, delivery_zone_id, delivery_slot_id, promised_from, promised_until)
                     values (
                         @id, @org_id, @facility_id, @customer_id, @location_id, coalesce(@number, public.next_order_number(@org_id, @prefix)),
                         @status, @payment_status, @method, @channel,
@@ -420,7 +424,8 @@ internal static class OrderPlacement
                         @line1, @line2, @city, @state, @postal,
                         @country, @instructions, @lat, @lng, @geocoded,
                         @driver_id, @customer_notes, @internal_notes, @user_id, @shopper_id, @scope, @request_id, now() + @pay_within,
-                        @business, @gst_number)
+                        @business, @gst_number,
+                        @choice, @carried_by, @zone_id, @slot_id, @promised_from, @promised_until)
                     """);
                 var (header, address) = (order.Priced.Header, order.Address);
                 insert.Parameters.AddWithValue("id", order.Id);
@@ -466,6 +471,12 @@ internal static class OrderPlacement
                 insert.Parameters.AddTyped("pay_within", NpgsqlDbType.Interval, order.PayWithin);
                 insert.Parameters.AddTyped("business", NpgsqlDbType.Varchar, order.Business?.Name);
                 insert.Parameters.AddTyped("gst_number", NpgsqlDbType.Varchar, order.Business?.GstNumber);
+                insert.Parameters.AddTyped("choice", NpgsqlDbType.Text, order.Promise?.Choice);
+                insert.Parameters.AddTyped("carried_by", NpgsqlDbType.Text, order.Promise?.CarriedBy);
+                insert.Parameters.AddTyped("zone_id", NpgsqlDbType.Uuid, order.Promise?.AreaId);
+                insert.Parameters.AddTyped("slot_id", NpgsqlDbType.Uuid, order.Promise?.SlotId);
+                insert.Parameters.AddTyped("promised_from", NpgsqlDbType.TimestampTz, order.Promise?.From);
+                insert.Parameters.AddTyped("promised_until", NpgsqlDbType.TimestampTz, order.Promise?.Until);
                 await insert.ExecuteNonQueryAsync(cancellationToken);
                 return;
             }

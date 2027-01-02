@@ -377,6 +377,7 @@ app.MapQuickBooksEndpoints();
 app.MapZohoBooksEndpoints();
 app.MapMicroFarmMcp();
 app.MapDeliveryZoneEndpoints();
+app.MapDeliveryAreaEndpoints();
 app.MapCustomerLocationEndpoints();
 app.MapPosSetupEndpoints();
 app.MapGstSettingsEndpoints();
