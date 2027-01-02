@@ -455,6 +455,9 @@ public sealed class SalesOrderLineRecord
 
     public decimal DiscountPercent { get; set; }
 
+    /// <summary>A free gift a coupon put on the order, so all of it is taken off.</summary>
+    public bool IsGift { get; private set; }
+
     public decimal? LineSubtotal { get; set; }
 
     public decimal? LineTax { get; set; }

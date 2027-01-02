@@ -5,12 +5,14 @@ namespace MicroFarmManager.Api.Orders;
 /// <summary>What a coupon takes off a basket: a percent, an amount, or something that depends on how many are in it.</summary>
 /// <param name="Percent">Null for an amount, and for anything in <paramref name="Counted"/>, which has its own numbers.</param>
 /// <param name="Reach">The items it takes money off. On a buy X, get Y, the ones that count as bought.</param>
-/// <param name="Counted">A buy X, get Y or a set at one price. Null for a percent or an amount.</param>
+/// <param name="Counted">A buy X, get Y, a set at one price or a free gift. Null for a percent or an amount.</param>
 internal sealed record CouponRule(int? Percent, decimal? Amount, decimal? MaxDiscount, CouponReach Reach, CountedOffer? Counted)
 {
     public BuyGet? BuyGet => Counted as BuyGet;
 
     public PriceSet? Set => Counted as PriceSet;
+
+    public FreeGift? Gift => Counted as FreeGift;
 
     /// <summary>Whether <paramref name="item"/> is one it's about.</summary>
     public bool WorksOn(OrderItem item) => Counted?.IsAbout(item, Reach) ?? Reach.Covers(item);
@@ -36,7 +38,7 @@ internal sealed record CouponRule(int? Percent, decimal? Amount, decimal? MaxDis
     }
 }
 
-/// <summary>An offer that depends on how many of something are in the basket.</summary>
+/// <summary>An offer that depends on which items are in the basket, and not only on what they cost.</summary>
 internal abstract record CountedOffer
 {
     /// <summary>What shoppers and the brand read.</summary>
@@ -204,10 +206,30 @@ internal sealed record BuyGet(int Buy, int Get, int Percent, IReadOnlyCollection
     private bool IsGiven(OrderItem item) => given is not null && item.ProductId is { } id && given.Contains(id);
 }
 
+/// <summary>
+/// A free gift once the whole basket comes to an amount: spend ₹999, get a ghee. Unlike the others it puts the item in
+/// itself, as one more line with <see cref="OrderItem.IsGift"/>. See <see cref="StorefrontCouponPricing.GiftPick"/>.
+/// </summary>
+/// <param name="ProductIds">The sizes to choose from, in the brand's order.</param>
+internal sealed record FreeGift(IReadOnlyList<Guid> ProductIds) : CountedOffer
+{
+    public override string Title(Func<decimal, string> money) => "Free gift";
+
+    public override bool IsAbout(OrderItem item, CouponReach reach) => IsSold(item);
+
+    public override IReadOnlyList<decimal> Off(IReadOnlyList<OrderItem> items, CouponReach reach) => Off(items);
+
+    /// <summary>All of the gift, and nothing of what they buy.</summary>
+    public static IReadOnlyList<decimal> Off(IReadOnlyList<OrderItem> items) => [.. items.Select(i => i.IsGift ? i.Amounts.Gross : 0m)];
+
+    /// <summary>It's about what they spend, and never about how many they buy.</summary>
+    public override (int BuyMore, int GetMore)? Missing(IReadOnlyList<OrderItem> items, CouponReach reach) => null;
+}
+
 /// <summary>A buy X, get Y as the apps and the panel read it.</summary>
 /// <param name="Percent">What comes off the ones they get. 100 is free.</param>
 /// <param name="GetFrom">same: the cheapest of what they buy. other: one of <paramref name="GetProductIds"/>.</param>
-/// <param name="GetProductIds">Every size they can get. Empty for same.</param>
+/// <param name="GetProductIds">The sizes they can get. Empty for same.</param>
 /// <param name="MaxPerOrder">How many times one order can get it. Null means no end.</param>
 public sealed record BuyGetRule(
     int BuyQuantity, int GetQuantity, int Percent, string GetFrom, IReadOnlyCollection<Guid> GetProductIds, int? MaxPerOrder)
@@ -230,4 +252,11 @@ public sealed record PriceSetRule(int Quantity, decimal Price, string Takes, int
     internal static PriceSetRule? Of(PriceSet? set) => set is null
         ? null
         : new(set.Count, set.Price, set.TakesCostliest ? Costliest : Cheapest, set.MaxSets);
+}
+
+/// <summary>A free gift as the apps read it. What to spend is the coupon's smallest order.</summary>
+/// <param name="ProductIds">The sizes they can choose from. The first one in stock goes in by itself.</param>
+public sealed record FreeGiftRule(IReadOnlyList<Guid> ProductIds)
+{
+    internal static FreeGiftRule? Of(FreeGift? gift) => gift is null ? null : new(gift.ProductIds);
 }
