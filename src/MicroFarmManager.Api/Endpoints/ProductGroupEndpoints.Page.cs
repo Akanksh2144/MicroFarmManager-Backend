@@ -18,19 +18,16 @@ public static partial class ProductGroupEndpoints
     /// <summary>The products before and after this one, in the order and with the filters of the list the person came from.</summary>
     private static async Task<IResult> NeighboursAsync(
         Guid id,
+        [AsParameters] ListQuery query,
+        HttpContext http,
         [FromServices] NpgsqlDataSource dataSource,
         [FromServices] ITenantContext tenant,
-        string? search,
-        string? status,
-        string? soldIn,
-        Guid? categoryId,
-        bool? needsPhoto,
-        bool? soldOut,
-        bool? needsTaxRate,
-        string? sort,
+        [FromServices] IPermissionChecker permissions,
         CancellationToken cancellationToken)
     {
-        if (ListFilter.Read(tenant.FarmId.Value, search, status, soldIn, categoryId, needsPhoto, soldOut, needsTaxRate, sort, out var filter) is { } problem)
+        var seesSales = await permissions.HasAnyPermissionAsync(SalesPermissions, cancellationToken);
+        var (filter, problem) = await ListFilter.ReadAsync(tenant.FarmId.Value, query, seesSales, http, cancellationToken);
+        if (problem is not null)
         {
             return problem;
         }
@@ -38,8 +35,8 @@ public static partial class ProductGroupEndpoints
         // The product itself keeps its place even when it no longer fits the filter, so Next still goes on from there.
         await using var command = dataSource.CreateCommand($"""
             with listed as (
-                select g.id, g.name, g.created_at, coalesce({ListFilter.Sql}, false) as fits
-                from public.product_groups g
+                select g.id, g.name, {filter.SortKeySql} as sort_key, coalesce({ListFilter.Sql}, false) as fits
+                from public.product_groups g {filter.SortFromSql}
                 where g.organization_id = @org_id and g.removed_at is null
             ),
             placed as (

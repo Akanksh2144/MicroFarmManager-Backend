@@ -15,6 +15,7 @@ public static class ProductGroupRules
     private const int MaxCategories = 20;
     private const int MaxOptionLength = 40;
     internal const string OfferNotBelowPrice = "The offer price has to be below the price.";
+    internal const string PriceAboveMrp = "The price can't be above the MRP.";
 
     private const decimal MaxPrice = 9_999_999.99m;
     internal const int MaxUnits = 1_000_000;
@@ -190,6 +191,17 @@ public static class ProductGroupRules
     }
 
     /// <summary>What's wrong with an offer. A product's own page and a change to many products both ask here.</summary>
+    internal static string? PriceProblem(decimal? price, bool mustHave) => price switch
+    {
+        < 0 or > MaxPrice => "Enter a price in rupees, such as 299.",
+        null or 0 when mustHave => "Add a price.",
+        null => "Enter a price in rupees, such as 299.",
+        _ => null,
+    };
+
+    internal static string? MrpProblem(decimal? mrp) =>
+        mrp is <= 0 or > MaxPrice ? "Enter the MRP printed on the pack, or leave it empty." : null;
+
     internal static IEnumerable<(string Field, string Message)> OfferProblems(decimal price, decimal? offer, DateOnly? starts, DateOnly? ends)
     {
         if (offer <= 0)
@@ -288,22 +300,18 @@ public static class ProductGroupRules
 
             var price = size.UnitPrice ?? 0;
             var mrp = size.Mrp;
-            if (price < 0 || price > MaxPrice)
+            if (PriceProblem(price, needsPrice) is { } wrongPrice)
             {
-                Add(nameof(size.UnitPrice), "Enter a price in rupees, such as 299.");
-            }
-            else if (price == 0 && needsPrice)
-            {
-                Add(nameof(size.UnitPrice), "Add a price.");
+                Add(nameof(size.UnitPrice), wrongPrice);
             }
 
-            if (mrp is <= 0 or > MaxPrice)
+            if (MrpProblem(mrp) is { } wrongMrp)
             {
-                Add(nameof(size.Mrp), "Enter the MRP printed on the pack, or leave it empty.");
+                Add(nameof(size.Mrp), wrongMrp);
             }
             else if (includesTax && mrp is not null && price > mrp)
             {
-                Add(nameof(size.UnitPrice), "The price can't be above the MRP.");
+                Add(nameof(size.UnitPrice), PriceAboveMrp);
             }
 
             foreach (var (field, message) in OfferProblems(price, size.SalePrice, size.SaleStartsOn, size.SaleEndsOn))
@@ -700,8 +708,12 @@ public sealed record ProductSizeResponse(
     public int OpenOrders { get; init; }
     public int RepeatOrders { get; init; }
     public int UnitsInStock { get; init; }
+
+    /// <summary>How many are left to sell, in grams or millilitres when it's loose. Null when it isn't counted.</summary>
+    public int? ToSell { get; init; }
+
     /// <summary>It's counted and there's nothing left to sell, so shoppers see it as sold out whatever <c>SoldOut</c> says.</summary>
-    public bool NoneLeft { get; init; }
+    public bool NoneLeft => ToSell <= 0;
 
     /// <summary>What one costs the brand. Only filled in for one product, and for people who can open Stock.</summary>
     public decimal? UnitCost { get; init; }
@@ -773,10 +785,20 @@ public sealed record ProductGroupListItem(
 {
     /// <summary>g or ml when it's sold loose: prices are per kg or litre.</summary>
     public string? LooseUnit { get; init; }
+
+    /// <summary>How many sold in the last 30 days, in grams or millilitres when it's loose. Null for people who can't see sales.</summary>
+    public int? Sold30Days { get; init; }
 }
 
 /// <summary>How many products the whole brand has, whatever the filters say.</summary>
-public sealed record ProductGroupCounts(int All, int OnSale, int Hidden, int NeedsPhoto, int SoldOut);
+public sealed record ProductGroupCounts(int All, int OnSale, int Hidden, int NeedsPhoto, int SoldOut)
+{
+    /// <summary>Null for a brand that isn't registered for GST, which needs neither a rate nor a code.</summary>
+    public int? NeedsTaxRate { get; init; }
+    public int? NeedsHsn { get; init; }
+
+    public int NeedsFood { get; init; }
+}
 
 public sealed record ProductGroupListResponse(
     IReadOnlyList<ProductGroupListItem> Items, int Total, int Page, int PageSize, ProductGroupCounts Counts);
@@ -816,6 +838,9 @@ public sealed record ProductGroupChange
     /// </summary>
     public IReadOnlyList<SizeOffer>? Offers { get; init; }
 
+    /// <summary>Changes the price and MRP of these sizes. Sent on its own, without Ids, because it's about sizes.</summary>
+    public IReadOnlyList<SizePrice>? Prices { get; init; }
+
     /// <summary>Set on what undoes a change. It only puts back what was there, so a missing price doesn't stop it.</summary>
     public bool Undo { get; init; }
 }
@@ -829,18 +854,24 @@ public sealed record SoldOutSize(Guid Id, DateOnly? BackOn);
 public sealed record SizeOffer(
     Guid Id, decimal? SalePrice = null, DateOnly? SaleStartsOn = null, DateOnly? SaleEndsOn = null, decimal? PriceSeen = null);
 
+/// <summary>
+/// The new price and MRP of one size, both as they should be afterwards. The ones seen are what the new ones were
+/// worked out from: if someone changed either since, the size is left alone.
+/// </summary>
+public sealed record SizePrice(Guid Id, decimal? Price, decimal? Mrp = null, decimal? PriceSeen = null, decimal? MrpSeen = null);
+
 public sealed record CategoryPlaces(Guid CategoryId, IReadOnlyList<CategoryPlace>? Places);
 
 public sealed record CategoryPlace(Guid Id, int Position);
 
 public sealed record ProductGroupChangesRequest(IReadOnlyList<ProductGroupChange>? Changes);
 
-/// <summary>What was left alone, and why. For offers it's one size, or the whole product when none of its sizes could change.</summary>
+/// <summary>What was left alone, and why. For prices it's one size. For offers it's one size, or the whole product when none of its sizes could change.</summary>
 public sealed record ProductGroupSkipped(Guid Id, string Name, string Reason);
 
-/// <summary>Changed counts products, and Offers counts the sizes asked for whose offer changed. Send Undo back as Changes to put everything as it was.</summary>
+/// <summary>Changed counts products, and Offers and Prices count the sizes asked for that changed. Send Undo back as Changes to put everything as it was.</summary>
 public sealed record ProductGroupChangesResponse(
-    int Changed, IReadOnlyList<ProductGroupSkipped> Skipped, IReadOnlyList<ProductGroupChange> Undo, int Offers = 0);
+    int Changed, IReadOnlyList<ProductGroupSkipped> Skipped, IReadOnlyList<ProductGroupChange> Undo, int Offers = 0, int Prices = 0);
 
 public sealed record DeleteProductGroupResponse(Guid Id, string Outcome);
 

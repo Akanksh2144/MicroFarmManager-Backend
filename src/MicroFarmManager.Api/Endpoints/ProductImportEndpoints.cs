@@ -189,7 +189,8 @@ public static class ProductImportEndpoints
         }
 
         var orgId = tenant.FarmId.Value;
-        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        var callerId = OrganizationAuthorization.CallerId(user);
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
         {
             if (await UndoneAsync(connection, transaction, orgId, id, forUpdate: false, cancellationToken) is not { } undone)
             {
@@ -213,12 +214,23 @@ public static class ProductImportEndpoints
             }
             else
             {
+                var before = ProductHistory.Nothing;
+                if (request.GroupId is { } existing
+                    && await ProductGroupWriter.LockAsync(connection, transaction, orgId, existing, cancellationToken) is not null)
+                {
+                    before = await ProductHistory.ReadAsync(connection, transaction, orgId, [existing], cancellationToken);
+                }
+
                 (groupId, var problem) = await ProductGroupWriter.SaveAsync(
                     connection, transaction, orgId, request.GroupId, request.Product, draft!, cancellationToken);
                 if (problem is not null)
                 {
                     return problem;
                 }
+
+                await ProductHistory.AddAsync(
+                    connection, transaction, orgId, [groupId], before,
+                    await SourceAsync(connection, transaction, orgId, id, cancellationToken), callerId, cancellationToken);
             }
 
             if (request.StoreItems is { Count: > 0 } items
@@ -494,6 +506,16 @@ public static class ProductImportEndpoints
     }
 
     /// <summary>Whether this brand's import was undone. Null when it has no such import.</summary>
+    /// <summary>spreadsheet or shopify, as the import and the product's history both say it.</summary>
+    private static async Task<string> SourceAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid id, CancellationToken cancellationToken)
+    {
+        await using var read = EndpointHelpers.Sql(connection, transaction,
+            "select source from public.product_imports where id = @id and organization_id = @org_id");
+        read.Parameters.AddTyped("id", NpgsqlDbType.Uuid, id).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+        return (string)(await read.ExecuteScalarAsync(cancellationToken))!;
+    }
+
     private static async Task<bool?> UndoneAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid orgId, Guid id, bool forUpdate, CancellationToken cancellationToken)
     {
