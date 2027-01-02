@@ -292,7 +292,7 @@ public sealed partial class StorefrontOrderImporter(
             left join public.integration_product_mappings m
               on m.connection_id = @connection_id and m.external_key = k.key
             join public.products p
-              on p.organization_id = @org_id and p.is_active
+              on p.organization_id = @org_id and p.is_active and p.loose_unit is null
              and p.id = case
                    when s.product_id is not null then s.product_id
                    when s.decided and s.gone_at is null then null

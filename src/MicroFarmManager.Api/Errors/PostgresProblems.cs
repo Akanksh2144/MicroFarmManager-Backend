@@ -22,6 +22,9 @@ internal static class PostgresProblems
     // Raised by the refund functions, the same way.
     private const string RefundRulePrefix = "RF";
 
+    // Raised when a loose product is used where only packs fit, the same way.
+    private const string ProductRulePrefix = "PR";
+
     /// <summary>Nothing is wrong with the request, so sending it again is right.</summary>
     public const string Busy = "busy";
 
@@ -115,7 +118,8 @@ internal static class PostgresProblems
                     statusCode: StatusCodes.Status409Conflict,
                     extensions: new Dictionary<string, object?> { ["code"] = Busy }),
             var state when state.StartsWith(StockRulePrefix, StringComparison.Ordinal)
-                || state.StartsWith(RefundRulePrefix, StringComparison.Ordinal) =>
+                || state.StartsWith(RefundRulePrefix, StringComparison.Ordinal)
+                || state.StartsWith(ProductRulePrefix, StringComparison.Ordinal) =>
                 Results.Problem(
                     title: "Not saved",
                     detail: AuthoredMessage(postgres.MessageText),
@@ -142,6 +146,8 @@ internal static class PostgresProblems
         "ST006" => "counts_stock",
         "ST007" => "shared_with_shopify",
         "ST008" => "restock_ended",
+        "PR001" => "product_was_used",
+        "PR002" => "sold_loose",
         "RF001" => "refund_too_much",
         "RF002" => "past_best_before",
         "RF003" => "refund_not_possible",

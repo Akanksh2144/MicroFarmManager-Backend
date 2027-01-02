@@ -124,7 +124,7 @@ public static partial class OrderEndpoints
                 order by i.option_position is not null, i.sort_order
                 limit 1
             ) img on true
-            where p.organization_id = @org_id and p.is_active and g.removed_at is null
+            where p.organization_id = @org_id and p.is_active and g.removed_at is null and p.loose_unit is null
             order by lower(g.name), g.id, p.size_order, p.id
             """);
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);

@@ -123,7 +123,7 @@ public static class StorefrontImportEndpoints
                 var productIds = mappings.Select(m => m.ProductId).Distinct().ToArray();
                 await using (var check = EndpointHelpers.Sql(conn, tx, """
                     select count(*) from public.products
-                    where organization_id = @org_id and id = any(@ids) and is_active
+                    where organization_id = @org_id and id = any(@ids) and is_active and loose_unit is null
                     """))
                 {
                     check.Parameters.AddWithValue("org_id", orgId);
