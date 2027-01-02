@@ -13,7 +13,7 @@ namespace MicroFarmManager.Api.Endpoints;
 /// <summary>
 /// Banners, categories, and coupons the farm places on Shiso and the branded app.
 /// </summary>
-public static class StorefrontPanelEndpoints
+public static partial class StorefrontPanelEndpoints
 {
     private static readonly string[] ViewPermissions = ["crops:view", "crops:manage"];
     private static readonly string[] ManagePermissions = ["crops:manage"];
@@ -91,6 +91,11 @@ public static class StorefrontPanelEndpoints
         group.MapGet("/coupons/{id:guid}/daily-uses", (Guid id, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
             CouponDailyUsesAsync(id, dataSource, tenant.FarmId.Value, cancellationToken))
             .WithName("GetStorefrontCouponDailyUses")
+            .RequirePermission(ViewPermissions);
+
+        group.MapGet("/coupons/{id:guid}/changes", (Guid id, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
+            ListCouponChangesAsync(id, user, dataSource, tenant.FarmId.Value, cancellationToken))
+            .WithName("ListStorefrontCouponChanges")
             .RequirePermission(ViewPermissions);
 
         group.MapPost("/coupons", (StorefrontCouponWrite request, ClaimsPrincipal user, NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
@@ -545,6 +550,13 @@ public static class StorefrontPanelEndpoints
     private static async Task<IResult> ListCouponsAsync(NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
     {
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return Results.Ok(await LoadCouponsAsync(connection, null, orgId, null, cancellationToken).ConfigureAwait(false));
+    }
+
+    /// <param name="id">Only this one, or null for all of them.</param>
+    private static async Task<List<StorefrontCouponDto>> LoadCouponsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid orgId, Guid? id, CancellationToken cancellationToken)
+    {
         await using var command = new NpgsqlCommand($"""
             select c.id, c.code, c.percent, c.amount, c.publish_shiso, c.publish_branded, c.ends_on,
                    c.description, c.customer_eligibility, c.min_amount, c.payment_method, c.max_discount, c.max_uses,
@@ -580,10 +592,10 @@ public static class StorefrontPanelEndpoints
                     where given.coupon_id = c.id and given.organization_id = c.organization_id) as get_products,
                    c.set_takes
             from public.storefront_coupons c
-            where c.organization_id = @org_id
+            where c.organization_id = @org_id and (@id is null or c.id = @id)
             order by c.code, c.created_at desc, c.id desc
-            """, connection);
-        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
+            """, connection, transaction);
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId).AddTyped("id", NpgsqlDbType.Uuid, id);
         var rows = new List<StorefrontCouponDto>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -625,7 +637,7 @@ public static class StorefrontPanelEndpoints
                 gift));
         }
 
-        return Results.Ok(rows);
+        return rows;
 
         List<StorefrontCouponProduct> Products(int at) =>
             JsonSerializer.Deserialize<List<StorefrontCouponProduct>>(reader.GetString(at), JsonSerializerOptions.Web)!;
@@ -932,8 +944,15 @@ public static class StorefrontPanelEndpoints
         var apps = AppsError(request.PublishShiso, request.PublishBranded);
         if (apps is not null) return apps;
 
-        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, OrganizationAuthorization.CallerId(user), async (connection, transaction) =>
+        var callerId = OrganizationAuthorization.CallerId(user);
+        return await EndpointHelpers.ExecuteAsCallerAsync(dataSource, callerId, async (connection, transaction) =>
         {
+            var before = id is { } held ? await HoldCouponAsync(connection, transaction, orgId, held, cancellationToken).ConfigureAwait(false) : null;
+            if (id is not null && before is null)
+            {
+                return EndpointHelpers.NotFound("Coupon not found.");
+            }
+
             if (request.PublishBranded && !await BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken).ConfigureAwait(false))
             {
                 return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
@@ -1088,11 +1107,7 @@ public static class StorefrontPanelEndpoints
                     .AddTyped("get_from", NpgsqlDbType.Text, gift is not null ? Gift : offer?.GetFrom)
                     .AddTyped("max_sets", NpgsqlDbType.Integer, set?.MaxPerOrder ?? offer?.MaxPerOrder)
                     .AddTyped("set_takes", NpgsqlDbType.Text, set?.Takes);
-                if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
-                {
-                    return EndpointHelpers.NotFound("Coupon not found.");
-                }
-
+                await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
                 savedId = id.Value;
             }
 
@@ -1105,7 +1120,7 @@ public static class StorefrontPanelEndpoints
 
             if (kind is null || keepsGiven)
             {
-                return Results.NoContent();
+                return await DoneAsync().ConfigureAwait(false);
             }
 
             var givesOther = offer is { GetFrom: "other" };
@@ -1121,7 +1136,14 @@ public static class StorefrontPanelEndpoints
             return givesOther && appliesTo == "only"
                 && !await CanBeBoughtAsync(connection, transaction, orgId, savedId, cancellationToken).ConfigureAwait(false)
                     ? EndpointHelpers.Invalid("BuyGet.GetProductIds", "They already buy these. Choose the same products instead.")
-                    : Results.NoContent();
+                    : await DoneAsync().ConfigureAwait(false);
+
+            // Last, once its products are saved too.
+            async Task<IResult> DoneAsync()
+            {
+                await AddCouponChangeAsync(connection, transaction, orgId, savedId, callerId, before, cancellationToken).ConfigureAwait(false);
+                return Results.NoContent();
+            }
         }, cancellationToken).ConfigureAwait(false);
     }
 
