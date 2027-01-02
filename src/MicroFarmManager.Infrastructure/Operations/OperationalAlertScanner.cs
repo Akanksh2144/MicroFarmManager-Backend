@@ -271,6 +271,7 @@ public static class OperationalAlertScanner
                   and exists (select 1 from public.products p where p.organization_id = o.id and p.counts_stock)
                   and 'farm' not in (select private.organization_module_codes(o.id))
             ),
+            sales as materialized (select s.* from brands b cross join lateral private.stock_sales(b.id) s),
             low as (
                 select b.id as organization_id, 'low_stock' as alert_type, p.id as entity_id, p.name::text as name,
                        n.to_sell as units, null::date as day, false as is_paid,
@@ -278,7 +279,7 @@ public static class OperationalAlertScanner
                 from brands b
                 cross join lateral private.stock_numbers(b.id) n
                 join public.products p on p.id = n.product_id
-                left join lateral private.stock_sales(b.id) s on s.product_id = n.product_id
+                left join sales s on s.product_id = n.product_id
                 cross join lateral (select private.stock_days_left(n.to_sell, s.units_sold, s.sold_over) as lasts) pace
                 where p.is_active and private.stock_runs_low(n.to_sell, p.low_stock_at, b.low_stock_at, b.low_stock_days, pace.lasts)
             ),
