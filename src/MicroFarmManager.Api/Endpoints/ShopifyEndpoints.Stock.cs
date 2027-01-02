@@ -38,7 +38,7 @@ public static partial class ShopifyEndpoints
     public sealed record StockNeed(
         string Kind, string VariantId, string ShopProductId, Guid ProductId, string Product, string? Label, int Units, Guid? OrderId, string? OrderNumber);
 
-    /// <param name="Error">One of <see cref="ShopifyStockErrors"/> while it isn't working.</param>
+    /// <param name="Error">One of <see cref="ShopifyErrors"/> while it isn't working.</param>
     /// <param name="Sizes">How many sizes share their count.</param>
     /// <param name="MoreNeeds">How many need a look beyond those in <paramref name="Needs"/>.</param>
     public sealed record SharedStock(
@@ -211,6 +211,7 @@ public static partial class ShopifyEndpoints
         [FromServices] ShopifyOAuth oauth,
         [FromServices] IShopifyClient shopify,
         [FromServices] ShopifyStock stock,
+        [FromServices] ShopifyAlerts alerts,
         [FromServices] IConfiguration configuration,
         [FromServices] ILoggerFactory loggerFactory,
         CancellationToken cancellationToken) =>
@@ -231,7 +232,7 @@ public static partial class ShopifyEndpoints
             await stock.ShareAsync(connection, reading, cancellationToken);
             try
             {
-                await stock.ListenAsync(connection, token, StorefrontImportEndpoints.PublicBaseUrl(http, configuration), cancellationToken);
+                await alerts.ListenToStockAsync(connection, token, StorefrontImportEndpoints.PublicBaseUrl(http, configuration), cancellationToken);
             }
             catch (ShopifyApiException exception)
             {
@@ -315,7 +316,7 @@ public static partial class ShopifyEndpoints
                 exception is ShopifyApiException ? exception.Message : "Connect your store again.",
                 statusCode: StatusCodes.Status502BadGateway,
                 title: "Couldn't read Shopify's stock",
-                extensions: new Dictionary<string, object?> { ["code"] = ShopifyStockErrors.Of(exception) });
+                extensions: new Dictionary<string, object?> { ["code"] = ShopifyErrors.Of(exception) });
         }
     }
 

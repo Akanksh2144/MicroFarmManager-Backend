@@ -46,19 +46,10 @@ public sealed class ShopifyStockWorker(
     WorkerHeartbeats heartbeats) : BackgroundService
 {
     private const string Name = "Shopify stock";
-    private const int StoresAtOnce = 4;
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(3);
 
     /// <summary>Nobody shares stock, so there's nothing to find until the bell rings.</summary>
     private static readonly TimeSpan QuietInterval = TimeSpan.FromMinutes(1);
-
-    private readonly Lock _gate = new();
-
-    /// <summary>What's being done now, by store. A store that answers slowly doesn't hold up the others.</summary>
-    private readonly Dictionary<Guid, Task> _busy = [];
-
-    /// <summary>Stores that are still busy or wait for their turn, in the order they were found.</summary>
-    private readonly OrderedDictionary<Guid, Due> _next = [];
 
     private sealed record Due(Guid ConnectionId, DateTimeOffset? LookAt, Guid[] ProductIds)
     {
@@ -68,13 +59,15 @@ public sealed class ShopifyStockWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         heartbeats.Expect(Name, QuietInterval * 10);
+        var stores = new ShopifyStoreQueue<Due>(
+            due => due.ConnectionId, (earlier, later) => earlier.And(later), (due, token) => KeepInStepAsync(scopeFactory, due, logger, token));
         while (!stoppingToken.IsCancellationRequested)
         {
             var isShared = true;
             try
             {
                 (var due, isShared) = await FindAsync(scopeFactory, bell, stoppingToken).ConfigureAwait(false);
-                Start(due, stoppingToken);
+                stores.Add(due, stoppingToken);
                 heartbeats.Succeeded(Name);
             }
             catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
@@ -93,49 +86,7 @@ public sealed class ShopifyStockWorker(
             }
         }
 
-        // They stop by themselves, and what wasn't done is still due in the database.
-        Task[] busy;
-        lock (_gate)
-        {
-            busy = [.. _busy.Values];
-        }
-
-        await Task.WhenAll(busy).ConfigureAwait(false);
-    }
-
-    private void Start(List<Due> due, CancellationToken stoppingToken)
-    {
-        lock (_gate)
-        {
-            foreach (var store in due)
-            {
-                _next[store.ConnectionId] = _next.TryGetValue(store.ConnectionId, out var waiting) ? waiting.And(store) : store;
-            }
-
-            StartWaiting(stoppingToken);
-        }
-    }
-
-    /// <summary>Fills the free places. Call it inside the lock.</summary>
-    private void StartWaiting(CancellationToken stoppingToken)
-    {
-        while (_busy.Count < StoresAtOnce && !stoppingToken.IsCancellationRequested
-            && _next.Values.FirstOrDefault(store => !_busy.ContainsKey(store.ConnectionId)) is { } next)
-        {
-            _next.Remove(next.ConnectionId);
-            _busy.Add(next.ConnectionId, Task.Run(() => KeepInStepThenNextAsync(next, stoppingToken), CancellationToken.None));
-        }
-    }
-
-    /// <summary>The next store starts as soon as one is done, not at the next round.</summary>
-    private async Task KeepInStepThenNextAsync(Due store, CancellationToken stoppingToken)
-    {
-        await KeepInStepAsync(scopeFactory, store, logger, stoppingToken).ConfigureAwait(false);
-        lock (_gate)
-        {
-            _busy.Remove(store.ConnectionId);
-            StartWaiting(stoppingToken);
-        }
+        await stores.FinishAsync().ConfigureAwait(false);
     }
 
     /// <summary>One round for every store that has something due, until all of them are done.</summary>
