@@ -232,6 +232,7 @@ public static class GstSettingsEndpoints
                 join public.organizations o on o.id = g.organization_id
                 join public.products p on p.group_id = g.id and p.organization_id = g.organization_id
                 where g.organization_id = @org_id and g.removed_at is null and p.is_active and p.unit_price > 0 and btrim(p.currency) = 'INR'
+                  and p.loose_unit is null
                 order by g.id, p.size_order, p.id
             ) s
             order by s.rate > 0 desc, s.created_at, s.id

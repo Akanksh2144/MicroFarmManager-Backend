@@ -50,10 +50,14 @@ public static partial class ProductGroupEndpoints
         (s.sold_out or s.id in (select n.product_id from private.stock_numbers(@org_id) n where n.to_sell <= 0))
         """;
 
-    /// <summary>Nobody said what its GST is: it has no rate of its own, and the brand has no usual one.</summary>
+    /// <summary>
+    /// Nobody said what its GST is: it has no rate of its own, and the brand has no usual one. A loose product needs its
+    /// own, because loose and packed food often have different rates.
+    /// </summary>
     internal const string NeedsTaxRateSql = """
         (g.tax_rate_percent is null
-         and exists (select 1 from public.organizations b where b.id = g.organization_id and b.default_tax_rate_percent = 0))
+         and (g.loose_unit is not null
+              or exists (select 1 from public.organizations b where b.id = g.organization_id and b.default_tax_rate_percent = 0)))
         """;
 
     /// <summary>What the list was narrowed to. The arrows on a product use it too, so the two always agree.</summary>
@@ -68,7 +72,7 @@ public static partial class ProductGroupEndpoints
             and (@category_id::uuid is null or exists (
                  select 1 from public.product_group_categories c
                  where c.group_id = g.id and c.organization_id = g.organization_id and c.category_id = @category_id))
-            and (not @needs_photo or not exists (
+            and (not @needs_photo or g.loose_unit is null and not exists (
                  select 1 from public.product_group_images i
                  where i.group_id = g.id and i.organization_id = g.organization_id))
             and (not @sold_out or exists (
@@ -162,7 +166,7 @@ public static partial class ProductGroupEndpoints
             select count(*)::int,
                    count(*) filter (where g.status = 'on_sale')::int,
                    count(*) filter (where g.status = 'hidden')::int,
-                   count(*) filter (where not exists (
+                   count(*) filter (where g.loose_unit is null and not exists (
                        select 1 from public.product_group_images i
                        where i.group_id = g.id and i.organization_id = g.organization_id))::int,
                    count(*) filter (where exists (
@@ -422,7 +426,7 @@ public static partial class ProductGroupEndpoints
 
     private sealed record Before(
         Guid Id, string Name, string Status, bool Shiso, bool Branded, decimal? Tax, string? Hsn,
-        bool HasPhoto, bool HasPrices, Dictionary<Guid, int> Categories, SoldOutSize[] SoldOut);
+        bool HasPhoto, bool HasPrices, Dictionary<Guid, int> Categories, SoldOutSize[] SoldOut, bool IsLoose);
 
     /// <summary>
     /// Changes several products at once, and answers with the changes that would put them back.
@@ -557,6 +561,16 @@ public static partial class ProductGroupEndpoints
     /// <summary>Only a change that puts a product on sale asks whether it's ready for that.</summary>
     private static string? NotReady(Before product, ProductGroupChange change)
     {
+        if (product.IsLoose && (change.PublishShiso == true || change.PublishBranded == true))
+        {
+            return "It's sold loose, only at the counter.";
+        }
+
+        if (product.IsLoose && change.UseDefaultTaxRate && !change.Undo)
+        {
+            return "It's sold loose, so it needs its own GST rate.";
+        }
+
         if ((change.Status ?? product.Status) != "on_sale")
         {
             return null;
@@ -585,7 +599,8 @@ public static partial class ProductGroupEndpoints
                     from public.product_group_categories c where c.group_id = g.id and c.organization_id = g.organization_id),
                    (select coalesce(jsonb_agg(jsonb_build_object('id', p.id, 'backOn', p.back_on)), '[]')::text
                     from public.products p
-                    where p.group_id = g.id and p.organization_id = g.organization_id and p.is_active and p.sold_out)
+                    where p.group_id = g.id and p.organization_id = g.organization_id and p.is_active and p.sold_out),
+                   g.loose_unit is not null
             from public.product_groups g
             where g.organization_id = @org_id and g.id = any(@ids) and g.removed_at is null
             order by g.id
@@ -602,7 +617,8 @@ public static partial class ProductGroupEndpoints
                 reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetBoolean(3), reader.GetBoolean(4),
                 reader.IsDBNull(5) ? null : reader.GetDecimal(5), Text(reader, 6), reader.GetBoolean(7), reader.GetBoolean(8),
                 JsonSerializer.Deserialize<Dictionary<Guid, int>>(reader.GetString(9), Json) ?? [],
-                JsonSerializer.Deserialize<SoldOutSize[]>(reader.GetString(10), Json) ?? []));
+                JsonSerializer.Deserialize<SoldOutSize[]>(reader.GetString(10), Json) ?? [],
+                reader.GetBoolean(11)));
         }
 
         return products;
@@ -784,7 +800,7 @@ public static partial class ProductGroupEndpoints
                    (select i.public_url from public.product_group_images i
                     where i.group_id = g.id and i.organization_id = g.organization_id
                     order by i.sort_order limit 1),
-                   {CategoriesSql}
+                   {CategoriesSql}, g.loose_unit
             from public.product_groups g
             join public.organizations o on o.id = g.organization_id
             where g.organization_id = @org_id and g.id = any(@ids)
@@ -815,7 +831,10 @@ public static partial class ProductGroupEndpoints
                 mine.Count > 0 && mine.All(s => s.SoldOut || s.NoneLeft),
                 JsonSerializer.Deserialize<List<ProductGroupCategory>>(reader.GetString(11), Json) ?? [],
                 mine,
-                reader.GetFieldValue<DateTimeOffset>(9)));
+                reader.GetFieldValue<DateTimeOffset>(9))
+            {
+                LooseUnit = Text(reader, 12),
+            });
         }
 
         return items;
@@ -971,7 +990,8 @@ public static partial class ProductGroupEndpoints
                                'sodiumMg', d.sodium_mg, 'servingSize', d.serving_size, 'storageNote', d.storage_note)::text
                     from public.product_food_details d
                     where d.group_id = g.id and d.organization_id = g.organization_id),
-                   g.id, g.description_body::text
+                   g.id, g.description_body::text, g.loose_unit,
+                   {(withUsage ? "private.product_was_used(g.id)" : "false")}
             from public.product_groups g
             join public.organizations o on o.id = g.organization_id
             left join lateral (
@@ -1028,6 +1048,8 @@ public static partial class ProductGroupEndpoints
             reader.GetFieldValue<DateTimeOffset>(13),
             reader.GetString(14))
         {
+            LooseUnit = Text(reader, 27),
+            WasUsed = reader.GetBoolean(28),
             DescriptionBody = reader.IsDBNull(26) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(26)),
         };
     }

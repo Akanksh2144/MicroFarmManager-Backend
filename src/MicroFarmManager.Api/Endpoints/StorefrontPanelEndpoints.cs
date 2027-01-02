@@ -687,7 +687,7 @@ public static partial class StorefrontPanelEndpoints
 
     /// <summary>
     /// Replaces what a coupon gives: every size of some products, and exact sizes in their order. False when this brand
-    /// doesn't have one of them, or when a gift has no price, because then there's nothing to take off.
+    /// doesn't have one of them, when it's sold loose, or when a gift has no price, because then there's nothing to take off.
     /// </summary>
     private static async Task<bool> SaveGivenAsync(
         NpgsqlConnection connection,
@@ -705,11 +705,11 @@ public static partial class StorefrontPanelEndpoints
             insert into public.storefront_coupon_get_products (coupon_id, organization_id, group_id, product_id, position)
             select @id, g.organization_id, g.id, null, 0
             from public.product_groups g
-            where g.organization_id = @org_id and g.id = any(@product_ids)
+            where g.organization_id = @org_id and g.id = any(@product_ids) and g.loose_unit is null
             union all
             select @id, p.organization_id, p.group_id, p.id, (chosen.number - 1)::integer
             from unnest(@size_ids) with ordinality as chosen(id, number)
-            join public.products p on p.id = chosen.id and p.organization_id = @org_id
+            join public.products p on p.id = chosen.id and p.organization_id = @org_id and p.loose_unit is null
             where not @needs_price or p.unit_price > 0;
 
             select count(*)::integer
@@ -733,7 +733,8 @@ public static partial class StorefrontPanelEndpoints
             select exists (
                 select 1
                 from public.storefront_coupon_products bought
-                join public.products size on size.group_id = bought.group_id and size.organization_id = bought.organization_id
+                join public.products size
+                  on size.group_id = bought.group_id and size.organization_id = bought.organization_id and size.loose_unit is null
                 where bought.coupon_id = @id and bought.organization_id = @org_id
                   and not exists (
                       select 1 from public.storefront_coupon_get_products given
