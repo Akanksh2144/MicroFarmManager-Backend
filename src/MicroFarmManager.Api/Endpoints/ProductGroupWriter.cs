@@ -1,5 +1,6 @@
 using System.Text.Json;
 using MicroFarmManager.Api.Errors;
+using MicroFarmManager.Api.Orders;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -30,6 +31,7 @@ internal static class ProductGroupWriter
         var groupId = id ?? Guid.NewGuid();
         string? productType = null;
         Guid? cropId = null;
+        string? looseUnit = null;
         if (id is not null)
         {
             var version = await LockAsync(connection, transaction, orgId, groupId, cancellationToken);
@@ -48,7 +50,7 @@ internal static class ProductGroupWriter
                 return (groupId, PostgresProblems.Concurrency());
             }
 
-            (productType, cropId) = await KindAsync(connection, transaction, orgId, groupId, cancellationToken);
+            (productType, cropId, looseUnit) = await KindAsync(connection, transaction, orgId, groupId, cancellationToken);
             if (draft.ProductType is not null && productType is not null && draft.ProductType != productType)
             {
                 return (groupId, EndpointHelpers.Invalid(nameof(request.ProductType), "This can't change once a product is saved. Add a new product instead."));
@@ -76,6 +78,26 @@ internal static class ProductGroupWriter
             return (groupId, EndpointHelpers.Invalid(nameof(request.BlendItems), "Only a mix has several crops."));
         }
 
+        looseUnit = draft.LooseUnit == ProductGroupRules.InPacks ? null : draft.LooseUnit ?? looseUnit;
+        if (looseUnit is not null)
+        {
+            if (productType != "other")
+            {
+                return (groupId, EndpointHelpers.Invalid(nameof(request.LooseUnit), "Something you grow is sold in packs."));
+            }
+
+            // Loose and packed food often have different rates, so the brand's usual one could be wrong.
+            if (request.TaxRatePercent is null
+                && await GstTypes.OfAsync(connection, transaction, orgId, cancellationToken) == GstTypes.Registered)
+            {
+                return (groupId, EndpointHelpers.Invalid(nameof(request.TaxRatePercent), "Choose its GST rate."));
+            }
+
+            draft.SellLoose();
+            // Only the counter has a scale.
+            request = request with { PublishShiso = false, PublishBranded = false };
+        }
+
         if (request.PublishBranded == true && !await ProductEndpoints.BrandedAppActiveAsync(connection, transaction, orgId, cancellationToken))
         {
             return (groupId, EndpointHelpers.Invalid(nameof(request.PublishBranded), "Your own app isn't on yet."));
@@ -98,7 +120,7 @@ internal static class ProductGroupWriter
             return (groupId, taken);
         }
 
-        await SaveGroupAsync(connection, transaction, orgId, groupId, id is null, request, draft, cancellationToken);
+        await SaveGroupAsync(connection, transaction, orgId, groupId, id is null, request, draft, looseUnit, cancellationToken);
         await SaveSizesAsync(connection, transaction, orgId, groupId, request, draft, existing, productType, cropId, cancellationToken);
 
         if (request.Images is not null)
@@ -187,11 +209,11 @@ internal static class ProductGroupWriter
         return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
-    private static async Task<(string? Type, Guid? CropId)> KindAsync(
+    private static async Task<(string? Type, Guid? CropId, string? LooseUnit)> KindAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, CancellationToken cancellationToken)
     {
         await using var command = EndpointHelpers.Sql(connection, transaction, """
-            select product_type::text, crop_id from public.products
+            select product_type::text, crop_id, loose_unit from public.products
             where group_id = @id and organization_id = @org_id
             order by is_active desc, size_order, id
             limit 1
@@ -199,8 +221,8 @@ internal static class ProductGroupWriter
         command.Parameters.AddTyped("id", NpgsqlDbType.Uuid, groupId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
-            ? (reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetGuid(1))
-            : (null, null);
+            ? (reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), Text(reader, 2))
+            : (null, null, null);
     }
 
     private static async Task<bool> NameTakenAsync(
@@ -339,8 +361,9 @@ internal static class ProductGroupWriter
 
         string name;
         string? current;
+        bool isLoose;
         await using (var read = EndpointHelpers.Sql(connection, transaction,
-            "select name, barcode from public.products where id = @id and organization_id = @org_id and is_active"))
+            "select name, barcode, loose_unit is not null from public.products where id = @id and organization_id = @org_id and is_active"))
         {
             read.Parameters.AddTyped("id", NpgsqlDbType.Uuid, sizeId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
             await using var reader = await read.ExecuteReaderAsync(cancellationToken);
@@ -349,7 +372,12 @@ internal static class ProductGroupWriter
                 return EndpointHelpers.NotFound("This product was removed.");
             }
 
-            (name, current) = (reader.GetString(0), Text(reader, 1));
+            (name, current, isLoose) = (reader.GetString(0), Text(reader, 1), reader.GetBoolean(2));
+        }
+
+        if (isLoose)
+        {
+            return EndpointHelpers.Invalid("Barcode", $"{name} is sold loose, so it has no barcode.");
         }
 
         if (current == barcode)
@@ -424,16 +452,16 @@ internal static class ProductGroupWriter
 
     private static async Task SaveGroupAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, bool isNew,
-        ProductGroupWrite request, ProductDraft draft, CancellationToken cancellationToken)
+        ProductGroupWrite request, ProductDraft draft, string? looseUnit, CancellationToken cancellationToken)
     {
         await using var command = EndpointHelpers.Sql(connection, transaction, isNew
             ? """
               insert into public.product_groups (
                   id, organization_id, name, description, description_body, status, option_names, publish_shiso, publish_branded,
-                  tax_rate_percent, hsn_sac_code, origin_country, maker_name, maker_address)
+                  tax_rate_percent, hsn_sac_code, origin_country, maker_name, maker_address, loose_unit)
               values (
                   @id, @org_id, @name, @description, @description_body, coalesce(@status, 'on_sale'), @options, coalesce(@shiso, false),
-                  coalesce(@branded, false), @tax, @hsn, @origin, @maker_name, @maker_address)
+                  coalesce(@branded, false), @tax, @hsn, @origin, @maker_name, @maker_address, @loose_unit)
               """
             : """
               update public.product_groups
@@ -445,7 +473,7 @@ internal static class ProductGroupWriter
                   status = coalesce(@status, status), option_names = @options,
                   publish_shiso = coalesce(@shiso, publish_shiso),
                   publish_branded = coalesce(@branded, publish_branded), tax_rate_percent = @tax, hsn_sac_code = @hsn,
-                  origin_country = @origin, maker_name = @maker_name, maker_address = @maker_address
+                  origin_country = @origin, maker_name = @maker_name, maker_address = @maker_address, loose_unit = @loose_unit
               where id = @id and organization_id = @org_id
               """);
         command.Parameters
@@ -462,7 +490,8 @@ internal static class ProductGroupWriter
             .AddTyped("hsn", NpgsqlDbType.Text, draft.HsnSacCode)
             .AddTyped("origin", NpgsqlDbType.Text, draft.OriginCountry)
             .AddTyped("maker_name", NpgsqlDbType.Text, draft.MakerName)
-            .AddTyped("maker_address", NpgsqlDbType.Text, draft.MakerAddress);
+            .AddTyped("maker_address", NpgsqlDbType.Text, draft.MakerAddress)
+            .AddTyped("loose_unit", NpgsqlDbType.Text, looseUnit);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 

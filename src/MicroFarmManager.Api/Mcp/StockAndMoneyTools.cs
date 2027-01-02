@@ -19,7 +19,8 @@ public sealed class StockTools(McpFarm farm)
 
     public sealed record PackagedLot(string Lot, string Status, int OnHand, int Reserved, int Available, DateOnly? PackDate, DateOnly? BestBy, string Facility);
 
-    public sealed record PackagedProduct(string Product, int Available, int OnHand, IReadOnlyList<PackagedLot> Lots);
+    /// <param name="Unit">packs, or g or ml for a product sold loose.</param>
+    public sealed record PackagedProduct(string Product, string Unit, int Available, int OnHand, IReadOnlyList<PackagedLot> Lots);
 
     public sealed record PackagedStockList(int Count, bool Truncated, IReadOnlyList<PackagedProduct> Products);
 
@@ -98,7 +99,7 @@ public sealed class StockTools(McpFarm farm)
     }
 
     [McpServerTool(Name = "packaged_stock", Title = "Packaged stock", ReadOnly = true, Idempotent = true, OpenWorld = false)]
-    [Description("Packed product ready to sell, per product and lot: units on hand, reserved for orders and available, with pack and best-by dates.")]
+    [Description("Packed product ready to sell, per product and lot: units on hand, reserved for orders and available, with pack and best-by dates. Unit says what the numbers count: packs, or g or ml for a product sold loose.")]
     public async Task<PackagedStockList> PackagedStock(
         [Description("Only products whose name contains this text.")] string? product = null,
         [Description("Include depleted, expired, quarantined and recalled lots. Default false.")] bool includeEmpty = false,
@@ -109,7 +110,8 @@ public sealed class StockTools(McpFarm farm)
             $"""
             select p.name, ps.package_lot_number, ps.status::text, ps.units_on_hand, ps.units_reserved, ps.units_available,
                    ps.pack_date, ps.best_by_date, f.name,
-                   (sum(ps.units_available) over (partition by p.name))::int, (sum(ps.units_on_hand) over (partition by p.name))::int
+                   (sum(ps.units_available) over (partition by p.name))::int, (sum(ps.units_on_hand) over (partition by p.name))::int,
+                   coalesce(p.loose_unit, 'packs')
             from public.packaged_stock ps
             join public.products p on p.id = ps.product_id and p.organization_id = ps.organization_id
             join public.facilities f on f.id = ps.facility_id
@@ -126,7 +128,7 @@ public sealed class StockTools(McpFarm farm)
                 p.AddWithValue("empty", NpgsqlDbType.Boolean, includeEmpty);
                 p.AddWithValue("product", NpgsqlDbType.Text, (object?)McpArgs.Like(product) ?? DBNull.Value);
             },
-            r => (Product: r.GetString(0), Available: r.GetInt32(9), OnHand: r.GetInt32(10), Lot: new PackagedLot(
+            r => (Product: r.GetString(0), Unit: r.GetString(11), Available: r.GetInt32(9), OnHand: r.GetInt32(10), Lot: new PackagedLot(
                 r.GetString(1), r.GetString(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.Day(6), r.Day(7), r.GetString(8))),
             cancellationToken);
 
@@ -142,7 +144,7 @@ public sealed class StockTools(McpFarm farm)
 
         var products = shown
             .GroupBy(l => l.Product)
-            .Select(g => new PackagedProduct(g.Key, g.First().Available, g.First().OnHand, g.Select(l => l.Lot).ToList()))
+            .Select(g => new PackagedProduct(g.Key, g.First().Unit, g.First().Available, g.First().OnHand, g.Select(l => l.Lot).ToList()))
             .ToList();
         return new PackagedStockList(products.Count, truncated, products);
     }

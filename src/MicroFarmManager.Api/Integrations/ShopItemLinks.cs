@@ -11,14 +11,14 @@ namespace MicroFarmManager.Api.Integrations;
 /// </summary>
 internal static class ShopItemLinks
 {
-    /// <summary>A size that's on sale here, as <c>h</c>. Needs @org_id.</summary>
+    /// <summary>A pack that's on sale here, as <c>h</c>. Needs @org_id.</summary>
     public const string HereSql = """
         here as materialized (
             select p.id, p.group_id, g.name as product, nullif(concat_ws(', ', p.option1, p.option2, p.option3), '') as label,
                    p.sku, p.barcode, trim_scale(p.net_amount)::text || ' ' || p.net_unit as contents
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
-            where p.organization_id = @org_id and p.is_active and g.removed_at is null
+            where p.organization_id = @org_id and p.is_active and g.removed_at is null and p.loose_unit is null
         )
         """;
 

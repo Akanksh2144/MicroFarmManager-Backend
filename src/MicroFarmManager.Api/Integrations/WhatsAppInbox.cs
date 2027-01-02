@@ -294,7 +294,7 @@ public sealed partial class WhatsAppInbox(
         var mappings = new Dictionary<string, Guid>(StringComparer.Ordinal);
         string? zone = null;
         await using (var cmd = EndpointHelpers.Sql(conn, tx, """
-            select id, name, sku from public.products where organization_id = @org_id and is_active;
+            select id, name, sku from public.products where organization_id = @org_id and is_active and loose_unit is null;
             select phrase, product_id from public.whatsapp_phrase_mappings where connection_id = @connection_id;
             select coalesce(nullif(f.timezone, ''), o.timezone)
             from public.organizations o

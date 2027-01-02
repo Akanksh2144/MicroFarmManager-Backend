@@ -147,7 +147,10 @@ internal static class OrderPlacement
 {
     private const int MaxNumberAttempts = 5;
 
-    /// <summary>The sizes in an order with what they cost on <paramref name="day"/>. Ones this brand doesn't have are left out.</summary>
+    /// <summary>
+    /// The sizes in an order with what they cost on <paramref name="day"/>. Ones this brand doesn't have are left out, and so
+    /// are loose ones, which have no packs to order.
+    /// </summary>
     public static async Task<Dictionary<Guid, ProductPricing>> ProductsAsync(
         NpgsqlConnection conn,
         NpgsqlTransaction? tx,
@@ -161,7 +164,7 @@ internal static class OrderPlacement
                    private.product_price_on(unit_price, sale_price, sale_starts_on, sale_ends_on, @day),
                    sold_out, publish_shiso, publish_branded, hsn_sac_code
             from public.products
-            where organization_id = @org_id and id = any(@ids)
+            where organization_id = @org_id and id = any(@ids) and loose_unit is null
             """, conn, tx);
         cmd.Parameters.AddWithValue("org_id", organizationId);
         cmd.Parameters.AddWithValue("ids", productIds.Distinct().ToArray());

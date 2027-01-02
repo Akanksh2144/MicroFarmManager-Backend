@@ -43,13 +43,13 @@ public static partial class StockEndpoints
                 from sizes s
                 cross join lateral (
                     select nullif(private.restock_units(
-                        coalesce(s.to_sell, 0), s.short, s.coming + s.being_made, s.units_sold, s.sold_over), 0) as units
+                        coalesce(s.to_sell, 0), s.short, s.coming + s.being_made, s.units_sold, s.sold_over, s.loose_unit is not null), 0) as units
                 ) n
                 where s.id = any (@also)
                    or (s.is_low or s.is_sold_out) and (s.coming + s.being_made = 0 or n.units is not null)
             )
             select s.id, s.group_id, s.group_name, s.label, img.public_url, s.counts_stock, coalesce(s.to_sell, 0), coalesce(s.short, 0),
-                   case when s.goes_soon then s.lasts end, s.coming, s.being_made, s.units, coalesce(src.made_here, false), src.supplier_id, u.name, u.phone
+                   case when s.goes_soon then s.lasts end, s.coming, s.being_made, s.units, coalesce(src.made_here, false), src.supplier_id, u.name, u.phone, s.loose_unit
             from needed s
             left join private.size_sources(@org_id, array(select id from needed)) src on src.product_id = s.id
             left join public.suppliers u on u.id = src.supplier_id and u.organization_id = @org_id
@@ -83,7 +83,8 @@ public static partial class StockEndpoints
                 reader.GetInt32(10),
                 reader.IsDBNull(11) ? null : reader.GetInt32(11),
                 reader.GetBoolean(12),
-                reader.IsDBNull(13) ? null : new RestockSupplier(reader.GetGuid(13), reader.GetString(14), reader.IsDBNull(15) ? null : reader.GetString(15))));
+                reader.IsDBNull(13) ? null : new RestockSupplier(reader.GetGuid(13), reader.GetString(14), reader.IsDBNull(15) ? null : reader.GetString(15)),
+                reader.IsDBNull(16) ? null : reader.GetString(16)));
         }
 
         return Results.Ok(items);
@@ -96,7 +97,7 @@ public static partial class StockEndpoints
         await using var command = dataSource.CreateCommand("""
             select o.id, o.kind, u.id, u.name, u.phone, o.created_at,
                    coalesce(nullif(btrim(m.display_name), ''), split_part(who.email, '@', 1)),
-                   l.product_id, coalesce(g.name, p.name), nullif(concat_ws(', ', p.option1, p.option2, p.option3), ''), img.public_url, l.units, l.received
+                   l.product_id, coalesce(g.name, p.name), nullif(concat_ws(', ', p.option1, p.option2, p.option3), ''), img.public_url, l.units, l.received, p.loose_unit
             from public.restock_orders o
             join private.restock_lines(@org_id) l on l.restock_order_id = o.id
             join public.products p on p.id = l.product_id and p.organization_id = o.organization_id
@@ -136,7 +137,8 @@ public static partial class StockEndpoints
                 reader.IsDBNull(9) ? null : reader.GetString(9),
                 reader.IsDBNull(10) ? null : reader.GetString(10),
                 reader.GetInt32(11),
-                reader.GetInt32(12)));
+                reader.GetInt32(12),
+                reader.IsDBNull(13) ? null : reader.GetString(13)));
         }
 
         return Results.Ok(orders);
@@ -155,6 +157,7 @@ public static partial class StockEndpoints
             return wrongLines;
         }
 
+        const string HowMany = "Type how many to order, from 1 to 1,000,000.";
         var errors = new Dictionary<string, string[]>();
         var kind = EndpointHelpers.TrimOrNull(request.Kind)?.ToLowerInvariant();
         if (kind is not ("buy" or "make"))
@@ -169,9 +172,9 @@ public static partial class StockEndpoints
 
         for (var i = 0; i < request.Lines!.Count; i++)
         {
-            if (request.Lines[i].Units is < 1 or > MaxUnits)
+            if (request.Lines[i].Units is < 1 or > MaxLooseUnits)
             {
-                errors[$"lines[{i}].units"] = ["Type how many to order, from 1 to 1,000,000."];
+                errors[$"lines[{i}].units"] = [HowMany];
             }
         }
 
@@ -184,6 +187,12 @@ public static partial class StockEndpoints
         var payload = JsonSerializer.Serialize(request.Lines.Select(l => new { product_id = l.ProductId, units = l.Units, coming = l.Coming }));
         var result = await SaveAsync(dataSource, user, async (connection, transaction) =>
         {
+            if (await TooManyPacksAsync(
+                connection, transaction, orgId, request.Lines.Select(l => (l.ProductId, l.Units)), "lines[{0}].units", HowMany, cancellationToken) is { } tooMany)
+            {
+                return tooMany;
+            }
+
             await using var place = EndpointHelpers.Sql(connection, transaction,
                 "select private.place_restock_order(@org_id, @kind, @supplier_id, @lines)::text");
             place.Parameters
@@ -307,6 +316,7 @@ public sealed record RestockSupplier(Guid Id, string Name, string? Phone);
 /// <param name="BeingMade">Already being made here.</param>
 /// <param name="Suggested">Enough for 30 days. Null when it hasn't sold, so there's nothing to go on.</param>
 /// <param name="Supplier">Null when it's made here, or when nobody has said where it comes from.</param>
+/// <param name="LooseUnit">g or ml when it's sold loose: every number here is then in that unit.</param>
 public sealed record RestockItem(
     Guid ProductId,
     Guid GroupId,
@@ -321,9 +331,10 @@ public sealed record RestockItem(
     int BeingMade,
     int? Suggested,
     bool MadeHere,
-    RestockSupplier? Supplier);
+    RestockSupplier? Supplier,
+    string? LooseUnit);
 
-public sealed record RestockOrderLine(Guid ProductId, string Name, string? Label, string? ImageUrl, int Units, int Received);
+public sealed record RestockOrderLine(Guid ProductId, string Name, string? Label, string? ImageUrl, int Units, int Received, string? LooseUnit);
 
 /// <param name="Kind">buy or make.</param>
 /// <param name="Supplier">Null for what's made here, and when the supplier was deleted.</param>

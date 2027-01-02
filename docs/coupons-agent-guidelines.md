@@ -45,9 +45,11 @@ Auth: farm JWT with `farm_id`. Writes return **204 No Content**, not the created
 - For `set`: `set`, and no `percent`, `amount` or `maxDiscount`
 - For `gift`: `gift` and `minAmount`, and no `percent`, `amount` or `maxDiscount`
 - `publishShiso` / `publishBranded` — at least one true (branded needs active branded add-on)
-- Optional: `startsOn` (first day it works; null means from when it is saved), `endsOn` (last day; can't be before `startsOn`), `description` (≤80), `customerEligibility` (`all` \| `new` \| `existing`), `minAmount`, `paymentMethod` (`any` \| `online` \| `cod`), `maxDiscount` (percent coupons only), `maxUses`
+- Optional: `startsOn` (first day it works; null means from when it is saved), `endsOn` (last day; can't be before `startsOn`), `description` (≤80), `customerEligibility` (`all` \| `new` \| `existing` \| `chosen`), `minAmount`, `paymentMethod` (`any` \| `online` \| `cod`), `maxDiscount` (percent coupons only), `maxUses`
 
 A farm can have 100 codes and offers on or scheduled at once. Ended ones don't count, and turning one back on counts it again. PATCH replaces every field, so send `startsOn` back or the code starts at once.
+
+For `chosen`, send `chosenCustomers`: a list of `{ kind, id }`, where `kind` is `group` (a group the brand saved), `tag` or `person`. Being in one of them is enough. Groups and tags are looked at when someone shops, so a new VIP has it from then on. One that was deleted is for nobody, and the list then says `isGone`. Left out on PATCH, it stays for who it was for. Any other `customerEligibility` clears the list.
 
 ### Which products it works on
 
@@ -253,7 +255,7 @@ Read `errors.couponCode[0]`:
 | `no_saving` | These already cost less than this promo. Only for a set with a code |
 | `gift_sold_out` | This promo's free gifts have run out. Only for a free gift with a code |
 | `min_amount` | Order does not meet the minimum for this code |
-| `eligibility` | This promo is not for your account |
+| `eligibility` | This promo is not for your account. Also sent for one that's only for chosen customers, before anything about the basket |
 | `payment_method` | This promo needs a different payment method |
 | `max_uses` | This promo is no longer available |
 

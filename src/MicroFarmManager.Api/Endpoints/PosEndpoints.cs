@@ -208,6 +208,7 @@ public static class PosEndpoints
                 limit 1
             ) img on true
             where p.organization_id = @org_id and p.is_active and g.removed_at is null and p.currency = o.currency
+              and p.loose_unit is null
             order by lower(g.name), g.id, p.size_order, p.id;
 
             select c.id, c.name from public.storefront_categories c

@@ -78,8 +78,8 @@ public static partial class StorefrontPanelEndpoints
             .WithName("ReorderStorefrontCategories")
             .RequirePermission(ManagePermissions);
 
-        group.MapGet("/coupons", (NpgsqlDataSource dataSource, ITenantContext tenant, CancellationToken cancellationToken) =>
-            ListCouponsAsync(dataSource, tenant.FarmId.Value, cancellationToken))
+        group.MapGet("/coupons", (NpgsqlDataSource dataSource, ITenantContext tenant, IPermissionChecker permissions, CancellationToken cancellationToken) =>
+            ListCouponsAsync(dataSource, tenant.FarmId.Value, permissions, cancellationToken))
             .WithName("ListStorefrontCoupons")
             .RequirePermission(ViewPermissions);
 
@@ -547,11 +547,18 @@ public static partial class StorefrontPanelEndpoints
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async Task<IResult> ListCouponsAsync(NpgsqlDataSource dataSource, Guid orgId, CancellationToken cancellationToken)
+    private static async Task<IResult> ListCouponsAsync(
+        NpgsqlDataSource dataSource, Guid orgId, IPermissionChecker permissions, CancellationToken cancellationToken)
     {
+        var seesCustomers = await permissions.HasAnyPermissionAsync(CustomerEndpoints.ViewCustomers, cancellationToken).ConfigureAwait(false);
         await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        return Results.Ok(await LoadCouponsAsync(connection, null, orgId, null, cancellationToken).ConfigureAwait(false));
+        var coupons = await LoadCouponsAsync(connection, null, orgId, null, cancellationToken).ConfigureAwait(false);
+        return Results.Ok(seesCustomers ? coupons : coupons.ConvertAll(c => c with { ChosenCustomers = WithoutPeople(c.ChosenCustomers) }));
     }
+
+    /// <summary>The same list, without the names of people.</summary>
+    internal static List<StorefrontCouponCustomer> WithoutPeople(IReadOnlyList<StorefrontCouponCustomer> chosen) =>
+        [.. chosen.Select(c => c.Kind == "person" ? c with { Name = null } : c)];
 
     /// <param name="id">Only this one, or null for all of them.</param>
     private static async Task<List<StorefrontCouponDto>> LoadCouponsAsync(
@@ -590,7 +597,7 @@ public static partial class StorefrontPanelEndpoints
                     join public.product_groups g on g.id = given.group_id and g.organization_id = given.organization_id
                     left join public.products size on size.id = given.product_id and size.organization_id = given.organization_id
                     where given.coupon_id = c.id and given.organization_id = c.organization_id) as get_products,
-                   c.set_takes
+                   c.set_takes, {ChosenCustomersSql} as chosen_customers
             from public.storefront_coupons c
             where c.organization_id = @org_id and (@id is null or c.id = @id)
             order by c.code, c.created_at desc, c.id desc
@@ -634,7 +641,8 @@ public static partial class StorefrontPanelEndpoints
                 Products(21),
                 offer,
                 set,
-                gift));
+                gift,
+                JsonSerializer.Deserialize<List<StorefrontCouponCustomer>>(reader.GetString(28), JsonSerializerOptions.Web)!));
         }
 
         return rows;
@@ -679,7 +687,7 @@ public static partial class StorefrontPanelEndpoints
 
     /// <summary>
     /// Replaces what a coupon gives: every size of some products, and exact sizes in their order. False when this brand
-    /// doesn't have one of them, or when a gift has no price, because then there's nothing to take off.
+    /// doesn't have one of them, when it's sold loose, or when a gift has no price, because then there's nothing to take off.
     /// </summary>
     private static async Task<bool> SaveGivenAsync(
         NpgsqlConnection connection,
@@ -697,11 +705,11 @@ public static partial class StorefrontPanelEndpoints
             insert into public.storefront_coupon_get_products (coupon_id, organization_id, group_id, product_id, position)
             select @id, g.organization_id, g.id, null, 0
             from public.product_groups g
-            where g.organization_id = @org_id and g.id = any(@product_ids)
+            where g.organization_id = @org_id and g.id = any(@product_ids) and g.loose_unit is null
             union all
             select @id, p.organization_id, p.group_id, p.id, (chosen.number - 1)::integer
             from unnest(@size_ids) with ordinality as chosen(id, number)
-            join public.products p on p.id = chosen.id and p.organization_id = @org_id
+            join public.products p on p.id = chosen.id and p.organization_id = @org_id and p.loose_unit is null
             where not @needs_price or p.unit_price > 0;
 
             select count(*)::integer
@@ -725,7 +733,8 @@ public static partial class StorefrontPanelEndpoints
             select exists (
                 select 1
                 from public.storefront_coupon_products bought
-                join public.products size on size.group_id = bought.group_id and size.organization_id = bought.organization_id
+                join public.products size
+                  on size.group_id = bought.group_id and size.organization_id = bought.organization_id and size.loose_unit is null
                 where bought.coupon_id = @id and bought.organization_id = @org_id
                   and not exists (
                       select 1 from public.storefront_coupon_get_products given
@@ -882,9 +891,9 @@ public static partial class StorefrontPanelEndpoints
         }
 
         var eligibility = (EndpointHelpers.TrimOrNull(request.CustomerEligibility) ?? "all").ToLowerInvariant();
-        if (eligibility is not ("all" or "new" or "existing"))
+        if (eligibility is not ("all" or "new" or "existing" or StorefrontCouponPricing.Chosen))
         {
-            return EndpointHelpers.Invalid(nameof(request.CustomerEligibility), "Choose all, new, or existing customers.");
+            return EndpointHelpers.Invalid(nameof(request.CustomerEligibility), "Choose all, new, existing, or chosen customers.");
         }
 
         if (request.MinAmount is <= 0)
@@ -958,9 +967,14 @@ public static partial class StorefrontPanelEndpoints
                 return EndpointHelpers.Invalid(nameof(request.PublishBranded), "The branded app add-on is not active.");
             }
 
-            var (isPlainCode, givenFrom, hasSizes) = id is { } saved
+            var (isPlainCode, givenFrom, hasSizes, wasChosen) = id is { } saved
                 ? await SavedKindAsync(connection, transaction, orgId, saved, cancellationToken).ConfigureAwait(false)
-                : (true, null, false);
+                : (true, null, false, false);
+            if (ChosenCustomersError(eligibility, request, wasChosen) is { } noOne)
+            {
+                return noOne;
+            }
+
             if (kind is null && !isPlainCode)
             {
                 return OutOfDate();
@@ -1118,6 +1132,14 @@ public static partial class StorefrontPanelEndpoints
                 return EndpointHelpers.Invalid(nameof(request.ProductIds), deleted);
             }
 
+            // Left out, it stays for who it was for, so a page from before this choice can still change the rest.
+            IReadOnlyList<StorefrontCouponCustomerWrite>? chosen = eligibility == StorefrontCouponPricing.Chosen ? request.ChosenCustomers : [];
+            if (chosen is not null
+                && !await SaveChosenCustomersAsync(connection, transaction, orgId, savedId, chosen, cancellationToken).ConfigureAwait(false))
+            {
+                return EndpointHelpers.Invalid(nameof(request.ChosenCustomers), "One of these was deleted. Choose them again.");
+            }
+
             if (kind is null || keepsGiven)
             {
                 return await DoneAsync().ConfigureAwait(false);
@@ -1241,23 +1263,25 @@ public static partial class StorefrontPanelEndpoints
 
     /// <summary>
     /// Whether a saved one is the only kind older pages know, a percent or an amount with a code. Then where what it
-    /// gives comes from: same, other or gift. And whether that has exact sizes, which older pages don't know either.
+    /// gives comes from: same, other or gift. And whether that has exact sizes, which older pages don't know either. Last,
+    /// whether it's for chosen customers.
     /// </summary>
-    private static async Task<(bool IsPlainCode, string? GetFrom, bool HasSizes)> SavedKindAsync(
+    private static async Task<(bool IsPlainCode, string? GetFrom, bool HasSizes, bool IsChosen)> SavedKindAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid couponId, CancellationToken cancellationToken)
     {
         await using var command = EndpointHelpers.Sql(connection, transaction, """
             select c.code is not null and c.buy_quantity is null and c.get_from is null, c.get_from,
                    exists (select 1 from public.storefront_coupon_get_products given
-                           where given.coupon_id = c.id and given.organization_id = c.organization_id and given.product_id is not null)
+                           where given.coupon_id = c.id and given.organization_id = c.organization_id and given.product_id is not null),
+                   c.customer_eligibility = 'chosen'
             from public.storefront_coupons c
             where c.id = @id and c.organization_id = @org_id
             """);
         command.Parameters.AddTyped("id", NpgsqlDbType.Uuid, couponId).AddTyped("org_id", NpgsqlDbType.Uuid, orgId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false)
-            ? (reader.GetBoolean(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetBoolean(2))
-            : (true, null, false);
+            ? (reader.GetBoolean(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetBoolean(2), reader.GetBoolean(3))
+            : (true, null, false, false);
     }
 
     private static IResult? AppsError(bool shiso, bool branded) =>
@@ -1393,6 +1417,7 @@ public sealed record StorefrontOrderWrite(Guid[]? Ids);
 /// <param name="BuyGet">Filled for a buy X, get Y. Then there's no percent or amount.</param>
 /// <param name="Set">Filled for a set at one price, the same way.</param>
 /// <param name="Gift">Filled for a free gift, the same way. <paramref name="MinAmount"/> is what they have to spend.</param>
+/// <param name="ChosenCustomers">Who it's for when <paramref name="CustomerEligibility"/> is chosen. Being in one is enough, and empty is nobody.</param>
 public sealed record StorefrontCouponDto(
     Guid Id,
     string? Code,
@@ -1418,7 +1443,8 @@ public sealed record StorefrontCouponDto(
     IReadOnlyList<StorefrontCouponProduct> Products,
     StorefrontCouponBuyGet? BuyGet,
     PriceSetRule? Set,
-    StorefrontCouponGift? Gift);
+    StorefrontCouponGift? Gift,
+    IReadOnlyList<StorefrontCouponCustomer> ChosenCustomers);
 
 /// <param name="Percent">What comes off the ones they get. 100 is free.</param>
 /// <param name="GetFrom">same: the cheapest of what they buy. other: one of <paramref name="GetProducts"/>.</param>
@@ -1446,6 +1472,7 @@ public sealed record StorefrontCouponDay(DateOnly Day, int Uses);
 
 /// <param name="Code">Left out for one that starts by itself.</param>
 /// <param name="Kind">percent, amount, buy_get, set or gift. A page from before offers existed leaves it out.</param>
+/// <param name="ChosenCustomers">Who it's for, when that's chosen customers. Left out while changing one, it keeps who it has.</param>
 public sealed record StorefrontCouponWrite(
     string? Code,
     int? Percent,
@@ -1466,7 +1493,8 @@ public sealed record StorefrontCouponWrite(
     string? Kind = null,
     StorefrontCouponBuyGetWrite? BuyGet = null,
     StorefrontCouponSetWrite? Set = null,
-    StorefrontCouponGiftWrite? Gift = null);
+    StorefrontCouponGiftWrite? Gift = null,
+    IReadOnlyList<StorefrontCouponCustomerWrite>? ChosenCustomers = null);
 
 /// <param name="SizeIds">The exact sizes, in the order to try them. Left out while changing one, it keeps the ones it has.</param>
 public sealed record StorefrontCouponGiftWrite(IReadOnlyList<Guid>? SizeIds = null);
