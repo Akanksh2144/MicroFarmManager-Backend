@@ -1062,7 +1062,7 @@ public static class ProductEndpoints
                    p.group_id, g.status = 'hidden', p.mrp, p.price_includes_tax, p.barcode,
                    private.product_price_on(p.unit_price, p.sale_price, p.sale_starts_on, p.sale_ends_on,
                        (now() at time zone coalesce(nullif(o.timezone, ''), 'UTC'))::date),
-                   p.net_amount, p.net_unit, p.pack_count
+                   p.net_amount, p.net_unit, p.pack_count, g.max_per_order::int
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             join public.organizations o on o.id = p.organization_id
@@ -1114,6 +1114,7 @@ public static class ProductEndpoints
                 PriceToday = reader.GetDecimal(31),
                 AmountLabel = ProductAmounts.Label(
                     reader.IsDBNull(32) ? null : reader.GetDecimal(32), reader.IsDBNull(33) ? null : reader.GetString(33), reader.GetInt16(34)),
+                MaxPerOrder = reader.IsDBNull(35) ? null : reader.GetInt32(35),
             });
         }
 
@@ -1167,6 +1168,9 @@ public sealed record ProductResponse(
     /// <summary>The offer while it runs, otherwise the normal price.</summary>
     public decimal PriceToday { get; init; }
     public string? AmountLabel { get; init; }
+
+    /// <summary>The most of it a shopper can put in one order, all sizes together. Staff can go over it.</summary>
+    public int? MaxPerOrder { get; init; }
 }
 
 public sealed record CreateProductRequest

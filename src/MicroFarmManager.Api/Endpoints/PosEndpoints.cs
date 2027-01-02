@@ -203,7 +203,7 @@ public static class PosEndpoints
                    p.mrp, p.tax_rate_percent, p.price_includes_tax, o.gst_type, p.sold_out,
                    case when p.counts_stock then coalesce(n.to_sell, 0) end,
                    array(select gc.category_id from in_categories gc where gc.group_id = g.id),
-                   p.loose_unit
+                   p.loose_unit, g.max_per_order::int
             from public.products p
             join public.organizations o on o.id = p.organization_id
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
@@ -233,7 +233,8 @@ public static class PosEndpoints
             var groupId = reader.GetGuid(0);
             if (items.Count == 0 || items[^1].Id != groupId)
             {
-                items.Add(new PosProduct(groupId, reader.GetString(1), Text(2), reader.GetFieldValue<Guid[]>(16), []));
+                items.Add(new PosProduct(
+                    groupId, reader.GetString(1), Text(2), reader.GetFieldValue<Guid[]>(16), [], reader.IsDBNull(18) ? null : reader.GetInt32(18)));
             }
 
             var (rate, inside, gstType) = (reader.GetDecimal(11), reader.GetBoolean(12), Text(13));
@@ -437,7 +438,10 @@ public sealed record PosProductsResponse(IReadOnlyList<PosProduct> Items, IReadO
 
 public sealed record PosCategory(Guid Id, string Name);
 
-public sealed record PosProduct(Guid Id, string Name, string? ImageUrl, IReadOnlyList<Guid> Categories, List<PosSize> Sizes);
+/// <param name="MaxPerOrder">The most of it a shopper can buy online in one order, all sizes together. The counter can go over it.</param>
+public sealed record PosProduct(
+    Guid Id, string Name, string? ImageUrl, IReadOnlyList<Guid> Categories, List<PosSize> Sizes,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MaxPerOrder = null);
 
 /// <param name="Size">Null when the product comes in one size.</param>
 /// <param name="Price">Today's, with any GST in it. For a kg or a litre when it's sold loose.</param>

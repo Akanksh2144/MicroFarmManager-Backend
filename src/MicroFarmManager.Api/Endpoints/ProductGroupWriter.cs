@@ -120,6 +120,11 @@ internal static class ProductGroupWriter
             return (groupId, taken);
         }
 
+        if (draft.Extras?.GoesOnSaleAt is { } goesOnSale && await HasPassedAsync(connection, transaction, orgId, goesOnSale, cancellationToken))
+        {
+            return (groupId, EndpointHelpers.Invalid(ExtrasField(nameof(ProductExtrasWrite.GoesOnSaleAt)), "That time has passed. Pick a later one."));
+        }
+
         await SaveGroupAsync(connection, transaction, orgId, groupId, id is null, request, draft, looseUnit, cancellationToken);
         await SaveSizesAsync(connection, transaction, orgId, groupId, request, draft, existing, productType, cropId, cancellationToken);
 
@@ -147,6 +152,20 @@ internal static class ProductGroupWriter
         if (draft.Food is not null)
         {
             await SaveFoodAsync(connection, transaction, orgId, groupId, draft.Food, cancellationToken);
+        }
+
+        if (draft.Extras is { } extras)
+        {
+            if (!await SaveGoesWithAsync(connection, transaction, orgId, groupId, extras.GoesWith ?? [], cancellationToken))
+            {
+                return (groupId, EndpointHelpers.Invalid(ExtrasField(nameof(extras.GoesWith)), "One of those products was deleted. Pick again."));
+            }
+
+            if (extras.WebAddress is { } address
+                && await SaveAddressAsync(connection, transaction, orgId, groupId, draft.Name, address, cancellationToken) is { } wrong)
+            {
+                return (groupId, EndpointHelpers.Invalid(ExtrasField(nameof(extras.WebAddress)), wrong));
+            }
         }
 
         return await NeedsPhotoAsync(connection, transaction, orgId, groupId, cancellationToken)
@@ -192,7 +211,7 @@ internal static class ProductGroupWriter
             where v.group_id = g.id and v.organization_id = g.organization_id), ''))
         """;
 
-    /// <summary>Whether a product that is for sale on Shiso has no photo.</summary>
+    /// <summary>Whether a product that is for sale on Shiso, or will be by itself, has no photo.</summary>
     public static async Task<bool> NeedsPhotoAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, CancellationToken cancellationToken)
     {
@@ -200,7 +219,7 @@ internal static class ProductGroupWriter
             select exists(
                 select 1 from public.product_groups g
                 where g.id = @id and g.organization_id = @org_id
-                  and g.removed_at is null and g.status = 'on_sale' and g.publish_shiso
+                  and g.removed_at is null and (g.status = 'on_sale' or g.goes_on_sale_at is not null) and g.publish_shiso
                   and not exists (
                       select 1 from public.product_group_images i
                       where i.group_id = g.id and i.organization_id = g.organization_id))
@@ -460,10 +479,12 @@ internal static class ProductGroupWriter
             ? """
               insert into public.product_groups (
                   id, organization_id, name, description, description_body, status, option_names, publish_shiso, publish_branded,
-                  tax_rate_percent, hsn_sac_code, origin_country, maker_name, maker_address, loose_unit)
+                  tax_rate_percent, hsn_sac_code, origin_country, maker_name, maker_address, loose_unit,
+                  goes_on_sale_at, max_per_order, listing_title, listing_text)
               values (
                   @id, @org_id, @name, @description, @description_body, coalesce(@status, 'on_sale'), @options, coalesce(@shiso, false),
-                  coalesce(@branded, false), @tax, @hsn, @origin, @maker_name, @maker_address, @loose_unit)
+                  coalesce(@branded, false), @tax, @hsn, @origin, @maker_name, @maker_address, @loose_unit,
+                  private.brand_moment(@org_id, @goes_on_sale), case when @loose_unit is null then @max_per_order end, @listing_title, @listing_text)
               """
             : """
               update public.product_groups
@@ -475,7 +496,11 @@ internal static class ProductGroupWriter
                   status = coalesce(@status, status), option_names = @options,
                   publish_shiso = coalesce(@shiso, publish_shiso),
                   publish_branded = coalesce(@branded, publish_branded), tax_rate_percent = @tax, hsn_sac_code = @hsn,
-                  origin_country = @origin, maker_name = @maker_name, maker_address = @maker_address, loose_unit = @loose_unit
+                  origin_country = @origin, maker_name = @maker_name, maker_address = @maker_address, loose_unit = @loose_unit,
+                  goes_on_sale_at = case when @set_extras then private.brand_moment(@org_id, @goes_on_sale) else goes_on_sale_at end,
+                  max_per_order = case when @loose_unit is not null then null when @set_extras then @max_per_order else max_per_order end,
+                  listing_title = case when @set_extras then @listing_title else listing_title end,
+                  listing_text = case when @set_extras then @listing_text else listing_text end
               where id = @id and organization_id = @org_id
               """);
         command.Parameters
@@ -493,8 +518,75 @@ internal static class ProductGroupWriter
             .AddTyped("origin", NpgsqlDbType.Text, draft.OriginCountry)
             .AddTyped("maker_name", NpgsqlDbType.Text, draft.MakerName)
             .AddTyped("maker_address", NpgsqlDbType.Text, draft.MakerAddress)
-            .AddTyped("loose_unit", NpgsqlDbType.Text, looseUnit);
+            .AddTyped("loose_unit", NpgsqlDbType.Text, looseUnit)
+            .AddTyped("set_extras", NpgsqlDbType.Boolean, draft.Extras is not null)
+            .AddTyped("goes_on_sale", NpgsqlDbType.Timestamp, draft.Extras?.GoesOnSaleAt)
+            .AddTyped("max_per_order", NpgsqlDbType.Smallint, (short?)draft.Extras?.MaxPerOrder)
+            .AddTyped("listing_title", NpgsqlDbType.Text, draft.Extras?.ListingTitle)
+            .AddTyped("listing_text", NpgsqlDbType.Text, draft.Extras?.ListingText);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static string ExtrasField(string field) => $"{nameof(ProductGroupWrite.Extras)}.{field}";
+
+    private static async Task<bool> HasPassedAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, DateTime clock, CancellationToken cancellationToken)
+    {
+        await using var command = EndpointHelpers.Sql(connection, transaction, "select private.brand_moment(@org_id, @clock) <= now()");
+        command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, orgId).AddTyped("clock", NpgsqlDbType.Timestamp, clock);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    /// <summary>Puts exactly these beside the product, in this order. False when one isn't there any more.</summary>
+    private static async Task<bool> SaveGoesWithAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, IReadOnlyList<Guid> others, CancellationToken cancellationToken)
+    {
+        await using var batch = new NpgsqlBatch(connection, transaction);
+        batch.BatchCommands.Add(ClearCommand("product_goes_with", orgId, groupId));
+        var insert = new NpgsqlBatchCommand("""
+            insert into public.product_goes_with (organization_id, group_id, with_group_id, position)
+            select @org_id, @id, g.id, row_number() over (order by chosen.place)
+            from unnest(@others) with ordinality as chosen(id, place)
+            join public.product_groups g on g.id = chosen.id and g.organization_id = @org_id and g.removed_at is null and g.id <> @id
+            """);
+        insert.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("id", NpgsqlDbType.Uuid, groupId)
+            .AddTyped("others", NpgsqlDbType.Array | NpgsqlDbType.Uuid, others.ToArray());
+        batch.BatchCommands.Add(insert);
+        await batch.ExecuteNonQueryAsync(cancellationToken);
+        return insert.RecordsAffected == others.Count;
+    }
+
+    /// <summary>Gives the product this address, or one from its name when it's empty. Returns what's wrong with it.</summary>
+    private static async Task<string?> SaveAddressAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, Guid groupId, string name, string typed, CancellationToken cancellationToken)
+    {
+        if (typed.Length == 0)
+        {
+            await using var again = EndpointHelpers.Sql(connection, transaction, "select private.name_product_address(@org_id, @id, @name)");
+            again.Parameters
+                .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+                .AddTyped("id", NpgsqlDbType.Uuid, groupId)
+                .AddTyped("name", NpgsqlDbType.Text, name);
+            await again.ExecuteNonQueryAsync(cancellationToken);
+            return null;
+        }
+
+        await using var use = EndpointHelpers.Sql(connection, transaction, """
+            select case when t.address = '' then null else private.use_product_address(@org_id, @id, t.address, true) end
+            from (select private.address_from(left(@typed, 300)) as address) t
+            """);
+        use.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("id", NpgsqlDbType.Uuid, groupId)
+            .AddTyped("typed", NpgsqlDbType.Text, typed);
+        return await use.ExecuteScalarAsync(cancellationToken) switch
+        {
+            true => null,
+            false => "Another product has this address. Type a different one.",
+            _ => "Use English letters, numbers and hyphens.",
+        };
     }
 
     private static async Task SaveSizesAsync(

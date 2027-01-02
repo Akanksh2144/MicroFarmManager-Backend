@@ -32,6 +32,7 @@ public static partial class AppCheckoutEndpoints
         group.MapGet("/farms", ListFarmsAsync).WithName("AppListFarms");
         group.MapGet("/{organizationId:guid}/shop", ShopAsync).WithName("AppShop");
         group.MapGet("/{organizationId:guid}/products/{groupId:guid}", ShopProductAsync).WithName("AppShopProduct");
+        group.MapGet("/{organizationId:guid}/product-addresses/{address}", ShopAddressAsync).WithName("AppShopAddress");
         group.MapGet("/{organizationId:guid}/delivery-serviceability", DeliveryServiceabilityAsync)
             .WithName("AppDeliveryServiceability");
         group.MapGet("/{organizationId:guid}/coupons", ListCouponsAsync).WithName("AppListCoupons");
@@ -364,7 +365,7 @@ public static partial class AppCheckoutEndpoints
                    p.tax_rate_percent, p.sold_out or coalesce(stock.left_to_sell <= 0, false),
                    img.public_url, p.price_includes_tax, p.mrp, p.group_id, g.name,
                    nullif(concat_ws(', ', p.option1, p.option2, p.option3), ''), p.net_amount, p.net_unit, p.pack_count,
-                   case when offer.lowest_before > p.sale_price then offer.lowest_before end, offer.crossed_out, offer.lowest_before
+                   case when offer.lowest_before > p.sale_price then offer.lowest_before end, offer.crossed_out, offer.lowest_before, g.max_per_order::int
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             left join ({LeftToSellSql}) stock on stock.product_id = p.id
@@ -410,7 +411,8 @@ public static partial class AppCheckoutEndpoints
                         : reader.GetString(11),
                     reader.IsDBNull(15) ? null : reader.GetDecimal(15),
                     reader.IsDBNull(16) ? null : reader.GetDecimal(16),
-                    reader.IsDBNull(17) ? null : reader.GetDecimal(17)));
+                    reader.IsDBNull(17) ? null : reader.GetDecimal(17),
+                    reader.IsDBNull(18) ? null : reader.GetInt32(18)));
             }
         }
 
@@ -504,7 +506,21 @@ public static partial class AppCheckoutEndpoints
                        cross join lateral (
                            select jsonb_agg(jsonb_build_object('from', d.first_day, 'to', d.last_day, 'price', d.price) order by d.first_day) as days
                            from private.price_stretches(s.id, @today - 30, @today) d) history
-                       where history.days is not null), '{}')
+                       where history.days is not null), '{}'),
+                   g.max_per_order::int, g.listing_title, g.listing_text,
+                   coalesce((select a.address from public.product_addresses a
+                             where a.group_id = g.id and a.organization_id = g.organization_id and a.is_current), ''),
+                   array(
+                       select w.with_group_id
+                       from public.product_goes_with w
+                       where w.group_id = g.id and w.organization_id = g.organization_id
+                         and exists (
+                             select 1 from public.products p
+                             where p.group_id = w.with_group_id and p.organization_id = w.organization_id and p.is_active and not p.sold_out
+                               and btrim(p.currency) = @currency
+                               and case when @scope = 'shiso' then p.publish_shiso else p.publish_branded end
+                               and not exists (select 1 from private.stock_numbers(p.organization_id, array[p.id]) n where n.to_sell <= 0))
+                       order by w.position)
             from public.product_groups g
             where g.id = @group_id
               and g.organization_id = @org_id
@@ -535,7 +551,14 @@ public static partial class AppCheckoutEndpoints
             JsonSerializer.Deserialize<List<AppShopPhoto>>(reader.GetString(4), JsonSerializerOptions.Web) ?? [],
             JsonSerializer.Deserialize<Dictionary<Guid, int[]>>(reader.GetString(5), JsonSerializerOptions.Web) ?? [],
             JsonSerializer.Deserialize<Dictionary<Guid, PriceStretch[]>>(reader.GetString(6), JsonSerializerOptions.Web) ?? [],
-            !farm.IsPaused));
+            !farm.IsPaused)
+        {
+            MaxPerOrder = reader.IsDBNull(7) ? null : reader.GetInt32(7),
+            ListingTitle = reader.IsDBNull(8) ? null : reader.GetString(8),
+            ListingText = reader.IsDBNull(9) ? null : reader.GetString(9),
+            WebAddress = reader.GetString(10),
+            GoesWith = reader.GetFieldValue<Guid[]>(11),
+        });
     }
 
     // Shop still returns the display charge from the one_time profile (no address).
@@ -2198,6 +2221,11 @@ public static partial class AppCheckoutEndpoints
         DeliveryPromise? promise,
         CancellationToken cancellationToken)
     {
+        if (await OverLimitAsync(conn, farm.Id, lines, cancellationToken) is { } overLimit)
+        {
+            return (Conflict(overLimit), null, null);
+        }
+
         var products = await OrderPlacement.ProductsAsync(
             conn, null, farm.Id, lines.Select(l => l.ProductId), farm.Today, cancellationToken);
         var items = new List<OrderItem>();
@@ -3527,7 +3555,8 @@ public sealed record AppShopProduct(
     string? SizeLabel = null,
     decimal? PriceBefore = null,
     decimal? PriceCrossedOut = null,
-    decimal? LowestPriceBefore = null);
+    decimal? LowestPriceBefore = null,
+    int? MaxPerOrder = null);
 
 /// <param name="Description">The words without formatting.</param>
 /// <param name="DescriptionBody">The same as a TipTap document. Null when the brand typed plain words.</param>
@@ -3543,7 +3572,23 @@ public sealed record AppShopProductPage(
     IReadOnlyList<AppShopPhoto> Photos,
     IReadOnlyDictionary<Guid, int[]> SizePhotos,
     IReadOnlyDictionary<Guid, PriceStretch[]> SizePrices,
-    bool TakesOrders);
+    bool TakesOrders)
+{
+    /// <summary>The most one order can have, all sizes together. Null is no limit.</summary>
+    public int? MaxPerOrder { get; init; }
+
+    /// <summary>What a search engine or a shared link shows. Null uses the name.</summary>
+    public string? ListingTitle { get; init; }
+
+    /// <summary>The words under that title. Null uses the start of the description.</summary>
+    public string? ListingText { get; init; }
+
+    /// <summary>The last part of its link.</summary>
+    public string WebAddress { get; init; } = "";
+
+    /// <summary>The products to show beside it, by GroupId, first one first. All can be bought now.</summary>
+    public IReadOnlyList<Guid> GoesWith { get; init; } = [];
+}
 
 public sealed record AppShopPhoto(string PublicUrl, string? AltText);
 
