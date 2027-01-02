@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Security.Claims;
 using System.Text.Json;
@@ -15,14 +16,17 @@ namespace MicroFarmManager.Api.Endpoints;
 /// their history. A size isn't counted until someone adds or counts it. The numbers and every rule about
 /// them live in the database (<c>private.stock_numbers</c>, <c>receive_stock</c>, <c>count_stock</c>,
 /// <c>change_stock</c>, <c>undo_stock_change</c>), so checkout, orders and these pages can't disagree.
-/// Brands with the farm part on keep <see cref="PackagedStockEndpoints"/>.
+/// Brands with the farm part on keep <see cref="PackagedStockEndpoints"/>. Every number of a loose size is in grams or
+/// millilitres, and its cost is per kg or per litre.
 /// </summary>
 public static partial class StockEndpoints
 {
     private const int DefaultPageSize = 50;
     private const int MaxPageSize = 100;
     private const int MaxLines = 500;
-    private const int MaxUnits = 1_000_000;
+    private const int MaxUnits = ProductGroupRules.MaxUnits;
+    private const int MaxLooseUnits = ProductGroupRules.MaxLooseUnits;
+    private const int MaxWarning = 100_000;
     private const int MaxDeliveries = 50;
     private const int DefaultHistoryLimit = 30;
     private const int MaxHistoryLimit = 100;
@@ -77,7 +81,8 @@ public static partial class StockEndpoints
 
     /// <summary>
     /// Every size on the list, with its numbers and what needs a look. Low leaves out sold out, because
-    /// they need different things done. lasts is how many days it has left, when enough was sold to say. Needs @org_id.
+    /// they need different things done. lasts is how many days it has left, when enough was sold to say. The brand's number
+    /// is in packs, so a loose size warns by its days, its own number, or when it's all gone. Needs @org_id.
     /// </summary>
     private static readonly string SizesSql = $"""
         sizes as materialized (
@@ -85,7 +90,9 @@ public static partial class StockEndpoints
                    p.sku, p.barcode, p.size_order, p.counts_stock, p.sold_out as marked_sold_out,
                    n.in_hand, n.for_orders, n.to_sell, n.expired, n.short, n.next_expiry, p.low_stock_at,
                    p.counts_stock and n.to_sell > 0
-                       and private.stock_runs_low(n.to_sell, p.low_stock_at, o.low_stock_at, o.low_stock_days, pace.lasts) as is_low,
+                       and private.stock_runs_low(
+                           n.to_sell, p.low_stock_at, case when p.loose_unit is null then o.low_stock_at else least(o.low_stock_at, 1) end,
+                           o.low_stock_days, pace.lasts) as is_low,
                    p.counts_stock and n.to_sell <= 0 as is_sold_out,
                    p.counts_stock and coalesce(n.next_expiry <= private.brand_today(o.id) + {ExpiringWithinDays}, false) as is_expiring,
                    exists (
@@ -93,7 +100,7 @@ public static partial class StockEndpoints
                        where i.product_id = p.id and i.gone_at is null and i.stock_told is not null and i.stock_problem is null
                          and c.stock_shared_at is not null) as is_shared,
                    n.held_back, pace.lasts, pace.lasts <= o.low_stock_days as goes_soon, coalesce(sales.units_sold, 0) as units_sold, sales.sold_over,
-                   coalesce(coming.bought, 0) as coming, coalesce(coming.made, 0) as being_made
+                   coalesce(coming.bought, 0) as coming, coalesce(coming.made, 0) as being_made, p.loose_unit
             from public.products p
             join public.product_groups g on g.id = p.group_id and g.organization_id = p.organization_id
             join public.organizations o on o.id = p.organization_id
@@ -109,10 +116,10 @@ public static partial class StockEndpoints
         s.id, s.name, s.label, s.sku, s.barcode, s.counts_stock, s.marked_sold_out, coalesce(s.in_hand, 0), coalesce(s.for_orders, 0),
         coalesce(s.to_sell, 0), coalesce(s.expired, 0), coalesce(s.short, 0), s.next_expiry, s.low_stock_at,
         s.is_low, s.is_sold_out, s.is_expiring, s.is_shared, coalesce(s.held_back, 0),
-        case when s.is_low and s.goes_soon then s.lasts end, s.coming, s.being_made
+        case when s.is_low and s.goes_soon then s.lasts end, s.coming, s.being_made, s.loose_unit
         """;
 
-    private const int SizeColumnCount = 22;
+    private const int SizeColumnCount = 23;
 
     private static StockSize ReadSize(NpgsqlDataReader reader, int at = 0) => new(
         reader.GetGuid(at),
@@ -136,7 +143,8 @@ public static partial class StockEndpoints
         reader.GetInt32(at + 18),
         reader.IsDBNull(at + 19) ? null : reader.GetInt32(at + 19),
         reader.GetInt32(at + 20),
-        reader.GetInt32(at + 21));
+        reader.GetInt32(at + 21),
+        reader.IsDBNull(at + 22) ? null : reader.GetString(at + 22));
 
     /// <summary>
     /// The lists of what needs someone start with the most urgent size: the one that runs out first, sold
@@ -327,9 +335,10 @@ public static partial class StockEndpoints
             // What's on the shelf, in the order it goes out.
             """
             select k.id, k.units_on_hand, k.units_available, k.best_by_date, k.best_by_date < private.brand_today(@org_id),
-                   k.unit_cost, c.id, c.kind, c.received_on, u.name, c.bill_number, c.created_at,
+                   k.unit_cost * case when p.loose_unit is null then 1 else 1000 end, c.id, c.kind, c.received_on, u.name, c.bill_number, c.created_at,
                    first_in.units, c.undone_at is null and c.kind not in ('found', 'stopped', 'shopify')
             from public.packaged_stock k
+            join public.products p on p.id = k.product_id and p.organization_id = k.organization_id
             join public.stock_changes c on c.id = k.stock_change_id and c.organization_id = k.organization_id
             left join public.suppliers u on u.id = c.supplier_id and u.organization_id = c.organization_id
             left join lateral (
@@ -526,9 +535,9 @@ public static partial class StockEndpoints
                 errors[$"lines[{i}].productId"] = ["Pick a size."];
             }
 
-            if (line.Units is < 1 or > MaxUnits)
+            if (line.Units is < 1 or > MaxLooseUnits)
             {
-                errors[$"lines[{i}].units"] = ["Type how many came, from 1 to 1,000,000."];
+                errors[$"lines[{i}].units"] = [HowManyCame];
             }
 
             if (line.UnitCost is < 0 or > 10_000_000)
@@ -573,6 +582,12 @@ public static partial class StockEndpoints
         var productIds = request.Lines.Select(l => l.ProductId).Distinct().ToArray();
         var result = await SaveAsync(dataSource, user, async (connection, transaction) =>
         {
+            if (await TooManyPacksAsync(
+                connection, transaction, orgId, request.Lines.Select(l => (l.ProductId, l.Units)), "lines[{0}].units", HowManyCame, cancellationToken) is { } tooMany)
+            {
+                return tooMany;
+            }
+
             var (supplierId, supplierError) = await SupplierAsync(connection, transaction, orgId, request.SupplierId, request.SupplierName, cancellationToken);
             if (supplierError is not null)
             {
@@ -599,7 +614,7 @@ public static partial class StockEndpoints
                 .AddTyped("bill_number", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.BillNumber))
                 .AddTyped("note", NpgsqlDbType.Text, EndpointHelpers.TrimOrNull(request.Note));
             var changeId = (Guid)(await receive.ExecuteScalarAsync(cancellationToken))!;
-            return Results.Ok(new StockChangeResponse(changeId, request.Lines.Sum(l => l.Units), productIds.Length));
+            return Results.Ok(new StockChangeResponse(changeId, request.Lines.Sum(l => (long)l.Units), productIds.Length));
         }, cancellationToken);
         return Published(result, realtime, orgId, productIds);
     }
@@ -620,9 +635,9 @@ public static partial class StockEndpoints
         var errors = new Dictionary<string, string[]>();
         for (var i = 0; i < request.Lines!.Count; i++)
         {
-            if (request.Lines[i].Counted is < 0 or > MaxUnits)
+            if (request.Lines[i].Counted is < 0 or > MaxLooseUnits)
             {
-                errors[$"lines[{i}].counted"] = ["Type a number from 0 to 1,000,000."];
+                errors[$"lines[{i}].counted"] = [HowManyCounted];
             }
         }
 
@@ -636,6 +651,12 @@ public static partial class StockEndpoints
         var payload = JsonSerializer.Serialize(request.Lines.Select(l => new { product_id = l.ProductId, counted = l.Counted, expected = l.Expected }));
         var result = await SaveAsync(dataSource, user, async (connection, transaction) =>
         {
+            if (await TooManyPacksAsync(
+                connection, transaction, orgId, request.Lines.Select(l => (l.ProductId, l.Counted)), "lines[{0}].counted", HowManyCounted, cancellationToken) is { } tooMany)
+            {
+                return tooMany;
+            }
+
             await using var count = EndpointHelpers.Sql(connection, transaction, $"""
                 select private.count_stock(@org_id, {PlaceSql}, @lines, @note)::text
                 """);
@@ -661,7 +682,7 @@ public static partial class StockEndpoints
             }
 
             return Results.Ok(new StockChangeResponse(
-                answer.RootElement.GetProperty("change_id").GetGuid(), request.Lines.Sum(l => l.Counted), request.Lines.Count));
+                answer.RootElement.GetProperty("change_id").GetGuid(), request.Lines.Sum(l => (long)l.Counted), request.Lines.Count));
         }, cancellationToken);
         return Published(result, realtime, orgId, request.Lines.Select(l => l.ProductId));
     }
@@ -682,7 +703,7 @@ public static partial class StockEndpoints
             errors["kind"] = [$"Pick what happened: {string.Join(", ", ChangeKinds)}."];
         }
 
-        if (request.Units == 0 || Math.Abs((long)request.Units) > MaxUnits
+        if (request.Units == 0 || Math.Abs((long)request.Units) > MaxLooseUnits
             || (TakeAway.Contains(kind) && request.Units > 0) || (kind == "came_back" && request.Units < 0))
         {
             errors["units"] = [kind == "came_back" ? "Type how many came back." : "Type how many."];
@@ -704,6 +725,12 @@ public static partial class StockEndpoints
         var orgId = tenant.FarmId.Value;
         var result = await SaveAsync(dataSource, user, async (connection, transaction) =>
         {
+            if (await TooManyPacksAsync(
+                connection, transaction, orgId, [(productId, Math.Abs(request.Units))], "units", "Type how many, up to 1,000,000.", cancellationToken) is { } tooMany)
+            {
+                return tooMany;
+            }
+
             await using var change = EndpointHelpers.Sql(connection, transaction, $"""
                 select private.change_stock(@org_id, {PlaceSql}, @id, @kind, @units, @note, @stock_id)
                 """);
@@ -776,7 +803,7 @@ public static partial class StockEndpoints
         [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
-        if (request.LowStockAt is not { } number || number is < 0 or > 100_000)
+        if (request.LowStockAt is not { } number || number is < 0 or > MaxWarning)
         {
             return EndpointHelpers.Invalid("lowStockAt", "Type a number from 1 to 100,000, or 0 for no warning.");
         }
@@ -832,18 +859,28 @@ public static partial class StockEndpoints
         [FromServices] ITenantContext tenant,
         CancellationToken cancellationToken)
     {
-        if (request.LowStockAt is < 0 or > 100_000)
+        const string WrongNumber = "Type a number from 1 to 100,000, or 0 for no warning.";
+        if (request.LowStockAt is < 0 or > MaxLooseUnits)
         {
-            return EndpointHelpers.Invalid("lowStockAt", "Type a number from 1 to 100,000, or 0 for no warning.");
+            return EndpointHelpers.Invalid("lowStockAt", WrongNumber);
         }
 
-        await using var command = dataSource.CreateCommand(
-            "update public.products set low_stock_at = @number where id = @id and organization_id = @org_id");
+        await using var command = dataSource.CreateCommand($"""
+            update public.products set low_stock_at = @number
+            where id = @id and organization_id = @org_id and (loose_unit is not null or @number is null or @number <= {MaxWarning})
+            """);
         command.Parameters
             .AddTyped("number", NpgsqlDbType.Integer, request.LowStockAt)
             .AddTyped("id", NpgsqlDbType.Uuid, productId)
             .AddTyped("org_id", NpgsqlDbType.Uuid, tenant.FarmId.Value);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 0 ? NoSuchSize() : Results.NoContent();
+        if (await command.ExecuteNonQueryAsync(cancellationToken) > 0)
+        {
+            return Results.NoContent();
+        }
+
+        return await SizeExistsAsync(dataSource, tenant.FarmId.Value, productId, cancellationToken)
+            ? EndpointHelpers.Invalid("lowStockAt", WrongNumber)
+            : NoSuchSize();
     }
 
     // Small parts ------------------------------------------------------------------------------
@@ -911,6 +948,41 @@ public static partial class StockEndpoints
 
     private static IResult? CheckLines(int? count) =>
         count is >= 1 and <= MaxLines ? null : EndpointHelpers.Invalid("lines", $"Send 1 to {MaxLines} sizes at a time.");
+
+    private const string HowManyCame = "Type how many came, from 1 to 1,000,000.";
+    private const string HowManyCounted = "Type a number from 0 to 1,000,000.";
+
+    /// <summary>
+    /// A million is the most for packs, so a barcode scanned into a number field is caught. A loose size counts grams, so it
+    /// may go further.
+    /// </summary>
+    /// <param name="field">The field to answer with. {0} is the line's place.</param>
+    private static async Task<IResult?> TooManyPacksAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid orgId, IEnumerable<(Guid ProductId, int Units)> lines,
+        [StringSyntax(StringSyntaxAttribute.CompositeFormat)] string field, string message, CancellationToken cancellationToken)
+    {
+        var big = lines.Select((line, place) => (line.ProductId, line.Units, Place: place)).Where(l => l.Units > MaxUnits).ToArray();
+        if (big.Length == 0)
+        {
+            return null;
+        }
+
+        var loose = new HashSet<Guid>();
+        await using var read = EndpointHelpers.Sql(connection, transaction,
+            "select id from public.products where organization_id = @org_id and id = any(@ids) and loose_unit is not null");
+        read.Parameters
+            .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
+            .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, big.Select(l => l.ProductId).ToArray());
+        await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            loose.Add(reader.GetGuid(0));
+        }
+
+        var errors = big.Where(l => !loose.Contains(l.ProductId))
+            .ToDictionary(l => string.Format(CultureInfo.InvariantCulture, field, l.Place), _ => new[] { message });
+        return errors.Count == 0 ? null : Results.ValidationProblem(errors);
+    }
 
     private static void CheckNote(string? note, Dictionary<string, string[]> errors)
     {
@@ -985,6 +1057,7 @@ public static partial class StockEndpoints
 /// <param name="DaysLeft">How many days it lasts at the speed it sells. Only when that's within the brand's days.</param>
 /// <param name="Coming">Ordered from a supplier and not here yet.</param>
 /// <param name="BeingMade">Asked for from the brand's own kitchen and not ready yet.</param>
+/// <param name="LooseUnit">g or ml when it's sold loose: every number here is then in that unit. Null when it's packs.</param>
 public sealed record StockSize(
     Guid ProductId,
     string Name,
@@ -1007,7 +1080,8 @@ public sealed record StockSize(
     int HeldBack,
     int? DaysLeft,
     int Coming,
-    int BeingMade);
+    int BeingMade,
+    string? LooseUnit);
 
 public sealed record StockProduct(Guid Id, string Name, string? ImageUrl, IReadOnlyList<Guid> CategoryIds, List<StockSize> Sizes);
 
@@ -1033,7 +1107,7 @@ public sealed record StockSupplier(Guid Id, string Name);
 
 /// <param name="Units">How many came in with it.</param>
 /// <param name="Free">In hand and not kept for an order.</param>
-/// <param name="UnitCost">Null when nobody typed one.</param>
+/// <param name="UnitCost">For one pack, or for a kg or litre of a loose size. Null when nobody typed one.</param>
 /// <param name="Kind">received, or how else it appeared, e.g. counted.</param>
 public sealed record StockDelivery(
     Guid Id,
@@ -1097,6 +1171,7 @@ public sealed record StockHistoryLine(
 
 public sealed record StockHistoryResponse(IReadOnlyList<StockHistoryLine> Items, bool More);
 
+/// <param name="UnitCost">For one pack, or for a kg or litre of a loose size.</param>
 /// <param name="BestBy">One line for each expiry date: the same size can be on two lines.</param>
 public sealed record ReceiveStockLine(Guid ProductId, int Units, decimal? UnitCost = null, DateOnly? BestBy = null);
 
@@ -1123,7 +1198,8 @@ public sealed record CountStockRequest(List<CountStockLine>? Lines, string? Note
 /// <param name="StockId">Which delivery. Null takes from the one that expires first.</param>
 public sealed record ChangeStockRequest(string? Kind, int Units, string? Note = null, Guid? StockId = null);
 
-public sealed record StockChangeResponse(Guid ChangeId, int Units, int Sizes);
+/// <param name="Units">Packs, grams and millilitres added together, so it only says something for lines of one kind.</param>
+public sealed record StockChangeResponse(Guid ChangeId, long Units, int Sizes);
 
 public sealed record StockMoved(Guid ProductId, int? InHand);
 

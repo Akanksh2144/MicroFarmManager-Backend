@@ -52,6 +52,8 @@ public static class ProductEndpoints
                 (@include_inactive or p.is_active and g.status = 'on_sale')
                 and (@type::text is null or p.product_type::text = @type)
                 and (@search::text is null or p.name ilike @search or p.sku ilike @search or p.barcode ilike @search)
+                -- Everything that reads this list sells packs.
+                and p.loose_unit is null
                 """,
                 p => p
                     .AddTyped("include_inactive", NpgsqlDbType.Boolean, includeInactive == true)

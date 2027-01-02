@@ -17,7 +17,12 @@ public static class ProductGroupRules
     internal const string OfferNotBelowPrice = "The offer price has to be below the price.";
 
     private const decimal MaxPrice = 9_999_999.99m;
-    private const int MaxUnits = 1_000_000;
+    internal const int MaxUnits = 1_000_000;
+
+    /// <summary>The same for a loose size: 100,000 kg, counted in grams.</summary>
+    internal const int MaxLooseUnits = 100_000_000;
+
+    public const string InPacks = "none";
 
     public static readonly string[] Allergens = ["gluten", "crustaceans", "milk", "egg", "fish", "nuts", "soy", "sulphites"];
 
@@ -120,6 +125,12 @@ public static class ProductGroupRules
             Add(nameof(request.DetailSections), sectionError);
         }
 
+        var looseUnit = EndpointHelpers.TrimOrNull(request.LooseUnit)?.ToLowerInvariant();
+        if (looseUnit is not (null or "g" or "ml" or InPacks))
+        {
+            Add(nameof(request.LooseUnit), "Choose packs, weight or litres.");
+        }
+
         var categories = request.CategoryIds?.Distinct().ToArray();
         if (categories?.Length > MaxCategories)
         {
@@ -127,12 +138,18 @@ public static class ProductGroupRules
         }
 
         var optionNames = CheckOptionNames(request.OptionNames, Add);
-        var sizes = CheckSizes(request.Sizes, optionNames.Length, status != "hidden", request.PriceIncludesTax ?? true, Add);
+        var sizes = CheckSizes(request.Sizes, optionNames.Length, status != "hidden", request.PriceIncludesTax ?? true, looseUnit is "g" or "ml" ? looseUnit : null, Add);
         var food = CheckFood(request.Food, sizes, Add);
 
-        draft = new ProductDraft(name ?? string.Empty, description, descriptionBody, status, optionNames, hsn, origin, makerName, makerAddress, productType, categories, food, sizes);
+        draft = new ProductDraft(name ?? string.Empty, description, descriptionBody, status, optionNames, hsn, origin, makerName, makerAddress, productType, categories, food, sizes)
+        {
+            LooseUnit = looseUnit,
+        };
         return errors;
     }
+
+    /// <summary>What a loose size is priced per.</summary>
+    internal static string PerWord(string looseUnit) => looseUnit == "g" ? "kg" : "litre";
 
     public static bool IsRate(decimal rate) => rate is >= 0 and <= 100 && decimal.Round(rate, 2) == rate;
 
@@ -195,7 +212,7 @@ public static class ProductGroupRules
     }
 
     private static List<SizeDraft> CheckSizes(
-        IReadOnlyList<ProductSizeWrite>? sizes, int optionCount, bool needsPrice, bool includesTax, Action<string, string> add)
+        IReadOnlyList<ProductSizeWrite>? sizes, int optionCount, bool needsPrice, bool includesTax, string? looseUnit, Action<string, string> add)
     {
         var drafts = new List<SizeDraft>();
         if (sizes is not { Count: > 0 })
@@ -333,12 +350,14 @@ public static class ProductGroupRules
 
             if (size.UnitCost is < 0 or > MaxPrice)
             {
-                Add(nameof(size.UnitCost), "Enter what one costs you, such as 180.");
+                Add(nameof(size.UnitCost), looseUnit is null ? "Enter what one costs you, such as 180." : $"Enter what one {PerWord(looseUnit)} costs you, such as 180.");
             }
 
-            if (size.OpeningStock is < 0 or > MaxUnits)
+            if (size.OpeningStock < 0 || size.OpeningStock > (looseUnit is null ? MaxUnits : MaxLooseUnits))
             {
-                Add(nameof(size.OpeningStock), "Enter how many you have, from 0 to 1,000,000.");
+                Add(nameof(size.OpeningStock), looseUnit is null
+                    ? "Enter how many you have, from 0 to 1,000,000."
+                    : $"Enter how much you have, from 0 to 100,000 {(looseUnit == "g" ? "kg" : "litres")}.");
             }
 
             drafts.Add(new SizeDraft(
@@ -474,6 +493,14 @@ public sealed record ProductGroupWrite
     /// <summary>on_sale or hidden. Left out: on sale for a new product, unchanged for an old one.</summary>
     public string? Status { get; init; }
 
+    /// <summary>
+    /// g or ml when it's sold loose, by weight or volume: every count of it is then in that unit, and its prices and
+    /// cost are per kg or per litre. none when it's sold in packs. Left out: packs for a new product, unchanged for an
+    /// old one. It can't change once the product was sold or counted. A loose product is only sold at the counter, so it
+    /// has no MRP, barcode or parcel weight.
+    /// </summary>
+    public string? LooseUnit { get; init; }
+
     /// <summary>What its sizes differ by, in order. Empty when it has only one.</summary>
     public IReadOnlyList<string>? OptionNames { get; init; }
     public bool? PublishShiso { get; init; }
@@ -526,12 +553,12 @@ public sealed record ProductSizeWrite
     public int? ParcelWeightGrams { get; init; }
 
     /// <summary>
-    /// What one costs the brand. Left out, or sent by someone who can't open Stock: it stays as it was.
+    /// What one costs the brand, or what a kg or litre of it does. Left out, or sent by someone who can't open Stock: it stays as it was.
     /// 0 empties it. The import routes don't read it.
     /// </summary>
     public decimal? UnitCost { get; init; }
 
-    /// <summary>How many there are now. Only for a new product; after that it's changed in Stock. Left out: not counted.</summary>
+    /// <summary>How many there are now, in grams or millilitres when it's loose. Only for a new product; after that it's changed in Stock. Left out: not counted.</summary>
     public int? OpeningStock { get; init; }
 }
 
@@ -590,7 +617,20 @@ public sealed record ProductDraft(
     string? ProductType,
     Guid[]? CategoryIds,
     ProductFoodDetails? Food,
-    List<SizeDraft> Sizes);
+    List<SizeDraft> Sizes)
+{
+    /// <summary>As it was sent: g, ml, none, or null to leave it as it is.</summary>
+    public string? LooseUnit { get; init; }
+
+    /// <summary>Leaves out what only a pack has.</summary>
+    public void SellLoose()
+    {
+        for (var i = 0; i < Sizes.Count; i++)
+        {
+            Sizes[i] = Sizes[i] with { Barcode = null, Mrp = null, NetAmount = null, NetUnit = null, PackCount = 1, ParcelWeightGrams = null };
+        }
+    }
+}
 
 public sealed record SizeDraft(
     Guid? Id,
@@ -702,6 +742,12 @@ public sealed record ProductGroupResponse(
     DateTimeOffset UpdatedAt,
     string Version)
 {
+    /// <summary>g or ml when it's sold loose: prices are per kg or litre, and counts are in grams or millilitres.</summary>
+    public string? LooseUnit { get; init; }
+
+    /// <summary>It was sold or counted, so it can't switch between packs and loose any more. Only filled in for one product.</summary>
+    public bool WasUsed { get; init; }
+
     /// <summary>The description with its formatting. Null when it is plain words.</summary>
     public JsonElement? DescriptionBody { get; init; }
 }
@@ -723,7 +769,11 @@ public sealed record ProductGroupListItem(
     bool SoldOut,
     IReadOnlyList<ProductGroupCategory> Categories,
     IReadOnlyList<ProductSizeResponse> Sizes,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt)
+{
+    /// <summary>g or ml when it's sold loose: prices are per kg or litre.</summary>
+    public string? LooseUnit { get; init; }
+}
 
 /// <summary>How many products the whole brand has, whatever the filters say.</summary>
 public sealed record ProductGroupCounts(int All, int OnSale, int Hidden, int NeedsPhoto, int SoldOut);

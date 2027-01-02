@@ -1,3 +1,4 @@
+using System.Globalization;
 using MicroFarmManager.Application.Abstractions;
 using MicroFarmManager.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
@@ -253,6 +254,7 @@ public static class OperationalAlertScanner
         public DateOnly? Day { get; set; }
         public bool IsPaid { get; set; }
         public int? DaysLeft { get; set; }
+        public string? LooseUnit { get; set; }
     }
 
     /// <summary>
@@ -275,17 +277,20 @@ public static class OperationalAlertScanner
             low as (
                 select b.id as organization_id, 'low_stock' as alert_type, p.id as entity_id, p.name::text as name,
                        n.to_sell as units, null::date as day, false as is_paid,
-                       case when pace.lasts <= b.low_stock_days then pace.lasts end as days_left
+                       case when pace.lasts <= b.low_stock_days then pace.lasts end as days_left, p.loose_unit
                 from brands b
                 cross join lateral private.stock_numbers(b.id) n
                 join public.products p on p.id = n.product_id
                 left join sales s on s.product_id = n.product_id
                 cross join lateral (select private.stock_days_left(n.to_sell, s.units_sold, s.sold_over) as lasts) pace
-                where p.is_active and private.stock_runs_low(n.to_sell, p.low_stock_at, b.low_stock_at, b.low_stock_days, pace.lasts)
+                -- The brand's number is in packs, so a loose size warns by its days, its own number, or when it's all gone.
+                where p.is_active and private.stock_runs_low(
+                    n.to_sell, p.low_stock_at, case when p.loose_unit is null then b.low_stock_at else least(b.low_stock_at, 1) end,
+                    b.low_stock_days, pace.lasts)
             ),
             short as (
                 select b.id, 'order_short', o.id, o.order_number::text, sum(l.quantity_ordered - l.quantity_allocated)::int,
-                       null::date, o.payment_status = 'paid', null::integer
+                       null::date, o.payment_status = 'paid', null::integer, null::text
                 from brands b
                 join public.sales_orders o on o.organization_id = b.id and o.status in ('confirmed', 'in_preparation', 'packed')
                 join public.sales_order_lines l on l.sales_order_id = o.id and l.organization_id = b.id
@@ -295,7 +300,7 @@ public static class OperationalAlertScanner
             ),
             expiring as (
                 select b.id, case when k.best_by_date < b.today then 'stock_expired' else 'stock_expiry' end, k.id, p.name::text,
-                       k.units_on_hand, k.best_by_date, false, null::integer
+                       k.units_on_hand, k.best_by_date, false, null::integer, p.loose_unit
                 from brands b
                 join public.packaged_stock k on k.organization_id = b.id and k.units_on_hand > 0 and k.best_by_date <= b.today + 45
                 join public.products p on p.id = k.product_id and p.counts_stock
@@ -311,7 +316,8 @@ public static class OperationalAlertScanner
                 returning a.id
             )
             select f.organization_id as "OrganizationId", f.alert_type as "AlertType", f.entity_id as "EntityId", f.name as "Name",
-                   f.units as "Units", f.day as "Day", f.is_paid as "IsPaid", f.days_left as "DaysLeft"
+                   f.units as "Units", f.day as "Day", f.is_paid as "IsPaid", f.days_left as "DaysLeft",
+                   f.loose_unit as "LooseUnit"
             from found f
             where not exists (
                 select 1 from public.system_alerts a
@@ -346,24 +352,38 @@ public static class OperationalAlertScanner
     private static SystemAlertRecord StockAlert(StockFinding finding, DateTimeOffset now)
     {
         var name = finding.Name.Trim();
+        var amount = Amount(finding.Units, finding.LooseUnit);
         var (severity, title, message, entity) = finding.AlertType switch
         {
             LowStock when finding.Units <= 0 => ("critical", "Sold out", $"{name} is sold out", "product"),
             LowStock when finding.DaysLeft is { } days => (
                 "warning",
                 "Running low",
-                $"{name} has {finding.Units} left to sell, {(days < 1 ? "less than a day" : days == 1 ? "about 1 day" : $"about {days} days")}",
+                $"{name} has {amount} left to sell, {(days < 1 ? "less than a day" : days == 1 ? "about 1 day" : $"about {days} days")}",
                 "product"),
-            LowStock => ("warning", "Running low", $"{name} has {finding.Units} left to sell", "product"),
+            LowStock => ("warning", "Running low", $"{name} has {amount} left to sell", "product"),
             OrderShort => (
                 "critical",
                 finding.IsPaid ? $"Paid, {finding.Units} short" : $"Order is {finding.Units} short",
                 $"Order {name.ToUpperInvariant()} needs {finding.Units} more. Add stock to finish it",
                 "order"),
-            StockExpired => ("critical", "Expired", $"{name}: {finding.Units} expired on {finding.Day:d MMM}. Take them out", "stock_size"),
-            _ => ("warning", "Expiring soon", $"{name}: {finding.Units} expire on {finding.Day:d MMM}", "stock_size"),
+            StockExpired => ("critical", "Expired", $"{name}: {amount} expired on {finding.Day:d MMM}. Take {(finding.LooseUnit is null ? "them" : "it")} out", "stock_size"),
+            _ => ("warning", "Expiring soon", $"{name}: {amount} {(finding.LooseUnit is null ? "expire" : "expires")} on {finding.Day:d MMM}", "stock_size"),
         };
         return NewAlert(finding.OrganizationId, null, finding.AlertType, severity, title, message, entity, finding.EntityId, now);
+    }
+
+    /// <summary>12 packs as 12, and 12,500 g of something loose as 12.5 kg.</summary>
+    internal static string Amount(int units, string? looseUnit)
+    {
+        if (looseUnit is null)
+        {
+            return units.ToString(CultureInfo.InvariantCulture);
+        }
+
+        return Math.Abs(units) < 1000
+            ? string.Create(CultureInfo.InvariantCulture, $"{units} {looseUnit}")
+            : string.Create(CultureInfo.InvariantCulture, $"{units / 1000m:#,0.###} {(looseUnit == "g" ? "kg" : Math.Abs(units) == 1000 ? "litre" : "litres")}");
     }
 
     private static (string Severity, string Title, string Message) CombinedStockAlert(string alertType, int count) => alertType switch
