@@ -62,8 +62,37 @@ public sealed class RequireModuleFilter(string moduleCode) : IEndpointFilter
     }
 }
 
+/// <summary>
+/// Farms add people by email and tick what they can do. Brands use links and roles. Each has its
+/// own routes, and this keeps one from being changed with the other's: the operations app still
+/// has the farm's screens, and a brand added to with those would get someone who can't join.
+/// </summary>
+public sealed class TeamKindFilter(bool isForFarms) : IEndpointFilter
+{
+    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var checker = context.HttpContext.RequestServices.GetRequiredService<IPermissionChecker>();
+        if (await checker.IsModuleEnabledAsync(Modules.Farm, context.HttpContext.RequestAborted).ConfigureAwait(false) == isForFarms)
+        {
+            return await next(context).ConfigureAwait(false);
+        }
+
+        // A brand's own pages have nothing for a farm, and no farm's screen asks for them.
+        return isForFarms
+            ? Results.Problem(
+                title: "Change your team on the website",
+                detail: "Open Settings, Team on the website to change your team.",
+                statusCode: StatusCodes.Status409Conflict,
+                extensions: new Dictionary<string, object?> { ["code"] = "team_on_website" })
+            : Results.Problem(title: "Not found", detail: "Farms add people by email in Settings, Team.", statusCode: StatusCodes.Status404NotFound);
+    }
+}
+
 public static class PermissionAuthorizationExtensions
 {
+    /// <summary>For farms only, or for brands only. Put it after the permission check, so a stranger learns nothing.</summary>
+    public static RouteHandlerBuilder ForTeamsOf(this RouteHandlerBuilder builder, bool farms) => builder.AddEndpointFilter(new TeamKindFilter(farms));
+
     /// <summary>Requires an active membership in the resolved tenant for every route in the group.</summary>
     public static TBuilder RequireActiveMember<TBuilder>(this TBuilder builder)
         where TBuilder : IEndpointConventionBuilder

@@ -79,7 +79,7 @@ public sealed class TenantResolutionMiddleware
     /// The small set of API operations that legitimately run before the caller
     /// has a farm_id claim: the onboarding wizard (read, create the first
     /// organization, complete), reading the session bootstrap, choosing the
-    /// active organization, and listing or accepting invitations. The database RPCs and queries behind these routes
+    /// active organization, listing or accepting invitations, and joining a team by link. The database RPCs and queries behind these routes
     /// scope everything to the verified sub claim instead of a tenant. Checking a referral code on the
     /// signup screen and the platform-admin referral review are not farm-scoped either.
     /// Shiso and branded-app checkout is the same kind of call: a household token, not a farm member.
@@ -134,6 +134,7 @@ public sealed class TenantResolutionMiddleware
         || (HttpMethods.IsPost(request.Method)
             && request.Path.Equals("/api/v1/me/active-organization", StringComparison.OrdinalIgnoreCase))
         || request.Path.StartsWithSegments("/api/v1/me/invitations", StringComparison.OrdinalIgnoreCase)
+        || request.Path.StartsWithSegments(TeamJoinEndpoints.Path, StringComparison.OrdinalIgnoreCase)
         || request.Path.StartsWithSegments("/api/v1/me/devices", StringComparison.OrdinalIgnoreCase);
 }
 

@@ -323,6 +323,8 @@ app.MapSupabaseSendSmsHookEndpoints();
 app.MapOnboardingEndpoints();
 app.MapMeEndpoints();
 app.MapOrganizationEndpoints();
+app.MapTeamEndpoints();
+app.MapTeamJoinEndpoints();
 app.MapRoleEndpoints();
 app.MapModuleEndpoints();
 app.MapSetupListEndpoints();
