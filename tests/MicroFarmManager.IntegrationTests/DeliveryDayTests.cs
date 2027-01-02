@@ -8,7 +8,7 @@ namespace MicroFarmManager.IntegrationTests;
 
 /// <summary>A brand's delivery day: who has which order, setting off, and what happened at the door.</summary>
 [Collection(ApiCollection.Name)]
-public sealed class DeliveryDayTests(ApiFactory factory)
+public sealed partial class DeliveryDayTests(ApiFactory factory)
 {
     private const string Deliveries = "/api/v1/deliveries";
     private static readonly DateOnly Tomorrow = Today.AddDays(1);
@@ -366,7 +366,7 @@ public sealed class DeliveryDayTests(ApiFactory factory)
         return new DayShop(brand, honey, await brand.CreateCustomerAsync(), riders["Ravi"], riders["Suresh"], ravi, times[0].Id(), times[1].Id());
     }
 
-    private sealed record DayShop(TestFarm Brand, Guid Honey, Guid Asha, Guid Ravi, Guid Suresh, HttpClient RaviClient, Guid Morning, Guid Evening)
+    private sealed partial record DayShop(TestFarm Brand, Guid Honey, Guid Asha, Guid Ravi, Guid Suresh, HttpClient RaviClient, Guid Morning, Guid Evening)
     {
         /// <summary>One jar at ₹100 for tomorrow, in this time. Without one, only the day.</summary>
         public async Task<Guid> PlaceAsync(Guid? slot, string pincode = "500084", string line = "1 Test Lane")

@@ -132,7 +132,9 @@ public sealed record DeliveryPoint(double Latitude, double Longitude);
 
 /// <param name="CanDeliver">False for somebody who left or lost the right, but still has stops that day.</param>
 /// <param name="DeliversOnly">Delivering is their whole job. Owners and managers can deliver too, but aren't listed until they have a stop.</param>
-public sealed record DeliveryDayRider(Guid Id, string Name, string? Phone, bool CanDeliver, bool DeliversOnly);
+/// <param name="IsOff">Staff wrote down that they're off that day.</param>
+/// <param name="Holds">The cash they have to bring back. Null for somebody who may not see it.</param>
+public sealed record DeliveryDayRider(Guid Id, string Name, string? Phone, bool CanDeliver, bool DeliversOnly, bool IsOff, decimal? Holds);
 
 /// <param name="Status">confirmed, in_preparation, packed, out_for_delivery or delivered.</param>
 /// <param name="Date">The day it should go. Earlier than the day asked for when it's still waiting.</param>
