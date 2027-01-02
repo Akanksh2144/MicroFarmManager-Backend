@@ -65,7 +65,10 @@ public sealed class FakeWhatsAppClient : IWhatsAppClient
     public ConcurrentDictionary<(string Account, string Id), WhatsAppTemplateInfo> Templates { get; } = new();
 
     /// <summary>What sending an offer to this number answers, instead of taking it.</summary>
-    public ConcurrentDictionary<string, WhatsAppApiException> Failures { get; } = new();
+    public ConcurrentDictionary<string, Exception> Failures { get; } = new();
+
+    /// <summary>How long it takes before an offer is answered.</summary>
+    public TimeSpan Takes { get; init; }
 
     /// <summary>Business accounts and numbers that Meta doesn't answer for.</summary>
     public ConcurrentDictionary<string, WhatsAppApiException> Refused { get; } = new();
@@ -84,12 +87,17 @@ public sealed class FakeWhatsAppClient : IWhatsAppClient
         IReadOnlyList<object> bodyParameters,
         CancellationToken cancellationToken)
     {
-        if (Refused.TryGetValue(phoneNumberId, out var refusal) || Failures.TryGetValue(to, out refusal))
+        if (Refused.TryGetValue(phoneNumberId, out var refusal))
         {
             throw refusal;
         }
 
-        await Task.Yield();
+        if (Failures.TryGetValue(to, out var failure))
+        {
+            throw failure;
+        }
+
+        await Task.Delay(Takes, cancellationToken);
         var wamid = $"wamid.offer.{Guid.NewGuid():N}";
         _offers.Enqueue(new SentOffer(
             phoneNumberId, to, templateName, languageCode,

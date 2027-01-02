@@ -22,6 +22,9 @@ public static partial class WhatsAppOffers
 
     public const int MaxText = 1024;
     public const int MaxButtonText = 25;
+
+    /// <summary>A longer one is more often a mistake than a name, so it says "there". It also leaves room for it in the text.</summary>
+    public const int MaxFirstName = 30;
     public const int MaxButtonUrl = 2000;
 
     /// <summary>Always under the message, so everybody knows how to stop.</summary>
@@ -56,13 +59,16 @@ public static partial class WhatsAppOffers
             return ("text", "Write your message first.");
         }
 
-        var meta = ToMeta(text);
-        if (meta.Length > MaxText)
+        // Meta counts the name that's filled in. One message over the limit is refused, so there has to be room for any name.
+        var parts = text.Split(FirstNameMark);
+        var length = parts.Sum(part => part.Length) + ((parts.Length - 1) * MaxFirstName);
+        if (length > MaxText)
         {
-            return ("text", $"Keep the message to {MaxText:N0} characters. It has {meta.Length:N0}.");
+            return ("text", parts.Length == 1
+                ? $"Keep the message to {MaxText:N0} characters. It has {length:N0}."
+                : $"Keep the message to {MaxText:N0} characters. It has {length:N0}, with room for a long first name.");
         }
 
-        var parts = text.Split(FirstNameMark);
         if (parts.Length > 2)
         {
             return ("text", "Use the first name only once.");
@@ -227,12 +233,12 @@ public static partial class WhatsAppOffers
         _ => "pending",
     };
 
-    /// <summary>A first name that Meta takes: one line, and never empty.</summary>
+    /// <summary>A first name that Meta takes: one line, not too long, and never empty.</summary>
     public static string FirstName(string? name)
     {
         var first = (name ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
             .FirstOrDefault(part => part.TrimEnd('.').Length > 1 && part.Any(char.IsLetter));
-        return first is null ? "there" : first.Length > 60 ? first[..60] : first;
+        return first is null or { Length: > MaxFirstName } ? "there" : first;
     }
 
     /// <summary>
@@ -255,9 +261,12 @@ public static partial class WhatsAppOffers
         "131055" or "134100" or "no_template" => "message",
         "131030" => "test_number",
         "unknown_outcome" or "no_answer" => "unsure",
+        "already_sent" => "other_number",
         "inactive" => "archived",
         "number_changed" => "number_changed",
         "stopped" => "stopped",
+        // Too long with the name filled in, which is about that one person.
+        "132005" => "other",
         _ when code is { Length: 6 } && code.StartsWith("132", StringComparison.Ordinal) => "message",
         _ => "other",
     };

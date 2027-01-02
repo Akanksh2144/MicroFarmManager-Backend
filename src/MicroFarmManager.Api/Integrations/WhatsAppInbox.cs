@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using MicroFarmManager.Api.Endpoints;
+using MicroFarmManager.Api.Messaging;
 using MicroFarmManager.Application.Abstractions;
 using Npgsql;
 using NpgsqlTypes;
@@ -24,7 +25,8 @@ public sealed record WhatsAppConnection(
     string? LastError);
 
 /// <param name="Body">Text the customer sent; other message types arrive as a bracketed placeholder such as "[Voice message]".</param>
-public sealed record WhatsAppInboundMessage(string WaId, string? ProfileName, string Wamid, string Body);
+/// <param name="SentAt">When they sent it. Meta can deliver a message again hours later.</param>
+public sealed record WhatsAppInboundMessage(string WaId, string? ProfileName, string Wamid, string Body, DateTimeOffset? SentAt = null);
 
 public static class WhatsAppRequestStatuses
 {
@@ -64,7 +66,8 @@ public sealed partial class WhatsAppInbox(
     {
         if (OffersReply(message.Body) is { } wantsOffers)
         {
-            await RecordOffersReplyAsync(connection.OrganizationId, message.WaId, wantsOffers, cancellationToken)
+            await using var open = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await OfferDelivery.SaveReplyAsync(open, connection.OrganizationId, message.WaId, wantsOffers, message.SentAt, cancellationToken)
                 .ConfigureAwait(false);
             return;
         }
@@ -338,15 +341,6 @@ public sealed partial class WhatsAppInbox(
         "START" or "UNSTOP" => true,
         _ => null,
     };
-
-    private async Task RecordOffersReplyAsync(Guid organizationId, string waId, bool wantsOffers, CancellationToken cancellationToken)
-    {
-        await using var command = dataSource.CreateCommand("select private.record_offers_reply(@org, @phone, @wants)");
-        command.Parameters.AddWithValue("org", organizationId);
-        command.Parameters.AddWithValue("phone", waId);
-        command.Parameters.AddWithValue("wants", wantsOffers);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
 
     [GeneratedRegex(@"^\s*\[[^\]]*\]\s*$")]
     private static partial Regex PlaceholderLine();

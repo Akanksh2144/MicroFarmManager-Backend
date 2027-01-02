@@ -114,7 +114,7 @@ public static class OfferDelivery
     {
         if (errorCode == StoppedOffers && phone is not null)
         {
-            await SaveReplyAsync(connection, organizationId, phone, wants: false, cancellationToken).ConfigureAwait(false);
+            await SaveReplyAsync(connection, organizationId, phone, wants: false, at: null, cancellationToken).ConfigureAwait(false);
         }
 
         if (!WhatsAppOffers.StopsEveryone(errorCode))
@@ -140,13 +140,15 @@ public static class OfferDelivery
     /// <summary>Meta's code for somebody who turned offers from this brand off in WhatsApp.</summary>
     public const string StoppedOffers = "131050";
 
+    /// <param name="at">When they said it, or null for now. News can come late, and a yes from before a no mustn't undo it.</param>
     public static async Task SaveReplyAsync(
-        NpgsqlConnection connection, Guid organizationId, string phone, bool wants, CancellationToken cancellationToken)
+        NpgsqlConnection connection, Guid organizationId, string phone, bool wants, DateTimeOffset? at, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("select private.record_offers_reply(@org_id, @phone, @wants)", connection);
+        await using var command = new NpgsqlCommand("select private.record_offers_reply(@org_id, @phone, @wants, @at)", connection);
         command.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, organizationId)
             .AddTyped("phone", NpgsqlDbType.Text, phone)
-            .AddTyped("wants", NpgsqlDbType.Boolean, wants);
+            .AddTyped("wants", NpgsqlDbType.Boolean, wants)
+            .AddTyped("at", NpgsqlDbType.TimestampTz, at);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 

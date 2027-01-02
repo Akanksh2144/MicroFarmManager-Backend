@@ -664,7 +664,7 @@ public static partial class WhatsAppEndpoints
         await using var open = await dataSource.OpenConnectionAsync(cancellationToken);
         foreach (var choice in batch.Choices)
         {
-            await OfferDelivery.SaveReplyAsync(open, connection.OrganizationId, $"+{choice.WaId}", choice.Wants, cancellationToken);
+            await OfferDelivery.SaveReplyAsync(open, connection.OrganizationId, $"+{choice.WaId}", choice.Wants, choice.At, cancellationToken);
         }
 
         foreach (var template in batch.Templates)
@@ -685,7 +685,7 @@ public static partial class WhatsAppEndpoints
     public sealed record WebhookStatus(string Wamid, string Status, string? Error, string? ErrorCode = null);
 
     /// <summary>Somebody turned offers from the brand off or on in WhatsApp itself.</summary>
-    public sealed record WebhookChoice(string WaId, bool Wants);
+    public sealed record WebhookChoice(string WaId, bool Wants, DateTimeOffset? At = null);
 
     /// <param name="Status">In our own words, as <see cref="WhatsAppOffers.StatusOf"/> gives them.</param>
     public sealed record WebhookTemplate(string MetaTemplateId, string Status, string? Reason);
@@ -752,7 +752,7 @@ public static partial class WhatsAppEndpoints
                             let choice = Text(preference, "value")
                             where Text(preference, "category") == "marketing_messages" && (choice is "stop" or "resume")
                                 && who is not null && WaIdPattern().IsMatch(who)
-                            select new WebhookChoice(who, choice == "resume"));
+                            select new WebhookChoice(who, choice == "resume", When(preference)));
                     }
 
                     continue;
@@ -784,7 +784,7 @@ public static partial class WhatsAppEndpoints
                             continue;
                         }
 
-                        messages.Add(new WhatsAppInboundMessage(from, names.GetValueOrDefault(from), wamid, messageBody));
+                        messages.Add(new WhatsAppInboundMessage(from, names.GetValueOrDefault(from), wamid, messageBody, When(item)));
                     }
                 }
 
@@ -815,6 +815,12 @@ public static partial class WhatsAppEndpoints
 
         return new(messages, statuses, choices, templates);
     }
+
+    /// <summary>Meta's seconds since 1970, which it writes as text in one place and as a number in another.</summary>
+    private static DateTimeOffset? When(JsonElement item) =>
+        long.TryParse(TextOrNumber(item, "timestamp"), NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) && seconds is > 0 and < 99_999_999_999
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds)
+            : null;
 
     private static string? TextOrNumber(JsonElement element, string property) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number

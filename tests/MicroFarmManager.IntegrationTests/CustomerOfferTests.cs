@@ -3,7 +3,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Messaging;
+using MicroFarmManager.Infrastructure.Push;
 using MicroFarmManager.IntegrationTests.Infrastructure;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
 using Xunit;
 
 namespace MicroFarmManager.IntegrationTests;
@@ -208,6 +213,12 @@ public sealed class CustomerOfferTests(ApiFactory factory)
         Assert.Equal(2, Count(await CheckAsync(brand, new { }), "gets"));
         Assert.Equal("stop", await HowAsync(asha));
 
+        // Meta delivers Asha's yes of yesterday again, both ways it can come. Her no was later.
+        var yesterday = DateTimeOffset.UtcNow.AddDays(-1);
+        await NewsAsync(number, "user_preferences", Preference(number.PhoneNumberId, first, "resume", yesterday));
+        await ReplyAsync(number, first, "START", yesterday);
+        Assert.Equal((2, "stop"), (Count(await CheckAsync(brand, new { }), "gets"), await HowAsync(asha)));
+
         // Chitra says it while the next offer waits for its turn, and Bala has another number by then.
         var next = await SendAsync(brand, message, new { }, before: "update public.messaging_campaign_recipients set claimed_until = now() + interval '1 hour' where campaign_id = @id");
         await ReplyAsync(number, third, "STOP");
@@ -288,6 +299,89 @@ public sealed class CustomerOfferTests(ApiFactory factory)
         // Meta asks not to send again to someone it held back.
         Assert.Equal(0, Count(await AgainAsync(brand, sent.Id()), "people"));
         Assert.Equal(30, factory.WhatsApp.OffersFrom(number.PhoneNumberId).Count);
+    }
+
+    [IntegrationFact]
+    public async Task WhoeverMayHaveItNeverGetsItTwice()
+    {
+        var brand = await factory.CreateBrandAsync("offer-twice");
+        var (number, message) = await ReadyAsync(brand);
+        var phones = Enumerable.Range(0, 5).Select(_ => NewPhone()).ToArray();
+        var (asha, bala, chitra, devi) = (phones[0], phones[1], phones[2], phones[3]);
+        var ids = new Dictionary<string, Guid>();
+        foreach (var (name, phone) in new[] { ("Asha", asha), ("Bala", bala), ("Chitra", chitra), ("Devi", devi), ("Esha", phones[4]) })
+        {
+            ids[name] = await AddAsync(brand, name, phone, "shop");
+        }
+
+        // Asha and Chitra wait. Bala gets it, and for Devi and Esha something goes wrong after Meta was asked.
+        factory.WhatsApp.Failures[devi.TrimStart('+')] = new WhatsAppApiException("WhatsApp answered 502", null, HttpStatusCode.BadGateway);
+        factory.WhatsApp.Failures[phones[4].TrimStart('+')] = new IOException("The answer stopped half way");
+        var sent = await SendAsync(brand, message, new { }, before: $"""
+            update public.messaging_campaign_recipients set claimed_until = now() + interval '1 hour'
+            where campaign_id = @id and resolved_address in ('{asha}', '{chitra}')
+            """);
+        await WaitAsync(brand, sent.Id(), offer => Count(offer, "waiting") == 2);
+
+        // Asha turns out to be Bala, and Chitra to be Devi.
+        foreach (var (stays, goes) in new[] { ("Asha", "Bala"), ("Chitra", "Devi") })
+        {
+            await brand.Client.PostExpectingAsync(
+                $"{Customers}/{ids[stays]}/join", new { otherId = ids[goes], take = Array.Empty<string>() }, HttpStatusCode.OK);
+        }
+
+        await IntegrationDatabase.ExecuteAsync("update public.messaging_campaign_recipients set claimed_until = null where campaign_id = @id", ("id", sent.Id()));
+        var page = await FinishedAsync(brand, sent.Id());
+
+        Assert.Equal([bala.TrimStart('+')], factory.WhatsApp.OffersFrom(number.PhoneNumberId).Select(o => o.To));
+        AssertNumbers(page, people: 5, sent: 1, delivered: 0, read: 0, notDelivered: 4, waiting: 0);
+        Assert.Equal(
+            [("other_number", 1, false), ("unsure", 3, false)],
+            page.GetProperty("misses").EnumerateArray().Select(m => (m.Text("reason"), Count(m, "people"), m.GetProperty("canTryAgain").GetBoolean())).Order());
+        Assert.Equal(0, Count(await AgainAsync(brand, sent.Id()), "people"));
+        Assert.Equal(new[] { asha, bala }.Order(), (await PeopleAsync(brand, sent.Id(), "all")).Where(p => p.Text("name") == "Asha").Select(p => p.Text("phone")).Order());
+    }
+
+    [IntegrationFact]
+    public async Task AnUpdateOfTheServerHalfWayLeavesNobodyOut()
+    {
+        var brand = await factory.CreateBrandAsync("offer-update");
+        var (number, message) = await ReadyAsync(brand);
+        for (var n = 0; n < 12; n++)
+        {
+            await AddAsync(brand, $"Customer {n}", NewPhone(), "shop");
+        }
+
+        var sent = await SendAsync(brand, message, new { }, before: "update public.messaging_campaign_recipients set claimed_until = now() + interval '1 hour' where campaign_id = @id");
+        var slow = new FakeWhatsAppClient { Takes = TimeSpan.FromSeconds(1) };
+        using var old = new CampaignSendWorker(
+            factory.Services.GetRequiredService<NpgsqlDataSource>(), factory.Services.GetRequiredService<IPushSender>(), slow,
+            factory.Services.GetRequiredService<SecretBox>(), NullLogger<CampaignSendWorker>.Instance);
+        await IntegrationDatabase.ExecuteAsync("update public.messaging_campaign_recipients set claimed_until = null where campaign_id = @id", ("id", sent.Id()));
+        await old.StartAsync(CancellationToken.None);
+        await Task.Delay(500);
+        await old.StopAsync(CancellationToken.None);
+
+        // The server that was there finishes what it started, and the next one does the rest. Each of them once.
+        var page = await FinishedAsync(brand, sent.Id());
+        AssertNumbers(page, people: 12, sent: 12, delivered: 0, read: 0, notDelivered: 0, waiting: 0);
+        var offers = slow.OffersFrom(number.PhoneNumberId).Concat(factory.WhatsApp.OffersFrom(number.PhoneNumberId)).Select(o => o.To).ToList();
+        Assert.Equal((12, 12), (offers.Count, offers.Distinct().Count()));
+    }
+
+    [IntegrationFact]
+    public async Task AnOfferWhereNobodyWaitsAnyMoreIsFinished()
+    {
+        var brand = await factory.CreateBrandAsync("offer-nobody-waits");
+        var (_, message) = await ReadyAsync(brand);
+        await AddAsync(brand, "Asha", NewPhone(), "shop");
+        var sent = await SendAsync(brand, message, new { });
+        await FinishedAsync(brand, sent.Id());
+
+        // As when the server stopped right after the last one.
+        await IntegrationDatabase.ExecuteAsync("update public.messaging_campaigns set status = 'sending', sent_count = 0, completed_at = null where id = @id", ("id", sent.Id()));
+
+        Assert.Equal(1, Count((await WaitAsync(brand, sent.Id(), offer => offer.Text("state") == "sent")).GetProperty("offer"), "sent"));
     }
 
     [IntegrationFact]
@@ -477,16 +571,16 @@ public sealed class CustomerOfferTests(ApiFactory factory)
         statuses = new[] { new { id = wamid, status, errors = code is null ? null : new[] { new { code, title = "Why" } } } },
     });
 
-    private Task ReplyAsync(Number number, string phone, string text) => NewsAsync(number, "messages", new
+    private Task ReplyAsync(Number number, string phone, string text, DateTimeOffset? at = null) => NewsAsync(number, "messages", new
     {
         metadata = new { phone_number_id = number.PhoneNumberId },
-        messages = new[] { new { from = phone.TrimStart('+'), id = $"wamid.in.{Guid.NewGuid():N}", type = "text", text = new { body = text } } },
+        messages = new[] { new { from = phone.TrimStart('+'), id = $"wamid.in.{Guid.NewGuid():N}", type = "text", timestamp = $"{(at ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds()}", text = new { body = text } } },
     });
 
-    private static object Preference(string phoneNumberId, string phone, string value) => new
+    private static object Preference(string phoneNumberId, string phone, string value, DateTimeOffset? at = null) => new
     {
         metadata = new { phone_number_id = phoneNumberId },
-        user_preferences = new[] { new { wa_id = phone.TrimStart('+'), category = "marketing_messages", value, timestamp = 1731705721 } },
+        user_preferences = new[] { new { wa_id = phone.TrimStart('+'), category = "marketing_messages", value, timestamp = (at ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds() } },
     };
 
     private async Task NewsAsync(Number number, string field, object value)

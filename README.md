@@ -43,6 +43,11 @@ tests/
 - `POST /api/v1/customers/{id}/notes`, `PATCH /api/v1/customers/{id}/notes/{noteId}`: Add a team note, or remove it and put it back.
 - `PUT /api/v1/customers/{id}/offers`: Record whether they agreed to get offers on WhatsApp, and how.
 - `GET|POST /api/v1/customers/downloads`: Rows for a customer file, with a record of who took it. Needs `customers:export`.
+- `GET /api/v1/customers/offers`, `POST …/offers/refresh`: The brand's WhatsApp messages and what was sent, and asking Meta which messages are approved.
+- `POST /api/v1/customers/offers/messages`: Send a new message to Meta for approval.
+- `POST /api/v1/customers/offers/check`: How many of a group would get an offer, who is left out and why, and what Meta charges. Sends nothing.
+- `POST /api/v1/customers/offers/tests`, `POST /api/v1/customers/offers`: Send a message to one phone, or to everyone in a group who agreed. Need `customers:message`.
+- `GET /api/v1/customers/offers/{id}`, `GET …/{id}/people`, `POST …/{id}/stop`, `POST …/{id}/again`: How an offer went, stopping it, and trying again for the ones it can still reach.
 
 ### 3. Sales Orders
 - `GET /api/v1/orders`: Search and filter orders by status, customer, date range.

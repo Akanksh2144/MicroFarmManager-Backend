@@ -35,10 +35,13 @@ public sealed class WhatsAppOfferTests
     [Fact]
     public void TheLengthIsCountedTheWayMetaDoes()
     {
-        // "{first name}" is 12 letters here and 5 at Meta.
-        var fits = "Hi {first name}, " + new string('a', WhatsAppOffers.MaxText - 10);
-        Assert.Null(WhatsAppOffers.Check(fits, null, null));
-        Assert.Equal("text", WhatsAppOffers.Check(fits + "a", null, null)?.Field);
+        // Meta counts the name that's filled in, so "{first name}" takes as much as the longest one we send.
+        foreach (var (start, counts) in new[] { ("Hi {first name}, ", 5 + WhatsAppOffers.MaxFirstName), ("Hi, ", 4) })
+        {
+            var fits = start + new string('a', WhatsAppOffers.MaxText - counts);
+            Assert.Null(WhatsAppOffers.Check(fits, null, null));
+            Assert.Contains("It has 1,025", WhatsAppOffers.Check(fits + "a", null, null)?.Message, StringComparison.Ordinal);
+        }
     }
 
     [Theory]
@@ -85,6 +88,8 @@ public sealed class WhatsAppOfferTests
     [InlineData("  K. Bala\nRao", "Bala")]
     [InlineData("ఆశా రావు", "ఆశా")]
     [InlineData("9845012345", "there")]
+    [InlineData("Venkatanarasimharajuvaripetappa Rao", "there")]
+    [InlineData("Venkatanarasimharajuvaripetapp Rao", "Venkatanarasimharajuvaripetapp")]
     [InlineData(null, "there")]
     public void TheFirstNameIsNeverEmpty(string? name, string expected) => Assert.Equal(expected, WhatsAppOffers.FirstName(name));
 
@@ -106,7 +111,11 @@ public sealed class WhatsAppOfferTests
     [InlineData("190", "connection", true, true)]
     [InlineData("131031", "account", true, true)]
     [InlineData("132015", "message", true, true)]
+    [InlineData("132005", "other", true, false)]
     [InlineData("no_answer", "unsure", false, false)]
+    [InlineData("unknown_outcome", "unsure", false, false)]
+    [InlineData("already_sent", "other_number", false, false)]
+    [InlineData("exception", "other", true, false)]
     [InlineData("stopped", "stopped", false, false)]
     [InlineData("999", "other", true, false)]
     [InlineData(null, "other", true, false)]
@@ -212,7 +221,7 @@ public sealed class WhatsAppOfferTests
             { "entry": [{ "id": "222", "changes": [
               { "field": "user_preferences", "value": { "metadata": { "phone_number_id": "1111" }, "user_preferences": [
                 { "wa_id": "919812345678", "category": "marketing_messages", "value": "stop", "timestamp": 1731705721 },
-                { "wa_id": "919812345679", "category": "marketing_messages", "value": "resume" },
+                { "wa_id": "919812345679", "category": "marketing_messages", "value": "resume", "timestamp": "soon" },
                 { "wa_id": "919812345670", "category": "something_else", "value": "stop" },
                 { "wa_id": "not a number", "category": "marketing_messages", "value": "stop" } ] } },
               { "field": "user_preferences", "value": { "metadata": { "phone_number_id": "2222" }, "user_preferences": [
@@ -227,7 +236,7 @@ public sealed class WhatsAppOfferTests
 
         var batch = WhatsAppEndpoints.ReadWebhook(document.RootElement, "1111");
 
-        Assert.Equal([new("919812345678", false), new("919812345679", true)], batch.Choices);
+        Assert.Equal([new("919812345678", false, DateTimeOffset.FromUnixTimeSeconds(1731705721)), new("919812345679", true)], batch.Choices);
         Assert.Equal([new("594425479261596", "approved", null), new("5", "rejected", "INVALID_FORMAT"), new("6", "approved", null)], batch.Templates);
         Assert.Equal([new("wamid.1", "failed", "No", "131050")], batch.Statuses);
     }
