@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using MicroFarmManager.Api.Integrations;
 using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Infrastructure.Persistence;
@@ -46,9 +47,12 @@ public static class PlatformBillEndpoints
             BrandBillEndpoints.BillAsync(conn, tx, id, billId, isTeam: true, cancellationToken), cancellationToken);
 
     /// <summary>Our team saw the money. When the brand told us about it, this is that payment, put right where it was typed wrong.</summary>
-    private static Task<IResult> MarkPaidAsync(
-        Guid id, Guid billId, MarkPaidRequest request, ClaimsPrincipal user, [FromServices] NpgsqlDataSource dataSource, CancellationToken cancellationToken) =>
-        PaymentAsync(dataSource, user, id, billId, async (conn, tx, bill, userId, today) =>
+    private static async Task<IResult> MarkPaidAsync(
+        Guid id, Guid billId, MarkPaidRequest request, ClaimsPrincipal user, [FromServices] NpgsqlDataSource dataSource, [FromServices] OwnerNews news,
+        CancellationToken cancellationToken)
+    {
+        var isPauseOver = false;
+        var result = await PaymentAsync(dataSource, user, id, billId, async (conn, tx, bill, userId, today) =>
         {
             if (bill.Left == 0m)
             {
@@ -88,8 +92,21 @@ public static class PlatformBillEndpoints
                    """);
             payment.AddTo(save, id, billId, userId);
             save.Parameters.AddTyped("day", NpgsqlDbType.Date, request.PaidOn).AddTyped("payment_id", NpgsqlDbType.Uuid, request.PaymentId);
-            return await save.ExecuteNonQueryAsync(cancellationToken) == 1 ? null : Changed();
+            if (await save.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                return Changed();
+            }
+
+            isPauseOver = await BrandPauses.EndAsync(conn, tx, id, PauseEnds.Paid, userId, cancellationToken);
+            return null;
         }, cancellationToken);
+        if (isPauseOver)
+        {
+            await news.SendAsync(id, cancellationToken);
+        }
+
+        return result;
+    }
 
     /// <summary>Our team looked and the money isn't there. The brand can tell us again.</summary>
     private static Task<IResult> NotFoundAsync(

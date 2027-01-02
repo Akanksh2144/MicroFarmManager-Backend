@@ -64,6 +64,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("Supabase:Url", SupabaseUrl);
         builder.UseSetting("Supabase:JwtSecret", JwtSecret);
         builder.UseSetting("Cors:AllowedOrigins:0", "http://localhost:3000");
+        builder.UseSetting("App:WebUrl", "https://panel.example.com");
         builder.UseSetting("AppDirectory:CacheSeconds", "0");
         // Every test sets up its devices from one address. PosTests checks the real limit.
         builder.UseSetting("RateLimiting:PosPairingsPerMinute", "100000");

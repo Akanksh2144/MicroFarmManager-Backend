@@ -42,15 +42,18 @@ public static class PlatformBrandEndpoints
         await PlatformFees.CloseDueAsync(
             dataSource, (id, exception) => log.LogError(exception, "Working out a month for {Organization} failed.", id), cancellationToken);
         await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+        await BillNotices.MakeDueAsync(conn, null, null, cancellationToken);
         var brands = await PlatformFees.AllAsync(conn, null, cancellationToken);
         var sales = await PlatformFees.SalesAsync(conn, null, brands, cancellationToken);
         var bills = await PlatformBills.OpenAsync(conn, cancellationToken);
+        var paused = await BrandPauses.AllAsync(conn, cancellationToken);
         return Results.Ok(new PlatformBrandsResponse(
-            [.. brands.Select(b => RowOf(b, sales.GetValueOrDefault(b.OrganizationId, FeeSales.None), [.. bills[b.OrganizationId]]))],
+            [.. brands.Select(b => RowOf(
+                b, sales.GetValueOrDefault(b.OrganizationId, FeeSales.None), [.. bills[b.OrganizationId]], paused.Contains(b.OrganizationId)))],
             await PlatformBills.DetailsAsync(conn, null, cancellationToken) is not null));
     }
 
-    private static Task<IResult> GetAsync(
+    internal static Task<IResult> GetAsync(
         Guid id, ClaimsPrincipal user, [FromServices] NpgsqlDataSource dataSource, CancellationToken cancellationToken) =>
         EndpointHelpers.ExecuteAsCallerAsync(
             dataSource, OrganizationAuthorization.CallerId(user), (conn, tx) => BrandAsync(conn, tx, id, cancellationToken), cancellationToken);
@@ -231,7 +234,11 @@ public static class PlatformBrandEndpoints
 
         var sales = (await PlatformFees.SalesAsync(conn, tx, [brand], cancellationToken)).GetValueOrDefault(id, FeeSales.None);
         var months = await PlatformFees.MonthsAsync(conn, tx, id, cancellationToken);
+        await BillNotices.MakeDueAsync(conn, tx, id, cancellationToken);
         var bills = await PlatformBills.OfAsync(conn, tx, id, cancellationToken);
+        var notices = await BillNotices.OfAsync(conn, tx, id, cancellationToken);
+        var pause = await BrandPauses.OpenAsync(conn, tx, id, cancellationToken);
+        var owner = await OwnerAsync(conn, tx, id, cancellationToken);
         var extras = await PlatformBills.WaitingAsync(conn, tx, id, cancellationToken);
         var prices = new List<PlatformBrandPrice>();
         await using (var load = EndpointHelpers.Sql(conn, tx, """
@@ -255,17 +262,40 @@ public static class PlatformBrandEndpoints
         }
 
         return Results.Ok(new PlatformBrandResponse(
-            RowOf(brand, sales, bills), brand.AgreedAt, brand.AgreedName, brand.Agreed, brand.StartChosen, brand.LastClosed is null,
+            RowOf(brand, sales, bills, pause is not null), brand.AgreedAt, brand.AgreedName, brand.Agreed, brand.StartChosen, brand.LastClosed is null,
             brand.HasStarted ? BrandPlanEndpoints.SoFarOf(brand, sales) : null, BrandPlanEndpoints.NextOf(brand),
             [.. months.Select(BrandPlanEndpoints.PastOf)], prices,
             [.. bills.Select(b => BrandBillEndpoints.RowOf(b, brand.Today))],
             [.. extras.Select(e => new PlatformBrandExtra(e.Id, e.Kind, e.Label, e.Left, e.AddedOn))],
             brand.StopsOn?.AddDays(-1), brand.ResumesOn, brand.Today,
-            await PlatformBills.DetailsAsync(conn, tx, cancellationToken) is not null));
+            await PlatformBills.DetailsAsync(conn, tx, cancellationToken) is not null,
+            [.. notices.Select(n => new PlatformBrandNotice(n.Kind, BrandPlanEndpoints.Written(n.Month), n.PauseFrom, n.MadeAt, n.EmailedAt))],
+            pause is null ? null : new(pause.At, pause.By), owner));
+    }
+
+    /// <summary>Who to write to about a bill. An owner who signs in with a phone number comes first, because that number is theirs.</summary>
+    private static async Task<PlatformBrandOwner?> OwnerAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, Guid id, CancellationToken cancellationToken)
+    {
+        await using var load = EndpointHelpers.Sql(conn, tx, """
+            select nullif(btrim(m.display_name), ''), coalesce('+' || nullif(ltrim(btrim(u.phone), '+'), ''), nullif(btrim(o.contact_phone), ''))
+            from public.organization_memberships m
+            join public.membership_roles mr on mr.membership_id = m.id
+            join public.roles r on r.id = mr.role_id and r.code = 'owner'
+            join public.organizations o on o.id = m.organization_id
+            join auth.users u on u.id = m.user_id
+            where m.organization_id = @org_id and m.status = 'active'
+            order by nullif(btrim(u.phone), '') is null, m.created_at limit 1
+            """);
+        load.Parameters.AddTyped("org_id", NpgsqlDbType.Uuid, id);
+        await using var reader = await load.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new(reader.IsDBNull(0) ? null : reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1))
+            : null;
     }
 
     /// <param name="bills">Newest first: all of them, or at least the newest and every one that isn't paid.</param>
-    private static PlatformBrandRow RowOf(FeeBrand brand, FeeSales sales, IReadOnlyList<PlatformBill> bills)
+    private static PlatformBrandRow RowOf(FeeBrand brand, FeeSales sales, IReadOnlyList<PlatformBill> bills, bool isPaused)
     {
         var sum = PlatformFees.SoFar(brand, sales);
         var all = sum.Sold - sum.Returned + sales.ByHand;
@@ -281,7 +311,8 @@ public static class PlatformBrandEndpoints
             bills.Count(b => b.StepOn(brand.Today) == BillSteps.Checking),
             bills.Sum(b => b.Left),
             bills.Where(b => b.StepOn(brand.Today) == BillSteps.Late).Sum(b => b.Left),
-            bills.Where(b => b.StepOn(brand.Today) == BillSteps.Late).Select(b => brand.Today.DayNumber - b.DueOn.DayNumber).DefaultIfEmpty(0).Max());
+            bills.Where(b => b.StepOn(brand.Today) == BillSteps.Late).Select(b => brand.Today.DayNumber - b.DueOn.DayNumber).DefaultIfEmpty(0).Max(),
+            isPaused, !isPaused && bills.Any(b => b.MayPauseOn(brand.Today)));
     }
 
     internal static IResult Conflict(string code, string detail) => Results.Problem(
@@ -330,6 +361,8 @@ public sealed record PlatformBrandsResponse(IReadOnlyList<PlatformBrandRow> Item
 /// <param name="ToCollect">What's still to pay on all of its bills, late ones too.</param>
 /// <param name="Late">The part of that which is past its day.</param>
 /// <param name="DaysLate">How many days the oldest of those is late.</param>
+/// <param name="IsPaused">Customers can't place online orders with it.</param>
+/// <param name="CanPause">Its owner was told a day, that day has come, and the bill still isn't paid.</param>
 public sealed record PlatformBrandRow(
     Guid Id,
     string Name,
@@ -345,7 +378,9 @@ public sealed record PlatformBrandRow(
     int ToCheck,
     decimal ToCollect,
     decimal Late,
-    int DaysLate);
+    int DaysLate,
+    bool IsPaused,
+    bool CanPause);
 
 /// <param name="Agreed">The price its owner saw when they agreed.</param>
 /// <param name="StartChosen">Our team chose the day it starts.</param>
@@ -356,6 +391,8 @@ public sealed record PlatformBrandRow(
 /// <param name="LastDay">The last day that counts, when our team stopped charging it.</param>
 /// <param name="ResumesOn">The first day that counts again after that.</param>
 /// <param name="HasDetails">Our own details are saved. No bill is made before that.</param>
+/// <param name="Notices">What its owner was told about the bills that aren't paid, newest first.</param>
+/// <param name="Pause">Null while it takes online orders.</param>
 public sealed record PlatformBrandResponse(
     PlatformBrandRow Brand,
     DateTimeOffset? AgreedAt,
@@ -372,7 +409,22 @@ public sealed record PlatformBrandResponse(
     DateOnly? LastDay,
     DateOnly? ResumesOn,
     DateOnly Today,
-    bool HasDetails);
+    bool HasDetails,
+    IReadOnlyList<PlatformBrandNotice> Notices,
+    PlatformBrandPause? Pause,
+    PlatformBrandOwner? Owner);
+
+/// <param name="Kind">due_soon, late, may_pause, paused or started.</param>
+/// <param name="Month">The month of the bill it's about.</param>
+/// <param name="PauseFrom">The day it named, for may_pause.</param>
+/// <param name="EmailedAt">Null when no email reached anybody.</param>
+public sealed record PlatformBrandNotice(string Kind, string Month, DateOnly? PauseFrom, DateTimeOffset MadeAt, DateTimeOffset? EmailedAt);
+
+/// <param name="By">Who on our team paused it.</param>
+public sealed record PlatformBrandPause(DateTimeOffset PausedAt, string? By);
+
+/// <param name="Phone">The number they sign in with, or the one in the brand's settings.</param>
+public sealed record PlatformBrandOwner(string? Name, string? Phone);
 
 /// <param name="Kind">setup, extra or off.</param>
 /// <param name="Left">What no bill has yet, before GST. Never below zero, also for something off.</param>

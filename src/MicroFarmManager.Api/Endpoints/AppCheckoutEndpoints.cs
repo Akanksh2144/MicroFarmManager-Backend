@@ -423,7 +423,8 @@ public static partial class AppCheckoutEndpoints
             farm.MinimumOrderAmount,
             farm.OnlineFlag && gateway,
             farm.CodFlag,
-            products));
+            products,
+            !farm.IsPaused));
     }
 
     /// <summary>What one product's page says. The shop list leaves it out, so 300 sizes still load fast.</summary>
@@ -533,7 +534,8 @@ public static partial class AppCheckoutEndpoints
             JsonSerializer.Deserialize<List<ProductDetailSectionResponse>>(reader.GetString(3), JsonSerializerOptions.Web) ?? [],
             JsonSerializer.Deserialize<List<AppShopPhoto>>(reader.GetString(4), JsonSerializerOptions.Web) ?? [],
             JsonSerializer.Deserialize<Dictionary<Guid, int[]>>(reader.GetString(5), JsonSerializerOptions.Web) ?? [],
-            JsonSerializer.Deserialize<Dictionary<Guid, PriceStretch[]>>(reader.GetString(6), JsonSerializerOptions.Web) ?? []));
+            JsonSerializer.Deserialize<Dictionary<Guid, PriceStretch[]>>(reader.GetString(6), JsonSerializerOptions.Web) ?? [],
+            !farm.IsPaused));
     }
 
     // Shop still returns the display charge from the one_time profile (no address).
@@ -570,6 +572,11 @@ public static partial class AppCheckoutEndpoints
         if (scope == "branded" && farm.BrandedStatus != "active")
         {
             return NotInApp();
+        }
+
+        if (await PausedAsync(conn, farm, userId, null, cancellationToken) is { } paused)
+        {
+            return paused;
         }
 
         if (await LoadAddressAsync(conn, userId, request.AddressId, cancellationToken) is not { } quoteAddress)
@@ -653,6 +660,11 @@ public static partial class AppCheckoutEndpoints
         if (scope == "branded" && farm.BrandedStatus != "active")
         {
             return NotInApp();
+        }
+
+        if (await PausedAsync(conn, farm, userId, request.ClientRequestId, cancellationToken) is { } paused)
+        {
+            return paused;
         }
 
         if (farm.FacilityId is null)
@@ -761,6 +773,11 @@ public static partial class AppCheckoutEndpoints
             return loaded.Error;
         }
 
+        if (await PausedAsync(conn, loaded.Farm!, userId, null, cancellationToken) is { } paused)
+        {
+            return paused;
+        }
+
         var gateway = await GatewayReadyAsync(conn, secrets, loaded.Farm!.Id, cancellationToken);
         return Results.Ok(Quote(loaded.Basket!, loaded.Farm, gateway, resolution: null));
     }
@@ -823,6 +840,11 @@ public static partial class AppCheckoutEndpoints
         if (loaded.Error is not null)
         {
             return loaded.Error;
+        }
+
+        if (await PausedAsync(conn, loaded.Farm!, userId, request.ClientRequestId, cancellationToken) is { } paused)
+        {
+            return paused;
         }
 
         if (loaded.Basket!.Total >= 1m
@@ -2893,7 +2915,7 @@ public static partial class AppCheckoutEndpoints
 
     private static async Task<FarmContext?> LoadFarmAsync(NpgsqlConnection conn, Guid organizationId, CancellationToken cancellationToken)
     {
-        await using var cmd = new NpgsqlCommand("""
+        await using var cmd = new NpgsqlCommand($"""
             select o.name, btrim(o.currency), o.branded_app_status,
                    (now() at time zone coalesce(nullif(o.timezone, ''), 'UTC'))::date,
                    f.id,
@@ -2902,7 +2924,7 @@ public static partial class AppCheckoutEndpoints
                    coalesce(s.online_payments_enabled, true),
                    coalesce(s.cod_enabled, true),
                    'farm' in (select private.organization_module_codes(o.id)),
-                   o.gst_type, o.default_tax_rate_percent
+                   o.gst_type, o.default_tax_rate_percent, {BrandPauses.IsPausedSql("o.id")}
             from public.organizations o
             left join lateral (
                 select id, pickup_latitude, pickup_longitude
@@ -2933,6 +2955,7 @@ public static partial class AppCheckoutEndpoints
         var grows = reader.GetBoolean(9);
         var gstType = reader.IsDBNull(10) ? null : reader.GetString(10);
         var usualTaxRate = reader.GetDecimal(11);
+        var isPaused = reader.GetBoolean(12);
         await reader.DisposeAsync();
 
         var profile = await HouseholdDeliveryEndpoints.LoadPricingProfileAsync(
@@ -2957,7 +2980,8 @@ public static partial class AppCheckoutEndpoints
             origin,
             grows,
             gstType,
-            usualTaxRate);
+            usualTaxRate,
+            isPaused);
     }
 
     private static async Task<SavedAddress?> LoadAddressAsync(
@@ -3257,6 +3281,17 @@ public static partial class AppCheckoutEndpoints
 
     private static IResult NotInApp() => EndpointHelpers.NotFound("This farm is not in the app.");
 
+    /// <summary>
+    /// Why a paused brand's order can't be placed, or null. One that was placed before the pause goes on, so a shopper who
+    /// taps again can still pay for it.
+    /// </summary>
+    private static async Task<IResult?> PausedAsync(
+        NpgsqlConnection conn, FarmContext farm, Guid userId, Guid? clientRequestId, CancellationToken cancellationToken) =>
+        farm.IsPaused && (clientRequestId is not { } request
+            || await LoadPlacedAsync(conn, null, userId, null, request, farm.Id, cancellationToken) is null or { Status: "cancelled", NotPaidInTime: true })
+            ? BrandPauses.NotTakingOrders(farm.Name)
+            : null;
+
     private static IResult MissingOrder() => EndpointHelpers.NotFound("No order with that id.");
 
     private static string Clip(string value, int max) => value.Length <= max ? value : value[..max];
@@ -3278,7 +3313,8 @@ public static partial class AppCheckoutEndpoints
         HouseholdDeliveryPricing.Origin? Origin,
         bool Grows,
         string? GstType,
-        decimal UsualTaxRate)
+        decimal UsualTaxRate,
+        bool IsPaused)
     {
         /// <summary>With the charges of the delivery that was picked, when the area has its own.</summary>
         public FarmContext With(DeliveryPromise? promise) => promise is null
@@ -3506,7 +3542,8 @@ public sealed record AppShopProductPage(
     IReadOnlyList<ProductDetailSectionResponse> DetailSections,
     IReadOnlyList<AppShopPhoto> Photos,
     IReadOnlyDictionary<Guid, int[]> SizePhotos,
-    IReadOnlyDictionary<Guid, PriceStretch[]> SizePrices);
+    IReadOnlyDictionary<Guid, PriceStretch[]> SizePrices,
+    bool TakesOrders);
 
 public sealed record AppShopPhoto(string PublicUrl, string? AltText);
 
@@ -3519,7 +3556,8 @@ public sealed record AppShopResponse(
     decimal? MinimumOrderAmount,
     bool Online,
     bool Cod,
-    IReadOnlyList<AppShopProduct> Products);
+    IReadOnlyList<AppShopProduct> Products,
+    bool TakesOrders);
 
 public sealed record AppSubscriptionConfirmation(Guid PlanId, string Status, DateOnly? FirstDeliveryDate);
 

@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Net;
 using System.Text.Json;
 using MicroFarmManager.Api.Endpoints;
 using MicroFarmManager.Api.Integrations;
@@ -53,10 +52,14 @@ internal static class BillPaymentStates
 /// <param name="Covered">What our team saw come in, with tax the brand kept back.</param>
 /// <param name="IsChecking">The brand says it paid, and our team hasn't looked yet.</param>
 /// <param name="NotFound">Our team looked for the newest payment and it isn't there.</param>
+/// <param name="PauseFrom">From when our team may pause the brand's online orders, once its owner was told so.</param>
 internal sealed record PlatformBill(
-    Guid Id, Guid OrganizationId, string Number, DateOnly Month, DateOnly BilledOn, DateOnly DueOn, decimal Total, decimal Covered, bool IsChecking, bool NotFound)
+    Guid Id, Guid OrganizationId, string Number, DateOnly Month, DateOnly BilledOn, DateOnly DueOn, decimal Total, decimal Covered, bool IsChecking, bool NotFound,
+    DateOnly? PauseFrom)
 {
     public decimal Left => Math.Max(Total - Covered, 0m);
+
+    public bool MayPauseOn(DateOnly today) => Left > 0m && !IsChecking && PauseFrom <= today;
 
     public string StepOn(DateOnly today) =>
         Left == 0m ? BillSteps.Paid : IsChecking ? BillSteps.Checking : today > DueOn ? BillSteps.Late : BillSteps.ToPay;
@@ -73,15 +76,21 @@ internal static class PlatformBills
     /// <summary>Nobody is emailed about a bill that's older than this.</summary>
     private const int DaysToEmail = 7;
 
-    private const string BillSql = $"""
-        select b.id, b.organization_id, b.bill_number, b.month, b.billed_on, b.due_on, b.total,
-               coalesce(p.covered, 0), coalesce(p.is_checking, false), coalesce(p.not_found, false)
-        from public.platform_bills b
+    /// <summary>What came in for a bill called <c>b</c>, as <c>paid</c>.</summary>
+    public const string PaidSql = $"""
         left join lateral (
             select sum(p.amount + p.tax_kept_back) filter (where p.status = '{BillPaymentStates.Confirmed}') as covered,
                    bool_or(p.status = '{BillPaymentStates.Checking}') as is_checking,
                    (array_agg(p.status order by p.told_at desc) filter (where p.status <> '{BillPaymentStates.Cancelled}'))[1] = '{BillPaymentStates.NotFound}' as not_found
-            from public.platform_bill_payments p where p.bill_id = b.id) p on true
+            from public.platform_bill_payments p where p.bill_id = b.id) paid on true
+        """;
+
+    private const string BillSql = $"""
+        select b.id, b.organization_id, b.bill_number, b.month, b.billed_on, b.due_on, b.total,
+               coalesce(paid.covered, 0), coalesce(paid.is_checking, false), coalesce(paid.not_found, false),
+               (select n.pause_from from public.platform_bill_notices n where n.bill_id = b.id and n.kind = '{BillNoticeKinds.MayPause}')
+        from public.platform_bills b
+        {PaidSql}
         """;
 
     /// <summary>The newest of our details. Null until our team saves them, and no bill is made before that.</summary>
@@ -207,7 +216,7 @@ internal static class PlatformBills
     {
         await using var load = new NpgsqlCommand($"""
             {BillSql}
-            where b.total > coalesce(p.covered, 0)
+            where b.total > coalesce(paid.covered, 0)
                or not exists (select 1 from public.platform_bills later where later.organization_id = b.organization_id and later.month > b.month)
             order by b.month desc
             """, connection);
@@ -233,18 +242,11 @@ internal static class PlatformBills
             return 0;
         }
 
-        var due = new List<(Guid Id, string From, DateOnly Month, decimal Total, DateOnly DueOn, string[] To)>();
+        var due = new List<(Guid Id, string[] To, OwnerLetter Letter)>();
         await using (var find = dataSource.CreateCommand($"""
             select b.id, b.seller ->> 'name', b.month, b.total, b.due_on, owners.emails
             from public.platform_bills b
-            cross join lateral (
-                select array_agg(distinct lower(btrim(u.email))) as emails
-                from public.organization_memberships m
-                join public.membership_roles mr on mr.membership_id = m.id
-                join public.roles r on r.id = mr.role_id and r.code = 'owner'
-                join auth.users u on u.id = m.user_id
-                where m.organization_id = b.organization_id and m.status = 'active' and nullif(btrim(u.email), '') is not null and u.email_confirmed_at is not null
-            ) owners
+            {OwnerLetter.OwnersSql("b.organization_id")}
             where b.emailed_at is null and b.total > 0 and b.created_at > now() - interval '{DaysToEmail} days' and owners.emails is not null
             order by b.created_at
             """))
@@ -252,64 +254,43 @@ internal static class PlatformBills
             await using var reader = await find.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
-                due.Add((
-                    reader.GetGuid(0), reader.GetString(1), reader.GetFieldValue<DateOnly>(2), reader.GetDecimal(3), reader.GetFieldValue<DateOnly>(4),
-                    reader.GetFieldValue<string[]>(5)));
+                var id = reader.GetGuid(0);
+                due.Add((id, reader.GetFieldValue<string[]>(5), Letter(
+                    reader.GetString(1), reader.GetFieldValue<DateOnly>(2), reader.GetDecimal(3), reader.GetFieldValue<DateOnly>(4), LinkTo(webUrl, id))));
             }
         }
 
         var sent = 0;
-        foreach (var bill in due)
+        foreach (var (id, to, letter) in due)
         {
             // Two servers can look at once, so each bill is taken first.
-            if (!await MarkAsync(dataSource, bill.Id, isSent: true, cancellationToken))
+            if (!await MarkAsync(dataSource, id, isSent: true, cancellationToken))
             {
                 continue;
             }
 
-            var (subject, html, text) = Email(bill.From, bill.Month, bill.Total, bill.DueOn, $"{webUrl}/settings?tab=plan&bill={bill.Id}");
-            var reached = false;
-            foreach (var to in bill.To)
-            {
-                try
-                {
-                    await email.SendAsync(to, subject, html, text, cancellationToken);
-                    reached = true;
-                }
-                catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-                {
-                    failed(bill.Id, exception);
-                }
-            }
-
-            if (reached)
+            if (await letter.SendAsync(email, to, exception => failed(id, exception), cancellationToken))
             {
                 sent++;
             }
             else
             {
-                await MarkAsync(dataSource, bill.Id, isSent: false, cancellationToken);
+                await MarkAsync(dataSource, id, isSent: false, cancellationToken);
             }
         }
 
         return sent;
     }
 
-    /// <summary>It never has our bank details, so nobody gets used to paying what an email says.</summary>
-    internal static (string Subject, string Html, string Text) Email(string from, DateOnly month, decimal total, DateOnly dueOn, string link)
+    internal static OwnerLetter Letter(string from, DateOnly month, decimal total, DateOnly dueOn, string link)
     {
-        var (amount, due) = (EndpointHelpers.PriceText(total, "INR"), dueOn.ToString("d MMMM yyyy", CultureInfo.InvariantCulture));
-        var subject = $"Your bill for {MonthText(month)} is {amount}";
-        var say = $"Your bill for {MonthText(month)} is {amount}. Please pay it by {due}.";
-        return (
-            subject,
-            $"""
-             <p>{WebUtility.HtmlEncode(say)}</p>
-             <p><a href="{WebUtility.HtmlEncode(link)}">See the bill and pay</a></p>
-             <p>{WebUtility.HtmlEncode(from)}</p>
-             """,
-            $"{say}\n\nSee the bill and pay: {link}\n\n{from}");
+        var subject = $"Your bill for {MonthText(month)} is {EndpointHelpers.PriceText(total, "INR")}";
+        return new(
+            subject, [$"{subject}. Please pay it by {dueOn.ToString("d MMMM yyyy", CultureInfo.InvariantCulture)}."], "See the bill and pay", link, from);
     }
+
+    /// <summary>Opens the bill in its brand's own panel.</summary>
+    internal static string LinkTo(string webUrl, Guid billId) => $"{webUrl}/settings?tab=plan&bill={billId}";
 
     internal static string MonthText(DateOnly month) => month.ToString("MMMM yyyy", CultureInfo.InvariantCulture);
 
@@ -409,7 +390,8 @@ internal static class PlatformBills
         {
             bills.Add(new(
                 reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetFieldValue<DateOnly>(3), reader.GetFieldValue<DateOnly>(4),
-                reader.GetFieldValue<DateOnly>(5), reader.GetDecimal(6), reader.GetDecimal(7), reader.GetBoolean(8), reader.GetBoolean(9)));
+                reader.GetFieldValue<DateOnly>(5), reader.GetDecimal(6), reader.GetDecimal(7), reader.GetBoolean(8), reader.GetBoolean(9),
+                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateOnly>(10)));
         }
 
         return bills;

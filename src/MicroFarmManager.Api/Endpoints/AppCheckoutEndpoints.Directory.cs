@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Claims;
 using MicroFarmManager.Api.Integrations;
+using MicroFarmManager.Api.Orders;
 using MicroFarmManager.Api.Security;
 using MicroFarmManager.Application.Abstractions;
 using Microsoft.AspNetCore.Mvc;
@@ -139,7 +140,7 @@ public static partial class AppCheckoutEndpoints
         CancellationToken cancellationToken)
     {
         var candidates = new List<DirectoryCandidate>();
-        await using (var cmd = new NpgsqlCommand("""
+        await using (var cmd = new NpgsqlCommand($"""
             select o.id, o.name, o.logo_url, o.hero_image_url, btrim(o.currency), o.timezone,
                    f.city,
                    z.delivery_days, z.cutoff_days_before, z.cutoff_time,
@@ -149,7 +150,8 @@ public static partial class AppCheckoutEndpoints
                    array(select c.name::text from public.storefront_categories c
                          where c.organization_id = o.id and c.publish_shiso
                          order by c.sort_order
-                         limit @max_categories)
+                         limit @max_categories),
+                   {BrandPauses.IsPausedSql("o.id")}
             from (
                 select distinct on (organization_id) organization_id, zone_id from (
                     select p.organization_id, p.zone_id, 1 as priority
@@ -200,7 +202,8 @@ public static partial class AppCheckoutEndpoints
                     reader.GetBoolean(10),
                     reader.GetBoolean(11),
                     (int)reader.GetInt64(12),
-                    reader.GetFieldValue<string[]>(13)));
+                    reader.GetFieldValue<string[]>(13),
+                    !reader.GetBoolean(14)));
             }
         }
 
@@ -220,7 +223,8 @@ public static partial class AppCheckoutEndpoints
         }
 
         var ordered = ready
-            .OrderBy(r => r.Next is null ? 1 : 0)
+            .OrderBy(r => r.Farm.TakesOrders ? 0 : 1)
+            .ThenBy(r => r.Next is null ? 1 : 0)
             .ThenBy(r => r.Next)
             .ThenBy(r => r.Farm.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(r => r.Farm.Id)
@@ -253,7 +257,8 @@ public static partial class AppCheckoutEndpoints
                 online,
                 farm.CodFlag,
                 farm.ProductCount,
-                farm.Categories));
+                farm.Categories,
+                farm.TakesOrders));
         }
 
         var nextOffset = offset + slice.Count;
@@ -291,7 +296,8 @@ public static partial class AppCheckoutEndpoints
         bool OnlineFlag,
         bool CodFlag,
         int ProductCount,
-        string[] Categories);
+        string[] Categories,
+        bool TakesOrders);
 
     private sealed record DirectoryFarm(
         Guid OrganizationId,
@@ -310,7 +316,8 @@ public static partial class AppCheckoutEndpoints
         bool Online,
         bool Cod,
         int ProductCount,
-        string[] Categories);
+        string[] Categories,
+        bool TakesOrders);
 
     private sealed record DirectoryPage(IReadOnlyList<DirectoryFarm> Farms, string? NextCursor, int TotalFarms);
 }

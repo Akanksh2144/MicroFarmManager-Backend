@@ -170,6 +170,7 @@ builder.Services.AddHttpClient<IZohoBooksClient, ZohoBooksClient>(client => clie
 builder.Services.AddScoped<ZohoBooksSync>();
 builder.Services.AddHostedService<ZohoBooksSyncWorker>();
 builder.Services.AddHttpClient<IEmailSender, ResendEmailSender>(client => client.Timeout = TimeSpan.FromSeconds(15));
+builder.Services.AddScoped<OwnerNews>();
 builder.Services.AddHttpClient<IInteraktWhatsApp, InteraktWhatsApp>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddHttpClient<IInteraktOtpClient, InteraktOtpClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
 builder.Services.AddSingleton(new OtpSendLimiter(TimeProvider.System));
@@ -393,6 +394,7 @@ app.MapBrandPlanEndpoints();
 app.MapPlatformBrandEndpoints();
 app.MapBrandBillEndpoints();
 app.MapPlatformBillEndpoints();
+app.MapPlatformPauseEndpoints();
 app.MapPlatformDetailsEndpoints();
 
 app.Run();
