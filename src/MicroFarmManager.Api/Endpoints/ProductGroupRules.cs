@@ -12,6 +12,7 @@ public static class ProductGroupRules
     public const int MaxSizes = 100;
     public const int MaxImages = 20;
     public const int MaxOptions = 3;
+    public const int MaxGoesWith = 8;
     private const int MaxCategories = 20;
     private const int MaxOptionLength = 40;
     internal const string OfferNotBelowPrice = "The offer price has to be below the price.";
@@ -139,14 +140,59 @@ public static class ProductGroupRules
         }
 
         var optionNames = CheckOptionNames(request.OptionNames, Add);
-        var sizes = CheckSizes(request.Sizes, optionNames.Length, status != "hidden", request.PriceIncludesTax ?? true, looseUnit is "g" or "ml" ? looseUnit : null, Add);
+        var extras = CheckExtras(request.Extras, status, Add);
+        // One that goes on sale by itself needs its price now, because nobody is there to add it.
+        var sizes = CheckSizes(request.Sizes, optionNames.Length, status != "hidden" || extras?.GoesOnSaleAt is not null, request.PriceIncludesTax ?? true, looseUnit is "g" or "ml" ? looseUnit : null, Add);
         var food = CheckFood(request.Food, sizes, Add);
 
         draft = new ProductDraft(name ?? string.Empty, description, descriptionBody, status, optionNames, hsn, origin, makerName, makerAddress, productType, categories, food, sizes)
         {
             LooseUnit = looseUnit,
+            Extras = extras,
         };
         return errors;
+    }
+
+    private static ProductExtrasWrite? CheckExtras(ProductExtrasWrite? extras, string? status, Action<string, string> add)
+    {
+        if (extras is null)
+        {
+            return null;
+        }
+
+        void Add(string field, string message) => add($"{nameof(ProductGroupWrite.Extras)}.{field}", message);
+
+        if (extras.MaxPerOrder is < 1 or > 999)
+        {
+            Add(nameof(extras.MaxPerOrder), "Enter a number from 1 to 999, or leave it empty.");
+        }
+
+        var title = EndpointHelpers.TrimOrNull(extras.ListingTitle);
+        if (title?.Length > 150)
+        {
+            Add(nameof(extras.ListingTitle), "Keep the title to 150 characters.");
+        }
+
+        var text = EndpointHelpers.TrimOrNull(extras.ListingText);
+        if (text?.Length > 500)
+        {
+            Add(nameof(extras.ListingText), "Keep the text to 500 characters.");
+        }
+
+        var goesWith = extras.GoesWith?.Distinct().ToArray() ?? [];
+        if (goesWith.Length > MaxGoesWith)
+        {
+            Add(nameof(extras.GoesWith), $"Pick {MaxGoesWith} products at most.");
+        }
+
+        return extras with
+        {
+            GoesOnSaleAt = status == "hidden" && extras.GoesOnSaleAt is { } at ? DateTime.SpecifyKind(at, DateTimeKind.Unspecified) : null,
+            ListingTitle = title,
+            ListingText = text,
+            WebAddress = extras.WebAddress?.Trim(),
+            GoesWith = goesWith,
+        };
     }
 
     /// <summary>What a loose size is priced per.</summary>
@@ -485,7 +531,7 @@ public static class ProductGroupRules
 
 /// <summary>
 /// One whole product, saved together or not at all. Leaving out Images, Facts, DetailSections,
-/// CategoryIds, Food or BlendItems keeps what is there. Everything else left out is emptied.
+/// CategoryIds, Food, BlendItems or Extras keeps what is there. Everything else left out is emptied.
 /// </summary>
 public sealed record ProductGroupWrite
 {
@@ -534,6 +580,7 @@ public sealed record ProductGroupWrite
     public IReadOnlyList<ProductDetailSectionInput>? DetailSections { get; init; }
     public IReadOnlyList<Guid>? CategoryIds { get; init; }
     public ProductFoodDetails? Food { get; init; }
+    public ProductExtrasWrite? Extras { get; init; }
     public IReadOnlyList<ProductSizeWrite>? Sizes { get; init; }
 
     /// <summary>The version that was read. A save over a newer one is refused.</summary>
@@ -629,6 +676,9 @@ public sealed record ProductDraft(
 {
     /// <summary>As it was sent: g, ml, none, or null to leave it as it is.</summary>
     public string? LooseUnit { get; init; }
+
+    /// <summary>Null leaves them as they are.</summary>
+    public ProductExtrasWrite? Extras { get; init; }
 
     /// <summary>Leaves out what only a pack has.</summary>
     public void SellLoose()
@@ -762,6 +812,8 @@ public sealed record ProductGroupResponse(
 
     /// <summary>The description with its formatting. Null when it is plain words.</summary>
     public JsonElement? DescriptionBody { get; init; }
+
+    public ProductExtras Extras { get; init; } = new(null, null, null, null, "", false, []);
 }
 
 /// <summary>One row of the product list, with its sizes for when it is opened.</summary>
@@ -785,6 +837,9 @@ public sealed record ProductGroupListItem(
 {
     /// <summary>g or ml when it's sold loose: prices are per kg or litre.</summary>
     public string? LooseUnit { get; init; }
+
+    /// <summary>When a hidden one goes on sale by itself, on the clock where the brand is.</summary>
+    public DateTime? GoesOnSaleAt { get; init; }
 
     /// <summary>How many sold in the last 30 days, in grams or millilitres when it's loose. Null for people who can't see sales.</summary>
     public int? Sold30Days { get; init; }
@@ -810,7 +865,12 @@ public sealed record ProductStockWrite(bool? SoldOut, IReadOnlyList<Guid>? SizeI
 public sealed record ProductGroupChange
 {
     public IReadOnlyList<Guid>? Ids { get; init; }
+
+    /// <summary>on_sale or hidden. Either one also takes away a date it was going on sale.</summary>
     public string? Status { get; init; }
+
+    /// <summary>Puts that date back on a hidden product. Undo uses it.</summary>
+    public DateTime? GoesOnSaleAt { get; init; }
     public bool? PublishShiso { get; init; }
     public bool? PublishBranded { get; init; }
     public decimal? TaxRatePercent { get; init; }

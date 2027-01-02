@@ -34,9 +34,11 @@ public static partial class ProductGroupEndpoints
         group.MapGet("/", ListAsync).WithName("ListProductGroups").RequirePermission(ViewPermissions);
         group.MapGet("/full", ListFullAsync).WithName("ListFullProductGroups").RequirePermission(ViewPermissions);
         group.MapGet("/costs", CostsAsync).WithName("ListProductCosts").RequirePermission(CostPermissions);
+        group.MapGet("/address", CheckAddressAsync).WithName("CheckProductAddress").RequirePermission("crops:manage");
         group.MapGet("/{id:guid}", GetAsync).WithName("GetProductGroup").RequirePermission(ViewPermissions);
         group.MapGet("/{id:guid}/neighbours", NeighboursAsync).WithName("GetProductGroupNeighbours").RequirePermission(ViewPermissions);
         group.MapGet("/{id:guid}/changes", HistoryAsync).WithName("ListProductGroupChanges").RequirePermission(ViewPermissions);
+        group.MapGet("/{id:guid}/bought-together", BoughtTogetherAsync).WithName("ListProductsBoughtTogether").RequirePermission(ViewPermissions);
         group.MapGet("/{id:guid}/sales", SalesAsync).WithName("GetProductGroupSales").RequirePermission(SalesPermissions);
         group.MapPost("/", CreateAsync).WithName("CreateProductGroup").RequirePermission("crops:manage").WithIdempotency();
         group.MapPut("/{id:guid}", UpdateAsync).WithName("UpdateProductGroup").RequirePermission("crops:manage");
@@ -376,7 +378,7 @@ public static partial class ProductGroupEndpoints
 
     private sealed record Before(
         Guid Id, string Name, string Status, bool Shiso, bool Branded, decimal? Tax, string? Hsn,
-        bool HasPhoto, bool HasPrices, Dictionary<Guid, int> Categories, SoldOutSize[] SoldOut, bool IsLoose);
+        bool HasPhoto, bool HasPrices, Dictionary<Guid, int> Categories, SoldOutSize[] SoldOut, bool IsLoose, DateTime? GoesOnSaleAt);
 
     /// <summary>
     /// Changes several products at once, and answers with the changes that would put them back.
@@ -528,6 +530,11 @@ public static partial class ProductGroupEndpoints
             return (nameof(change.Status), "Choose on sale or hidden.");
         }
 
+        if (change.GoesOnSaleAt is not null && change is not { Undo: true, Status: "hidden" })
+        {
+            return (nameof(change.GoesOnSaleAt), "Set the day on the product's own page.");
+        }
+
         if (change.TaxRatePercent is { } rate && !ProductGroupRules.IsRate(rate))
         {
             return (nameof(change.TaxRatePercent), "Enter a GST rate from 0 to 100.");
@@ -596,7 +603,7 @@ public static partial class ProductGroupEndpoints
                    (select coalesce(jsonb_agg(jsonb_build_object('id', p.id, 'backOn', p.back_on)), '[]')::text
                     from public.products p
                     where p.group_id = g.id and p.organization_id = g.organization_id and p.is_active and p.sold_out),
-                   g.loose_unit is not null
+                   g.loose_unit is not null, private.brand_clock(g.organization_id, g.goes_on_sale_at)
             from public.product_groups g
             where g.organization_id = @org_id and g.id = any(@ids) and g.removed_at is null
             order by g.id
@@ -614,7 +621,8 @@ public static partial class ProductGroupEndpoints
                 reader.IsDBNull(5) ? null : reader.GetDecimal(5), Text(reader, 6), reader.GetBoolean(7), reader.GetBoolean(8),
                 JsonSerializer.Deserialize<Dictionary<Guid, int>>(reader.GetString(9), Json) ?? [],
                 JsonSerializer.Deserialize<SoldOutSize[]>(reader.GetString(10), Json) ?? [],
-                reader.GetBoolean(11)));
+                reader.GetBoolean(11),
+                reader.IsDBNull(12) ? null : reader.GetDateTime(12)));
         }
 
         return products;
@@ -627,6 +635,7 @@ public static partial class ProductGroupEndpoints
         await using (var update = EndpointHelpers.Sql(connection, transaction, """
             update public.product_groups
             set status = coalesce(@status, status),
+                goes_on_sale_at = case when @status is null then goes_on_sale_at else private.brand_moment(@org_id, @goes_on_sale) end,
                 publish_shiso = coalesce(@shiso, publish_shiso),
                 publish_branded = coalesce(@branded, publish_branded),
                 tax_rate_percent = case when @default_tax then null else coalesce(@tax, tax_rate_percent) end,
@@ -638,6 +647,7 @@ public static partial class ProductGroupEndpoints
                 .AddTyped("org_id", NpgsqlDbType.Uuid, orgId)
                 .AddTyped("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids)
                 .AddTyped("status", NpgsqlDbType.Text, change.Status)
+                .AddTyped("goes_on_sale", NpgsqlDbType.Timestamp, change.GoesOnSaleAt is { } at ? DateTime.SpecifyKind(at, DateTimeKind.Unspecified) : null)
                 .AddTyped("shiso", NpgsqlDbType.Boolean, change.PublishShiso)
                 .AddTyped("branded", NpgsqlDbType.Boolean, change.PublishBranded)
                 .AddTyped("default_tax", NpgsqlDbType.Boolean, change.UseDefaultTaxRate)
@@ -744,7 +754,8 @@ public static partial class ProductGroupEndpoints
         var entries = products
             .Select(p => (p.Id, Change: new ProductGroupChange
             {
-                Status = change.Status is null || change.Status == p.Status ? null : p.Status,
+                Status = change.Status is null || change.Status == p.Status && p.GoesOnSaleAt is null ? null : p.Status,
+                GoesOnSaleAt = change.Status is null ? null : p.GoesOnSaleAt,
                 PublishShiso = change.PublishShiso is null || change.PublishShiso == p.Shiso ? null : p.Shiso,
                 PublishBranded = change.PublishBranded is null || change.PublishBranded == p.Branded ? null : p.Branded,
                 TaxRatePercent = change.TaxRatePercent is not null || change.UseDefaultTaxRate ? p.Tax : null,
@@ -796,7 +807,7 @@ public static partial class ProductGroupEndpoints
                    (select i.public_url from public.product_group_images i
                     where i.group_id = g.id and i.organization_id = g.organization_id
                     order by i.sort_order limit 1),
-                   {CategoriesSql}, g.loose_unit
+                   {CategoriesSql}, g.loose_unit, private.brand_clock(g.organization_id, g.goes_on_sale_at)
             from public.product_groups g
             join public.organizations o on o.id = g.organization_id
             where g.organization_id = @org_id and g.id = any(@ids)
@@ -830,6 +841,7 @@ public static partial class ProductGroupEndpoints
                 reader.GetFieldValue<DateTimeOffset>(9))
             {
                 LooseUnit = Text(reader, 12),
+                GoesOnSaleAt = reader.IsDBNull(13) ? null : reader.GetDateTime(13),
             });
         }
 
@@ -987,7 +999,7 @@ public static partial class ProductGroupEndpoints
                     from public.product_food_details d
                     where d.group_id = g.id and d.organization_id = g.organization_id),
                    g.id, g.description_body::text, g.loose_unit,
-                   {(withUsage ? "private.product_was_used(g.id)" : "false")}
+                   {(withUsage ? "private.product_was_used(g.id)" : "false")}, {ExtrasSql}
             from public.product_groups g
             join public.organizations o on o.id = g.organization_id
             left join lateral (
@@ -1046,6 +1058,7 @@ public static partial class ProductGroupEndpoints
         {
             LooseUnit = Text(reader, 27),
             WasUsed = reader.GetBoolean(28),
+            Extras = JsonSerializer.Deserialize<ProductExtras>(reader.GetString(29), Json)!,
             DescriptionBody = reader.IsDBNull(26) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(26)),
         };
     }

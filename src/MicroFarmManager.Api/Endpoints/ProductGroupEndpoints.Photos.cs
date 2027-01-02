@@ -142,7 +142,7 @@ public static partial class ProductGroupEndpoints
         await using var remove = EndpointHelpers.Sql(connection, transaction, """
             with these as (
                 select g.id, g.name,
-                    g.status = 'on_sale' and g.publish_shiso and not exists (
+                    (g.status = 'on_sale' or g.goes_on_sale_at is not null) and g.publish_shiso and not exists (
                         select 1 from public.product_group_images other
                         where other.group_id = g.id and other.organization_id = @org_id and other.id <> all(@ids)) as must_stay
                 from public.product_groups g
@@ -168,7 +168,7 @@ public static partial class ProductGroupEndpoints
             {
                 if (reader.GetBoolean(2))
                 {
-                    skipped.Add(new ProductGroupSkipped(reader.GetGuid(0), reader.GetString(1), "It's on Shiso now, which needs a photo."));
+                    skipped.Add(new ProductGroupSkipped(reader.GetGuid(0), reader.GetString(1), "It's on Shiso, which needs a photo."));
                 }
                 else
                 {
