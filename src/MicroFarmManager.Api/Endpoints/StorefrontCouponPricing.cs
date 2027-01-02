@@ -50,6 +50,9 @@ internal static partial class StorefrontCouponPricing
 
     internal const string BetterOffer = "better_offer";
 
+    /// <summary>A coupon only for the customers in <c>storefront_coupon_customers</c>.</summary>
+    internal const string Chosen = "chosen";
+
     /// <summary>What <see cref="ReadRule"/> reads: what coupon <paramref name="coupon"/> takes off, and every size it's about.</summary>
     internal static string RuleSql(string coupon) => $"""
         {coupon}.percent, {coupon}.amount, {coupon}.max_discount, {coupon}.applies_to,
@@ -199,6 +202,7 @@ internal static partial class StorefrontCouponPricing
     {
         private readonly decimal gross = items.Sum(i => i.Amounts.Gross);
         private bool? hasPaid;
+        private HashSet<Guid>? chosenFor;
 
         public bool HasRedemptions => hasRedemptions;
 
@@ -235,6 +239,12 @@ internal static partial class StorefrontCouponPricing
             if (coupon.EndsOn is { } ends && ends < request.Today)
             {
                 return ("expired", null);
+            }
+
+            // First, so nobody fills a basket for a code that was never for them.
+            if (!await IsForThemAsync(coupon, cancellationToken))
+            {
+                return ("eligibility", null);
             }
 
             if (items.Count > 0 && !items.Any(coupon.Rule.WorksOn))
@@ -275,13 +285,9 @@ internal static partial class StorefrontCouponPricing
         /// <summary>Why this shopper can't have it, whatever is in the basket. Null when they can.</summary>
         public async Task<string?> ShopperReasonAsync(CouponRow coupon, CancellationToken cancellationToken)
         {
-            if (coupon.Eligibility != "all")
+            if (!await IsForThemAsync(coupon, cancellationToken))
             {
-                hasPaid ??= await HasPaidOrderAsync(conn, null, organizationId, request.UserId, cancellationToken);
-                if (hasPaid == (coupon.Eligibility == "new"))
-                {
-                    return "eligibility";
-                }
+                return "eligibility";
             }
 
             if (request.PaymentMethod is not null
@@ -295,6 +301,24 @@ internal static partial class StorefrontCouponPricing
                 ? await UsedUpAsync(
                     conn, null, organizationId, coupon.Id, request.UserId, coupon.MaxUses, coupon.MaxUsesPerUser, request.ReplacesUnpaid, cancellationToken)
                 : null;
+        }
+
+        /// <summary>Whether it's for customers like this one. Each thing is looked up once for a basket.</summary>
+        private async Task<bool> IsForThemAsync(CouponRow coupon, CancellationToken cancellationToken)
+        {
+            if (coupon.Eligibility == "all")
+            {
+                return true;
+            }
+
+            if (coupon.Eligibility == Chosen)
+            {
+                chosenFor ??= await CustomerEndpoints.CouponsForAsync(conn, organizationId, request.UserId, request.Today, cancellationToken);
+                return chosenFor.Contains(coupon.Id);
+            }
+
+            hasPaid ??= await HasPaidOrderAsync(conn, null, organizationId, request.UserId, cancellationToken);
+            return hasPaid == (coupon.Eligibility == "existing");
         }
     }
 
@@ -623,7 +647,7 @@ internal static partial class StorefrontCouponPricing
 
     /// <summary>
     /// Coupons and offers published to this app that have started, are not expired, not past max_uses, and that the
-    /// customer's own history still allows (new/existing rule, per-customer limit). Basket
+    /// customer's own history still allows (new/existing/chosen rule, per-customer limit). Basket
     /// rules (min_amount, payment_method, applies_to, how many to buy) depend on the basket, so the apps get them
     /// as fields instead. Uses the same counts and checks as <see cref="FindAsync"/>.
     /// </summary>
@@ -651,10 +675,18 @@ internal static partial class StorefrontCouponPricing
             rows = await ReadRowsAsync(cmd, cancellationToken);
         }
 
-        var hasPaid = rows.Any(r => r.Eligibility != "all")
+        var hasPaid = rows.Any(r => r.Eligibility is "new" or "existing")
             && await HasPaidOrderAsync(conn, null, organizationId, userId, cancellationToken);
+        HashSet<Guid> chosenFor = rows.Any(r => r.Eligibility == Chosen)
+            ? await CustomerEndpoints.CouponsForAsync(conn, organizationId, userId, today, cancellationToken)
+            : [];
         var listed = new List<CouponRow>();
-        foreach (var coupon in rows.Where(r => r.Eligibility == "all" || hasPaid == (r.Eligibility == "existing")))
+        foreach (var coupon in rows.Where(r => r.Eligibility switch
+        {
+            "all" => true,
+            Chosen => chosenFor.Contains(r.Id),
+            _ => hasPaid == (r.Eligibility == "existing"),
+        }))
         {
             if (!hasRedemptions || await UsedUpAsync(
                 conn, null, organizationId, coupon.Id, userId, coupon.MaxUses, coupon.MaxUsesPerUser, true, cancellationToken) is null)

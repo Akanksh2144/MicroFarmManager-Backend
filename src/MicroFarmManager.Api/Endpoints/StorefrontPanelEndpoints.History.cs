@@ -139,13 +139,16 @@ public sealed record StorefrontCouponRules(
     bool PublishBranded,
     DateOnly? StartsOn,
     DateOnly? EndsOn,
-    string? Description)
+    string? Description,
+    IReadOnlyList<StorefrontCouponCustomer> ChosenCustomers)
 {
     public static StorefrontCouponRules Of(StorefrontCouponDto coupon) => new(
         coupon.Code, coupon.Percent, coupon.Amount, coupon.MaxDiscount, coupon.BuyGet, coupon.Set, coupon.Gift,
         coupon.AppliesTo, coupon.Products, coupon.MinAmount, coupon.CustomerEligibility, coupon.PaymentMethod,
         coupon.MaxUses, coupon.MaxUsesPerUser, coupon.PublishShiso, coupon.PublishBranded,
-        coupon.StartsOn, coupon.EndsOn, coupon.Description);
+        coupon.StartsOn, coupon.EndsOn, coupon.Description,
+        // These lines are never changed, so they don't keep the names of people, who can ask a brand to forget them.
+        StorefrontPanelEndpoints.WithoutPeople(coupon.ChosenCustomers));
 }
 
 /// <param name="Day">The day it happened where the brand is.</param>
