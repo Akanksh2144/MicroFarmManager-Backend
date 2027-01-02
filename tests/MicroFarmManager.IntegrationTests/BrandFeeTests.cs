@@ -14,7 +14,7 @@ namespace MicroFarmManager.IntegrationTests;
 /// and who can see and set it.
 /// </summary>
 [Collection(ApiCollection.Name)]
-public sealed class BrandFeeTests(ApiFactory factory)
+public sealed partial class BrandFeeTests(ApiFactory factory)
 {
     private const string Plan = "/api/v1/brand-plan";
     private const string Brands = "/api/v1/admin/brands";
@@ -626,6 +626,10 @@ public sealed class BrandFeeTests(ApiFactory factory)
             update public.platform_fee_month_orders set month = month - interval '1201 months', counted_at = (counted_at {Ago} where organization_id = @id;
             update public.platform_fee_months set month = month + interval '100 years', from_date = from_date + interval '100 years' where organization_id = @id;
             update public.platform_fee_months set month = month - interval '1201 months', from_date = from_date - interval '1201 months', closed_at = (closed_at {Ago} where organization_id = @id;
+            update public.platform_bills set month = month + interval '100 years', billed_on = billed_on + interval '100 years', due_on = due_on + interval '100 years' where organization_id = @id;
+            update public.platform_bills set month = month - interval '1201 months', billed_on = billed_on - interval '1201 months', due_on = due_on - interval '1201 months' where organization_id = @id;
+            update public.platform_fee_extras set added_at = (added_at {Ago} where organization_id = @id;
+            update public.platform_fee_breaks set stops_on = stops_on - interval '1 month', resumes_on = resumes_on - interval '1 month' where organization_id = @id;
             set session_replication_role = origin;
             """, ("id", brand.OrganizationId));
         if (opens)
